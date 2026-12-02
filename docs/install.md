@@ -22,7 +22,7 @@ sudo install -m 0755 pilot-linux-x86_64/pilot /usr/local/bin/pilot
 
 ## 2. Enroll and start Pilot
 
-In the Paperplanes console, go to **Settings → Connections → Pilots**, name the Pilot, and download its enrollment bundle. Transfer the ZIP to the host's private staging directory. It contains a private key.
+In the Paperplanes console, go to **Settings → Connections → Self-hosted fleet**, name the Pilot, and select **Create Pilot and download bundle**. Transfer the ZIP to the host's private staging directory. It contains a private key.
 
 ```sh
 sudo pilot setup --bundle pilot-enrollment.zip
@@ -48,6 +48,6 @@ Rotate by enrolling a replacement and then running `sudo -u pilot pilot approval
 
 ## 4. Verify the first sandbox
 
-`sudo pilot status` shows the console connection, runtime reachability, active certificate expiry, passkey policy, key fingerprints, and replay journal health. In **Fleet → Create sandbox**, choose the newly connected Pilot and an allowed profile. Verify the new sandbox against the runtime. Human approval is required for each delete.
+`sudo pilot status` shows the console connection, runtime reachability, active certificate expiry, passkey policy, key fingerprints, and replay journal health. In **Fleet → Create sandbox**, choose the newly connected Pilot and an allowed profile, then approve with the enrolled passkey. Verify the new sandbox by running a command through the runtime. Human approval is required for each delete.
 
 To exercise early certificate renewal, run `sudo pilot renew --now` while connected and check the expiry with `sudo pilot status`. If startup or the connection fails, inspect `sudo journalctl -u pilot.service -n 50 --no-pager`.
