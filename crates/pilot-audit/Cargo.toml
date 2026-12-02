@@ -1,0 +1,11 @@
+[package]
+name = "pilot-audit"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+fs2.workspace = true
+pilot-proto.workspace = true
+serde.workspace = true
+serde_json.workspace = true

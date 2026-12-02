@@ -1,0 +1,303 @@
+use async_trait::async_trait;
+use pilot_audit::{ApprovalCheck, Audit, Event, GuardDecision, Record};
+use pilot_guard::Guard;
+use pilot_link::{Handler, HandlerError, Received};
+use pilot_proto::{
+    ErrorCode, Identity, MAX_MESSAGE_BYTES, MAX_SAFE_JSON_INTEGER, Op, Outcome, Params, Request,
+    Response, unix_ms, valid_identifier,
+};
+use runtime_client::{Runtime, RuntimeError, Sandbox};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{sync::Mutex, time::Instant};
+use tokio::sync::Mutex as AsyncMutex;
+
+pub struct Pilot<R> {
+    identity: Identity,
+    guard: AsyncMutex<Guard>,
+    runtime: R,
+    audit: Mutex<Audit>,
+}
+
+struct Call {
+    id: Option<String>,
+    op: Option<Op>,
+    received_at_ms: u64,
+    started: Instant,
+    guard: GuardDecision,
+    approval: ApprovalCheck,
+}
+
+impl Call {
+    fn new(received: &Received) -> Self {
+        let request: Value = serde_json::from_str(received.request.get()).unwrap_or(Value::Null);
+        let id = request
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| valid_identifier(id))
+            .map(str::to_owned);
+        let op = request
+            .get("op")
+            .and_then(Value::as_str)
+            .and_then(Op::parse);
+        Self {
+            id,
+            op,
+            received_at_ms: received.unix_ms,
+            started: received.instant,
+            guard: GuardDecision::NotEvaluated,
+            approval: if op.is_some_and(Op::always_human) {
+                ApprovalCheck::NotEvaluated
+            } else {
+                ApprovalCheck::NotRequired
+            },
+        }
+    }
+}
+
+impl<R: Runtime> Pilot<R> {
+    pub fn new(identity: Identity, guard: Guard, runtime: R, audit: Audit) -> Self {
+        Self {
+            identity,
+            guard: AsyncMutex::new(guard),
+            runtime,
+            audit: Mutex::new(audit),
+        }
+    }
+
+    fn audit(
+        &self,
+        call: &Call,
+        event: Event,
+        error: Option<ErrorCode>,
+    ) -> Result<(), HandlerError> {
+        self.audit
+            .lock()
+            .map_err(|_| HandlerError)?
+            .record(&Record {
+                event,
+                account_id: &self.identity.account_id,
+                pilot_id: &self.identity.pilot_id,
+                request_id: call.id.as_deref(),
+                op: call.op,
+                received_at_ms: call.received_at_ms,
+                guard: call.guard,
+                approval: call.approval,
+                error,
+                duration_ms: call.started.elapsed().as_millis() as u64,
+            })
+            .map_err(|_| HandlerError)
+    }
+
+    fn finish(
+        &self,
+        call: Call,
+        result: Result<Value, ErrorCode>,
+    ) -> Result<Response, HandlerError> {
+        let result = result.and_then(|value| {
+            // The remaining space covers the bounded request id and response envelope.
+            if serde_json::to_vec(&value)
+                .map_err(|_| ErrorCode::Internal)?
+                .len()
+                > MAX_MESSAGE_BYTES - 512
+            {
+                return Err(ErrorCode::ResultUnavailable);
+            }
+            Ok(value)
+        });
+        self.audit(&call, Event::Complete, result.as_ref().err().copied())?;
+        Ok(Response {
+            id: call.id,
+            outcome: match result {
+                Ok(result) => Outcome::Ok { result },
+                Err(code) => Outcome::Error { code },
+            },
+        })
+    }
+
+    async fn execute(&self, call: &mut Call, received: Received) -> Result<Value, ErrorCode> {
+        let mut guard = self.guard.lock().await;
+        guard
+            .admit_request(call.started)
+            .inspect_err(|_| call.guard = GuardDecision::Denied)?;
+        if call.id.is_none() {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        let request: Request =
+            serde_json::from_str(received.request.get()).map_err(|_| ErrorCode::InvalidRequest)?;
+        if request.deadline_ms > MAX_SAFE_JSON_INTEGER {
+            return Err(ErrorCode::InvalidRequest);
+        }
+        let op = Op::parse(&request.op).ok_or(ErrorCode::UnsupportedOp)?;
+        let params = Params::parse(op, &request.params)?;
+        check_deadline(request.deadline_ms)?;
+        guard
+            .authorize_op(op, &params)
+            .inspect_err(|_| call.guard = GuardDecision::Denied)?;
+        call.guard = GuardDecision::Allowed;
+
+        let nonce = if op.always_human() {
+            let verification =
+                guard.verify_approval(op, &params, request.approval.as_ref(), unix_ms());
+            call.approval = match verification {
+                Ok(_) => ApprovalCheck::Verified,
+                Err(ErrorCode::ApprovalRequired) => ApprovalCheck::Missing,
+                Err(ErrorCode::ApprovalInvalid) => ApprovalCheck::Invalid,
+                Err(ErrorCode::ApprovalExpired) => ApprovalCheck::Expired,
+                Err(ErrorCode::ApprovalReplayed) => ApprovalCheck::Replayed,
+                Err(_) => ApprovalCheck::Unavailable,
+            };
+            Some(verification?)
+        } else {
+            None
+        };
+
+        if let Params::Create(_) = &params {
+            guard
+                .check_capacity(0)
+                .inspect_err(|_| call.guard = GuardDecision::Denied)?;
+            let existing = self.runtime.list_sandboxes().await.map_err(map_runtime)?;
+            guard
+                .check_capacity(existing.len())
+                .inspect_err(|_| call.guard = GuardDecision::Denied)?;
+        }
+        if op.mutates()
+            && let Params::Sandbox(params) = &params
+        {
+            self.visible_sandbox(call, &params.sandbox_id).await?;
+        }
+
+        check_deadline(request.deadline_ms)?;
+        if let Some(nonce) = nonce {
+            if approval_expired(request.approval.as_ref()) {
+                call.approval = ApprovalCheck::Expired;
+                return Err(ErrorCode::ApprovalExpired);
+            }
+            guard
+                .consume_approval(nonce)
+                .inspect_err(|_| call.approval = ApprovalCheck::Unavailable)?;
+            call.approval = ApprovalCheck::Consumed;
+        }
+        if op.mutates() {
+            self.audit(call, Event::Dispatch, None)
+                .map_err(|_| ErrorCode::Internal)?;
+            check_deadline(request.deadline_ms)?;
+            if approval_expired(request.approval.as_ref()) && op.always_human() {
+                return Err(ErrorCode::ApprovalExpired);
+            }
+        }
+        self.dispatch(call, op, params).await
+    }
+
+    async fn visible_sandbox(&self, call: &mut Call, id: &str) -> Result<Sandbox, ErrorCode> {
+        let sandbox = self.runtime.get_sandbox(id).await.map_err(map_runtime)?;
+        if sandbox.summary.id != id {
+            return Err(ErrorCode::ResultUnavailable);
+        }
+        if sandbox.ignored {
+            call.guard = GuardDecision::Denied;
+            return Err(ErrorCode::NotFound);
+        }
+        Ok(sandbox)
+    }
+
+    async fn dispatch(&self, call: &mut Call, op: Op, params: Params) -> Result<Value, ErrorCode> {
+        let result = match (op, params) {
+            (Op::Health, Params::Empty(_)) => {
+                json!(self.runtime.health().await.map_err(map_runtime)?)
+            }
+            (Op::SandboxesList, Params::Empty(_)) => {
+                let sandboxes = self.runtime.list_sandboxes().await.map_err(map_runtime)?;
+                let visible: Vec<_> = sandboxes
+                    .into_iter()
+                    .filter(|sandbox| !sandbox.ignored)
+                    .map(|sandbox| sandbox.summary)
+                    .collect();
+                json!({ "sandboxes": visible })
+            }
+            (Op::SandboxesGet, Params::Sandbox(params)) => {
+                json!(
+                    self.visible_sandbox(call, &params.sandbox_id)
+                        .await?
+                        .summary
+                )
+            }
+            (Op::SandboxesCreate, Params::Create(params)) => {
+                let key_input = serde_json::to_vec(&("pilot.v0.create", &self.identity, &call.id))
+                    .map_err(|_| ErrorCode::Internal)?;
+                let key = hex::encode(Sha256::digest(key_input));
+                let sandbox = self
+                    .runtime
+                    .create_sandbox(&params.profile_id, &key)
+                    .await
+                    .map_err(map_runtime)?;
+                if sandbox.ignored {
+                    return Err(ErrorCode::ResultUnavailable);
+                }
+                json!(sandbox.summary)
+            }
+            (Op::SandboxesPause, Params::Sandbox(params)) => {
+                self.runtime
+                    .pause_sandbox(&params.sandbox_id)
+                    .await
+                    .map_err(map_runtime)?;
+                json!({})
+            }
+            (Op::SandboxesResume, Params::Sandbox(params)) => {
+                self.runtime
+                    .resume_sandbox(&params.sandbox_id)
+                    .await
+                    .map_err(map_runtime)?;
+                json!({})
+            }
+            (Op::SandboxesDelete, Params::Sandbox(params)) => {
+                self.runtime
+                    .delete_sandbox(&params.sandbox_id)
+                    .await
+                    .map_err(map_runtime)?;
+                json!({})
+            }
+            (Op::ProfilesList, Params::Empty(_)) => {
+                let profiles = self.runtime.list_profiles().await.map_err(map_runtime)?;
+                json!({ "profiles": profiles })
+            }
+            (Op::PilotInfo, Params::Empty(_)) => json!({ "version": env!("CARGO_PKG_VERSION") }),
+            _ => return Err(ErrorCode::Internal),
+        };
+        Ok(result)
+    }
+}
+
+fn check_deadline(deadline_ms: u64) -> Result<(), ErrorCode> {
+    if deadline_ms <= unix_ms() {
+        Err(ErrorCode::DeadlineExceeded)
+    } else {
+        Ok(())
+    }
+}
+
+fn approval_expired(approval: Option<&pilot_proto::Approval>) -> bool {
+    approval.is_some_and(|approval| approval.expires_at_ms <= unix_ms())
+}
+
+fn map_runtime(error: RuntimeError) -> ErrorCode {
+    match error {
+        RuntimeError::NotFound => ErrorCode::NotFound,
+        RuntimeError::Conflict => ErrorCode::RuntimeConflict,
+        RuntimeError::Unavailable => ErrorCode::RuntimeUnavailable,
+        RuntimeError::InvalidResponse => ErrorCode::ResultUnavailable,
+    }
+}
+
+#[async_trait]
+impl<R: Runtime> Handler for Pilot<R> {
+    async fn handle(&self, received: Received) -> Result<Response, HandlerError> {
+        let mut call = Call::new(&received);
+        let result = self.execute(&mut call, received).await;
+        self.finish(call, result)
+    }
+
+    fn busy(&self, received: Received) -> Result<Response, HandlerError> {
+        self.finish(Call::new(&received), Err(ErrorCode::Busy))
+    }
+}
