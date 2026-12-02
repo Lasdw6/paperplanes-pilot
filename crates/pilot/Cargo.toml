@@ -1,0 +1,32 @@
+[package]
+name = "pilot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+clap.workspace = true
+pilot-audit.workspace = true
+pilot-guard.workspace = true
+pilot-link.workspace = true
+pilot-proto.workspace = true
+runtime-client.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+rand_core.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+runtime-client = { workspace = true, features = ["mock"] }

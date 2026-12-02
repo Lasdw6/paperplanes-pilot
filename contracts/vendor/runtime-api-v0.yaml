@@ -1,0 +1,946 @@
+openapi: 3.1.0
+info:
+  title: Paperplanes runtime API
+  description: Self-hosted sandbox lifecycle and inventory.
+  license:
+    name: Apache-2.0
+  version: v0
+paths:
+  /v0/healthz:
+    get:
+      tags:
+      - health
+      operationId: getHealth
+      responses:
+        '200':
+          description: Process is healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+      security:
+      - {}
+  /v0/nodes:
+    get:
+      tags:
+      - nodes
+      operationId: listNodes
+      responses:
+        '200':
+          description: Known nodes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/List_Node'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/nodes/{node_id}:
+    get:
+      tags:
+      - nodes
+      operationId: getNode
+      parameters:
+      - name: node_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Node
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Node'
+        '400':
+          description: Invalid node ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Node not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/profiles:
+    get:
+      tags:
+      - profiles
+      operationId: listProfiles
+      responses:
+        '200':
+          description: Available profiles
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/List_ProfileInfo'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/profiles/{profile_id}:
+    get:
+      tags:
+      - profiles
+      operationId: getProfile
+      parameters:
+      - name: profile_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Profile metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ProfileInfo'
+        '400':
+          description: Invalid profile ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Profile not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/sandboxes:
+    get:
+      tags:
+      - sandboxes
+      operationId: listSandboxes
+      responses:
+        '200':
+          description: Active sandboxes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/List_Sandbox'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+    post:
+      tags:
+      - sandboxes
+      operationId: createSandbox
+      parameters:
+      - name: Idempotency-Key
+        in: header
+        description: 1–128 visible ASCII characters. Replay the original 201 for the same request, including after deletion.
+        required: false
+        schema:
+          type:
+          - string
+          - 'null'
+          maxLength: 128
+          minLength: 1
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSandbox'
+        required: true
+      responses:
+        '201':
+          description: Sandbox created or original creation replayed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Sandbox'
+        '400':
+          description: Invalid request or idempotency key
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Profile not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Key already used for a different request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/sandboxes/{sandbox_id}:
+    get:
+      tags:
+      - sandboxes
+      operationId: getSandbox
+      parameters:
+      - name: sandbox_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Sandbox
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Sandbox'
+        '400':
+          description: Invalid sandbox ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Sandbox not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+    delete:
+      tags:
+      - sandboxes
+      description: The local caller must have authorization to delete. Pilot verifies human approval before issuing this request.
+      operationId: deleteSandbox
+      parameters:
+      - name: sandbox_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Sandbox deleted or already deleted
+        '400':
+          description: Invalid sandbox ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Sandbox not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Sandbox is protected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/sandboxes/{sandbox_id}/exec:
+    post:
+      tags:
+      - sandboxes
+      operationId: execSandbox
+      parameters:
+      - name: sandbox_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ExecRequest'
+        required: true
+      responses:
+        '200':
+          description: Completed guest command
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExecResult'
+        '400':
+          description: Invalid sandbox ID or request
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Sandbox not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Sandbox is protected or paused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '501':
+          description: Guest commands unavailable in phase 0
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/sandboxes/{sandbox_id}/files:
+    get:
+      tags:
+      - sandboxes
+      operationId: readSandboxFile
+      parameters:
+      - name: sandbox_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: path
+        in: query
+        description: Absolute guest filesystem path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: File bytes
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid sandbox ID or path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Sandbox or guest file not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Sandbox is protected or paused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '501':
+          description: Guest files unavailable in phase 0
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+    put:
+      tags:
+      - sandboxes
+      operationId: writeSandboxFile
+      parameters:
+      - name: sandbox_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      - name: path
+        in: query
+        description: Absolute guest filesystem path
+        required: true
+        schema:
+          type: string
+      requestBody:
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+        required: true
+      responses:
+        '204':
+          description: File written
+        '400':
+          description: Invalid sandbox ID or path
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Sandbox not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Sandbox is protected or paused
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '501':
+          description: Guest files unavailable in phase 0
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/sandboxes/{sandbox_id}/pause:
+    post:
+      tags:
+      - sandboxes
+      operationId: pauseSandbox
+      parameters:
+      - name: sandbox_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Paused sandbox
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Sandbox'
+        '400':
+          description: Invalid sandbox ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Sandbox not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Sandbox is protected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/sandboxes/{sandbox_id}/resume:
+    post:
+      tags:
+      - sandboxes
+      operationId: resumeSandbox
+      parameters:
+      - name: sandbox_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Running sandbox
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Sandbox'
+        '400':
+          description: Invalid sandbox ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Sandbox not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '409':
+          description: Sandbox is protected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/templates:
+    get:
+      tags:
+      - templates
+      operationId: listTemplates
+      responses:
+        '200':
+          description: Available templates
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/List_Template'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+  /v0/templates/{template_id}:
+    get:
+      tags:
+      - templates
+      operationId: getTemplate
+      parameters:
+      - name: template_id
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Template
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Template'
+        '400':
+          description: Invalid template ID
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '401':
+          description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '404':
+          description: Template not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '500':
+          description: Internal error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+components:
+  schemas:
+    ApiError:
+      type: object
+      required:
+      - code
+      - message
+      properties:
+        code:
+          $ref: '#/components/schemas/ErrorCode'
+        message:
+          type: string
+    CreateSandbox:
+      type: object
+      required:
+      - profile_id
+      properties:
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        profile_id:
+          type: string
+    ErrorCode:
+      type: string
+      enum:
+      - bad_request
+      - unauthorized
+      - not_found
+      - method_not_allowed
+      - conflict
+      - not_implemented
+      - internal
+    ErrorEnvelope:
+      type: object
+      required:
+      - error
+      properties:
+        error:
+          $ref: '#/components/schemas/ApiError'
+    ExecRequest:
+      type: object
+      required:
+      - argv
+      properties:
+        argv:
+          type: array
+          items:
+            type: string
+          minItems: 1
+        timeout_ms:
+          type:
+          - integer
+          - 'null'
+          format: int32
+          minimum: 1
+    ExecResult:
+      type: object
+      required:
+      - exit_code
+      - stdout
+      - stderr
+      properties:
+        exit_code:
+          type: integer
+          format: int32
+        stderr:
+          type: string
+          description: UTF-8 output, with invalid bytes replaced.
+        stdout:
+          type: string
+          description: UTF-8 output, with invalid bytes replaced.
+    Health:
+      type: object
+      required:
+      - status
+      properties:
+        status:
+          $ref: '#/components/schemas/HealthStatus'
+    HealthStatus:
+      type: string
+      enum:
+      - ok
+    List_Node:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required:
+            - id
+            - state
+            - protocol_version
+            properties:
+              id:
+                type: string
+              protocol_version:
+                type: string
+              state:
+                $ref: '#/components/schemas/NodeState'
+    List_ProfileInfo:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required:
+            - id
+            - template_id
+            - schema_version
+            properties:
+              id:
+                type: string
+              schema_version:
+                type: string
+              template_id:
+                type: string
+    List_Sandbox:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required:
+            - id
+            - profile_id
+            - template_id
+            - node_id
+            - state
+            - labels
+            - created_at_ms
+            properties:
+              created_at_ms:
+                type: integer
+                format: int64
+                description: Unix time in milliseconds.
+                minimum: 0
+              id:
+                type: string
+                format: uuid
+              labels:
+                type: object
+                additionalProperties:
+                  type: string
+                propertyNames:
+                  type: string
+              node_id:
+                type: string
+              profile_id:
+                type: string
+              state:
+                $ref: '#/components/schemas/SandboxState'
+              template_id:
+                type: string
+    List_Template:
+      type: object
+      required:
+      - items
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required:
+            - id
+            - image_ref
+            - kernel_ref
+            properties:
+              id:
+                type: string
+              image_ref:
+                type: string
+              kernel_ref:
+                type: string
+    Node:
+      type: object
+      required:
+      - id
+      - state
+      - protocol_version
+      properties:
+        id:
+          type: string
+        protocol_version:
+          type: string
+        state:
+          $ref: '#/components/schemas/NodeState'
+    NodeState:
+      type: string
+      enum:
+      - ready
+    ProfileInfo:
+      type: object
+      required:
+      - id
+      - template_id
+      - schema_version
+      properties:
+        id:
+          type: string
+        schema_version:
+          type: string
+        template_id:
+          type: string
+    Sandbox:
+      type: object
+      required:
+      - id
+      - profile_id
+      - template_id
+      - node_id
+      - state
+      - labels
+      - created_at_ms
+      properties:
+        created_at_ms:
+          type: integer
+          format: int64
+          description: Unix time in milliseconds.
+          minimum: 0
+        id:
+          type: string
+          format: uuid
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+          propertyNames:
+            type: string
+        node_id:
+          type: string
+        profile_id:
+          type: string
+        state:
+          $ref: '#/components/schemas/SandboxState'
+        template_id:
+          type: string
+    SandboxState:
+      type: string
+      enum:
+      - running
+      - paused
+    Template:
+      type: object
+      required:
+      - id
+      - image_ref
+      - kernel_ref
+      properties:
+        id:
+          type: string
+        image_ref:
+          type: string
+        kernel_ref:
+          type: string
+  securitySchemes:
+    runtime_bearer:
+      type: http
+      scheme: bearer
+security:
+- runtime_bearer: []

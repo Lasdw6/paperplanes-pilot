@@ -1,0 +1,153 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://paperplanes.dev/contracts/pilot-protocol/v0/audit-record.schema.json",
+  "type": "object",
+  "required": [
+    "event",
+    "account_id",
+    "pilot_id"
+  ],
+  "properties": {
+    "event": {
+      "enum": [
+        "dispatch",
+        "complete",
+        "ingress_summary",
+        "ingress_limit_closed"
+      ]
+    },
+    "account_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "pilot_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+    },
+    "request_id": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "op": {
+      "anyOf": [
+        {
+          "enum": [
+            "runtime.health",
+            "runtime.sandboxes.list",
+            "runtime.sandboxes.get",
+            "runtime.sandboxes.create",
+            "runtime.sandboxes.pause",
+            "runtime.sandboxes.resume",
+            "runtime.sandboxes.delete",
+            "runtime.profiles.list",
+            "pilot.info"
+          ]
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "received_at_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "guard": {
+      "enum": [
+        "not_evaluated",
+        "allowed",
+        "denied"
+      ]
+    },
+    "approval": {
+      "enum": [
+        "not_required",
+        "not_evaluated",
+        "missing",
+        "invalid",
+        "expired",
+        "replayed",
+        "verified",
+        "consumed",
+        "unavailable"
+      ]
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "response.schema.json#/$defs/error_code"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "recorded_at_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "counts": {
+      "type": "object",
+      "required": [
+        "busy",
+        "message_rate",
+        "policy_rate"
+      ],
+      "properties": {
+        "busy": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "message_rate": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "policy_rate": {
+          "type": "integer",
+          "minimum": 0
+        }
+      }
+    }
+  },
+  "if": {
+    "properties": {
+      "event": {
+        "enum": [
+          "ingress_summary",
+          "ingress_limit_closed"
+        ]
+      }
+    }
+  },
+  "then": {
+    "required": [
+      "recorded_at_ms",
+      "counts"
+    ]
+  },
+  "else": {
+    "required": [
+      "request_id",
+      "op",
+      "received_at_ms",
+      "guard",
+      "approval",
+      "error",
+      "duration_ms"
+    ]
+  }
+}

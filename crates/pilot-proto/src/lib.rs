@@ -1,0 +1,361 @@
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, value::RawValue};
+use sha2::{Digest, Sha256};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub const VERSION: &str = "v0";
+pub const SUBPROTOCOL: &str = "paperplanes.pilot.v0";
+pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+pub const MAX_SAFE_JSON_INTEGER: u64 = (1 << 53) - 1;
+
+pub fn unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub fn valid_identifier(value: &str) -> bool {
+    value.len() <= 128
+        && value
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+}
+
+pub fn valid_sandbox_id(value: &str) -> bool {
+    uuid::Uuid::try_parse(value).is_ok_and(|id| id.hyphenated().to_string() == value)
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct Identity {
+    pub account_id: String,
+    pub pilot_id: String,
+}
+
+impl Identity {
+    pub fn valid(&self) -> bool {
+        valid_identifier(&self.account_id) && valid_identifier(&self.pilot_id)
+    }
+
+    pub fn san_uri(&self) -> String {
+        format!(
+            "spiffe://paperplanes/account/{}/pilot/{}",
+            self.account_id, self.pilot_id
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub enum Op {
+    #[serde(rename = "runtime.health")]
+    Health,
+    #[serde(rename = "runtime.sandboxes.list")]
+    SandboxesList,
+    #[serde(rename = "runtime.sandboxes.get")]
+    SandboxesGet,
+    #[serde(rename = "runtime.sandboxes.create")]
+    SandboxesCreate,
+    #[serde(rename = "runtime.sandboxes.pause")]
+    SandboxesPause,
+    #[serde(rename = "runtime.sandboxes.resume")]
+    SandboxesResume,
+    #[serde(rename = "runtime.sandboxes.delete")]
+    SandboxesDelete,
+    #[serde(rename = "runtime.profiles.list")]
+    ProfilesList,
+    #[serde(rename = "pilot.info")]
+    PilotInfo,
+}
+
+impl Op {
+    pub const ALL: [Self; 9] = [
+        Self::Health,
+        Self::SandboxesList,
+        Self::SandboxesGet,
+        Self::SandboxesCreate,
+        Self::SandboxesPause,
+        Self::SandboxesResume,
+        Self::SandboxesDelete,
+        Self::ProfilesList,
+        Self::PilotInfo,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Health => "runtime.health",
+            Self::SandboxesList => "runtime.sandboxes.list",
+            Self::SandboxesGet => "runtime.sandboxes.get",
+            Self::SandboxesCreate => "runtime.sandboxes.create",
+            Self::SandboxesPause => "runtime.sandboxes.pause",
+            Self::SandboxesResume => "runtime.sandboxes.resume",
+            Self::SandboxesDelete => "runtime.sandboxes.delete",
+            Self::ProfilesList => "runtime.profiles.list",
+            Self::PilotInfo => "pilot.info",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|op| op.as_str() == value)
+    }
+
+    pub fn always_human(self) -> bool {
+        self == Self::SandboxesDelete
+    }
+
+    pub fn mutates(self) -> bool {
+        matches!(
+            self,
+            Self::SandboxesCreate
+                | Self::SandboxesPause
+                | Self::SandboxesResume
+                | Self::SandboxesDelete
+        )
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Empty {}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxId {
+    pub sandbox_id: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Create {
+    pub profile_id: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Params {
+    Empty(Empty),
+    Sandbox(SandboxId),
+    Create(Create),
+}
+
+fn decode<T: serde::de::DeserializeOwned>(value: &RawValue) -> Result<T, ErrorCode> {
+    serde_json::from_str(value.get()).map_err(|_| ErrorCode::InvalidParams)
+}
+
+impl Params {
+    pub fn parse(op: Op, value: &RawValue) -> Result<Self, ErrorCode> {
+        if !value.get().trim_start().starts_with('{') {
+            return Err(ErrorCode::InvalidParams);
+        }
+        match op {
+            Op::SandboxesGet | Op::SandboxesPause | Op::SandboxesResume | Op::SandboxesDelete => {
+                let params: SandboxId = decode(value)?;
+                if !valid_sandbox_id(&params.sandbox_id) {
+                    return Err(ErrorCode::InvalidParams);
+                }
+                Ok(Self::Sandbox(params))
+            }
+            Op::SandboxesCreate => {
+                let params: Create = decode(value)?;
+                if !valid_identifier(&params.profile_id) {
+                    return Err(ErrorCode::InvalidParams);
+                }
+                Ok(Self::Create(params))
+            }
+            _ => Ok(Self::Empty(decode(value)?)),
+        }
+    }
+
+    pub fn sha256(&self) -> String {
+        let bytes = serde_json::to_vec(self).expect("v0 params always serialize");
+        hex::encode(Sha256::digest(bytes))
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Approval {
+    pub op: String,
+    pub params_sha256: String,
+    pub account_id: String,
+    pub pilot_id: String,
+    pub expires_at_ms: u64,
+    pub nonce: String,
+    pub signature: String,
+}
+
+impl Approval {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        serde_json::to_vec(&(
+            "paperplanes.pilot.approval.v0",
+            &self.op,
+            &self.params_sha256,
+            &self.account_id,
+            &self.pilot_id,
+            self.expires_at_ms,
+            &self.nonce,
+        ))
+        .expect("approval fields always serialize")
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    #[error("malformed request")]
+    InvalidRequest,
+    #[error("unknown operation")]
+    UnsupportedOp,
+    #[error("invalid operation parameters")]
+    InvalidParams,
+    #[error("operation denied by local policy")]
+    Forbidden,
+    #[error("request limit reached")]
+    RateLimited,
+    #[error("sandbox capacity reached")]
+    CapacityExceeded,
+    #[error("approval required")]
+    ApprovalRequired,
+    #[error("approval invalid")]
+    ApprovalInvalid,
+    #[error("approval expired")]
+    ApprovalExpired,
+    #[error("approval already used")]
+    ApprovalReplayed,
+    #[error("request deadline elapsed")]
+    DeadlineExceeded,
+    #[error("console session ended before mutation dispatch")]
+    Cancelled,
+    #[error("another operation is in progress")]
+    Busy,
+    #[error("runtime resource missing")]
+    NotFound,
+    #[error("runtime conflict")]
+    RuntimeConflict,
+    #[error("runtime request failed")]
+    RuntimeUnavailable,
+    #[error("runtime response cannot be returned")]
+    ResultUnavailable,
+    #[error("local service error")]
+    Internal,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Request {
+    pub id: String,
+    pub op: String,
+    pub params: Box<RawValue>,
+    pub deadline_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<Approval>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Outcome {
+    Ok { result: Value },
+    Error { code: ErrorCode },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Response {
+    pub id: Option<String>,
+    #[serde(flatten)]
+    pub outcome: Outcome,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromPilot {
+    Hello {
+        identity: Identity,
+        versions: Vec<String>,
+        capabilities: Vec<Op>,
+        pilot_version: String,
+    },
+    Heartbeat {
+        seq: u32,
+    },
+    Response {
+        response: Response,
+    },
+}
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum FromConsole {
+    HelloAck { version: String },
+    HeartbeatAck { seq: u32 },
+    Request { request: Box<RawValue> },
+}
+
+impl<'de> Deserialize<'de> for FromConsole {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Kind {
+            HelloAck,
+            HeartbeatAck,
+            Request,
+        }
+
+        // A struct preserves the raw request JSON so typed decoding can reject
+        // duplicate fields instead of collapsing them before approval validation.
+        #[derive(Deserialize)]
+        struct Wire {
+            #[serde(rename = "type")]
+            kind: Kind,
+            version: Option<String>,
+            seq: Option<u32>,
+            request: Option<Box<RawValue>>,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        match wire.kind {
+            Kind::HelloAck => Ok(Self::HelloAck {
+                version: wire
+                    .version
+                    .ok_or_else(|| D::Error::missing_field("version"))?,
+            }),
+            Kind::HeartbeatAck => Ok(Self::HeartbeatAck {
+                seq: wire.seq.ok_or_else(|| D::Error::missing_field("seq"))?,
+            }),
+            Kind::Request => Ok(Self::Request {
+                request: wire.request.unwrap_or_else(|| RawValue::NULL.to_owned()),
+            }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delete_parameter_hash_matches_v0_canonical_json() {
+        let json: Box<RawValue> =
+            serde_json::from_str(r#"{ "sandbox_id": "00000000-0000-0000-0000-000000000001" }"#)
+                .unwrap();
+        let params = Params::parse(Op::SandboxesDelete, &json).unwrap();
+        assert_eq!(
+            params.sha256(),
+            "214aa73f3b8e4564736374d28ca35b27f686d02a0ebea0b53d0569ecda28b00d"
+        );
+    }
+
+    #[test]
+    fn duplicate_signed_parameters_are_invalid() {
+        let json: Box<RawValue> = serde_json::from_str(
+            r#"{"sandbox_id":"00000000-0000-0000-0000-000000000001","sandbox_id":"00000000-0000-0000-0000-000000000002"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            Params::parse(Op::SandboxesDelete, &json),
+            Err(ErrorCode::InvalidParams)
+        ));
+    }
+}

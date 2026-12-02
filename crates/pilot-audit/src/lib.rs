@@ -1,0 +1,119 @@
+use pilot_proto::{ErrorCode, Op};
+use serde::Serialize;
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Seek, SeekFrom, Write},
+    path::Path,
+};
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    Dispatch,
+    Complete,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardDecision {
+    NotEvaluated,
+    Allowed,
+    Denied,
+}
+
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalCheck {
+    NotRequired,
+    NotEvaluated,
+    Missing,
+    Invalid,
+    Expired,
+    Replayed,
+    Verified,
+    Consumed,
+    Unavailable,
+}
+
+#[derive(Serialize)]
+pub struct Record<'a> {
+    pub event: Event,
+    pub account_id: &'a str,
+    pub pilot_id: &'a str,
+    pub request_id: Option<&'a str>,
+    pub op: Option<Op>,
+    pub received_at_ms: u64,
+    pub guard: GuardDecision,
+    pub approval: ApprovalCheck,
+    pub error: Option<ErrorCode>,
+    pub duration_ms: u64,
+}
+
+#[derive(Default, Serialize)]
+pub struct IngressCounts {
+    pub busy: u32,
+    pub message_rate: u32,
+    pub policy_rate: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngressEvent {
+    IngressSummary,
+    IngressLimitClosed,
+}
+
+#[derive(Serialize)]
+pub struct IngressRecord<'a> {
+    pub event: IngressEvent,
+    pub account_id: &'a str,
+    pub pilot_id: &'a str,
+    pub recorded_at_ms: u64,
+    pub counts: IngressCounts,
+}
+
+pub struct Audit {
+    file: Option<File>,
+}
+
+impl Audit {
+    pub fn open(path: Option<&Path>) -> io::Result<Self> {
+        let file = path
+            .map(|path| {
+                let mut options = OpenOptions::new();
+                options.create(true).write(true).truncate(false);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.mode(0o600);
+                }
+                let mut file = options.open(path)?;
+                fs2::FileExt::try_lock_exclusive(&file)?;
+                // Full write access is required to lock and sync on Windows.
+                file.seek(SeekFrom::End(0))?;
+                Ok::<_, io::Error>(file)
+            })
+            .transpose()?;
+        Ok(Self { file })
+    }
+
+    pub fn record(&mut self, record: &Record<'_>) -> io::Result<()> {
+        self.write(record)
+    }
+
+    pub fn ingress(&mut self, record: &IngressRecord<'_>) -> io::Result<()> {
+        self.write(record)
+    }
+
+    fn write(&mut self, record: &impl Serialize) -> io::Result<()> {
+        let mut line = serde_json::to_vec(record)?;
+        line.push(b'\n');
+        if let Some(file) = &mut self.file {
+            file.write_all(&line)?;
+            file.sync_data()?;
+        }
+        let mut stdout = io::stdout().lock();
+        stdout.write_all(&line)?;
+        stdout.flush()
+    }
+}

@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://paperplanes.dev/contracts/pilot-protocol/v0/hello.schema.json",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "identity",
+        "versions",
+        "capabilities",
+        "pilot_version"
+      ],
+      "properties": {
+        "type": {
+          "const": "hello"
+        },
+        "identity": {
+          "type": "object",
+          "required": [
+            "account_id",
+            "pilot_id"
+          ],
+          "properties": {
+            "account_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+            },
+            "pilot_id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+            }
+          }
+        },
+        "versions": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^v[0-9]+$"
+          }
+        },
+        "capabilities": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        },
+        "pilot_version": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "version"
+      ],
+      "properties": {
+        "type": {
+          "const": "hello_ack"
+        },
+        "version": {
+          "const": "v0"
+        }
+      }
+    }
+  ]
+}
