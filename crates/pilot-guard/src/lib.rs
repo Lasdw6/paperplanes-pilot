@@ -12,7 +12,9 @@ use std::{
 };
 use url::{Host, Url};
 
+mod enrollment;
 mod webauthn;
+pub use enrollment::{AttestationPolicy, Enrollment, EnrollmentError, TOFU_WARNING};
 use webauthn::WebAuthnKey;
 
 const MAX_APPROVAL_TTL_MS: u64 = 300_000;
@@ -85,6 +87,11 @@ pub struct Policy {
     pub approval_public_keys_hex: Vec<String>,
     pub approval_public_key_hex: Option<String>,
     pub replay_journal: Option<PathBuf>,
+    pub approval_key_state: Option<PathBuf>,
+    pub approval_rp_id: Option<String>,
+    pub approval_origins: Vec<String>,
+    pub attestation_policy: AttestationPolicy,
+    pub attestation_roots: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -118,6 +125,11 @@ impl Default for Policy {
             approval_public_keys_hex: Vec::new(),
             approval_public_key_hex: None,
             replay_journal: None,
+            approval_key_state: None,
+            approval_rp_id: None,
+            approval_origins: Vec::new(),
+            attestation_policy: AttestationPolicy::Hardware,
+            attestation_roots: None,
         }
     }
 }
@@ -155,6 +167,8 @@ impl Config {
             .chain(config.console.client_ca_cert.iter_mut())
             .chain(config.console.renewed_credentials.iter_mut())
             .chain(config.policy.replay_journal.iter_mut())
+            .chain(config.policy.approval_key_state.iter_mut())
+            .chain(config.policy.attestation_roots.iter_mut())
             .chain(config.audit.iter_mut().map(|config| &mut config.file))
         {
             if path.as_os_str().is_empty() {
@@ -184,7 +198,56 @@ impl Config {
                 "console.renewed_credentials must be a dedicated file",
             ));
         }
+        config.validate_enrollment_paths()?;
         Ok(config)
+    }
+
+    pub fn load_approval_keys(
+        &mut self,
+        enrollment: Option<&Enrollment>,
+    ) -> Result<(), EnrollmentError> {
+        if let Some(enrollment) = enrollment {
+            enrollment.load_keys(&mut self.policy)?;
+        }
+        self.policy.validate()?;
+        Ok(())
+    }
+
+    fn validate_enrollment_paths(&self) -> Result<(), ConfigError> {
+        let Some(state) = &self.policy.approval_key_state else {
+            return Ok(());
+        };
+        let lock = enrollment::sidecar(state, ".lock");
+        let default_audit = enrollment::sidecar(state, ".audit.jsonl");
+        let audit = self
+            .audit
+            .as_ref()
+            .map_or(&default_audit, |audit| &audit.file);
+        let paths = [
+            Some(state),
+            Some(&lock),
+            Some(audit),
+            Some(&self.console.ca_cert),
+            Some(&self.console.client_cert),
+            Some(&self.console.client_key),
+            self.console.client_ca_cert.as_ref(),
+            self.console.renewed_credentials.as_ref(),
+            self.policy.replay_journal.as_ref(),
+            self.policy.attestation_roots.as_ref(),
+        ];
+        for (index, path) in [state, &lock, audit].into_iter().enumerate() {
+            if paths[index + 1..].iter().flatten().any(|other| {
+                path == *other
+                    || fs::canonicalize(path).ok().is_some_and(|path| {
+                        fs::canonicalize(other).is_ok_and(|other| path == other)
+                    })
+            }) {
+                return Err(ConfigError::Invalid(
+                    "approval key state, its lock, and its audit must use dedicated files",
+                ));
+            }
+        }
+        Ok(())
     }
 
     fn validate(&self) -> Result<(), ConfigError> {
@@ -231,12 +294,44 @@ impl Config {
                 "runtime token environment variable names must be distinct",
             ));
         }
-        self.policy.validate()
+        if self
+            .policy
+            .approval_keys
+            .iter()
+            .any(|key| matches!(key, ApprovalKeyConfig::WebAuthn { .. }))
+        {
+            return Err(ConfigError::Invalid(
+                "remove WebAuthn blocks from the config and enroll passkeys with approval-key add",
+            ));
+        }
+        self.policy.validate_settings()?;
+        self.policy.verification_keys()?;
+        if self.policy.approval_key_state.is_some() {
+            if !self
+                .policy
+                .approval_rp_id
+                .as_deref()
+                .is_some_and(|rp_id| webauthn::valid_rp(rp_id, &self.policy.approval_origins))
+            {
+                return Err(ConfigError::Invalid(
+                    "configure policy.approval_rp_id and policy.approval_origins for passkey enrollment",
+                ));
+            }
+        } else if self.policy.approval_rp_id.is_some()
+            || !self.policy.approval_origins.is_empty()
+            || self.policy.attestation_roots.is_some()
+            || self.policy.attestation_policy != AttestationPolicy::Hardware
+        {
+            return Err(ConfigError::Invalid(
+                "configure policy.approval_key_state for passkey enrollment",
+            ));
+        }
+        Ok(())
     }
 }
 
 impl Policy {
-    fn validate(&self) -> Result<(), ConfigError> {
+    fn validate_settings(&self) -> Result<(), ConfigError> {
         if !(1..=60_000).contains(&self.requests_per_minute) {
             return Err(ConfigError::Invalid(
                 "requests_per_minute must be 1 through 60000",
@@ -249,6 +344,11 @@ impl Policy {
         {
             return Err(ConfigError::Invalid("invalid allowed_profiles entry"));
         }
+        Ok(())
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_settings()?;
         let keys = self.verification_keys()?;
         if self.allowed_ops.contains(&Op::SandboxesDelete)
             && keys.ed25519.is_empty()

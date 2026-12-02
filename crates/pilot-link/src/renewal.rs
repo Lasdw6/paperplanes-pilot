@@ -18,7 +18,9 @@ use uuid::Uuid;
 
 const MAX_BUNDLE_BYTES: usize = 64 * 1024;
 const MAX_CHAIN_LENGTH: usize = 8;
-const RENEWAL_RETRY: Duration = Duration::from_secs(60);
+const MAX_LIFETIME: u64 = 30 * 24 * 60 * 60;
+const CLOCK_SKEW: u64 = 5 * 60;
+pub(super) const RENEWAL_RETRY: Duration = Duration::from_secs(60);
 
 pub struct Renewal {
     server_roots: RootCertStore,
@@ -45,6 +47,8 @@ impl Validity {
 pub(super) struct Credentials {
     pub(super) tls: Arc<ClientConfig>,
     pub(super) validity: Validity,
+    chain: Vec<CertificateDer<'static>>,
+    key: KeyPair,
 }
 
 impl Renewal {
@@ -72,7 +76,7 @@ impl Renewal {
             }
             Err(_) => return Err(TlsError::Storage),
         };
-        let validity = verify_chain(&*verifier, &chain, identity)?;
+        let validity = verify_chain(&*verifier, &chain, identity, false)?;
         let tls = make_tls(server_roots.clone(), chain, key)?;
         Ok((
             tls,
@@ -89,7 +93,7 @@ impl Renewal {
         self.validity
     }
 
-    fn install(
+    fn stage(
         &self,
         identity: &Identity,
         current: Validity,
@@ -102,7 +106,7 @@ impl Renewal {
         let chain = rustls_pemfile::certs(&mut chain_pem.as_bytes())
             .collect::<io::Result<Vec<_>>>()
             .map_err(|_| TlsError::Certificate)?;
-        let validity = verify_chain(&*self.verifier, &chain, identity)?;
+        let validity = verify_chain(&*self.verifier, &chain, identity, true)?;
         if validity.expires_at <= current.expires_at
             || validity.renew_at <= UnixTime::now().as_secs()
         {
@@ -113,8 +117,16 @@ impl Renewal {
             chain.clone(),
             PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
         )?;
-        persist(&self.bundle, &chain, &key).map_err(|_| TlsError::Storage)?;
-        Ok(Credentials { tls, validity })
+        Ok(Credentials {
+            tls,
+            validity,
+            chain,
+            key,
+        })
+    }
+
+    pub(super) fn promote(&self, credentials: &Credentials) -> Result<(), TlsError> {
+        persist(&self.bundle, &credentials.chain, &credentials.key).map_err(|_| TlsError::Storage)
     }
 }
 
@@ -122,6 +134,7 @@ fn verify_chain(
     verifier: &dyn ClientCertVerifier,
     chain: &[CertificateDer<'_>],
     identity: &Identity,
+    newly_issued: bool,
 ) -> Result<Validity, TlsError> {
     let (leaf, intermediates) = chain.split_first().ok_or(TlsError::Certificate)?;
     if chain.len() > MAX_CHAIN_LENGTH {
@@ -129,9 +142,6 @@ fn verify_chain(
     }
     let certificate = verified_identity(leaf, identity, true)?;
     let now = UnixTime::now();
-    verifier
-        .verify_client_cert(leaf, intermediates, now)
-        .map_err(|_| TlsError::ClientChain)?;
     let extended_key_usage = certificate
         .extended_key_usage()
         .map_err(|_| TlsError::Certificate)?
@@ -144,10 +154,19 @@ fn verify_chain(
         u64::try_from(validity.not_before.timestamp()).map_err(|_| TlsError::ClientChain)?;
     let expires_at =
         u64::try_from(validity.not_after.timestamp()).map_err(|_| TlsError::ClientChain)?;
-    // WebPKI verifies the validity period contains the current time.
     let lifetime = expires_at
         .checked_sub(issued_at)
         .ok_or(TlsError::ClientChain)?;
+    if issued_at > now.as_secs() + CLOCK_SKEW
+        || (newly_issued && lifetime > MAX_LIFETIME + CLOCK_SKEW)
+    {
+        return Err(TlsError::ClientChain);
+    }
+    // Apply the same clock tolerance when loading a previously promoted pair.
+    let verification_time = now.max(UnixTime::since_unix_epoch(Duration::from_secs(issued_at)));
+    verifier
+        .verify_client_cert(leaf, intermediates, verification_time)
+        .map_err(|_| TlsError::ClientChain)?;
     Ok(Validity {
         renew_at: issued_at + 2 * (lifetime / 3),
         expires_at,
@@ -193,7 +212,9 @@ fn persist(path: &Path, chain: &[CertificateDer<'_>], key: &KeyPair) -> io::Resu
     temp.as_file().sync_all()?;
     temp.persist(path)?;
     #[cfg(unix)]
-    File::open(parent)?.sync_all()?;
+    if let Err(error) = File::open(parent).and_then(|directory| directory.sync_all()) {
+        tracing::warn!(%error, "could not sync promoted Pilot credential directory");
+    }
     Ok(())
 }
 
@@ -206,13 +227,18 @@ pub(super) struct RenewalSession<'a> {
 }
 
 impl<'a> RenewalSession<'a> {
-    pub(super) fn new(renewal: &'a Renewal, identity: &'a Identity, validity: Validity) -> Self {
+    pub(super) fn new(
+        renewal: &'a Renewal,
+        identity: &'a Identity,
+        validity: Validity,
+        retry_after: Instant,
+    ) -> Self {
         let until_due = validity.renew_at.saturating_sub(UnixTime::now().as_secs());
         Self {
             renewal,
             identity,
             validity,
-            next_attempt: Instant::now() + Duration::from_secs(until_due),
+            next_attempt: retry_after.max(Instant::now() + Duration::from_secs(until_due)),
             pending: None,
         }
     }
@@ -260,7 +286,7 @@ impl<'a> RenewalSession<'a> {
         };
         match self
             .renewal
-            .install(self.identity, self.validity, key, chain_pem)
+            .stage(self.identity, self.validity, key, chain_pem)
         {
             Ok(credentials) => Some(credentials),
             Err(error) => {
@@ -306,6 +332,9 @@ mod tests {
         let untrusted = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
         let key = KeyPair::generate().unwrap();
         let mut params = CertificateParams::default();
+        let now = time::OffsetDateTime::now_utc();
+        params.not_before = now - time::Duration::minutes(1);
+        params.not_after = params.not_before + time::Duration::days(30);
         params.subject_alt_names = vec![SanType::URI(identity.san_uri().try_into().unwrap())];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let cert = params.signed_by(&key, &trusted).unwrap();
@@ -334,7 +363,7 @@ mod tests {
             expires_at: 1,
         };
         assert!(matches!(
-            renewal.install(
+            renewal.stage(
                 &wrong_identity,
                 previous,
                 KeyPair::generate().unwrap(),
@@ -344,7 +373,7 @@ mod tests {
         ));
         for certificate in [wrong_ca, wrong_usage] {
             assert!(matches!(
-                renewal.install(
+                renewal.stage(
                     &identity,
                     previous,
                     KeyPair::generate().unwrap(),
@@ -354,7 +383,7 @@ mod tests {
             ));
         }
         assert!(matches!(
-            renewal.install(
+            renewal.stage(
                 &identity,
                 previous,
                 KeyPair::generate().unwrap(),
@@ -362,6 +391,23 @@ mod tests {
             ),
             Err(TlsError::Configuration)
         ));
+        params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        for (not_before, not_after) in [
+            (now, now + time::Duration::days(31)),
+            (
+                now + time::Duration::minutes(6),
+                now + time::Duration::days(30),
+            ),
+        ] {
+            params.not_before = not_before;
+            params.not_after = not_after;
+            let outside_limits = params.signed_by(&key, &trusted).unwrap();
+            let same_key = KeyPair::from_pem(&key.serialize_pem()).unwrap();
+            assert!(matches!(
+                renewal.stage(&identity, previous, same_key, &outside_limits.pem()),
+                Err(TlsError::ClientChain)
+            ));
+        }
         assert!(!bundle.exists());
     }
 }

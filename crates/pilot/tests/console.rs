@@ -214,7 +214,7 @@ impl MockConsole {
         }
     }
 
-    async fn accept(&self, expected_leaf: &[u8]) -> Socket {
+    async fn accept_mtls(&self, expected_leaf: &[u8]) -> TlsStream<TcpStream> {
         let stream = timeout(Duration::from_secs(10), async {
             let (stream, _) = self.listener.accept().await?;
             self.tls.accept(stream).await
@@ -228,6 +228,11 @@ impl MockConsole {
             .peer_certificates()
             .expect("mTLS client cert");
         assert_eq!(peer[0].as_ref(), expected_leaf);
+        stream
+    }
+
+    async fn accept(&self, expected_leaf: &[u8]) -> Socket {
+        let stream = self.accept_mtls(expected_leaf).await;
         accept_hdr_async(stream, |request: &Request, mut response: Response| {
             let offered = request.headers().get(SEC_WEBSOCKET_PROTOCOL).unwrap();
             assert_eq!(offered, SUBPROTOCOL);
@@ -984,6 +989,15 @@ async fn disconnect_drains_and_audits_a_dispatched_create() {
 
 #[tokio::test]
 async fn renews_a_pilot_certificate_and_reconnects_with_the_persisted_pair() {
+    exercise_certificate_renewal(true).await;
+}
+
+#[tokio::test]
+async fn rejected_renewal_keeps_the_previous_bundle_across_restarts() {
+    exercise_certificate_renewal(false).await;
+}
+
+async fn exercise_certificate_renewal(accept_candidate: bool) {
     let dir = tempfile::tempdir().unwrap();
     let identity = Identity {
         account_id: "customer-1".into(),
@@ -1011,8 +1025,8 @@ async fn renews_a_pilot_certificate_and_reconnects_with_the_persisted_pair() {
     let bundle = dir.path().join("renewed.pem");
     fs::write(&server_ca, server_issuer.pem()).unwrap();
     fs::write(&client_ca, client_issuer.pem()).unwrap();
-    fs::write(&client_cert, bootstrap.pem() + &client_issuer.pem()).unwrap();
-    fs::write(&client_key, key.serialize_pem()).unwrap();
+    let old_bundle = bootstrap.pem() + &client_issuer.pem() + &key.serialize_pem();
+    fs::write(&bundle, &old_bundle).unwrap();
     let (tls, renewal) = Renewal::load(
         &server_ca,
         &client_cert,
@@ -1030,12 +1044,19 @@ async fn renews_a_pilot_certificate_and_reconnects_with_the_persisted_pair() {
         tls,
         renewal: Some(renewal),
         identity: identity.clone(),
-        capabilities: Vec::new(),
+        capabilities: vec![Op::Health],
         pilot_version: "test",
     };
     let pilot = Pilot::new(
         identity.clone(),
-        Guard::new(Policy::default(), identity.clone()).unwrap(),
+        Guard::new(
+            Policy {
+                allowed_ops: [Op::Health].into(),
+                ..Policy::default()
+            },
+            identity.clone(),
+        )
+        .unwrap(),
         MockRuntime::default(),
         Audit::open(None).unwrap(),
     );
@@ -1087,7 +1108,23 @@ async fn renews_a_pilot_certificate_and_reconnects_with_the_persisted_pair() {
         .await;
     }
 
-    let mut reconnected = console.accept(renewed.der().as_ref()).await;
+    let expected_leaf = if accept_candidate {
+        renewed.der().as_ref()
+    } else {
+        // The gateway completes mTLS but rejects the newly issued certificate
+        // when authorizing the Pilot for an upgrade.
+        let stream = console.accept_mtls(renewed.der().as_ref()).await;
+        let rejection = accept_hdr_async(stream, |_: &Request, _: Response| {
+            Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(403)
+                .body(None)
+                .unwrap())
+        })
+        .await;
+        assert!(rejection.is_err());
+        bootstrap.der().as_ref()
+    };
+    let mut reconnected = console.accept(expected_leaf).await;
     assert!(matches!(
         receive(&mut reconnected).await,
         FromPilot::Hello {
@@ -1095,6 +1132,7 @@ async fn renews_a_pilot_certificate_and_reconnects_with_the_persisted_pair() {
             ..
         }
     ));
+    assert_eq!(fs::read_to_string(&bundle).unwrap(), old_bundle);
     send(
         &mut reconnected,
         FromConsole::HelloAck {
@@ -1103,11 +1141,28 @@ async fn renews_a_pilot_certificate_and_reconnects_with_the_persisted_pair() {
         },
     )
     .await;
+    assert_eq!(
+        expect_ok(
+            call(
+                &mut reconnected,
+                "post-renewal",
+                Op::Health,
+                json!({}),
+                None
+            )
+            .await
+        ),
+        json!({"status": "ok"})
+    );
     let persisted = fs::read_to_string(&bundle).unwrap();
-    assert!(persisted.contains("BEGIN CERTIFICATE"));
-    assert!(persisted.contains("BEGIN PRIVATE KEY"));
+    if accept_candidate {
+        assert!(persisted.replace("\r\n", "\n").starts_with(&renewed.pem()));
+        assert!(persisted.contains("BEGIN PRIVATE KEY"));
+    } else {
+        assert_eq!(persisted, old_bundle);
+    }
     #[cfg(unix)]
-    {
+    if accept_candidate {
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             fs::metadata(&bundle).unwrap().permissions().mode() & 0o777,
@@ -1116,8 +1171,8 @@ async fn renews_a_pilot_certificate_and_reconnects_with_the_persisted_pair() {
     }
     let (reloaded_tls, _) = Renewal::load(
         &server_ca,
-        &dir.path().join("missing.pem"),
-        &dir.path().join("missing.key"),
+        &client_cert,
+        &client_key,
         &client_ca,
         &bundle,
         &identity,
@@ -1133,7 +1188,7 @@ async fn renews_a_pilot_certificate_and_reconnects_with_the_persisted_pair() {
         tls: reloaded_tls,
         renewal: None,
         identity: identity.clone(),
-        capabilities: Vec::new(),
+        capabilities: vec![Op::Health],
         pilot_version: "test",
     };
     let pilot = Pilot::new(
@@ -1144,7 +1199,7 @@ async fn renews_a_pilot_certificate_and_reconnects_with_the_persisted_pair() {
     );
     let (stop, shutdown) = watch::channel(false);
     let run = tokio::spawn(async move { restart.run(&pilot, shutdown).await.unwrap() });
-    let mut socket = console.accept(renewed.der().as_ref()).await;
+    let mut socket = console.accept(expected_leaf).await;
     assert!(matches!(
         receive(&mut socket).await,
         FromPilot::Hello { .. }
@@ -1325,6 +1380,7 @@ impl SoftwarePasskey {
         payload: ApprovalPayload,
         challenge: &[u8],
         origin: &str,
+        rp_id: &str,
         flags: u8,
     ) -> WebAuthnApproval {
         let client_json = serde_json::to_vec(&json!({
@@ -1334,7 +1390,7 @@ impl SoftwarePasskey {
             "crossOrigin":false
         }))
         .unwrap();
-        let mut auth_data = Sha256::digest(APPROVAL_RP_ID).to_vec();
+        let mut auth_data = Sha256::digest(rp_id).to_vec();
         auth_data.push(flags);
         auth_data.extend_from_slice(&0_u32.to_be_bytes());
         let mut message = auth_data.clone();
@@ -1417,23 +1473,32 @@ async fn passkey_approvals_enforce_uv_origin_and_exact_payload_before_runtime_di
     };
     let other_challenge = Sha256::digest(other_payload.signing_bytes());
 
-    for (id, digest, origin, flags) in [
-        ("no-uv", &challenge, APPROVAL_ORIGIN, UP),
-        ("no-up", &challenge, APPROVAL_ORIGIN, UV),
+    for (id, digest, origin, rp_id, flags) in [
+        ("no-uv", &challenge, APPROVAL_ORIGIN, APPROVAL_RP_ID, UP),
+        ("no-up", &challenge, APPROVAL_ORIGIN, APPROVAL_RP_ID, UV),
         (
             "wrong-origin",
             &challenge,
             "https://other.example.test",
+            APPROVAL_RP_ID,
             UP | UV,
         ),
         (
             "wrong-challenge",
             &other_challenge,
             APPROVAL_ORIGIN,
+            APPROVAL_RP_ID,
+            UP | UV,
+        ),
+        (
+            "wrong-rp-id",
+            &challenge,
+            APPROVAL_ORIGIN,
+            "other.example.test",
             UP | UV,
         ),
     ] {
-        let signed = es256.assertion(payload.clone(), digest, origin, flags);
+        let signed = es256.assertion(payload.clone(), digest, origin, rp_id, flags);
         let outcome = passkey_call(
             &mut session.socket,
             id,
@@ -1451,7 +1516,13 @@ async fn passkey_approvals_enforce_uv_origin_and_exact_payload_before_runtime_di
         ..payload.clone()
     };
     let pause_challenge = Sha256::digest(pause_payload.signing_bytes());
-    let pause = es256.assertion(pause_payload, &pause_challenge, APPROVAL_ORIGIN, UP | UV);
+    let pause = es256.assertion(
+        pause_payload,
+        &pause_challenge,
+        APPROVAL_ORIGIN,
+        APPROVAL_RP_ID,
+        UP | UV,
+    );
     expect_ok(
         passkey_call(
             &mut session.socket,
@@ -1473,7 +1544,13 @@ async fn passkey_approvals_enforce_uv_origin_and_exact_payload_before_runtime_di
     .await;
     expect_denial(&runtime, replayed_pause, ErrorCode::ApprovalReplayed);
 
-    let delete = ed25519.assertion(payload, &challenge, APPROVAL_ORIGIN, UP | UV);
+    let delete = ed25519.assertion(
+        payload,
+        &challenge,
+        APPROVAL_ORIGIN,
+        APPROVAL_RP_ID,
+        UP | UV,
+    );
     expect_ok(
         passkey_call(
             &mut session.socket,

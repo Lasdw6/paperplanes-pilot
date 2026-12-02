@@ -29,22 +29,14 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
       - run: cargo +stable build --locked --release -p pilot --target x86_64-unknown-linux-musl
-      - name: Verify static binary
+      - name: Package and verify Pilot for Ubuntu
         run: |
-          pilot=target/x86_64-unknown-linux-musl/release/pilot
-          readelf -lW "$pilot" > program-headers.txt
-          readelf -dW "$pilot" > dynamic-section.txt
-          if grep -q INTERP program-headers.txt || grep -q NEEDED dynamic-section.txt; then
-            exit 1
-          fi
-          "$pilot" version
-      - name: Package Pilot for Ubuntu
-        run: |
-          mkdir -p dist/pilot-linux-x86_64
-          install -m 0755 target/x86_64-unknown-linux-musl/release/pilot dist/pilot-linux-x86_64/pilot
-          install -m 0644 install/pilot.service dist/pilot-linux-x86_64/pilot.service
-          (cd dist/pilot-linux-x86_64 && sha256sum pilot pilot.service > SHA256SUMS)
-          tar -czf dist/pilot-linux-x86_64.tar.gz -C dist pilot-linux-x86_64
+          bash install/package-linux.sh
+          cd dist
+          sha256sum --check SHA256SUMS
+          tar -xzf pilot-linux-x86_64.tar.gz --directory "${RUNNER_TEMP}"
+          cd "${RUNNER_TEMP}/pilot-linux-x86_64"
+          sha256sum --check SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
           name: pilot-linux-x86_64

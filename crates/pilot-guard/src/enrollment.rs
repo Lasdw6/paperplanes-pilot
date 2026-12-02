@@ -1,0 +1,517 @@
+use crate::{
+    ApprovalKeyConfig, Config, ConfigError, Journal, Policy,
+    webauthn::{ClientData, MAX_CLIENT_DATA_BYTES, MAX_CREDENTIAL_ID_BYTES, WebAuthnKey, decode},
+};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ciborium::Value;
+use pilot_audit::{ApprovalKeyEvent, ApprovalKeyRecord, Audit};
+use pilot_proto::{Identity, unix_ms};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use webauthn_attestation_ca::{AttestationCaList, SerialisableAttestationCa};
+use webauthn_rs_core::{WebauthnCore, proto::*};
+
+const REGISTRATION_FORMAT: &str = "paperplanes.passkey-registration.v1";
+const CHALLENGE_TTL: Duration = Duration::from_secs(15 * 60);
+const MAX_ATTESTATION_BYTES: usize = 64 * 1024;
+const MAX_REGISTRATION_BYTES: usize = 128 * 1024;
+const MAX_STATE_BYTES: usize = 1024 * 1024;
+const YUBICO_ROOTS: &[u8] = include_bytes!("../../../install/attestation-roots.pem");
+
+pub const TOFU_WARNING: &str =
+    "Trust on first use: the console could substitute its own key during enrollment or rotation.";
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum AttestationPolicy {
+    #[default]
+    Hardware,
+    Any,
+}
+
+impl AttestationPolicy {
+    pub fn warning(self) -> Option<&'static str> {
+        (self == Self::Any).then_some(TOFU_WARNING)
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Hardware => "hardware",
+            Self::Any => "any",
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum EnrollmentError {
+    #[error(transparent)]
+    Config(#[from] ConfigError),
+    #[error(
+        "could not open or lock the approval key state; stop Pilot before managing passkeys: {0}"
+    )]
+    Lock(#[source] io::Error),
+    #[error("could not read or write approval key state: {0}")]
+    State(#[source] io::Error),
+    #[error("approval key state is invalid or belongs to another Pilot")]
+    InvalidState,
+    #[error("issue a fresh approval-key challenge before adding a passkey")]
+    Challenge,
+    #[error("invalid registration file")]
+    Registration,
+    #[error("unrecognized passkey registration format")]
+    Format,
+    #[error("registration challenge, type or origin does not match local policy")]
+    ClientData,
+    #[error("passkey attestation failed verification or is disallowed by local policy: {0:?}")]
+    Attestation(#[source] webauthn_rs_core::error::WebauthnError),
+    #[error("passkey is incompatible with the configured attestation policy")]
+    AttestationPolicy,
+    #[error("could not load valid attestation roots")]
+    Roots,
+    #[error("approval credential ID is already enrolled")]
+    DuplicateKey,
+    #[error("no enrolled passkey has that credential ID")]
+    MissingKey,
+    #[error("could not write approval key audit record: {0}")]
+    Audit(#[source] io::Error),
+}
+
+#[derive(Deserialize)]
+struct Registration {
+    format: String,
+    credential_id: String,
+    attestation_object: String,
+    client_data_json: String,
+}
+
+#[derive(Deserialize)]
+struct AttestationHeader {
+    fmt: String,
+    #[serde(rename = "attStmt")]
+    statement: Value,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Challenge {
+    value: String,
+    issued_at_ms: u64,
+    verification: RegistrationState,
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredPasskey {
+    credential_id: String,
+    public_key_cose: String,
+    rp_id: String,
+    attestation_policy: AttestationPolicy,
+}
+
+#[derive(Serialize, Deserialize)]
+struct State {
+    identity: Identity,
+    challenge: Option<Challenge>,
+    keys: Vec<StoredPasskey>,
+}
+
+pub struct Enrollment {
+    path: PathBuf,
+    audit_path: PathBuf,
+    state: State,
+    _lock: File,
+}
+
+impl Enrollment {
+    pub fn lock(config: &Config) -> Result<Option<Self>, EnrollmentError> {
+        let Some(path) = &config.policy.approval_key_state else {
+            return Ok(None);
+        };
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let lock = options
+            .open(sidecar(path, ".lock"))
+            .map_err(EnrollmentError::Lock)?;
+        fs2::FileExt::try_lock_exclusive(&lock).map_err(EnrollmentError::Lock)?;
+        let state = match File::open(path) {
+            Ok(file) => {
+                let bytes = read_bounded(file, MAX_STATE_BYTES).map_err(EnrollmentError::State)?;
+                serde_json::from_slice(&bytes).map_err(|_| EnrollmentError::InvalidState)?
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => State {
+                identity: config.identity.clone(),
+                challenge: None,
+                keys: Vec::new(),
+            },
+            Err(error) => return Err(EnrollmentError::State(error)),
+        };
+        if state.identity != config.identity {
+            return Err(EnrollmentError::InvalidState);
+        }
+        Ok(Some(Self {
+            path: path.clone(),
+            audit_path: config
+                .audit
+                .as_ref()
+                .map_or_else(|| sidecar(path, ".audit.jsonl"), |audit| audit.file.clone()),
+            state,
+            _lock: lock,
+        }))
+    }
+
+    pub(super) fn load_keys(&self, policy: &mut Policy) -> Result<(), EnrollmentError> {
+        let (rp_id, origins) = relying_party(policy)?;
+        let (rp_id, origins) = (rp_id.to_owned(), origins.to_vec());
+        let hardware = policy.attestation_policy == AttestationPolicy::Hardware;
+        for key in &self.state.keys {
+            if key.rp_id != rp_id
+                || (hardware && key.attestation_policy != AttestationPolicy::Hardware)
+            {
+                return Err(EnrollmentError::AttestationPolicy);
+            }
+            policy.approval_keys.push(ApprovalKeyConfig::WebAuthn {
+                credential_id: key.credential_id.clone(),
+                public_key_cose: key.public_key_cose.clone(),
+                rp_id: rp_id.clone(),
+                origins: origins.clone(),
+            });
+        }
+        Ok(())
+    }
+
+    pub fn challenge(&mut self, policy: &Policy) -> Result<String, EnrollmentError> {
+        let core = core(policy)?;
+        let hardware = policy.attestation_policy == AttestationPolicy::Hardware;
+        if hardware {
+            roots(policy)?;
+        }
+        let builder = core
+            .new_challenge_register_builder(b"pilot", "pilot", "Pilot approval")
+            .map_err(EnrollmentError::Attestation)?
+            .credential_algorithms(vec![COSEAlgorithm::ES256, COSEAlgorithm::EDDSA])
+            .user_verification_policy(UserVerificationPolicy::Required)
+            .reject_synchronised_authenticators(hardware);
+        let (options, verification) = core
+            .generate_challenge_register(builder)
+            .map_err(EnrollmentError::Attestation)?;
+        let value = URL_SAFE_NO_PAD.encode(options.public_key.challenge);
+        self.state.challenge = Some(Challenge {
+            value: value.clone(),
+            issued_at_ms: unix_ms(),
+            verification,
+        });
+        self.save().map_err(EnrollmentError::State)?;
+        Ok(value)
+    }
+
+    pub fn add(&mut self, policy: &Policy, path: &Path) -> Result<(), EnrollmentError> {
+        let file = File::open(path).map_err(|_| EnrollmentError::Registration)?;
+        let bytes = read_bounded(file, MAX_REGISTRATION_BYTES)
+            .map_err(|_| EnrollmentError::Registration)?;
+        let challenge = self
+            .state
+            .challenge
+            .take()
+            .ok_or(EnrollmentError::Challenge)?;
+        // Spend the challenge durably before verifying or storing a key.
+        self.save().map_err(EnrollmentError::State)?;
+        let age = unix_ms().checked_sub(challenge.issued_at_ms);
+        if age.is_none_or(|age| age >= CHALLENGE_TTL.as_millis() as u64) {
+            return Err(EnrollmentError::Challenge);
+        }
+
+        let key = verify_registration(&bytes, &challenge, policy)?;
+        if self
+            .state
+            .keys
+            .iter()
+            .any(|existing| existing.credential_id == key.credential_id)
+        {
+            return Err(EnrollmentError::DuplicateKey);
+        }
+        let audit_digest = key.audit_digest()?;
+        let attestation_policy = key.attestation_policy;
+        self.state.keys.push(key);
+        self.save_key_change(
+            ApprovalKeyEvent::ApprovalKeyAdd,
+            &audit_digest,
+            attestation_policy,
+        )
+    }
+
+    pub fn remove(&mut self, credential_id: &str) -> Result<(), EnrollmentError> {
+        let index = self
+            .state
+            .keys
+            .iter()
+            .position(|key| key.credential_id == credential_id)
+            .ok_or(EnrollmentError::MissingKey)?;
+        let key = self.state.keys.remove(index);
+        self.save_key_change(
+            ApprovalKeyEvent::ApprovalKeyRemove,
+            &key.audit_digest()?,
+            key.attestation_policy,
+        )
+    }
+
+    fn save_key_change(
+        &self,
+        event: ApprovalKeyEvent,
+        audit_digest: &str,
+        attestation_policy: AttestationPolicy,
+    ) -> Result<(), EnrollmentError> {
+        let temp = self.stage().map_err(EnrollmentError::State)?;
+        let warning = match event {
+            ApprovalKeyEvent::ApprovalKeyAdd => attestation_policy.warning(),
+            ApprovalKeyEvent::ApprovalKeyRemove => None,
+        };
+        Audit::open(Some(&self.audit_path))
+            .and_then(|mut audit| {
+                audit.approval_key(&ApprovalKeyRecord {
+                    event,
+                    account_id: &self.state.identity.account_id,
+                    pilot_id: &self.state.identity.pilot_id,
+                    recorded_at_ms: unix_ms(),
+                    credential_id_sha256: audit_digest,
+                    attestation_policy: attestation_policy.name(),
+                    warning,
+                })
+            })
+            .map_err(EnrollmentError::Audit)?;
+        self.persist(temp).map_err(EnrollmentError::State)
+    }
+
+    fn save(&self) -> io::Result<()> {
+        self.persist(self.stage()?)
+    }
+
+    fn stage(&self) -> io::Result<tempfile::NamedTempFile> {
+        let bytes = serde_json::to_vec(&self.state)?;
+        if bytes.len() > MAX_STATE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "oversized approval key state",
+            ));
+        }
+        let parent = self
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty());
+        let mut temp = tempfile::NamedTempFile::new_in(parent.unwrap_or_else(|| Path::new(".")))?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        Ok(temp)
+    }
+
+    fn persist(&self, temp: tempfile::NamedTempFile) -> io::Result<()> {
+        temp.persist(&self.path)?;
+        Journal::sync_parent(&self.path)
+    }
+}
+
+impl StoredPasskey {
+    fn audit_digest(&self) -> Result<String, EnrollmentError> {
+        let bytes = decode(&self.credential_id, MAX_CREDENTIAL_ID_BYTES)
+            .ok_or(EnrollmentError::InvalidState)?;
+        Ok(hex::encode(Sha256::digest(bytes)))
+    }
+}
+
+fn relying_party(policy: &Policy) -> Result<(&str, &[String]), EnrollmentError> {
+    let rp_id = policy
+        .approval_rp_id
+        .as_deref()
+        .ok_or(ConfigError::Invalid(
+            "configure policy.approval_rp_id for passkey enrollment",
+        ))?;
+    Ok((rp_id, &policy.approval_origins))
+}
+
+fn core(policy: &Policy) -> Result<WebauthnCore, EnrollmentError> {
+    let (rp_id, origins) = relying_party(policy)?;
+    let origins = origins
+        .iter()
+        .map(|origin| origin.parse())
+        .collect::<Result<_, _>>()
+        .map_err(|_| ConfigError::Invalid("invalid policy.approval_origins entry"))?;
+    Ok(WebauthnCore::new_unsafe_experts_only(
+        "Paperplanes",
+        rp_id,
+        origins,
+        CHALLENGE_TTL,
+        None,
+        None,
+    ))
+}
+
+fn roots(policy: &Policy) -> Result<AttestationCaList, EnrollmentError> {
+    let configured;
+    let mut pem = if let Some(path) = &policy.attestation_roots {
+        let file = File::open(path).map_err(|_| EnrollmentError::Roots)?;
+        configured = read_bounded(file, MAX_STATE_BYTES).map_err(|_| EnrollmentError::Roots)?;
+        configured.as_slice()
+    } else {
+        YUBICO_ROOTS
+    };
+    let mut roots = AttestationCaList::default();
+    for cert in rustls_pemfile::certs(&mut pem) {
+        let cert = cert.map_err(|_| EnrollmentError::Roots)?;
+        // A configured root authorizes any authenticator it attests. The format and
+        // hardware requirements are enforced separately on the verified response.
+        let root: SerialisableAttestationCa = serde_json::from_value(serde_json::json!({
+            "ca": URL_SAFE_NO_PAD.encode(cert),
+            "aaguids": {},
+            "blanket_allow": true,
+        }))
+        .map_err(|_| EnrollmentError::Roots)?;
+        roots
+            .insert(root.try_into().map_err(|_| EnrollmentError::Roots)?)
+            .map_err(|_| EnrollmentError::Roots)?;
+    }
+    if roots.is_empty() {
+        return Err(EnrollmentError::Roots);
+    }
+    Ok(roots)
+}
+
+fn verify_registration(
+    bytes: &[u8],
+    challenge: &Challenge,
+    policy: &Policy,
+) -> Result<StoredPasskey, EnrollmentError> {
+    let registration: Registration =
+        serde_json::from_slice(bytes).map_err(|_| EnrollmentError::Registration)?;
+    if registration.format != REGISTRATION_FORMAT {
+        return Err(EnrollmentError::Format);
+    }
+    let (rp_id, origins) = relying_party(policy)?;
+    let raw_id = decode(&registration.credential_id, MAX_CREDENTIAL_ID_BYTES)
+        .ok_or(EnrollmentError::Registration)?;
+    let client_data_json = decode(&registration.client_data_json, MAX_CLIENT_DATA_BYTES)
+        .ok_or(EnrollmentError::Registration)?;
+    let client: ClientData =
+        serde_json::from_slice(&client_data_json).map_err(|_| EnrollmentError::ClientData)?;
+    if client.kind != "webauthn.create"
+        || client.challenge != challenge.value
+        || !client.allows_origin(origins)
+    {
+        return Err(EnrollmentError::ClientData);
+    }
+
+    let attestation_object = decode(&registration.attestation_object, MAX_ATTESTATION_BYTES)
+        .ok_or(EnrollmentError::Registration)?;
+    let mut cbor = attestation_object.as_slice();
+    let header: AttestationHeader =
+        ciborium::from_reader(&mut cbor).map_err(|_| EnrollmentError::Registration)?;
+    if !cbor.is_empty()
+        || (header.fmt == "none"
+            && !matches!(header.statement, Value::Map(fields) if fields.is_empty()))
+    {
+        return Err(EnrollmentError::Registration);
+    }
+    let hardware = policy.attestation_policy == AttestationPolicy::Hardware;
+    let roots = if hardware {
+        if !matches!(header.fmt.as_str(), "packed" | "tpm" | "android-key") {
+            return Err(EnrollmentError::AttestationPolicy);
+        }
+        Some(roots(policy)?)
+    } else {
+        None
+    };
+    let reg = RegisterPublicKeyCredential {
+        id: registration.credential_id,
+        raw_id,
+        response: AuthenticatorAttestationResponseRaw {
+            attestation_object,
+            client_data_json,
+            transports: None,
+        },
+        type_: "public-key".into(),
+        extensions: Default::default(),
+    };
+    let verified = core(policy)?
+        .register_credential(&reg, &challenge.verification, roots.as_ref())
+        .map_err(EnrollmentError::Attestation)?;
+    if verified.cred_id != reg.raw_id {
+        return Err(EnrollmentError::Registration);
+    }
+    if hardware
+        && (verified.backup_eligible
+            || (verified.attestation_format == AttestationFormat::AndroidKey
+                && !matches!(
+                    verified.attestation.metadata,
+                    AttestationMetadata::AndroidKey {
+                        is_km_tee: true,
+                        is_attest_tee: true,
+                    }
+                )))
+    {
+        return Err(EnrollmentError::AttestationPolicy);
+    }
+    let public_key_cose = encode_cose(verified.cred)?;
+    WebAuthnKey::new(&reg.id, &public_key_cose, rp_id, origins)
+        .ok_or(EnrollmentError::Registration)?;
+    Ok(StoredPasskey {
+        credential_id: reg.id,
+        public_key_cose,
+        rp_id: rp_id.to_owned(),
+        attestation_policy: policy.attestation_policy,
+    })
+}
+
+fn encode_cose(key: COSEKey) -> Result<String, EnrollmentError> {
+    let int = |value: i64| Value::Integer(value.into());
+    let (kind, curve, x, y) = match key.key {
+        COSEKeyType::EC_EC2(ec)
+            if key.type_ == COSEAlgorithm::ES256 && ec.curve == ECDSACurve::SECP256R1 =>
+        {
+            (2, 1, ec.x, Some(ec.y))
+        }
+        COSEKeyType::EC_OKP(okp)
+            if key.type_ == COSEAlgorithm::EDDSA && okp.curve == EDDSACurve::ED25519 =>
+        {
+            (1, 6, okp.x, None)
+        }
+        _ => return Err(EnrollmentError::Registration),
+    };
+    let mut fields = vec![
+        (int(1), int(kind)),
+        (int(3), int(key.type_ as i64)),
+        (int(-1), int(curve)),
+        (int(-2), Value::Bytes(x)),
+    ];
+    if let Some(y) = y {
+        fields.push((int(-3), Value::Bytes(y)));
+    }
+    let mut bytes = Vec::new();
+    ciborium::into_writer(&Value::Map(fields), &mut bytes)
+        .map_err(|_| EnrollmentError::Registration)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
+pub(super) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    name.into()
+}
+
+fn read_bounded(file: File, limit: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "oversized input",
+        ));
+    }
+    Ok(bytes)
+}

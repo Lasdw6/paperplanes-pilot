@@ -8,10 +8,10 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use url::{Host, Url};
 
-const MAX_CREDENTIAL_ID_BYTES: usize = 1024;
+pub(super) const MAX_CREDENTIAL_ID_BYTES: usize = 1024;
 const MAX_COSE_KEY_BYTES: usize = 1024;
 const MAX_AUTHENTICATOR_DATA_BYTES: usize = 1024;
-const MAX_CLIENT_DATA_BYTES: usize = 4096;
+pub(super) const MAX_CLIENT_DATA_BYTES: usize = 4096;
 const MAX_SIGNATURE_BYTES: usize = 128;
 
 const AUTHENTICATOR_HEADER_BYTES: usize = 37;
@@ -33,14 +33,31 @@ enum PublicKey {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ClientData {
+pub(super) struct ClientData {
     #[serde(rename = "type")]
-    kind: String,
-    challenge: String,
+    pub(super) kind: String,
+    pub(super) challenge: String,
     origin: String,
     #[serde(default)]
     cross_origin: bool,
     top_origin: Option<String>,
+}
+
+impl ClientData {
+    pub(super) fn allows_origin(&self, origins: &[String]) -> bool {
+        origins.contains(&self.origin)
+            && !self.cross_origin
+            && self
+                .top_origin
+                .as_ref()
+                .is_none_or(|origin| origin == &self.origin)
+    }
+}
+
+pub(super) fn valid_rp(rp_id: &str, origins: &[String]) -> bool {
+    Host::parse(rp_id).is_ok_and(|host| host.to_string() == rp_id)
+        && !origins.is_empty()
+        && origins.iter().all(|origin| valid_origin(origin, rp_id))
 }
 
 impl WebAuthnKey {
@@ -51,10 +68,7 @@ impl WebAuthnKey {
         origins: &[String],
     ) -> Option<Self> {
         decode(credential_id, MAX_CREDENTIAL_ID_BYTES)?;
-        if Host::parse(rp_id).ok()?.to_string() != rp_id
-            || origins.is_empty()
-            || !origins.iter().all(|origin| valid_origin(origin, rp_id))
-        {
+        if !valid_rp(rp_id, origins) {
             return None;
         }
         let key = parse_cose_key(&decode(cose, MAX_COSE_KEY_BYTES)?)?;
@@ -79,11 +93,7 @@ impl WebAuthnKey {
         let expected_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(canonical_payload));
         if client.kind != "webauthn.get"
             || client.challenge != expected_challenge
-            || !self.origins.contains(&client.origin)
-            || client.cross_origin
-            || client
-                .top_origin
-                .is_some_and(|origin| origin != client.origin)
+            || !client.allows_origin(&self.origins)
         {
             return None;
         }
@@ -113,7 +123,7 @@ impl WebAuthnKey {
     }
 }
 
-fn decode(encoded: &str, limit: usize) -> Option<Vec<u8>> {
+pub(super) fn decode(encoded: &str, limit: usize) -> Option<Vec<u8>> {
     if encoded.is_empty() || encoded.len() > (limit * 4).div_ceil(3) {
         return None;
     }

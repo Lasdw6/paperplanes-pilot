@@ -35,7 +35,7 @@ use x509_parser::{extensions::GeneralName, prelude::*};
 
 mod renewal;
 pub use renewal::Renewal;
-use renewal::{Credentials, RenewalSession};
+use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Pending<'a> = Option<BoxFuture<'a, Result<Response, HandlerError>>>;
@@ -217,6 +217,8 @@ enum ConnectionError {
     Message,
     #[error("Pilot certificate expired")]
     CertificateExpired,
+    #[error(transparent)]
+    CredentialPromotion(#[from] TlsError),
     #[error("console heartbeat timed out")]
     Heartbeat,
     #[error("console repeatedly exceeded the ingress budget")]
@@ -379,15 +381,39 @@ impl Link {
         let mut backoff = BACKOFF_MIN;
         let mut tls = self.tls.clone();
         let mut validity = self.renewal.as_ref().map(Renewal::validity);
+        let mut candidate: Option<Credentials> = None;
+        let mut retry_after = Instant::now();
         loop {
             if *shutdown.borrow() {
                 return Ok(());
             }
+            let attempt_tls = candidate.as_ref().map_or(&tls, |pair| &pair.tls);
             let connected = tokio::select! {
                 _ = shutdown.changed() => return Ok(()),
-                result = timeout(CONNECT_TIMEOUT, self.connect(tls.clone())) => {
+                result = timeout(CONNECT_TIMEOUT, self.connect(attempt_tls.clone())) => {
                     result.unwrap_or(Err(ConnectionError::Connect))
                 }
+            };
+            let connected = if let Some(pair) = candidate.take() {
+                let renewal = self.renewal.as_ref().expect("configured renewal");
+                match connected.and_then(|session| {
+                    renewal.promote(&pair)?;
+                    Ok(session)
+                }) {
+                    Ok(session) => {
+                        tracing::info!("Pilot certificate renewed");
+                        tls = pair.tls;
+                        validity = Some(pair.validity);
+                        Ok(session)
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Pilot credential trial failed; reconnecting with the previous pair");
+                        retry_after = Instant::now() + RENEWAL_RETRY;
+                        continue;
+                    }
+                }
+            } else {
+                connected
             };
             let error = match connected {
                 Ok((mut socket, cert_renewal)) => {
@@ -413,7 +439,7 @@ impl Link {
                             &mut shutdown,
                             &cancellation,
                             &mut ingress,
-                            renewal.map(|(renewal, validity)| RenewalSession::new(renewal, &self.identity, validity)),
+                            renewal.map(|(renewal, validity)| RenewalSession::new(renewal, &self.identity, validity, retry_after)),
                         ) => result,
                     };
                     drop(disconnect);
@@ -437,9 +463,8 @@ impl Link {
                     match result {
                         Ok(None) => return Ok(()),
                         Ok(Some(credentials)) => {
-                            tracing::info!("Pilot certificate renewed, reconnecting");
-                            tls = credentials.tls;
-                            validity = Some(credentials.validity);
+                            tracing::info!("reconnecting to verify the new Pilot certificate");
+                            candidate = Some(credentials);
                             backoff = BACKOFF_MIN;
                             continue;
                         }
