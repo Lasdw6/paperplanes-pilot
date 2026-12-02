@@ -1,44 +1,133 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://paperplanes.dev/contracts/pilot-protocol/v0/approval.schema.json",
-  "type": "object",
-  "required": [
-    "op",
-    "params_sha256",
-    "account_id",
-    "pilot_id",
-    "expires_at_ms",
-    "nonce",
-    "signature"
-  ],
-  "properties": {
-    "op": {
-      "const": "runtime.sandboxes.delete"
+  "$defs": {
+    "payload": {
+      "type": "object",
+      "required": [
+        "op",
+        "params_sha256",
+        "account_id",
+        "pilot_id",
+        "expires_at_ms",
+        "nonce"
+      ],
+      "properties": {
+        "op": {
+          "enum": [
+            "runtime.sandboxes.create",
+            "runtime.sandboxes.pause",
+            "runtime.sandboxes.resume",
+            "runtime.sandboxes.delete"
+          ]
+        },
+        "params_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "account_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "pilot_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "nonce": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        }
+      }
     },
-    "params_sha256": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{64}$"
+    "ed25519": {
+      "type": "object",
+      "required": [
+        "op",
+        "params_sha256",
+        "account_id",
+        "pilot_id",
+        "expires_at_ms",
+        "nonce",
+        "signature"
+      ],
+      "properties": {
+        "op": {
+          "const": "runtime.sandboxes.delete"
+        },
+        "params_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "account_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "pilot_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "expires_at_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "nonce": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{32}$"
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{128}$"
+        }
+      }
     },
-    "account_id": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
-    },
-    "pilot_id": {
-      "type": "string",
-      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
-    },
-    "expires_at_ms": {
-      "type": "integer",
-      "minimum": 0,
-      "maximum": 9007199254740991
-    },
-    "nonce": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{32}$"
-    },
-    "signature": {
-      "type": "string",
-      "pattern": "^[0-9a-f]{128}$"
+    "webauthn": {
+      "type": "object",
+      "required": [
+        "payload",
+        "credential_id",
+        "authenticator_data",
+        "client_data_json",
+        "signature"
+      ],
+      "properties": {
+        "payload": {
+          "$ref": "#/$defs/payload"
+        },
+        "credential_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 1366
+        },
+        "authenticator_data": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 1366
+        },
+        "client_data_json": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 5462
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 171
+        }
+      }
     }
-  }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/ed25519"
+    },
+    {
+      "$ref": "#/$defs/webauthn"
+    }
+  ]
 }

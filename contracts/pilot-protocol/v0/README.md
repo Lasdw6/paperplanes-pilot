@@ -78,17 +78,23 @@ The deadline and session cancellation gate mutation dispatch. An operation alrea
 | `result_unavailable` | Runtime response failed validation or exceeded a size limit |
 | `internal` | Local processing failed, for example a journal write failed |
 
-## Delete approvals
+## Human approvals
 
-`runtime.sandboxes.delete` is `always_human`. The customer signs with an Ed25519 key held outside the console, and configures one or more raw 32-byte verification keys as lowercase hex. Pilot accepts a signature from any configured key. The approval fields are `op`, `params_sha256`, `account_id`, `pilot_id`, `expires_at_ms`, `nonce`, and `signature`. The nonce is a fresh random 16-byte value in lowercase hex. The signature is the raw 64-byte Ed25519 signature in lowercase hex.
+`runtime.sandboxes.delete` is `always_human`. Pilot accepts either a WebAuthn assertion from an enrolled passkey or a signature from an Ed25519 key held outside the console. The signed payload fields are `op`, `params_sha256`, `account_id`, `pilot_id`, `expires_at_ms`, `nonce`,. The nonce is a fresh random 16-byte value in lowercase hex.
 
-First encode the validated params as compact JSON, using UTF-8 with no whitespace or trailing newline. For a delete this is exactly `{"sandbox_id":"<lowercase UUID>"}`. Hash those bytes with SHA-256 and encode the digest as lowercase hex. Sign the UTF-8 bytes of this compact JSON array, using a base-10 integer for the expiration:
+First encode the validated params as compact JSON, using UTF-8 with no whitespace or trailing newline. For a delete this is exactly `{"sandbox_id":"<lowercase UUID>"}`. Hash those bytes with SHA-256 and encode the digest as lowercase hex. The canonical payload is the UTF-8 encoding of this compact JSON array. Use a base-10 integer for the expiration:
 
 ```json
 ["paperplanes.pilot.approval.v0","<op>","<params_sha256>","<account_id>","<pilot_id>",1785500000000,"<nonce>"]
 ```
 
-Pilot verifies the signature, operation, parameters, account, Pilot, and expiration. A token can have up to five minutes of remaining validity at verification. Pilot durably consumes the nonce before it issues a delete and rejects a reused nonce. A consumed approval stays spent even if the runtime result is uncertain. Reconcile state and get a fresh human approval before issuing another delete.
+A CLI signer signs the canonical payload with Ed25519. Send the six payload fields in the flat approval object alongside `signature`, a raw 64-byte Ed25519 signature in lowercase hex. Configure an entry `[[policy.approval_keys]]` with `type = "ed25519"` and `public_key_hex`. Legacy single-key and multi-key hex settings remain accepted for CLI credentials. Flat approvals are for delete.
+
+A browser sends a nested approval object with `payload`, `credential_id`, `authenticator_data`, `client_data_json`, and `signature`. The last four fields carry unpadded base64url bytes. Request a WebAuthn assertion with `userVerification: "required"` and the SHA-256 digest of the canonical payload as the challenge bytes. Configure an entry `[[policy.approval_keys]]` with `type = "webauthn"`, `credential_id`, `public_key_cose` (unpadded base64url COSE_Key), `rp_id`, and `origins` (the allowed WebAuthn origins). Pilot supports P-256 ES256 (DER-encoded ECDSA signature) and Ed25519 EdDSA (raw signature).
+
+For a WebAuthn assertion, Pilot requires `clientDataJSON.type` to be `webauthn.get`, `challenge` to be the unpadded base64url digest, and `origin` to match an allowed origin. Pilot rejects cross-origin assertions, compares the authenticator's RP ID hash with SHA-256 of the configured RP ID, requires the UP and UV flags, and verifies the signature over `authenticatorData || SHA-256(clientDataJSON)`. The original JSON and authenticator bytes are signed. A WebAuthn payload can bind create, pause, resume, or delete. Pilot verifies a WebAuthn assertion whenever one accompanies those operations. The local allowlist can still authorize create, pause, and resume without an approval.
+
+Pilot verifies either proof against the operation, parameters, account, Pilot, and expiration. A token can have up to five minutes of remaining validity at verification. Pilot durably consumes the nonce before dispatch and rejects a reused nonce. The replay journal protects both approval forms. The authenticator signature counter is informational. A consumed approval stays spent even if the runtime result is uncertain. Reconcile state and get a fresh human approval before issuing another delete.
 
 ## Audit records
 
