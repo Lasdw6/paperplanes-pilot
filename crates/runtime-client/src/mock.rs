@@ -114,6 +114,28 @@ impl Runtime for MockRuntime {
             .ok_or(RuntimeError::NotFound)
     }
 
+    async fn exec_sandbox(
+        &self,
+        _id: &str,
+        _argv: &[String],
+        _timeout_ms: u32,
+    ) -> Result<crate::ExecResult, RuntimeError> {
+        Err(RuntimeError::Unavailable)
+    }
+
+    async fn read_file(&self, _id: &str, _path: &str) -> Result<Vec<u8>, RuntimeError> {
+        Err(RuntimeError::Unavailable)
+    }
+
+    async fn write_file(
+        &self,
+        _id: &str,
+        _path: &str,
+        _bytes: Vec<u8>,
+    ) -> Result<(), RuntimeError> {
+        Err(RuntimeError::Unavailable)
+    }
+
     async fn list_profiles(&self) -> Result<Vec<Profile>, RuntimeError> {
         Ok(vec![Profile { id: "agent".into() }])
     }

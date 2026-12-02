@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
@@ -6,6 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const VERSION: &str = "v0";
 pub const SUBPROTOCOL: &str = "paperplanes.pilot.v0";
 pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+pub const MAX_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_EXEC_OUTPUT_BYTES: usize = 32 * 1024;
+pub const MAX_EXEC_TIMEOUT_MS: u32 = 5_000;
 pub const MAX_SAFE_JSON_INTEGER: u64 = (1 << 53) - 1;
 
 pub fn unix_ms() -> u64 {
@@ -65,6 +69,12 @@ pub enum Op {
     SandboxesResume,
     #[serde(rename = "runtime.sandboxes.delete")]
     SandboxesDelete,
+    #[serde(rename = "runtime.sandboxes.exec")]
+    SandboxesExec,
+    #[serde(rename = "runtime.sandboxes.files.read")]
+    SandboxesFilesRead,
+    #[serde(rename = "runtime.sandboxes.files.write")]
+    SandboxesFilesWrite,
     #[serde(rename = "runtime.profiles.list")]
     ProfilesList,
     #[serde(rename = "pilot.info")]
@@ -72,7 +82,7 @@ pub enum Op {
 }
 
 impl Op {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::Health,
         Self::SandboxesList,
         Self::SandboxesGet,
@@ -80,6 +90,9 @@ impl Op {
         Self::SandboxesPause,
         Self::SandboxesResume,
         Self::SandboxesDelete,
+        Self::SandboxesExec,
+        Self::SandboxesFilesRead,
+        Self::SandboxesFilesWrite,
         Self::ProfilesList,
         Self::PilotInfo,
     ];
@@ -93,6 +106,9 @@ impl Op {
             Self::SandboxesPause => "runtime.sandboxes.pause",
             Self::SandboxesResume => "runtime.sandboxes.resume",
             Self::SandboxesDelete => "runtime.sandboxes.delete",
+            Self::SandboxesExec => "runtime.sandboxes.exec",
+            Self::SandboxesFilesRead => "runtime.sandboxes.files.read",
+            Self::SandboxesFilesWrite => "runtime.sandboxes.files.write",
             Self::ProfilesList => "runtime.profiles.list",
             Self::PilotInfo => "pilot.info",
         }
@@ -106,6 +122,16 @@ impl Op {
         self == Self::SandboxesDelete
     }
 
+    pub fn accepts_webauthn(self) -> bool {
+        matches!(
+            self,
+            Self::SandboxesCreate
+                | Self::SandboxesPause
+                | Self::SandboxesResume
+                | Self::SandboxesDelete
+        )
+    }
+
     pub fn mutates(self) -> bool {
         matches!(
             self,
@@ -113,6 +139,8 @@ impl Op {
                 | Self::SandboxesPause
                 | Self::SandboxesResume
                 | Self::SandboxesDelete
+                | Self::SandboxesExec
+                | Self::SandboxesFilesWrite
         )
     }
 }
@@ -133,12 +161,63 @@ pub struct Create {
     pub profile_id: String,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exec {
+    pub sandbox_id: String,
+    pub argv: Vec<String>,
+    pub timeout_ms: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRead {
+    pub sandbox_id: String,
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileWrite {
+    pub sandbox_id: String,
+    pub path: String,
+    pub data_base64: String,
+}
+
+pub fn valid_guest_path(path: &str) -> bool {
+    path.len() <= 1024
+        && path.strip_prefix('/').is_some_and(|relative| {
+            relative
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | ".."))
+        })
+        && !path.chars().any(char::is_control)
+}
+
+impl FileWrite {
+    pub fn bytes(&self) -> Result<Vec<u8>, ErrorCode> {
+        if self.data_base64.len() > 4 * MAX_FILE_BYTES.div_ceil(3) {
+            return Err(ErrorCode::InvalidParams);
+        }
+        let bytes = STANDARD
+            .decode(&self.data_base64)
+            .map_err(|_| ErrorCode::InvalidParams)?;
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(ErrorCode::InvalidParams);
+        }
+        Ok(bytes)
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Params {
     Empty(Empty),
     Sandbox(SandboxId),
     Create(Create),
+    Exec(Exec),
+    FileRead(FileRead),
+    FileWrite(FileWrite),
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &RawValue) -> Result<T, ErrorCode> {
@@ -165,7 +244,50 @@ impl Params {
                 }
                 Ok(Self::Create(params))
             }
+            Op::SandboxesExec => {
+                let params: Exec = decode(value)?;
+                if !valid_sandbox_id(&params.sandbox_id)
+                    || params.argv.first().is_none_or(String::is_empty)
+                    || params.argv.len() > 64
+                    || params
+                        .argv
+                        .iter()
+                        .any(|arg| arg.len() > 4096 || arg.contains('\0'))
+                    || params.argv.iter().map(String::len).sum::<usize>() > 16 * 1024
+                    || params
+                        .timeout_ms
+                        .is_some_and(|ms| !(1..=MAX_EXEC_TIMEOUT_MS).contains(&ms))
+                {
+                    return Err(ErrorCode::InvalidParams);
+                }
+                Ok(Self::Exec(params))
+            }
+            Op::SandboxesFilesRead => {
+                let params: FileRead = decode(value)?;
+                if !valid_sandbox_id(&params.sandbox_id) || !valid_guest_path(&params.path) {
+                    return Err(ErrorCode::InvalidParams);
+                }
+                Ok(Self::FileRead(params))
+            }
+            Op::SandboxesFilesWrite => {
+                let params: FileWrite = decode(value)?;
+                if !valid_sandbox_id(&params.sandbox_id) || !valid_guest_path(&params.path) {
+                    return Err(ErrorCode::InvalidParams);
+                }
+                params.bytes()?;
+                Ok(Self::FileWrite(params))
+            }
             _ => Ok(Self::Empty(decode(value)?)),
+        }
+    }
+
+    pub fn sandbox_target(&self) -> Option<&str> {
+        match self {
+            Self::Sandbox(params) => Some(&params.sandbox_id),
+            Self::Exec(params) => Some(&params.sandbox_id),
+            Self::FileRead(params) => Some(&params.sandbox_id),
+            Self::FileWrite(params) => Some(&params.sandbox_id),
+            _ => None,
         }
     }
 
@@ -175,18 +297,17 @@ impl Params {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub struct Approval {
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ApprovalPayload {
     pub op: String,
     pub params_sha256: String,
     pub account_id: String,
     pub pilot_id: String,
     pub expires_at_ms: u64,
     pub nonce: String,
-    pub signature: String,
 }
 
-impl Approval {
+impl ApprovalPayload {
     pub fn signing_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(&(
             "paperplanes.pilot.approval.v0",
@@ -198,6 +319,44 @@ impl Approval {
             &self.nonce,
         ))
         .expect("approval fields always serialize")
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Approval {
+    #[serde(flatten)]
+    pub payload: ApprovalPayload,
+    pub signature: String,
+}
+
+impl Approval {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        self.payload.signing_bytes()
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WebAuthnApproval {
+    pub payload: ApprovalPayload,
+    pub credential_id: String,
+    pub authenticator_data: String,
+    pub client_data_json: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ApprovalToken {
+    WebAuthn(WebAuthnApproval),
+    Ed25519(Approval),
+}
+
+impl ApprovalToken {
+    pub fn payload(&self) -> &ApprovalPayload {
+        match self {
+            Self::WebAuthn(approval) => &approval.payload,
+            Self::Ed25519(approval) => &approval.payload,
+        }
     }
 }
 
@@ -216,6 +375,8 @@ pub enum ErrorCode {
     RateLimited,
     #[error("sandbox capacity reached")]
     CapacityExceeded,
+    #[error("runtime sandbox capacity reached")]
+    RuntimeCapacityExceeded,
     #[error("approval required")]
     ApprovalRequired,
     #[error("approval invalid")]
@@ -249,7 +410,7 @@ pub struct Request {
     pub params: Box<RawValue>,
     pub deadline_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval: Option<Approval>,
+    pub approval: Option<ApprovalToken>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -266,6 +427,10 @@ pub struct Response {
     pub outcome: Outcome,
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromPilot {
@@ -274,6 +439,12 @@ pub enum FromPilot {
         versions: Vec<String>,
         capabilities: Vec<Op>,
         pilot_version: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        cert_renewal: bool,
+    },
+    CertRenewalRequest {
+        request_id: uuid::Uuid,
+        csr_pem: String,
     },
     Heartbeat {
         seq: u32,
@@ -286,9 +457,22 @@ pub enum FromPilot {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromConsole {
-    HelloAck { version: String },
-    HeartbeatAck { seq: u32 },
-    Request { request: Box<RawValue> },
+    HelloAck {
+        version: String,
+        #[serde(skip_serializing_if = "is_false")]
+        cert_renewal: bool,
+    },
+    CertRenewalResponse {
+        request_id: uuid::Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cert_chain_pem: Option<String>,
+    },
+    HeartbeatAck {
+        seq: u32,
+    },
+    Request {
+        request: Box<RawValue>,
+    },
 }
 
 impl<'de> Deserialize<'de> for FromConsole {
@@ -299,6 +483,7 @@ impl<'de> Deserialize<'de> for FromConsole {
         #[serde(rename_all = "snake_case")]
         enum Kind {
             HelloAck,
+            CertRenewalResponse,
             HeartbeatAck,
             Request,
         }
@@ -310,6 +495,10 @@ impl<'de> Deserialize<'de> for FromConsole {
             #[serde(rename = "type")]
             kind: Kind,
             version: Option<String>,
+            #[serde(default)]
+            cert_renewal: bool,
+            request_id: Option<uuid::Uuid>,
+            cert_chain_pem: Option<String>,
             seq: Option<u32>,
             request: Option<Box<RawValue>>,
         }
@@ -320,6 +509,13 @@ impl<'de> Deserialize<'de> for FromConsole {
                 version: wire
                     .version
                     .ok_or_else(|| D::Error::missing_field("version"))?,
+                cert_renewal: wire.cert_renewal,
+            }),
+            Kind::CertRenewalResponse => Ok(Self::CertRenewalResponse {
+                request_id: wire
+                    .request_id
+                    .ok_or_else(|| D::Error::missing_field("request_id"))?,
+                cert_chain_pem: wire.cert_chain_pem,
             }),
             Kind::HeartbeatAck => Ok(Self::HeartbeatAck {
                 seq: wire.seq.ok_or_else(|| D::Error::missing_field("seq"))?,

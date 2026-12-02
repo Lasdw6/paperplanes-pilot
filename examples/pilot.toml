@@ -10,25 +10,43 @@ ca_cert = "console-ca.pem"
 # The leaf is first and carries the URI SAN for the identity above.
 client_cert = "pilot-client.pem"
 client_key = "pilot-client.key"
+# Enable renewal with the enrollment CA and a dedicated file in a writable state directory.
+# client_ca_cert = "pilot-client-ca.pem"
+# renewed_credentials = "/var/lib/pilot/client-credentials.pem"
 
 [runtime]
 # HTTP is accepted on literal loopback addresses. Use HTTPS across hosts.
 url = "http://127.0.0.1:8080"
-# The service environment supplies the value locally.
+# Supply distinct scoped tokens in the service environment.
+operate_token_env = "PILOT_RUNTIME_OPERATE_TOKEN"
 admin_token_env = "PILOT_RUNTIME_ADMIN_TOKEN"
 
 [policy]
 # With no allowlist, Pilot denies every operation.
 allowed_ops = ["runtime.health", "runtime.sandboxes.list", "pilot.info"]
+# Opt in separately to runtime.sandboxes.exec, runtime.sandboxes.files.read,
+# and runtime.sandboxes.files.write only where the console should have guest access.
 requests_per_minute = 60
 # To enable creation, allow runtime.sandboxes.create and set both limits below.
 max_concurrent_sandboxes = 0
 allowed_profiles = []
-# To allow runtime.sandboxes.delete, enable it above and set both fields below.
-# For a new Pilot, create the state directory and run pilot init-state once.
-# approval_public_key_hex = "<64 lowercase hex characters>"
-# replay_journal = "state/used-approvals.log"
+# Deletes require a local approval key and replay journal. Provision the journal
+# once per Pilot identity with pilot init-state, after enrolling an approval key.
+# replay_journal = "/var/lib/pilot/used-approvals.log"
+#
+# To enroll passkeys, set the state path, trusted RP ID and exact origins, then
+# run pilot approval-key challenge and pilot approval-key add on the host.
+# approval_key_state = "/var/lib/pilot/approval-keys.json"
+# approval_rp_id = "console.example.com"
+# approval_origins = ["https://console.example.com"]
+# attestation_policy = "hardware" # default; use "any" for trust on first use
+# attestation_roots = "/etc/pilot/attestation-roots.pem" # overrides embedded Yubico roots
 
 # Pilot always writes audit JSON lines to stdout. To keep a local copy:
 # [audit]
-# file = "state/audit.jsonl"
+# file = "/var/lib/pilot/audit.jsonl"
+
+# A CLI signer can alternatively use an independently held Ed25519 key.
+# [[policy.approval_keys]]
+# type = "ed25519"
+# public_key_hex = "<64 lowercase hex characters>"

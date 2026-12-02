@@ -1,17 +1,22 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
 use pilot::Pilot;
 use pilot_audit::Audit;
-use pilot_guard::{Guard, Policy};
-use pilot_link::{Link, load_tls};
+use pilot_guard::{ApprovalKeyConfig, Guard, Policy};
+use pilot_link::{Link, Renewal, load_tls};
 use pilot_proto::{
-    Approval, ErrorCode, FromConsole, FromPilot, Identity, Op, Outcome, Params, SUBPROTOCOL,
-    VERSION, unix_ms,
+    Approval, ApprovalPayload, ErrorCode, FromConsole, FromPilot, Identity, Op, Outcome, Params,
+    SUBPROTOCOL, VERSION, WebAuthnApproval, unix_ms,
 };
 use rand_core::OsRng;
 use rcgen::{
-    BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,
-    SanType,
+    BasicConstraints, CertificateParams, CertificateSigningRequestParams, CertifiedIssuer,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, SanType,
+};
+use ring::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _},
 };
 use runtime_client::{
     Health, Profile, Runtime, RuntimeError, Sandbox, SandboxState, SandboxSummary,
@@ -21,6 +26,7 @@ use rustls::{
     RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer, server::WebPkiClientVerifier,
 };
 use serde_json::{Value, json, value::to_raw_value};
+use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::Path,
@@ -65,6 +71,7 @@ struct ObservedState {
     mock: MockRuntime,
     mutations: Mutex<Vec<Op>>,
     capacity_gate: Option<Arc<Gate>>,
+    capacity_denied: bool,
     create_gate: Option<Arc<Gate>>,
 }
 
@@ -106,6 +113,9 @@ impl Runtime for ObservedRuntime {
     }
 
     async fn create_sandbox(&self, profile_id: &str, key: &str) -> Result<Sandbox, RuntimeError> {
+        if self.0.capacity_denied {
+            return Err(RuntimeError::CapacityExceeded);
+        }
         self.0.mutations.lock().unwrap().push(Op::SandboxesCreate);
         if let Some(gate) = &self.0.create_gate {
             gate.hold().await;
@@ -129,6 +139,34 @@ impl Runtime for ObservedRuntime {
         self.0.mock.get_sandbox(id).await.map(|_| ())
     }
 
+    async fn exec_sandbox(
+        &self,
+        _id: &str,
+        argv: &[String],
+        _timeout_ms: u32,
+    ) -> Result<runtime_client::ExecResult, RuntimeError> {
+        self.0.mutations.lock().unwrap().push(Op::SandboxesExec);
+        Ok(runtime_client::ExecResult {
+            exit_code: 0,
+            stdout: argv.join(" "),
+            stderr: String::new(),
+        })
+    }
+
+    async fn read_file(&self, _id: &str, _path: &str) -> Result<Vec<u8>, RuntimeError> {
+        Ok(vec![0, 255, 17])
+    }
+
+    async fn write_file(&self, _id: &str, _path: &str, bytes: Vec<u8>) -> Result<(), RuntimeError> {
+        self.0
+            .mutations
+            .lock()
+            .unwrap()
+            .push(Op::SandboxesFilesWrite);
+        assert_eq!(bytes, [0, 255, 17]);
+        Ok(())
+    }
+
     async fn list_profiles(&self) -> Result<Vec<Profile>, RuntimeError> {
         self.0.mock.list_profiles().await
     }
@@ -141,14 +179,21 @@ struct MockConsole {
 
 impl MockConsole {
     async fn new(issuer: &CertifiedIssuer<'_, KeyPair>) -> Self {
+        Self::with_client_ca(issuer, issuer).await
+    }
+
+    async fn with_client_ca(
+        server_issuer: &CertifiedIssuer<'_, KeyPair>,
+        client_issuer: &CertifiedIssuer<'_, KeyPair>,
+    ) -> Self {
         let mut params = CertificateParams::new(vec!["127.0.0.1".into()]).unwrap();
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         let key = KeyPair::generate().unwrap();
-        let cert = params.signed_by(&key, issuer).unwrap();
+        let cert = params.signed_by(&key, server_issuer).unwrap();
 
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = RootCertStore::empty();
-        roots.add(issuer.der().clone()).unwrap();
+        roots.add(client_issuer.der().clone()).unwrap();
         let verifier =
             WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider.clone())
                 .build()
@@ -169,7 +214,7 @@ impl MockConsole {
         }
     }
 
-    async fn accept(&self, expected_leaf: &[u8]) -> Socket {
+    async fn accept_mtls(&self, expected_leaf: &[u8]) -> TlsStream<TcpStream> {
         let stream = timeout(Duration::from_secs(10), async {
             let (stream, _) = self.listener.accept().await?;
             self.tls.accept(stream).await
@@ -183,6 +228,11 @@ impl MockConsole {
             .peer_certificates()
             .expect("mTLS client cert");
         assert_eq!(peer[0].as_ref(), expected_leaf);
+        stream
+    }
+
+    async fn accept(&self, expected_leaf: &[u8]) -> Socket {
+        let stream = self.accept_mtls(expected_leaf).await;
         accept_hdr_async(stream, |request: &Request, mut response: Response| {
             let offered = request.headers().get(SEC_WEBSOCKET_PROTOCOL).unwrap();
             assert_eq!(offered, SUBPROTOCOL);
@@ -268,12 +318,14 @@ fn approval(
     let params = to_raw_value(&json!({ "sandbox_id": sandbox_id })).unwrap();
     let params = Params::parse(Op::SandboxesDelete, &params).unwrap();
     let mut approval = Approval {
-        op: Op::SandboxesDelete.as_str().into(),
-        account_id: identity.account_id.clone(),
-        pilot_id: identity.pilot_id.clone(),
-        params_sha256: params.sha256(),
-        expires_at_ms,
-        nonce: hex::encode([nonce; 16]),
+        payload: ApprovalPayload {
+            op: Op::SandboxesDelete.as_str().into(),
+            account_id: identity.account_id.clone(),
+            pilot_id: identity.pilot_id.clone(),
+            params_sha256: params.sha256(),
+            expires_at_ms,
+            nonce: hex::encode([nonce; 16]),
+        },
         signature: String::new(),
     };
     approval.signature = hex::encode(key.sign(&approval.signing_bytes()).to_bytes());
@@ -326,10 +378,11 @@ client_cert = "client.pem"
 client_key = "client.key"
 [runtime]
 url = "http://127.0.0.1:8080"
+operate_token_env = "PILOT_RUNTIME_OPERATE_TOKEN"
 admin_token_env = "PILOT_TEST_RUNTIME_TOKEN"
 [policy]
 allowed_ops = ["runtime.sandboxes.delete"]
-approval_public_key_hex = "{public_key}"
+approval_public_keys_hex = ["{public_key}"]
 replay_journal = "replay.log"
 "#,
             identity.account_id, identity.pilot_id
@@ -341,6 +394,19 @@ replay_journal = "replay.log"
             .arg(&config)
             .output()
     };
+    let original_config = fs::read_to_string(&config)?;
+    let legacy_config = original_config
+        .lines()
+        .filter(|line| !line.starts_with("operate_token_env"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&config, legacy_config)?;
+    let migration = command("check-config")?;
+    assert!(!migration.status.success());
+    assert!(
+        String::from_utf8_lossy(&migration.stderr).contains("configure runtime.operate_token_env")
+    );
+    fs::write(&config, original_config)?;
     let check = command("check-config")?;
     assert!(
         check.status.success(),
@@ -393,7 +459,10 @@ replay_journal = "replay.log"
         .into(),
         max_concurrent_sandboxes: 2,
         allowed_profiles: ["agent".into()].into(),
-        approval_public_key_hex: Some(public_key),
+        approval_public_keys_hex: vec![
+            hex::encode(SigningKey::generate(&mut OsRng).verifying_key().to_bytes()),
+            public_key,
+        ],
         replay_journal: Some(journal),
         ..Policy::default()
     };
@@ -402,6 +471,7 @@ replay_journal = "replay.log"
         tls,
         identity: identity.clone(),
         capabilities: policy.capabilities(),
+        renewal: None,
         pilot_version: env!("CARGO_PKG_VERSION"),
     };
     let guard = Guard::new(policy, identity.clone()).unwrap();
@@ -423,6 +493,7 @@ replay_journal = "replay.log"
             versions,
             capabilities,
             pilot_version,
+            cert_renewal: false,
         } => {
             assert_eq!(reported, identity);
             assert_eq!(versions, [VERSION]);
@@ -436,6 +507,7 @@ replay_journal = "replay.log"
         &mut socket,
         FromConsole::HelloAck {
             version: VERSION.into(),
+            cert_renewal: false,
         },
     )
     .await;
@@ -619,7 +691,7 @@ replay_journal = "replay.log"
         .unwrap();
     let audit = fs::read_to_string(audit_path)?;
     assert!(!audit.contains(&valid.signature));
-    assert!(!audit.contains(&valid.nonce));
+    assert!(!audit.contains(&valid.payload.nonce));
     let delete_events: Vec<Value> = audit
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -668,6 +740,7 @@ impl TestSession {
             .unwrap(),
             identity: identity.clone(),
             capabilities: policy.capabilities(),
+            renewal: None,
             pilot_version: env!("CARGO_PKG_VERSION"),
         };
         let guard = Guard::new(policy, identity.clone()).unwrap();
@@ -684,6 +757,7 @@ impl TestSession {
             &mut socket,
             FromConsole::HelloAck {
                 version: VERSION.into(),
+                cert_renewal: false,
             },
         )
         .await;
@@ -911,4 +985,607 @@ async fn disconnect_drains_and_audits_a_dispatched_create() {
     assert_eq!(audit[0]["event"], "dispatch");
     assert_eq!(audit[1]["event"], "complete");
     assert!(audit[1]["error"].is_null());
+}
+
+#[tokio::test]
+async fn renews_a_pilot_certificate_and_reconnects_with_the_persisted_pair() {
+    exercise_certificate_renewal(true).await;
+}
+
+#[tokio::test]
+async fn rejected_renewal_keeps_the_previous_bundle_across_restarts() {
+    exercise_certificate_renewal(false).await;
+}
+
+async fn exercise_certificate_renewal(accept_candidate: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Identity {
+        account_id: "customer-1".into(),
+        pilot_id: "site-1".into(),
+    };
+    let mut ca = CertificateParams::default();
+    ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    let server_issuer =
+        CertifiedIssuer::self_signed(ca.clone(), KeyPair::generate().unwrap()).unwrap();
+    let client_issuer = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
+    let console = MockConsole::with_client_ca(&server_issuer, &client_issuer).await;
+    let now = time::OffsetDateTime::now_utc();
+    let mut bootstrap = CertificateParams::default();
+    bootstrap.not_before = now - time::Duration::days(25);
+    bootstrap.not_after = now + time::Duration::days(5);
+    bootstrap.subject_alt_names = vec![SanType::URI(identity.san_uri().try_into().unwrap())];
+    bootstrap.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let key = KeyPair::generate().unwrap();
+    let bootstrap = bootstrap.signed_by(&key, &client_issuer).unwrap();
+
+    let server_ca = dir.path().join("server-ca.pem");
+    let client_ca = dir.path().join("client-ca.pem");
+    let client_cert = dir.path().join("client.pem");
+    let client_key = dir.path().join("client.key");
+    let bundle = dir.path().join("renewed.pem");
+    fs::write(&server_ca, server_issuer.pem()).unwrap();
+    fs::write(&client_ca, client_issuer.pem()).unwrap();
+    let old_bundle = bootstrap.pem() + &client_issuer.pem() + &key.serialize_pem();
+    fs::write(&bundle, &old_bundle).unwrap();
+    let (tls, renewal) = Renewal::load(
+        &server_ca,
+        &client_cert,
+        &client_key,
+        &client_ca,
+        &bundle,
+        &identity,
+    )
+    .unwrap();
+    let url = format!("wss://{}/pilot", console.listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let link = Link {
+        url,
+        tls,
+        renewal: Some(renewal),
+        identity: identity.clone(),
+        capabilities: vec![Op::Health],
+        pilot_version: "test",
+    };
+    let pilot = Pilot::new(
+        identity.clone(),
+        Guard::new(
+            Policy {
+                allowed_ops: [Op::Health].into(),
+                ..Policy::default()
+            },
+            identity.clone(),
+        )
+        .unwrap(),
+        MockRuntime::default(),
+        Audit::open(None).unwrap(),
+    );
+    let (stop, shutdown) = watch::channel(false);
+    let run = tokio::spawn(async move { link.run(&pilot, shutdown).await.unwrap() });
+
+    let mut socket = console.accept(bootstrap.der().as_ref()).await;
+    assert!(matches!(
+        receive(&mut socket).await,
+        FromPilot::Hello {
+            cert_renewal: true,
+            ..
+        }
+    ));
+    send(
+        &mut socket,
+        FromConsole::HelloAck {
+            version: VERSION.into(),
+            cert_renewal: true,
+        },
+    )
+    .await;
+    let FromPilot::CertRenewalRequest {
+        request_id,
+        csr_pem,
+    } = receive(&mut socket).await
+    else {
+        panic!("renewal should be due at two-thirds of the certificate lifetime");
+    };
+    assert!(!csr_pem.contains("PRIVATE KEY"));
+    let mut csr = CertificateSigningRequestParams::from_pem(&csr_pem).unwrap();
+    assert_eq!(
+        csr.params.subject_alt_names,
+        vec![SanType::URI(identity.san_uri().try_into().unwrap())]
+    );
+    csr.params.not_before = now - time::Duration::minutes(1);
+    csr.params.not_after = now + time::Duration::days(30);
+    csr.params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let renewed = csr.signed_by(&client_issuer).unwrap();
+    assert_ne!(renewed.der(), bootstrap.der());
+    for id in [Default::default(), request_id] {
+        send(
+            &mut socket,
+            FromConsole::CertRenewalResponse {
+                request_id: id,
+                cert_chain_pem: Some(renewed.pem() + &client_issuer.pem()),
+            },
+        )
+        .await;
+    }
+
+    let expected_leaf = if accept_candidate {
+        renewed.der().as_ref()
+    } else {
+        // The gateway completes mTLS but rejects the newly issued certificate
+        // when authorizing the Pilot for an upgrade.
+        let stream = console.accept_mtls(renewed.der().as_ref()).await;
+        let rejection = accept_hdr_async(stream, |_: &Request, _: Response| {
+            Err(tokio_tungstenite::tungstenite::http::Response::builder()
+                .status(403)
+                .body(None)
+                .unwrap())
+        })
+        .await;
+        assert!(rejection.is_err());
+        bootstrap.der().as_ref()
+    };
+    let mut reconnected = console.accept(expected_leaf).await;
+    assert!(matches!(
+        receive(&mut reconnected).await,
+        FromPilot::Hello {
+            cert_renewal: true,
+            ..
+        }
+    ));
+    assert_eq!(fs::read_to_string(&bundle).unwrap(), old_bundle);
+    send(
+        &mut reconnected,
+        FromConsole::HelloAck {
+            version: VERSION.into(),
+            cert_renewal: true,
+        },
+    )
+    .await;
+    assert_eq!(
+        expect_ok(
+            call(
+                &mut reconnected,
+                "post-renewal",
+                Op::Health,
+                json!({}),
+                None
+            )
+            .await
+        ),
+        json!({"status": "ok"})
+    );
+    let persisted = fs::read_to_string(&bundle).unwrap();
+    if accept_candidate {
+        let leaf_pem = renewed.pem();
+        assert!(
+            persisted
+                .lines()
+                .take(leaf_pem.lines().count())
+                .eq(leaf_pem.lines())
+        );
+        assert!(persisted.contains("BEGIN PRIVATE KEY"));
+    } else {
+        assert_eq!(persisted, old_bundle);
+    }
+    #[cfg(unix)]
+    if accept_candidate {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&bundle).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    let (reloaded_tls, _) = Renewal::load(
+        &server_ca,
+        &client_cert,
+        &client_key,
+        &client_ca,
+        &bundle,
+        &identity,
+    )
+    .unwrap();
+    stop.send(true).unwrap();
+    run.await.unwrap();
+
+    let restart = Link {
+        url: format!("wss://{}/pilot", console.listener.local_addr().unwrap())
+            .parse()
+            .unwrap(),
+        tls: reloaded_tls,
+        renewal: None,
+        identity: identity.clone(),
+        capabilities: vec![Op::Health],
+        pilot_version: "test",
+    };
+    let pilot = Pilot::new(
+        identity.clone(),
+        Guard::new(Policy::default(), identity).unwrap(),
+        MockRuntime::default(),
+        Audit::open(None).unwrap(),
+    );
+    let (stop, shutdown) = watch::channel(false);
+    let run = tokio::spawn(async move { restart.run(&pilot, shutdown).await.unwrap() });
+    let mut socket = console.accept(expected_leaf).await;
+    assert!(matches!(
+        receive(&mut socket).await,
+        FromPilot::Hello { .. }
+    ));
+    stop.send(true).unwrap();
+    run.await.unwrap();
+}
+
+#[tokio::test]
+async fn guest_access_is_guarded_and_runtime_capacity_is_distinct() {
+    let runtime = ObservedRuntime(Arc::new(ObservedState {
+        capacity_denied: true,
+        ..ObservedState::default()
+    }));
+    let visible = "00000000-0000-0000-0000-000000000011";
+    let ignored = "00000000-0000-0000-0000-000000000022";
+    runtime.insert(visible, false);
+    runtime.insert(ignored, true);
+    let mut harness = TestSession::start(
+        Policy {
+            allowed_ops: [
+                Op::SandboxesCreate,
+                Op::SandboxesExec,
+                Op::SandboxesFilesRead,
+                Op::SandboxesFilesWrite,
+            ]
+            .into(),
+            max_concurrent_sandboxes: 3,
+            ..create_policy()
+        },
+        runtime.clone(),
+    )
+    .await;
+
+    expect_denial(
+        &runtime,
+        call(
+            &mut harness.socket,
+            "fleet-full",
+            Op::SandboxesCreate,
+            json!({"profile_id":"agent"}),
+            None,
+        )
+        .await,
+        ErrorCode::RuntimeCapacityExceeded,
+    );
+    expect_denial(
+        &runtime,
+        call(
+            &mut harness.socket,
+            "ignored-command",
+            Op::SandboxesExec,
+            json!({"sandbox_id": ignored, "argv":["check"]}),
+            None,
+        )
+        .await,
+        ErrorCode::NotFound,
+    );
+    expect_denial(
+        &runtime,
+        call(
+            &mut harness.socket,
+            "ignored-read",
+            Op::SandboxesFilesRead,
+            json!({"sandbox_id": ignored, "path":"/log"}),
+            None,
+        )
+        .await,
+        ErrorCode::NotFound,
+    );
+    expect_denial(
+        &runtime,
+        call(
+            &mut harness.socket,
+            "invalid-path",
+            Op::SandboxesFilesWrite,
+            json!({"sandbox_id": visible, "path":"/log/../etc/passwd", "data_base64":"AP8R"}),
+            None,
+        )
+        .await,
+        ErrorCode::InvalidParams,
+    );
+    let result = expect_ok(
+        call(
+            &mut harness.socket,
+            "read",
+            Op::SandboxesFilesRead,
+            json!({"sandbox_id": visible, "path":"/log"}),
+            None,
+        )
+        .await,
+    );
+    assert_eq!(result, json!({"data_base64":"AP8R"}));
+    let result = expect_ok(
+        call(
+            &mut harness.socket,
+            "command",
+            Op::SandboxesExec,
+            json!({"sandbox_id": visible, "argv":["check","ready"],"timeout_ms":1000}),
+            None,
+        )
+        .await,
+    );
+    assert_eq!(result["stdout"], "check ready");
+    expect_ok(
+        call(
+            &mut harness.socket,
+            "write",
+            Op::SandboxesFilesWrite,
+            json!({"sandbox_id": visible, "path":"/log", "data_base64":"AP8R"}),
+            None,
+        )
+        .await,
+    );
+    assert_eq!(
+        runtime.take_mutations(),
+        [Op::SandboxesExec, Op::SandboxesFilesWrite]
+    );
+    let audit = harness.finish().await;
+    assert!(audit.iter().any(
+        |row| row["request_id"] == "fleet-full" && row["error"] == "runtime_capacity_exceeded"
+    ));
+}
+
+const APPROVAL_RP_ID: &str = "console.example.test";
+const APPROVAL_ORIGIN: &str = "https://console.example.test";
+
+enum SoftwarePasskey {
+    Es256(EcdsaKeyPair),
+    Ed25519(SigningKey),
+}
+
+impl SoftwarePasskey {
+    fn config(&self) -> ApprovalKeyConfig {
+        use ciborium::Value as Cbor;
+        let number = |value: i64| Cbor::Integer(value.into());
+        let required_fields = match self {
+            Self::Es256(key) => {
+                let public = key.public_key().as_ref();
+                vec![
+                    (1, number(2)),
+                    (3, number(-7)),
+                    (-1, number(1)),
+                    (-2, Cbor::Bytes(public[1..33].to_vec())),
+                    (-3, Cbor::Bytes(public[33..].to_vec())),
+                ]
+            }
+            Self::Ed25519(key) => vec![
+                (1, number(1)),
+                (3, number(-8)),
+                (-1, number(6)),
+                (-2, Cbor::Bytes(key.verifying_key().to_bytes().to_vec())),
+            ],
+        };
+        let fields = required_fields
+            .into_iter()
+            .map(|(label, value)| (number(label), value))
+            .collect();
+        let mut cose = Vec::new();
+        ciborium::ser::into_writer(&Cbor::Map(fields), &mut cose).unwrap();
+        ApprovalKeyConfig::WebAuthn {
+            credential_id: self.credential_id(),
+            public_key_cose: URL_SAFE_NO_PAD.encode(cose),
+            rp_id: APPROVAL_RP_ID.into(),
+            origins: vec![APPROVAL_ORIGIN.into()],
+        }
+    }
+
+    fn credential_id(&self) -> String {
+        match self {
+            Self::Es256(_) => URL_SAFE_NO_PAD.encode([2; 32]),
+            Self::Ed25519(_) => URL_SAFE_NO_PAD.encode([1; 32]),
+        }
+    }
+
+    fn assertion(
+        &self,
+        payload: ApprovalPayload,
+        challenge: &[u8],
+        origin: &str,
+        rp_id: &str,
+        flags: u8,
+    ) -> WebAuthnApproval {
+        let client_json = serde_json::to_vec(&json!({
+            "type":"webauthn.get",
+            "challenge":URL_SAFE_NO_PAD.encode(challenge),
+            "origin":origin,
+            "crossOrigin":false
+        }))
+        .unwrap();
+        let mut auth_data = Sha256::digest(rp_id).to_vec();
+        auth_data.push(flags);
+        auth_data.extend_from_slice(&0_u32.to_be_bytes());
+        let mut message = auth_data.clone();
+        message.extend_from_slice(&Sha256::digest(&client_json));
+        let signature = match self {
+            Self::Es256(key) => key
+                .sign(&SystemRandom::new(), &message)
+                .unwrap()
+                .as_ref()
+                .to_vec(),
+            Self::Ed25519(key) => key.sign(&message).to_bytes().to_vec(),
+        };
+        WebAuthnApproval {
+            payload,
+            credential_id: self.credential_id(),
+            authenticator_data: URL_SAFE_NO_PAD.encode(auth_data),
+            client_data_json: URL_SAFE_NO_PAD.encode(client_json),
+            signature: URL_SAFE_NO_PAD.encode(signature),
+        }
+    }
+}
+
+async fn passkey_call(
+    socket: &mut Socket,
+    id: &str,
+    op: Op,
+    params: &Value,
+    approval: &WebAuthnApproval,
+) -> Outcome {
+    send(socket, FromConsole::Request {
+        request: to_raw_value(&json!({
+            "id": id, "op": op, "params": params, "approval": approval, "deadline_ms": unix_ms() + 15_000
+        })).unwrap(),
+    }).await;
+    response(socket, id).await
+}
+
+#[tokio::test]
+async fn passkey_approvals_enforce_uv_origin_and_exact_payload_before_runtime_dispatch() {
+    const UP: u8 = 1;
+    const UV: u8 = 4;
+    let rng = SystemRandom::new();
+    let private = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let es256 = SoftwarePasskey::Es256(
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, private.as_ref(), &rng).unwrap(),
+    );
+    let ed25519 = SoftwarePasskey::Ed25519(SigningKey::generate(&mut OsRng));
+    let dir = tempfile::tempdir().unwrap();
+    let policy = Policy {
+        allowed_ops: [Op::SandboxesDelete, Op::SandboxesPause].into(),
+        approval_keys: vec![es256.config(), ed25519.config()],
+        replay_journal: Some(dir.path().join("used-approvals.log")),
+        ..Policy::default()
+    };
+    policy.init_state().unwrap();
+
+    let runtime = ObservedRuntime::default();
+    let sandbox_id = "00000000-0000-0000-0000-000000000011";
+    runtime.insert(sandbox_id, false);
+    let mut session = TestSession::start(policy, runtime.clone()).await;
+    let params = json!({ "sandbox_id": sandbox_id });
+    let payload = ApprovalPayload {
+        op: Op::SandboxesDelete.as_str().into(),
+        account_id: "customer-1".into(),
+        pilot_id: "pilot-1".into(),
+        params_sha256: Params::parse(Op::SandboxesDelete, &to_raw_value(&params).unwrap())
+            .unwrap()
+            .sha256(),
+        expires_at_ms: unix_ms() + 60_000,
+        nonce: hex::encode([1; 16]),
+    };
+    let challenge = Sha256::digest(payload.signing_bytes());
+    let other_params =
+        to_raw_value(&json!({"sandbox_id": "00000000-0000-0000-0000-000000000012"})).unwrap();
+    let other_payload = ApprovalPayload {
+        params_sha256: Params::parse(Op::SandboxesDelete, &other_params)
+            .unwrap()
+            .sha256(),
+        ..payload.clone()
+    };
+    let other_challenge = Sha256::digest(other_payload.signing_bytes());
+
+    for (id, digest, origin, rp_id, flags) in [
+        ("no-uv", &challenge, APPROVAL_ORIGIN, APPROVAL_RP_ID, UP),
+        ("no-up", &challenge, APPROVAL_ORIGIN, APPROVAL_RP_ID, UV),
+        (
+            "wrong-origin",
+            &challenge,
+            "https://other.example.test",
+            APPROVAL_RP_ID,
+            UP | UV,
+        ),
+        (
+            "wrong-challenge",
+            &other_challenge,
+            APPROVAL_ORIGIN,
+            APPROVAL_RP_ID,
+            UP | UV,
+        ),
+        (
+            "wrong-rp-id",
+            &challenge,
+            APPROVAL_ORIGIN,
+            "other.example.test",
+            UP | UV,
+        ),
+    ] {
+        let signed = es256.assertion(payload.clone(), digest, origin, rp_id, flags);
+        let outcome = passkey_call(
+            &mut session.socket,
+            id,
+            Op::SandboxesDelete,
+            &params,
+            &signed,
+        )
+        .await;
+        expect_denial(&runtime, outcome, ErrorCode::ApprovalInvalid);
+    }
+
+    let pause_payload = ApprovalPayload {
+        op: Op::SandboxesPause.as_str().into(),
+        nonce: hex::encode([2; 16]),
+        ..payload.clone()
+    };
+    let pause_challenge = Sha256::digest(pause_payload.signing_bytes());
+    let pause = es256.assertion(
+        pause_payload,
+        &pause_challenge,
+        APPROVAL_ORIGIN,
+        APPROVAL_RP_ID,
+        UP | UV,
+    );
+    expect_ok(
+        passkey_call(
+            &mut session.socket,
+            "pause",
+            Op::SandboxesPause,
+            &params,
+            &pause,
+        )
+        .await,
+    );
+    assert_eq!(runtime.take_mutations(), [Op::SandboxesPause]);
+    let replayed_pause = passkey_call(
+        &mut session.socket,
+        "pause-replay",
+        Op::SandboxesPause,
+        &params,
+        &pause,
+    )
+    .await;
+    expect_denial(&runtime, replayed_pause, ErrorCode::ApprovalReplayed);
+
+    let delete = ed25519.assertion(
+        payload,
+        &challenge,
+        APPROVAL_ORIGIN,
+        APPROVAL_RP_ID,
+        UP | UV,
+    );
+    expect_ok(
+        passkey_call(
+            &mut session.socket,
+            "delete",
+            Op::SandboxesDelete,
+            &params,
+            &delete,
+        )
+        .await,
+    );
+    assert_eq!(runtime.take_mutations(), [Op::SandboxesDelete]);
+    let replayed_delete = passkey_call(
+        &mut session.socket,
+        "delete-replay",
+        Op::SandboxesDelete,
+        &params,
+        &delete,
+    )
+    .await;
+    expect_denial(&runtime, replayed_delete, ErrorCode::ApprovalReplayed);
+    let audit = session.finish().await;
+    assert!(
+        audit
+            .iter()
+            .any(|row| row["request_id"] == "wrong-challenge" && row["approval"] == "invalid")
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|row| row["request_id"] == "delete" && row["approval"] == "consumed")
+    );
 }

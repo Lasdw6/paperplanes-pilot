@@ -1,0 +1,186 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use ciborium::Value;
+use ed25519_dalek::VerifyingKey;
+use pilot_proto::WebAuthnApproval;
+use ring::signature::{ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use url::{Host, Url};
+
+pub(super) const MAX_CREDENTIAL_ID_BYTES: usize = 1024;
+const MAX_COSE_KEY_BYTES: usize = 1024;
+const MAX_AUTHENTICATOR_DATA_BYTES: usize = 1024;
+pub(super) const MAX_CLIENT_DATA_BYTES: usize = 4096;
+const MAX_SIGNATURE_BYTES: usize = 128;
+
+const AUTHENTICATOR_HEADER_BYTES: usize = 37;
+const USER_PRESENT: u8 = 0x01;
+const USER_VERIFIED: u8 = 0x04;
+const ATTESTED_CREDENTIAL_DATA: u8 = 0x40;
+const EXTENSION_DATA: u8 = 0x80;
+
+pub(super) struct WebAuthnKey {
+    key: PublicKey,
+    rp_id_hash: [u8; 32],
+    origins: Vec<String>,
+}
+
+enum PublicKey {
+    Es256([u8; 65]),
+    Ed25519([u8; 32]),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ClientData {
+    #[serde(rename = "type")]
+    pub(super) kind: String,
+    pub(super) challenge: String,
+    origin: String,
+    #[serde(default)]
+    cross_origin: bool,
+    top_origin: Option<String>,
+}
+
+impl ClientData {
+    pub(super) fn allows_origin(&self, origins: &[String]) -> bool {
+        origins.contains(&self.origin)
+            && !self.cross_origin
+            && self
+                .top_origin
+                .as_ref()
+                .is_none_or(|origin| origin == &self.origin)
+    }
+}
+
+pub(super) fn valid_rp(rp_id: &str, origins: &[String]) -> bool {
+    Host::parse(rp_id).is_ok_and(|host| host.to_string() == rp_id)
+        && !origins.is_empty()
+        && origins.iter().all(|origin| valid_origin(origin, rp_id))
+}
+
+impl WebAuthnKey {
+    pub(super) fn new(
+        credential_id: &str,
+        cose: &str,
+        rp_id: &str,
+        origins: &[String],
+    ) -> Option<Self> {
+        decode(credential_id, MAX_CREDENTIAL_ID_BYTES)?;
+        if !valid_rp(rp_id, origins) {
+            return None;
+        }
+        let key = parse_cose_key(&decode(cose, MAX_COSE_KEY_BYTES)?)?;
+        Some(Self {
+            key,
+            rp_id_hash: Sha256::digest(rp_id.as_bytes()).into(),
+            origins: origins.to_vec(),
+        })
+    }
+
+    pub(super) fn verify(&self, approval: &WebAuthnApproval, canonical_payload: &[u8]) -> bool {
+        self.verify_assertion(approval, canonical_payload).is_some()
+    }
+
+    fn verify_assertion(
+        &self,
+        approval: &WebAuthnApproval,
+        canonical_payload: &[u8],
+    ) -> Option<()> {
+        let client_bytes = decode(&approval.client_data_json, MAX_CLIENT_DATA_BYTES)?;
+        let client: ClientData = serde_json::from_slice(&client_bytes).ok()?;
+        let expected_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(canonical_payload));
+        if client.kind != "webauthn.get"
+            || client.challenge != expected_challenge
+            || !client.allows_origin(&self.origins)
+        {
+            return None;
+        }
+
+        let mut signed = decode(&approval.authenticator_data, MAX_AUTHENTICATOR_DATA_BYTES)?;
+        if signed.len() < AUTHENTICATOR_HEADER_BYTES || signed[..32] != self.rp_id_hash {
+            return None;
+        }
+        let flags = signed[32];
+        if flags & (USER_PRESENT | USER_VERIFIED) != (USER_PRESENT | USER_VERIFIED)
+            || flags & ATTESTED_CREDENTIAL_DATA != 0
+            || (flags & EXTENSION_DATA != 0) != (signed.len() > AUTHENTICATOR_HEADER_BYTES)
+        {
+            return None;
+        }
+
+        signed.extend_from_slice(&Sha256::digest(&client_bytes));
+        let signature = decode(&approval.signature, MAX_SIGNATURE_BYTES)?;
+        match &self.key {
+            PublicKey::Es256(bytes) => UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, bytes)
+                .verify(&signed, &signature)
+                .ok(),
+            PublicKey::Ed25519(bytes) => UnparsedPublicKey::new(&ED25519, bytes)
+                .verify(&signed, &signature)
+                .ok(),
+        }
+    }
+}
+
+pub(super) fn decode(encoded: &str, limit: usize) -> Option<Vec<u8>> {
+    if encoded.is_empty() || encoded.len() > (limit * 4).div_ceil(3) {
+        return None;
+    }
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    (bytes.len() <= limit).then_some(bytes)
+}
+
+fn valid_origin(origin: &str, rp_id: &str) -> bool {
+    let Ok(url) = Url::parse(origin) else {
+        return false;
+    };
+    let loopback = match url.host() {
+        Some(Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(Host::Ipv6(ip)) => ip.is_loopback(),
+        Some(Host::Domain("localhost")) => true,
+        _ => false,
+    };
+    url.origin().ascii_serialization() == origin
+        && (url.scheme() == "https" || (url.scheme() == "http" && loopback))
+        && url.host_str().is_some_and(|host| {
+            host == rp_id
+                || host
+                    .strip_suffix(rp_id)
+                    .is_some_and(|prefix| prefix.ends_with('.'))
+        })
+}
+
+fn parse_cose_key(mut encoded: &[u8]) -> Option<PublicKey> {
+    let Value::Map(fields) = ciborium::de::from_reader(&mut encoded).ok()? else {
+        return None;
+    };
+    if !encoded.is_empty() {
+        return None;
+    }
+    let mut labels = HashMap::new();
+    for (label, value) in fields {
+        let label = i64::try_from(label.as_integer()?).ok()?;
+        if label == -4 || labels.insert(label, value).is_some() {
+            return None;
+        }
+    }
+
+    let integer = |label| i64::try_from(labels.get(&label)?.as_integer()?).ok();
+    let coordinate = |label| <[u8; 32]>::try_from(labels.get(&label)?.as_bytes()?.as_slice()).ok();
+    match (integer(1)?, integer(3)?, integer(-1)?) {
+        (2, -7, 1) => {
+            let mut key = [0; 65];
+            key[0] = 4;
+            key[1..33].copy_from_slice(&coordinate(-2)?);
+            key[33..].copy_from_slice(&coordinate(-3)?);
+            Some(PublicKey::Es256(key))
+        }
+        (1, -8, 6) => {
+            let key = coordinate(-2)?;
+            let verifier = VerifyingKey::from_bytes(&key).ok()?;
+            (!verifier.is_weak()).then_some(PublicKey::Ed25519(key))
+        }
+        _ => None,
+    }
+}

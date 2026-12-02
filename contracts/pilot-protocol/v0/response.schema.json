@@ -71,6 +71,7 @@
         "forbidden",
         "rate_limited",
         "capacity_exceeded",
+        "runtime_capacity_exceeded",
         "approval_required",
         "approval_invalid",
         "approval_expired",

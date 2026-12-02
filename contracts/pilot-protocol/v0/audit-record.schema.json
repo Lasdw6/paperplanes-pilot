@@ -13,7 +13,9 @@
         "dispatch",
         "complete",
         "ingress_summary",
-        "ingress_limit_closed"
+        "ingress_limit_closed",
+        "approval_key_add",
+        "approval_key_remove"
       ]
     },
     "account_id": {
@@ -46,6 +48,9 @@
             "runtime.sandboxes.pause",
             "runtime.sandboxes.resume",
             "runtime.sandboxes.delete",
+            "runtime.sandboxes.exec",
+            "runtime.sandboxes.files.read",
+            "runtime.sandboxes.files.write",
             "runtime.profiles.list",
             "pilot.info"
           ]
@@ -100,6 +105,22 @@
       "minimum": 0,
       "maximum": 9007199254740991
     },
+    "credential_id_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "attestation_policy": {
+      "enum": [
+        "hardware",
+        "any"
+      ]
+    },
+    "warning": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "counts": {
       "type": "object",
       "required": [
@@ -140,14 +161,34 @@
     ]
   },
   "else": {
-    "required": [
-      "request_id",
-      "op",
-      "received_at_ms",
-      "guard",
-      "approval",
-      "error",
-      "duration_ms"
-    ]
+    "if": {
+      "properties": {
+        "event": {
+          "enum": [
+            "approval_key_add",
+            "approval_key_remove"
+          ]
+        }
+      }
+    },
+    "then": {
+      "required": [
+        "recorded_at_ms",
+        "credential_id_sha256",
+        "attestation_policy",
+        "warning"
+      ]
+    },
+    "else": {
+      "required": [
+        "request_id",
+        "op",
+        "received_at_ms",
+        "guard",
+        "approval",
+        "error",
+        "duration_ms"
+      ]
+    }
   }
 }

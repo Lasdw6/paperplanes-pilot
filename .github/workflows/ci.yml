@@ -19,3 +19,26 @@ jobs:
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable test --locked --workspace
+
+  static-linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
+      - run: cargo +stable build --locked --release -p pilot --target x86_64-unknown-linux-musl
+      - name: Package and verify Pilot for Ubuntu
+        run: |
+          bash install/package-linux.sh
+          cd dist
+          sha256sum --check SHA256SUMS
+          tar -xzf pilot-linux-x86_64.tar.gz --directory "${RUNNER_TEMP}"
+          cd "${RUNNER_TEMP}/pilot-linux-x86_64"
+          sha256sum --check SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pilot-linux-x86_64
+          path: dist/pilot-linux-x86_64.tar.gz
+          if-no-files-found: error

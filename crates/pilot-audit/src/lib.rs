@@ -72,6 +72,24 @@ pub struct IngressRecord<'a> {
     pub counts: IngressCounts,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalKeyEvent {
+    ApprovalKeyAdd,
+    ApprovalKeyRemove,
+}
+
+#[derive(Serialize)]
+pub struct ApprovalKeyRecord<'a> {
+    pub event: ApprovalKeyEvent,
+    pub account_id: &'a str,
+    pub pilot_id: &'a str,
+    pub recorded_at_ms: u64,
+    pub credential_id_sha256: &'a str,
+    pub attestation_policy: &'static str,
+    pub warning: Option<&'static str>,
+}
+
 pub struct Audit {
     file: Option<File>,
 }
@@ -102,6 +120,10 @@ impl Audit {
     }
 
     pub fn ingress(&mut self, record: &IngressRecord<'_>) -> io::Result<()> {
+        self.write(record)
+    }
+
+    pub fn approval_key(&mut self, record: &ApprovalKeyRecord<'_>) -> io::Result<()> {
         self.write(record)
     }
 

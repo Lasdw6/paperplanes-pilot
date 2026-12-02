@@ -1,0 +1,32 @@
+[Unit]
+Description=Paperplanes Pilot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=pilot
+Group=pilot
+EnvironmentFile=/etc/pilot/runtime.env
+ExecStart=/usr/local/bin/pilot run --config /etc/pilot/pilot.toml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+StateDirectory=pilot
+StateDirectoryMode=0700
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
