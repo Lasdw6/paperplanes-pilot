@@ -132,12 +132,26 @@ async fn execute(cli: Cli) -> Result<(), Error> {
     let pilot = Pilot::new(identity, guard, runtime, audit);
     let (stop, shutdown) = watch::channel(false);
     let signal = tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = stop.send(true);
-        }
+        shutdown_signal().await;
+        let _ = stop.send(true);
     });
     let result = link.run(&pilot, shutdown).await;
     signal.abort();
     result?;
     Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }

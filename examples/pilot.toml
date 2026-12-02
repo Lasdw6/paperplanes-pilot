@@ -33,8 +33,8 @@ allowed_profiles = []
 # To allow runtime.sandboxes.delete, enable it above and set both fields below.
 # For a new Pilot, create the state directory and run pilot init-state once.
 # approval_public_keys_hex = ["<64 lowercase hex characters>"]
-# replay_journal = "state/used-approvals.log"
+# replay_journal = "/var/lib/pilot/used-approvals.log"
 
 # Pilot always writes audit JSON lines to stdout. To keep a local copy:
 # [audit]
-# file = "state/audit.jsonl"
+# file = "/var/lib/pilot/audit.jsonl"
