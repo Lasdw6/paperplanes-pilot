@@ -1,0 +1,145 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://paperplanes.dev/contracts/pilot-protocol/v0/request.schema.json",
+  "type": "object",
+  "required": [
+    "type",
+    "request"
+  ],
+  "properties": {
+    "type": {
+      "const": "request"
+    },
+    "request": {
+      "type": "object",
+      "required": [
+        "id",
+        "op",
+        "params",
+        "deadline_ms"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "op": {
+          "enum": [
+            "runtime.health",
+            "runtime.sandboxes.list",
+            "runtime.sandboxes.get",
+            "runtime.sandboxes.create",
+            "runtime.sandboxes.pause",
+            "runtime.sandboxes.resume",
+            "runtime.sandboxes.delete",
+            "runtime.profiles.list",
+            "pilot.info"
+          ]
+        },
+        "params": {
+          "type": "object"
+        },
+        "deadline_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "approval": {
+          "anyOf": [
+            {
+              "$ref": "approval.schema.json"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "enum": [
+                  "runtime.health",
+                  "runtime.sandboxes.list",
+                  "runtime.profiles.list",
+                  "pilot.info"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "type": "object",
+                "required": [],
+                "properties": {},
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "enum": [
+                  "runtime.sandboxes.get",
+                  "runtime.sandboxes.pause",
+                  "runtime.sandboxes.resume",
+                  "runtime.sandboxes.delete"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "type": "object",
+                "required": [
+                  "sandbox_id"
+                ],
+                "properties": {
+                  "sandbox_id": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "op": {
+                "enum": [
+                  "runtime.sandboxes.create"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "params": {
+                "type": "object",
+                "required": [
+                  "profile_id"
+                ],
+                "properties": {
+                  "profile_id": {
+                    "type": "string",
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

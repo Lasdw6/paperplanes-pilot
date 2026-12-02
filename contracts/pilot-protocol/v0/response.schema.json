@@ -1,0 +1,88 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://paperplanes.dev/contracts/pilot-protocol/v0/response.schema.json",
+  "type": "object",
+  "required": [
+    "type",
+    "response"
+  ],
+  "properties": {
+    "type": {
+      "const": "response"
+    },
+    "response": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "status",
+            "result"
+          ],
+          "properties": {
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+            },
+            "status": {
+              "const": "ok"
+            },
+            "result": {
+              "type": "object"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "id",
+            "status",
+            "code"
+          ],
+          "properties": {
+            "id": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "status": {
+              "const": "error"
+            },
+            "code": {
+              "$ref": "#/$defs/error_code"
+            }
+          }
+        }
+      ]
+    }
+  },
+  "$defs": {
+    "error_code": {
+      "enum": [
+        "invalid_request",
+        "unsupported_op",
+        "invalid_params",
+        "forbidden",
+        "rate_limited",
+        "capacity_exceeded",
+        "approval_required",
+        "approval_invalid",
+        "approval_expired",
+        "approval_replayed",
+        "deadline_exceeded",
+        "busy",
+        "not_found",
+        "runtime_conflict",
+        "runtime_unavailable",
+        "result_unavailable",
+        "internal"
+      ]
+    }
+  }
+}

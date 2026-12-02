@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://paperplanes.dev/contracts/pilot-protocol/v0/heartbeat.schema.json",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "seq"
+      ],
+      "properties": {
+        "type": {
+          "const": "heartbeat"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "seq"
+      ],
+      "properties": {
+        "type": {
+          "const": "heartbeat_ack"
+        },
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295
+        }
+      }
+    }
+  ]
+}
