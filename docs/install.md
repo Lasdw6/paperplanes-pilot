@@ -1,6 +1,6 @@
 # Install Pilot on Ubuntu 24.04
 
-Use an x86-64 Ubuntu 24.04 host with systemd and outbound access to the console gateway. Install the compatible [Paperplanes runtime](https://github.com/Lasdw6/paperplanes-runtime/releases) and issue distinct `operate` and `admin` tokens. Keep the runtime on loopback when both services share a host.
+Use an x86-64 Ubuntu 24.04 host with systemd and outbound access to the console gateway. Install the compatible [Paperplanes runtime](https://github.com/Lasdw6/Paperplanes/releases) and issue distinct `operate` and `admin` tokens. Keep the runtime on loopback when both services share a host.
 
 ## 1. Verify and install the Pilot binary
 
@@ -16,6 +16,20 @@ gh release download "$version" --repo "$repo" --pattern "$archive" --pattern SHA
 sha256sum --check SHA256SUMS
 gh attestation verify "$archive" --repo "$repo" \
   --signer-workflow "$repo/.github/workflows/release.yml" --source-ref "refs/tags/$version"
+tar -xzf "$archive"
+sudo install -m 0755 pilot-linux-x86_64/pilot /usr/local/bin/pilot
+```
+
+If the Pilot host has no GitHub CLI credentials, run the download, checksum and attestation commands on your workstation. Capture the digest of the attested archive with `sha256sum "$archive"`. Download the same pinned archive on the Pilot host and compare it with that digest before unpacking it.
+
+```sh
+umask 077
+version='REPLACE_WITH_RELEASE_TAG'
+archive=pilot-linux-x86_64.tar.gz
+verified_sha256='REPLACE_WITH_VERIFIED_SHA256'
+curl --fail --silent --show-error --location --proto '=https' \
+  "https://github.com/Lasdw6/paperplanes-pilot/releases/download/$version/$archive" -o "$archive"
+printf '%s  %s\n' "$verified_sha256" "$archive" | sha256sum --check
 tar -xzf "$archive"
 sudo install -m 0755 pilot-linux-x86_64/pilot /usr/local/bin/pilot
 ```
@@ -70,6 +84,8 @@ sudo pilot status
 ```
 
 The default `hardware` policy requires a trusted authenticator with user verification, such as a supported YubiKey with a FIDO2 PIN. For synced passkeys that provide no attestation, explicitly choose `--allow-unattested-passkeys` at setup. Pilot prints and audits a trust-on-first-use warning for each such enrollment. See the [threat model](threat-model.md) for authenticator roots and the independent Ed25519 CLI signer.
+
+To change an existing installation after deciding to accept unattested passkeys, set `attestation_policy = "any"` under `[policy]` in `/etc/pilot/pilot.toml`, restart `pilot.service`, and issue a fresh registration challenge. Rerunning setup preserves the installed policy.
 
 Run approval-key commands as the Pilot service user so it owns and can read the state and lock. Rotate by enrolling a replacement and then running `sudo -u pilot pilot approval-key remove --credential-id <old-id>` using the old registration's `credential_id`. The service stays running. Preserve `/var/lib/pilot` across upgrades and follow the [recovery procedure](threat-model.md#certificate-renewal-and-recovery) if credentials expire.
 
