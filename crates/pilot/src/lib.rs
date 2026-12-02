@@ -1,12 +1,13 @@
 use async_trait::async_trait;
+use base64::{Engine, engine::general_purpose::STANDARD};
 use pilot_audit::{
     ApprovalCheck, Audit, Event, GuardDecision, IngressCounts, IngressEvent, IngressRecord, Record,
 };
 use pilot_guard::Guard;
 use pilot_link::{Cancellation, Handler, HandlerError, Received};
 use pilot_proto::{
-    ErrorCode, Identity, MAX_MESSAGE_BYTES, MAX_SAFE_JSON_INTEGER, Op, Outcome, Params, Request,
-    Response, unix_ms, valid_identifier,
+    ErrorCode, Identity, MAX_EXEC_TIMEOUT_MS, MAX_MESSAGE_BYTES, MAX_SAFE_JSON_INTEGER, Op,
+    Outcome, Params, Request, Response, unix_ms, valid_identifier,
 };
 use runtime_client::{Runtime, RuntimeError, Sandbox};
 use serde_json::{Value, json};
@@ -31,12 +32,12 @@ struct Call {
 }
 
 impl Call {
-    fn new(received: &Received) -> Self {
+    fn new(received: &Received, runtime: &impl Runtime) -> Self {
         let request: Value = serde_json::from_str(received.request.get()).unwrap_or(Value::Null);
         let id = request
             .get("id")
             .and_then(Value::as_str)
-            .filter(|id| valid_identifier(id))
+            .filter(|id| valid_identifier(id) && !runtime.contains_credential(id.as_bytes()))
             .map(str::to_owned);
         let op = request
             .get("op")
@@ -171,10 +172,10 @@ impl<R: Runtime> Pilot<R> {
                 .check_capacity(existing.len())
                 .inspect_err(|_| call.guard = GuardDecision::Denied)?;
         }
-        if op.mutates()
-            && let Params::Sandbox(params) = &params
+        if op != Op::SandboxesGet
+            && let Some(id) = params.sandbox_target()
         {
-            self.visible_sandbox(call, &params.sandbox_id).await?;
+            self.visible_sandbox(call, id).await?;
         }
 
         check_deadline(request.deadline_ms)?;
@@ -282,6 +283,37 @@ impl<R: Runtime> Pilot<R> {
                     .map_err(map_runtime)?;
                 json!({})
             }
+            (Op::SandboxesExec, Params::Exec(params)) => {
+                check_cancellation(cancellation)?;
+                let result = self
+                    .runtime
+                    .exec_sandbox(
+                        &params.sandbox_id,
+                        &params.argv,
+                        params.timeout_ms.unwrap_or(MAX_EXEC_TIMEOUT_MS),
+                    )
+                    .await
+                    .map_err(map_runtime)?;
+                json!(result)
+            }
+            (Op::SandboxesFilesRead, Params::FileRead(params)) => {
+                check_cancellation(cancellation)?;
+                let bytes = self
+                    .runtime
+                    .read_file(&params.sandbox_id, &params.path)
+                    .await
+                    .map_err(map_runtime)?;
+                json!({ "data_base64": STANDARD.encode(bytes) })
+            }
+            (Op::SandboxesFilesWrite, Params::FileWrite(params)) => {
+                let bytes = params.bytes()?;
+                check_cancellation(cancellation)?;
+                self.runtime
+                    .write_file(&params.sandbox_id, &params.path, bytes)
+                    .await
+                    .map_err(map_runtime)?;
+                json!({})
+            }
             (Op::ProfilesList, Params::Empty(_)) => {
                 let profiles = self.runtime.list_profiles().await.map_err(map_runtime)?;
                 json!({ "profiles": profiles })
@@ -317,6 +349,7 @@ fn map_runtime(error: RuntimeError) -> ErrorCode {
     match error {
         RuntimeError::NotFound => ErrorCode::NotFound,
         RuntimeError::Conflict => ErrorCode::RuntimeConflict,
+        RuntimeError::CapacityExceeded => ErrorCode::RuntimeCapacityExceeded,
         RuntimeError::Unavailable => ErrorCode::RuntimeUnavailable,
         RuntimeError::InvalidResponse => ErrorCode::ResultUnavailable,
     }
@@ -329,14 +362,14 @@ impl<R: Runtime> Handler for Pilot<R> {
         received: Received,
         cancellation: &Cancellation,
     ) -> Result<Response, HandlerError> {
-        let mut call = Call::new(&received);
+        let mut call = Call::new(&received, &self.runtime);
         let result = self.execute(&mut call, received, cancellation).await;
         self.finish(call, result)
     }
 
     fn busy(&self, received: Received) -> Response {
         Response {
-            id: Call::new(&received).id,
+            id: Call::new(&received, &self.runtime).id,
             outcome: Outcome::Error {
                 code: ErrorCode::Busy,
             },

@@ -46,6 +46,9 @@
             "runtime.sandboxes.pause",
             "runtime.sandboxes.resume",
             "runtime.sandboxes.delete",
+            "runtime.sandboxes.exec",
+            "runtime.sandboxes.files.read",
+            "runtime.sandboxes.files.write",
             "runtime.profiles.list",
             "pilot.info"
           ]

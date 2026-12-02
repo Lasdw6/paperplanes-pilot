@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use sha2::{Digest, Sha256};
@@ -6,6 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const VERSION: &str = "v0";
 pub const SUBPROTOCOL: &str = "paperplanes.pilot.v0";
 pub const MAX_MESSAGE_BYTES: usize = 256 * 1024;
+pub const MAX_FILE_BYTES: usize = 64 * 1024;
+pub const MAX_EXEC_OUTPUT_BYTES: usize = 32 * 1024;
+pub const MAX_EXEC_TIMEOUT_MS: u32 = 5_000;
 pub const MAX_SAFE_JSON_INTEGER: u64 = (1 << 53) - 1;
 
 pub fn unix_ms() -> u64 {
@@ -65,6 +69,12 @@ pub enum Op {
     SandboxesResume,
     #[serde(rename = "runtime.sandboxes.delete")]
     SandboxesDelete,
+    #[serde(rename = "runtime.sandboxes.exec")]
+    SandboxesExec,
+    #[serde(rename = "runtime.sandboxes.files.read")]
+    SandboxesFilesRead,
+    #[serde(rename = "runtime.sandboxes.files.write")]
+    SandboxesFilesWrite,
     #[serde(rename = "runtime.profiles.list")]
     ProfilesList,
     #[serde(rename = "pilot.info")]
@@ -72,7 +82,7 @@ pub enum Op {
 }
 
 impl Op {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 12] = [
         Self::Health,
         Self::SandboxesList,
         Self::SandboxesGet,
@@ -80,6 +90,9 @@ impl Op {
         Self::SandboxesPause,
         Self::SandboxesResume,
         Self::SandboxesDelete,
+        Self::SandboxesExec,
+        Self::SandboxesFilesRead,
+        Self::SandboxesFilesWrite,
         Self::ProfilesList,
         Self::PilotInfo,
     ];
@@ -93,6 +106,9 @@ impl Op {
             Self::SandboxesPause => "runtime.sandboxes.pause",
             Self::SandboxesResume => "runtime.sandboxes.resume",
             Self::SandboxesDelete => "runtime.sandboxes.delete",
+            Self::SandboxesExec => "runtime.sandboxes.exec",
+            Self::SandboxesFilesRead => "runtime.sandboxes.files.read",
+            Self::SandboxesFilesWrite => "runtime.sandboxes.files.write",
             Self::ProfilesList => "runtime.profiles.list",
             Self::PilotInfo => "pilot.info",
         }
@@ -113,6 +129,8 @@ impl Op {
                 | Self::SandboxesPause
                 | Self::SandboxesResume
                 | Self::SandboxesDelete
+                | Self::SandboxesExec
+                | Self::SandboxesFilesWrite
         )
     }
 }
@@ -133,12 +151,63 @@ pub struct Create {
     pub profile_id: String,
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exec {
+    pub sandbox_id: String,
+    pub argv: Vec<String>,
+    pub timeout_ms: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRead {
+    pub sandbox_id: String,
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileWrite {
+    pub sandbox_id: String,
+    pub path: String,
+    pub data_base64: String,
+}
+
+pub fn valid_guest_path(path: &str) -> bool {
+    path.len() <= 1024
+        && path.strip_prefix('/').is_some_and(|relative| {
+            relative
+                .split('/')
+                .all(|part| !matches!(part, "" | "." | ".."))
+        })
+        && !path.chars().any(char::is_control)
+}
+
+impl FileWrite {
+    pub fn bytes(&self) -> Result<Vec<u8>, ErrorCode> {
+        if self.data_base64.len() > 4 * MAX_FILE_BYTES.div_ceil(3) {
+            return Err(ErrorCode::InvalidParams);
+        }
+        let bytes = STANDARD
+            .decode(&self.data_base64)
+            .map_err(|_| ErrorCode::InvalidParams)?;
+        if bytes.len() > MAX_FILE_BYTES {
+            return Err(ErrorCode::InvalidParams);
+        }
+        Ok(bytes)
+    }
+}
+
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Params {
     Empty(Empty),
     Sandbox(SandboxId),
     Create(Create),
+    Exec(Exec),
+    FileRead(FileRead),
+    FileWrite(FileWrite),
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &RawValue) -> Result<T, ErrorCode> {
@@ -165,7 +234,50 @@ impl Params {
                 }
                 Ok(Self::Create(params))
             }
+            Op::SandboxesExec => {
+                let params: Exec = decode(value)?;
+                if !valid_sandbox_id(&params.sandbox_id)
+                    || params.argv.first().is_none_or(String::is_empty)
+                    || params.argv.len() > 64
+                    || params
+                        .argv
+                        .iter()
+                        .any(|arg| arg.len() > 4096 || arg.contains('\0'))
+                    || params.argv.iter().map(String::len).sum::<usize>() > 16 * 1024
+                    || params
+                        .timeout_ms
+                        .is_some_and(|ms| !(1..=MAX_EXEC_TIMEOUT_MS).contains(&ms))
+                {
+                    return Err(ErrorCode::InvalidParams);
+                }
+                Ok(Self::Exec(params))
+            }
+            Op::SandboxesFilesRead => {
+                let params: FileRead = decode(value)?;
+                if !valid_sandbox_id(&params.sandbox_id) || !valid_guest_path(&params.path) {
+                    return Err(ErrorCode::InvalidParams);
+                }
+                Ok(Self::FileRead(params))
+            }
+            Op::SandboxesFilesWrite => {
+                let params: FileWrite = decode(value)?;
+                if !valid_sandbox_id(&params.sandbox_id) || !valid_guest_path(&params.path) {
+                    return Err(ErrorCode::InvalidParams);
+                }
+                params.bytes()?;
+                Ok(Self::FileWrite(params))
+            }
             _ => Ok(Self::Empty(decode(value)?)),
+        }
+    }
+
+    pub fn sandbox_target(&self) -> Option<&str> {
+        match self {
+            Self::Sandbox(params) => Some(&params.sandbox_id),
+            Self::Exec(params) => Some(&params.sandbox_id),
+            Self::FileRead(params) => Some(&params.sandbox_id),
+            Self::FileWrite(params) => Some(&params.sandbox_id),
+            _ => None,
         }
     }
 
@@ -216,6 +328,8 @@ pub enum ErrorCode {
     RateLimited,
     #[error("sandbox capacity reached")]
     CapacityExceeded,
+    #[error("runtime sandbox capacity reached")]
+    RuntimeCapacityExceeded,
     #[error("approval required")]
     ApprovalRequired,
     #[error("approval invalid")]

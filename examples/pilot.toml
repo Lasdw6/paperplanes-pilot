@@ -14,19 +14,22 @@ client_key = "pilot-client.key"
 [runtime]
 # HTTP is accepted on literal loopback addresses. Use HTTPS across hosts.
 url = "http://127.0.0.1:8080"
-# The service environment supplies the value locally.
+# Supply distinct scoped tokens in the service environment.
+operate_token_env = "PILOT_RUNTIME_OPERATE_TOKEN"
 admin_token_env = "PILOT_RUNTIME_ADMIN_TOKEN"
 
 [policy]
 # With no allowlist, Pilot denies every operation.
 allowed_ops = ["runtime.health", "runtime.sandboxes.list", "pilot.info"]
+# Opt in separately to runtime.sandboxes.exec, runtime.sandboxes.files.read,
+# and runtime.sandboxes.files.write only where the console should have guest access.
 requests_per_minute = 60
 # To enable creation, allow runtime.sandboxes.create and set both limits below.
 max_concurrent_sandboxes = 0
 allowed_profiles = []
 # To allow runtime.sandboxes.delete, enable it above and set both fields below.
 # For a new Pilot, create the state directory and run pilot init-state once.
-# approval_public_key_hex = "<64 lowercase hex characters>"
+# approval_public_keys_hex = ["<64 lowercase hex characters>"]
 # replay_journal = "state/used-approvals.log"
 
 # Pilot always writes audit JSON lines to stdout. To keep a local copy:

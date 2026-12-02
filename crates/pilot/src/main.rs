@@ -41,7 +41,7 @@ enum Error {
     Config(#[from] pilot_guard::ConfigError),
     #[error(transparent)]
     Tls(#[from] pilot_link::TlsError),
-    #[error("runtime bearer token environment variable is missing or invalid")]
+    #[error("runtime operate/admin bearer tokens must both be set, valid and distinct")]
     Credential,
     #[error("could not open the audit output")]
     Audit(#[source] std::io::Error),
@@ -96,8 +96,9 @@ async fn execute(cli: Cli) -> Result<(), Error> {
     }
     let capabilities = policy.capabilities();
     let guard = Guard::new(policy, identity.clone())?;
-    let token = std::env::var(&runtime.admin_token_env).map_err(|_| Error::Credential)?;
-    let runtime = HttpRuntime::new(runtime.url, token).map_err(|_| Error::Credential)?;
+    let operate = std::env::var(&runtime.operate_token_env).map_err(|_| Error::Credential)?;
+    let admin = std::env::var(&runtime.admin_token_env).map_err(|_| Error::Credential)?;
+    let runtime = HttpRuntime::new(runtime.url, operate, admin).map_err(|_| Error::Credential)?;
     let audit =
         Audit::open(audit.as_ref().map(|audit| audit.file.as_path())).map_err(Error::Audit)?;
 

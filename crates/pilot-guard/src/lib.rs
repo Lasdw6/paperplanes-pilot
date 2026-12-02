@@ -56,6 +56,8 @@ pub struct ConsoleConfig {
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     pub url: Url,
+    #[serde(default)]
+    pub operate_token_env: String,
     pub admin_token_env: String,
 }
 
@@ -72,6 +74,7 @@ pub struct Policy {
     pub requests_per_minute: usize,
     pub max_concurrent_sandboxes: usize,
     pub allowed_profiles: HashSet<String>,
+    pub approval_public_keys_hex: Vec<String>,
     pub approval_public_key_hex: Option<String>,
     pub replay_journal: Option<PathBuf>,
 }
@@ -83,6 +86,7 @@ impl Default for Policy {
             requests_per_minute: 60,
             max_concurrent_sandboxes: 0,
             allowed_profiles: HashSet::new(),
+            approval_public_keys_hex: Vec::new(),
             approval_public_key_hex: None,
             replay_journal: None,
         }
@@ -146,13 +150,28 @@ impl Config {
                 "runtime.url must be an HTTPS origin or a literal loopback HTTP origin",
             ));
         }
-        let name = self.runtime.admin_token_env.as_bytes();
-        if !name
-            .first()
-            .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
-            || !name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        {
-            return Err(ConfigError::Invalid("invalid runtime.admin_token_env name"));
+        let runtime = &self.runtime;
+        if runtime.operate_token_env.is_empty() {
+            return Err(ConfigError::Invalid(
+                "configure runtime.operate_token_env for a scoped operate token and runtime.admin_token_env for a separate scoped admin token",
+            ));
+        }
+        for name in [&runtime.operate_token_env, &runtime.admin_token_env] {
+            let name = name.as_bytes();
+            if !name
+                .first()
+                .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                || !name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            {
+                return Err(ConfigError::Invalid(
+                    "invalid runtime token environment variable name",
+                ));
+            }
+        }
+        if runtime.operate_token_env == runtime.admin_token_env {
+            return Err(ConfigError::Invalid(
+                "runtime token environment variable names must be distinct",
+            ));
         }
         self.policy.validate()
     }
@@ -172,9 +191,9 @@ impl Policy {
         {
             return Err(ConfigError::Invalid("invalid allowed_profiles entry"));
         }
-        let key = self.verification_key()?;
+        let keys = self.verification_keys()?;
         if self.allowed_ops.contains(&Op::SandboxesDelete)
-            && (key.is_none() || self.replay_journal.is_none())
+            && (keys.is_empty() || self.replay_journal.is_none())
         {
             return Err(ConfigError::Invalid(
                 "allowing sandbox deletes requires an approval public key and a replay journal",
@@ -183,9 +202,10 @@ impl Policy {
         Ok(())
     }
 
-    fn verification_key(&self) -> Result<Option<VerifyingKey>, ConfigError> {
-        self.approval_public_key_hex
-            .as_deref()
+    fn verification_keys(&self) -> Result<Vec<VerifyingKey>, ConfigError> {
+        self.approval_public_keys_hex
+            .iter()
+            .chain(self.approval_public_key_hex.iter())
             .map(|encoded| {
                 let bytes = decode_hex::<32>(encoded)
                     .ok_or(ConfigError::Invalid("invalid Ed25519 public key"))?;
@@ -194,7 +214,7 @@ impl Policy {
                     .filter(|key| !key.is_weak())
                     .ok_or(ConfigError::Invalid("invalid Ed25519 public key"))
             })
-            .transpose()
+            .collect()
     }
 
     pub fn capabilities(&self) -> Vec<Op> {
@@ -316,7 +336,7 @@ impl Journal {
 pub struct Guard {
     policy: Policy,
     identity: Identity,
-    key: Option<VerifyingKey>,
+    keys: Vec<VerifyingKey>,
     journal: Option<Journal>,
     requests: VecDeque<Instant>,
 }
@@ -324,7 +344,7 @@ pub struct Guard {
 impl Guard {
     pub fn new(policy: Policy, identity: Identity) -> Result<Self, ConfigError> {
         policy.validate()?;
-        let key = policy.verification_key()?;
+        let keys = policy.verification_keys()?;
         let journal = if policy.allowed_ops.contains(&Op::SandboxesDelete) {
             let path = policy
                 .replay_journal
@@ -340,7 +360,7 @@ impl Guard {
         Ok(Self {
             policy,
             identity,
-            key,
+            keys,
             journal,
             requests: VecDeque::new(),
         })
@@ -388,7 +408,6 @@ impl Guard {
         now_ms: u64,
     ) -> Result<[u8; 16], ErrorCode> {
         let approval = approval.ok_or(ErrorCode::ApprovalRequired)?;
-        let key = self.key.as_ref().ok_or(ErrorCode::ApprovalInvalid)?;
         if approval.op != op.as_str()
             || approval.account_id != self.identity.account_id
             || approval.pilot_id != self.identity.pilot_id
@@ -398,11 +417,15 @@ impl Guard {
         }
         let nonce = decode_hex::<16>(&approval.nonce).ok_or(ErrorCode::ApprovalInvalid)?;
         let signature = decode_hex::<64>(&approval.signature).ok_or(ErrorCode::ApprovalInvalid)?;
-        key.verify_strict(
-            &approval.signing_bytes(),
-            &Signature::from_bytes(&signature),
-        )
-        .map_err(|_| ErrorCode::ApprovalInvalid)?;
+        let message = approval.signing_bytes();
+        let signature = Signature::from_bytes(&signature);
+        if !self
+            .keys
+            .iter()
+            .any(|key| key.verify_strict(&message, &signature).is_ok())
+        {
+            return Err(ErrorCode::ApprovalInvalid);
+        }
         if approval.expires_at_ms <= now_ms {
             return Err(ErrorCode::ApprovalExpired);
         }

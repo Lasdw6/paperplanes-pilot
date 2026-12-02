@@ -65,6 +65,7 @@ struct ObservedState {
     mock: MockRuntime,
     mutations: Mutex<Vec<Op>>,
     capacity_gate: Option<Arc<Gate>>,
+    capacity_denied: bool,
     create_gate: Option<Arc<Gate>>,
 }
 
@@ -106,6 +107,9 @@ impl Runtime for ObservedRuntime {
     }
 
     async fn create_sandbox(&self, profile_id: &str, key: &str) -> Result<Sandbox, RuntimeError> {
+        if self.0.capacity_denied {
+            return Err(RuntimeError::CapacityExceeded);
+        }
         self.0.mutations.lock().unwrap().push(Op::SandboxesCreate);
         if let Some(gate) = &self.0.create_gate {
             gate.hold().await;
@@ -127,6 +131,34 @@ impl Runtime for ObservedRuntime {
         self.0.mutations.lock().unwrap().push(Op::SandboxesDelete);
         // Keep the sandbox visible so a repeated delete could reach the runtime.
         self.0.mock.get_sandbox(id).await.map(|_| ())
+    }
+
+    async fn exec_sandbox(
+        &self,
+        _id: &str,
+        argv: &[String],
+        _timeout_ms: u32,
+    ) -> Result<runtime_client::ExecResult, RuntimeError> {
+        self.0.mutations.lock().unwrap().push(Op::SandboxesExec);
+        Ok(runtime_client::ExecResult {
+            exit_code: 0,
+            stdout: argv.join(" "),
+            stderr: String::new(),
+        })
+    }
+
+    async fn read_file(&self, _id: &str, _path: &str) -> Result<Vec<u8>, RuntimeError> {
+        Ok(vec![0, 255, 17])
+    }
+
+    async fn write_file(&self, _id: &str, _path: &str, bytes: Vec<u8>) -> Result<(), RuntimeError> {
+        self.0
+            .mutations
+            .lock()
+            .unwrap()
+            .push(Op::SandboxesFilesWrite);
+        assert_eq!(bytes, [0, 255, 17]);
+        Ok(())
     }
 
     async fn list_profiles(&self) -> Result<Vec<Profile>, RuntimeError> {
@@ -326,10 +358,11 @@ client_cert = "client.pem"
 client_key = "client.key"
 [runtime]
 url = "http://127.0.0.1:8080"
+operate_token_env = "PILOT_RUNTIME_OPERATE_TOKEN"
 admin_token_env = "PILOT_TEST_RUNTIME_TOKEN"
 [policy]
 allowed_ops = ["runtime.sandboxes.delete"]
-approval_public_key_hex = "{public_key}"
+approval_public_keys_hex = ["{public_key}"]
 replay_journal = "replay.log"
 "#,
             identity.account_id, identity.pilot_id
@@ -341,6 +374,19 @@ replay_journal = "replay.log"
             .arg(&config)
             .output()
     };
+    let original_config = fs::read_to_string(&config)?;
+    let legacy_config = original_config
+        .lines()
+        .filter(|line| !line.starts_with("operate_token_env"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(&config, legacy_config)?;
+    let migration = command("check-config")?;
+    assert!(!migration.status.success());
+    assert!(
+        String::from_utf8_lossy(&migration.stderr).contains("configure runtime.operate_token_env")
+    );
+    fs::write(&config, original_config)?;
     let check = command("check-config")?;
     assert!(
         check.status.success(),
@@ -393,7 +439,10 @@ replay_journal = "replay.log"
         .into(),
         max_concurrent_sandboxes: 2,
         allowed_profiles: ["agent".into()].into(),
-        approval_public_key_hex: Some(public_key),
+        approval_public_keys_hex: vec![
+            hex::encode(SigningKey::generate(&mut OsRng).verifying_key().to_bytes()),
+            public_key,
+        ],
         replay_journal: Some(journal),
         ..Policy::default()
     };
@@ -911,4 +960,120 @@ async fn disconnect_drains_and_audits_a_dispatched_create() {
     assert_eq!(audit[0]["event"], "dispatch");
     assert_eq!(audit[1]["event"], "complete");
     assert!(audit[1]["error"].is_null());
+}
+
+#[tokio::test]
+async fn guest_access_is_guarded_and_runtime_capacity_is_distinct() {
+    let runtime = ObservedRuntime(Arc::new(ObservedState {
+        capacity_denied: true,
+        ..ObservedState::default()
+    }));
+    let visible = "00000000-0000-0000-0000-000000000011";
+    let ignored = "00000000-0000-0000-0000-000000000022";
+    runtime.insert(visible, false);
+    runtime.insert(ignored, true);
+    let mut harness = TestSession::start(
+        Policy {
+            allowed_ops: [
+                Op::SandboxesCreate,
+                Op::SandboxesExec,
+                Op::SandboxesFilesRead,
+                Op::SandboxesFilesWrite,
+            ]
+            .into(),
+            max_concurrent_sandboxes: 3,
+            ..create_policy()
+        },
+        runtime.clone(),
+    )
+    .await;
+
+    expect_denial(
+        &runtime,
+        call(
+            &mut harness.socket,
+            "fleet-full",
+            Op::SandboxesCreate,
+            json!({"profile_id":"agent"}),
+            None,
+        )
+        .await,
+        ErrorCode::RuntimeCapacityExceeded,
+    );
+    expect_denial(
+        &runtime,
+        call(
+            &mut harness.socket,
+            "ignored-command",
+            Op::SandboxesExec,
+            json!({"sandbox_id": ignored, "argv":["check"]}),
+            None,
+        )
+        .await,
+        ErrorCode::NotFound,
+    );
+    expect_denial(
+        &runtime,
+        call(
+            &mut harness.socket,
+            "ignored-read",
+            Op::SandboxesFilesRead,
+            json!({"sandbox_id": ignored, "path":"/log"}),
+            None,
+        )
+        .await,
+        ErrorCode::NotFound,
+    );
+    expect_denial(
+        &runtime,
+        call(
+            &mut harness.socket,
+            "invalid-path",
+            Op::SandboxesFilesWrite,
+            json!({"sandbox_id": visible, "path":"/log/../etc/passwd", "data_base64":"AP8R"}),
+            None,
+        )
+        .await,
+        ErrorCode::InvalidParams,
+    );
+    let result = expect_ok(
+        call(
+            &mut harness.socket,
+            "read",
+            Op::SandboxesFilesRead,
+            json!({"sandbox_id": visible, "path":"/log"}),
+            None,
+        )
+        .await,
+    );
+    assert_eq!(result, json!({"data_base64":"AP8R"}));
+    let result = expect_ok(
+        call(
+            &mut harness.socket,
+            "command",
+            Op::SandboxesExec,
+            json!({"sandbox_id": visible, "argv":["check","ready"],"timeout_ms":1000}),
+            None,
+        )
+        .await,
+    );
+    assert_eq!(result["stdout"], "check ready");
+    expect_ok(
+        call(
+            &mut harness.socket,
+            "write",
+            Op::SandboxesFilesWrite,
+            json!({"sandbox_id": visible, "path":"/log", "data_base64":"AP8R"}),
+            None,
+        )
+        .await,
+    );
+    assert_eq!(
+        runtime.take_mutations(),
+        [Op::SandboxesExec, Op::SandboxesFilesWrite]
+    );
+    let audit = harness.finish().await;
+    assert!(audit.iter().any(
+        |row| row["request_id"] == "fleet-full" && row["error"] == "runtime_capacity_exceeded"
+    ));
 }
