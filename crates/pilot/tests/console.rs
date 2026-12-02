@@ -1156,7 +1156,13 @@ async fn exercise_certificate_renewal(accept_candidate: bool) {
     );
     let persisted = fs::read_to_string(&bundle).unwrap();
     if accept_candidate {
-        assert!(persisted.replace("\r\n", "\n").starts_with(&renewed.pem()));
+        let leaf_pem = renewed.pem();
+        assert!(
+            persisted
+                .lines()
+                .take(leaf_pem.lines().count())
+                .eq(leaf_pem.lines())
+        );
         assert!(persisted.contains("BEGIN PRIVATE KEY"));
     } else {
         assert_eq!(persisted, old_bundle);
