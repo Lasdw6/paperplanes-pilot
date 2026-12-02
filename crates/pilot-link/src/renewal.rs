@@ -1,4 +1,6 @@
-use crate::{ClientPair, TlsError, ca_roots, make_tls, read_client_pair, verified_identity};
+use crate::{
+    ClientPair, TlsError, ca_roots, make_tls, read_client_pair, server_roots, verified_identity,
+};
 use pilot_proto::{FromPilot, Identity};
 use rcgen::{CertificateParams, KeyPair, SanType};
 use rustls::{
@@ -53,14 +55,14 @@ pub(super) struct Credentials {
 
 impl Renewal {
     pub fn load(
-        server_ca: &Path,
+        server_ca: Option<&Path>,
         bootstrap_cert: &Path,
         bootstrap_key: &Path,
         client_ca: &Path,
         bundle: &Path,
         identity: &Identity,
     ) -> Result<(Arc<ClientConfig>, Self), TlsError> {
-        let server_roots = ca_roots(server_ca).map_err(|_| TlsError::Ca)?;
+        let server_roots = server_roots(server_ca)?;
         let client_roots = ca_roots(client_ca).map_err(|_| TlsError::ClientCa)?;
         let verifier = WebPkiClientVerifier::builder_with_provider(
             Arc::new(client_roots),
@@ -346,7 +348,7 @@ mod tests {
         std::fs::write(&client_path, cert.pem()).unwrap();
         std::fs::write(&key_path, key.serialize_pem()).unwrap();
         let (_, renewal) = Renewal::load(
-            &ca_path,
+            Some(&ca_path),
             &client_path,
             &key_path,
             &ca_path,

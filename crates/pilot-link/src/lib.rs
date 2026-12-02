@@ -110,8 +110,10 @@ fn verified_identity<'a>(
     Ok(certificate)
 }
 
-pub fn enrollment_identity(path: &Path) -> Result<Identity, TlsError> {
-    let certs = certificates(path).map_err(|_| TlsError::Certificate)?;
+pub fn enrollment_identity(mut pem: &[u8]) -> Result<Identity, TlsError> {
+    let certs = rustls_pemfile::certs(&mut pem)
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|_| TlsError::Certificate)?;
     let leaf = certs.first().ok_or(TlsError::Certificate)?;
     let (_, cert) = X509Certificate::from_der(leaf.as_ref()).map_err(|_| TlsError::Certificate)?;
     let san = cert
@@ -160,15 +162,27 @@ fn private_key(path: &Path) -> std::io::Result<Option<PrivateKeyDer<'static>>> {
 }
 
 pub fn load_tls(
-    ca_path: &Path,
+    ca_path: Option<&Path>,
     cert_path: &Path,
     key_path: &Path,
     identity: &Identity,
 ) -> Result<Arc<ClientConfig>, TlsError> {
-    let roots = ca_roots(ca_path).map_err(|_| TlsError::Ca)?;
+    let roots = server_roots(ca_path)?;
     let (certs, key) = read_client_pair(cert_path, key_path)?;
     verified_identity(certs.first().ok_or(TlsError::Certificate)?, identity, false)?;
     make_tls(roots, certs, key)
+}
+
+fn server_roots(ca_path: Option<&Path>) -> Result<RootCertStore, TlsError> {
+    if let Some(path) = ca_path {
+        return ca_roots(path).map_err(|_| TlsError::Ca);
+    }
+    let mut roots = RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    if roots.is_empty() {
+        return Err(TlsError::Ca);
+    }
+    Ok(roots)
 }
 
 fn ca_roots(path: &Path) -> Result<RootCertStore, ()> {

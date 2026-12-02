@@ -304,19 +304,24 @@ fn cli_challenge_and_tofu_keys_survive_processes_and_are_audited() {
     failure(&f.cmd(&["init-state"]), "journal must be new");
 
     let audit = f.audit();
-    assert_eq!(audit.len(), 2);
-    assert_eq!(audit[0]["event"], "approval_key_add");
-    assert_eq!(audit[0]["attestation_policy"], "any");
+    assert_eq!(audit.len(), 4);
+    assert_eq!(audit[0]["event"], "approval_key_add_intent");
+    assert_eq!(audit[1]["event"], "approval_key_add");
+    assert_eq!(audit[2]["event"], "approval_key_remove_intent");
+    assert_eq!(audit[3]["event"], "approval_key_remove");
+    assert_eq!(audit[0]["change_id"], audit[1]["change_id"]);
+    assert_eq!(audit[2]["change_id"], audit[3]["change_id"]);
+    assert_ne!(audit[0]["change_id"], audit[2]["change_id"]);
+    assert_eq!(audit[1]["attestation_policy"], "any");
     assert!(
-        audit[0]["warning"]
+        audit[1]["warning"]
             .as_str()
             .unwrap()
             .contains("Trust on first use")
     );
-    assert_eq!(audit[1]["event"], "approval_key_remove");
     assert_eq!(
-        audit[0]["credential_id_sha256"],
-        audit[1]["credential_id_sha256"]
+        audit[1]["credential_id_sha256"],
+        audit[3]["credential_id_sha256"]
     );
 }
 

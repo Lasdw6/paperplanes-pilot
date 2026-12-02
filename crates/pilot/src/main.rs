@@ -217,7 +217,7 @@ fn credentials(
         .zip(console.renewed_credentials.as_deref())
     {
         let (tls, renewal) = Renewal::load(
-            &console.ca_cert,
+            console.ca_cert.as_deref(),
             &console.client_cert,
             &console.client_key,
             ca,
@@ -228,7 +228,7 @@ fn credentials(
     } else {
         Ok((
             load_tls(
-                &console.ca_cert,
+                console.ca_cert.as_deref(),
                 &console.client_cert,
                 &console.client_key,
                 &config.identity,

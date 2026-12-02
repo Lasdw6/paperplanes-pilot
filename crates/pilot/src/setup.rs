@@ -13,6 +13,8 @@ use std::{
 };
 use url::Url;
 
+mod hosted_console;
+
 const CONFIG_DIR: &str = "/etc/pilot";
 const STATE_DIR: &str = "/var/lib/pilot";
 const ENV: &str = "/etc/pilot/runtime.env";
@@ -24,46 +26,52 @@ const ADMIN: &str = "PILOT_RUNTIME_ADMIN_TOKEN";
 const MAX_ARCHIVE: u64 = 1024 * 1024;
 const MAX_ENTRY: u64 = 64 * 1024;
 const MAX_TOKENS: u64 = 16 * 1024;
-const PEM_FILES: [&str; 4] = [
-    "console-ca.pem",
-    "pilot-client-ca.pem",
-    "pilot-client.pem",
-    "pilot-client.key",
-];
-const LIFECYCLE: [Op; 4] = [
-    Op::SandboxesCreate,
-    Op::SandboxesPause,
-    Op::SandboxesResume,
-    Op::SandboxesDelete,
+const BUNDLED_CONFIG: &str = "pilot.toml";
+const CONSOLE_CA: &str = "console-ca.pem";
+const CLIENT_CA: &str = "pilot-client-ca.pem";
+const CLIENT_CERT: &str = "pilot-client.pem";
+const CLIENT_KEY: &str = "pilot-client.key";
+const CLIENT_PEMS: [&str; 3] = [CLIENT_CA, CLIENT_CERT, CLIENT_KEY];
+const READ_ONLY: [Op; 5] = [
+    Op::Health,
+    Op::SandboxesList,
+    Op::SandboxesGet,
+    Op::ProfilesList,
+    Op::PilotInfo,
 ];
 
 #[derive(Args)]
 pub struct Options {
     #[arg(long)]
     bundle: PathBuf,
-    /// Read the operate token and the admin token from stdin, one per line
+    /// Read two runtime tokens from piped stdin, one per line
     #[arg(long)]
     tokens_stdin: bool,
-    /// Console gateway URL, required if the bundle has no pilot.toml
+    /// Override the hosted console gateway URL
     #[arg(long)]
-    gateway_url: Option<Url>,
+    console_url: Option<Url>,
+    /// Trust this local server CA PEM file in place of the system roots
+    #[arg(long)]
+    console_ca: Option<PathBuf>,
     #[arg(long)]
     runtime_url: Option<Url>,
-    /// Browser origin used for passkeys, for example https://console.example.com
+    /// Override the passkey browser origin. Repeat for multiple origins.
     #[arg(long)]
-    approval_origin: Vec<String>,
+    webauthn_origin: Vec<String>,
+    /// Override the passkey relying party ID
     #[arg(long)]
-    approval_rp_id: Option<String>,
-    /// Install read-only access even if the bundle enables lifecycle operations
-    #[arg(long, conflicts_with = "allow_lifecycle")]
+    webauthn_rp_id: Option<String>,
+    /// Install read-only access without prompting for additional operations
+    #[arg(long, conflicts_with = "allow_ops")]
     read_only: bool,
-    /// Permit create, pause, resume and human-approved delete
-    #[arg(long)]
-    allow_lifecycle: bool,
-    /// Profile ID allowed for create. Repeat for multiple profiles.
-    #[arg(long, requires = "allow_lifecycle")]
-    profile: Vec<String>,
-    #[arg(long, requires = "allow_lifecycle")]
+    /// Grant additional operations by exact name, separated by commas
+    #[arg(long, value_delimiter = ',', value_parser = parse_op)]
+    allow_ops: Vec<Op>,
+    /// Profile IDs allowed for create, separated by commas or repeated
+    #[arg(long, requires = "allow_ops", value_delimiter = ',')]
+    allow_profiles: Vec<String>,
+    /// Maximum concurrent sandboxes when create is allowed
+    #[arg(long, requires = "allow_ops")]
     max_sandboxes: Option<usize>,
     /// Allow passkeys without manufacturer-backed attestation
     #[arg(long)]
@@ -85,6 +93,8 @@ pub enum SetupError {
 type Result<T> = std::result::Result<T, SetupError>;
 
 pub fn install(options: Options) -> Result<()> {
+    let terminal = io::stdin().is_terminal();
+    validate_token_input(options.tokens_stdin, terminal)?;
     if !cfg!(target_os = "linux") || !rustix::process::geteuid().is_root() {
         return Err(SetupError::Invalid(
             "run setup as root on a Linux host with systemd",
@@ -97,6 +107,46 @@ pub fn install(options: Options) -> Result<()> {
     }
 
     let files = read_bundle(&options.bundle)?;
+    let identity = pilot_link::enrollment_identity(&files[CLIENT_CERT])?;
+    let bundled = bundle_config(&files, &identity)?;
+    let config_path = Path::new(CONFIG);
+    let installed = installed_config(config_path, &identity)?;
+    let mut output = io::stderr();
+    let (new_config, console_ca) = if let Some((config, _)) = &installed {
+        let ca = config.console.ca_cert.as_ref().map(fs::read).transpose()?;
+        describe_trust(
+            &mut output,
+            config,
+            &bundled,
+            files.get(CONSOLE_CA),
+            config.console.ca_cert.as_deref(),
+            ca.as_deref(),
+        )?;
+        show_suggestion(&mut output, &bundled)?;
+        describe_policy(&mut output, "Installed policy", &config.policy)?;
+        (None, None)
+    } else {
+        let ca = options
+            .console_ca
+            .as_deref()
+            .map(read_console_ca)
+            .transpose()?;
+        let mut config = enrollment_config(&options, identity.clone());
+        describe_trust(
+            &mut output,
+            &config,
+            &bundled,
+            files.get(CONSOLE_CA),
+            options.console_ca.as_deref(),
+            ca.as_deref(),
+        )?;
+        show_suggestion(&mut output, &bundled)?;
+        select_policy(&mut config.policy, &options, terminal, &mut output, prompt)?;
+        config.validate()?;
+        (Some(config), ca)
+    };
+    output.flush()?;
+
     let (uid, gid) = service_account()?;
     let config_dir = Path::new(CONFIG_DIR);
     let state_dir = Path::new(STATE_DIR);
@@ -113,33 +163,22 @@ pub fn install(options: Options) -> Result<()> {
     fs2::FileExt::try_lock_exclusive(&lock)
         .map_err(|_| SetupError::Invalid("another Pilot setup is running"))?;
 
-    let staging = tempfile::tempdir_in(config_dir)?;
-    for name in PEM_FILES {
-        fs::write(staging.path().join(name), &files[name])?;
+    // The plan was displayed before taking the on-disk lock.
+    // Check that another setup has not changed its inputs.
+    let current = installed_config(config_path, &identity)?;
+    if installed.as_ref().map(|(_, bytes)| bytes) != current.as_ref().map(|(_, bytes)| bytes) {
+        return Err(SetupError::Invalid(
+            "Pilot configuration changed during setup. Retry the command.",
+        ));
     }
-    let identity = pilot_link::enrollment_identity(&staging.path().join("pilot-client.pem"))?;
-    let config_path = Path::new(CONFIG);
+
     let pending = config_dir.join(".setup-in-progress");
     let marker = format!("{}\n{}\n", identity.account_id, identity.pilot_id);
     let in_progress = read_optional(&pending)?.is_some();
-    let installed = read_optional(config_path)?.is_some();
-
-    if installed {
-        let metadata = fs::metadata(config_path)?;
-        if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
-            return Err(SetupError::Invalid(
-                "the existing Pilot config must be controlled by root",
-            ));
-        }
-        let config = Config::load(config_path)?;
-        if config.identity != identity {
-            return Err(SetupError::Invalid(
-                "an enrollment for another Pilot is already installed",
-            ));
-        }
+    if let Some((config, _)) = current {
         if in_progress {
             ensure_file(&pending, marker.as_bytes(), 0, 0, 0o600)?;
-            for name in PEM_FILES {
+            for name in CLIENT_PEMS {
                 ensure_file(&config_dir.join(name), &files[name], 0, gid, 0o640)?;
             }
         }
@@ -150,17 +189,28 @@ pub fn install(options: Options) -> Result<()> {
                 "existing Pilot state requires its original config and journal",
             ));
         }
-        let config = enrollment_config(&options, &files, identity)?;
+        let config = new_config.expect("setup planned a new installation");
         let rendered = toml::to_string(&config)
             .map_err(|_| SetupError::Invalid("could not prepare Pilot configuration"))?;
-        let staged = staging.path().join("pilot.toml");
+        let staging = tempfile::tempdir_in(config_dir)?;
+        for name in CLIENT_PEMS {
+            fs::write(staging.path().join(name), &files[name])?;
+        }
+        if let Some(ca) = &console_ca {
+            fs::write(staging.path().join(CONSOLE_CA), ca)?;
+        }
+        let staged = staging.path().join(BUNDLED_CONFIG);
         fs::write(&staged, &rendered)?;
         let mut validation = Config::load(&staged)?;
         validation.console.renewed_credentials = Some(staging.path().join("unused-renewal.pem"));
         credentials(&validation)?;
+
         ensure_file(&pending, marker.as_bytes(), 0, 0, 0o600)?;
-        for name in PEM_FILES {
+        for name in CLIENT_PEMS {
             ensure_file(&config_dir.join(name), &files[name], 0, gid, 0o640)?;
+        }
+        if let Some(ca) = &console_ca {
+            ensure_file(&config_dir.join(CONSOLE_CA), ca, 0, gid, 0o640)?;
         }
         ensure_tokens(&config.runtime, options.tokens_stdin, false)?;
         ensure_file(config_path, rendered.as_bytes(), 0, gid, 0o640)?;
@@ -191,6 +241,42 @@ pub fn install(options: Options) -> Result<()> {
     Ok(())
 }
 
+fn installed_config(path: &Path, identity: &Identity) -> Result<Option<(Config, Vec<u8>)>> {
+    let Some(metadata) = read_optional(path)? else {
+        return Ok(None);
+    };
+    if metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
+        return Err(SetupError::Invalid(
+            "the existing Pilot config must be controlled by root",
+        ));
+    }
+    let bytes = fs::read(path)?;
+    let config = Config::load(path)?;
+    if config.identity != *identity {
+        return Err(SetupError::Invalid(
+            "an enrollment for another Pilot is already installed",
+        ));
+    }
+    Ok(Some((config, bytes)))
+}
+
+fn read_console_ca(path: &Path) -> Result<Vec<u8>> {
+    let file = File::open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(SetupError::Invalid(
+            "--console-ca requires a regular PEM file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_ARCHIVE + 1).read_to_end(&mut bytes)?;
+    if bytes.is_empty() || bytes.len() as u64 > MAX_ARCHIVE {
+        return Err(SetupError::Invalid(
+            "empty or oversized --console-ca PEM file",
+        ));
+    }
+    Ok(bytes)
+}
+
 fn read_bundle(path: &Path) -> Result<HashMap<String, Vec<u8>>> {
     let archive = File::open(path)?;
     let metadata = archive.metadata()?;
@@ -199,7 +285,12 @@ fn read_bundle(path: &Path) -> Result<HashMap<String, Vec<u8>>> {
     }
     let invalid = |_| SetupError::Invalid("invalid enrollment ZIP");
     let mut archive = zip::ZipArchive::new(archive).map_err(invalid)?;
-    if archive.len() > PEM_FILES.len() + 1 {
+    if archive.has_duplicate_names() {
+        return Err(SetupError::Invalid(
+            "duplicate entry names in the enrollment ZIP",
+        ));
+    }
+    if archive.len() > CLIENT_PEMS.len() + 2 {
         return Err(SetupError::Invalid(
             "unexpected files in the enrollment ZIP",
         ));
@@ -208,7 +299,8 @@ fn read_bundle(path: &Path) -> Result<HashMap<String, Vec<u8>>> {
     for index in 0..archive.len() {
         let entry = archive.by_index(index).map_err(invalid)?;
         let name = entry.name().map_err(invalid)?.into_owned();
-        if !(PEM_FILES.contains(&name.as_str()) || name == "pilot.toml")
+        if !(CLIENT_PEMS.contains(&name.as_str())
+            || matches!(name.as_str(), CONSOLE_CA | BUNDLED_CONFIG))
             || !entry.is_file()
             || entry.is_symlink()
             || entry.size() > MAX_ENTRY
@@ -227,7 +319,7 @@ fn read_bundle(path: &Path) -> Result<HashMap<String, Vec<u8>>> {
         }
         files.insert(name, content);
     }
-    if PEM_FILES.iter().any(|name| !files.contains_key(*name)) {
+    if CLIENT_PEMS.iter().any(|name| !files.contains_key(*name)) {
         return Err(SetupError::Invalid(
             "the enrollment ZIP is missing a certificate, CA, or key",
         ));
@@ -235,176 +327,73 @@ fn read_bundle(path: &Path) -> Result<HashMap<String, Vec<u8>>> {
     Ok(files)
 }
 
-fn enrollment_config(
-    options: &Options,
-    files: &HashMap<String, Vec<u8>>,
-    identity: Identity,
-) -> Result<Config> {
-    let interactive = !options.tokens_stdin && io::stdin().is_terminal();
-    let bundled = files
-        .get("pilot.toml")
-        .map(|bytes| {
-            std::str::from_utf8(bytes)
-                .ok()
-                .and_then(|text| toml::from_str::<Config>(text).ok())
-                .ok_or(SetupError::Invalid(
-                    "invalid pilot.toml in the enrollment ZIP",
-                ))
-        })
-        .transpose()?;
-    if let Some(config) = &bundled
-        && (config.identity != identity
-            || !config.policy.approval_keys.is_empty()
-            || !config.policy.approval_public_keys_hex.is_empty()
-            || config.policy.approval_public_key_hex.is_some())
-    {
+fn bundle_config(files: &HashMap<String, Vec<u8>>, identity: &Identity) -> Result<toml::Table> {
+    let Some(bytes) = files.get(BUNDLED_CONFIG) else {
+        return Ok(toml::Table::new());
+    };
+    let bundled = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| toml::from_str::<toml::Table>(text).ok())
+        .ok_or(SetupError::Invalid(
+            "invalid pilot.toml in the enrollment ZIP",
+        ))?;
+    let claimed = bundled
+        .get("identity")
+        .cloned()
+        .and_then(|value| value.try_into::<Identity>().ok());
+    if claimed.as_ref() != Some(identity) {
         return Err(SetupError::Invalid(
-            "bundle identity must match its certificate and approval keys must be enrolled locally",
+            "bundle identity must match its certificate SAN",
         ));
     }
-    let gateway = options
-        .gateway_url
-        .clone()
-        .or_else(|| bundled.as_ref().map(|config| config.console.url.clone()));
-    let url = match gateway {
-        Some(url) => url,
-        None if interactive => Url::parse(&prompt("Console gateway URL")?)
-            .map_err(|_| SetupError::Invalid("invalid console gateway URL"))?,
-        None => {
-            return Err(SetupError::Invalid(
-                "provide --gateway-url for a bundle without pilot.toml",
-            ));
-        }
+    Ok(bundled)
+}
+
+fn enrollment_config(options: &Options, identity: Identity) -> Config {
+    let console = ConsoleConfig {
+        url: options
+            .console_url
+            .clone()
+            .unwrap_or_else(|| hosted_console::URL.parse().expect("hosted console URL")),
+        ca_cert: options
+            .console_ca
+            .as_ref()
+            .map(|_| PathBuf::from(CONSOLE_CA))
+            .or_else(|| hosted_console::CA_CERT.map(Path::to_path_buf)),
+        client_ca_cert: Some(CLIENT_CA.into()),
+        client_cert: CLIENT_CERT.into(),
+        client_key: CLIENT_KEY.into(),
+        renewed_credentials: Some(Path::new(STATE_DIR).join("client-credentials.pem")),
     };
-    let mut policy = bundled
-        .as_ref()
-        .map_or_else(Policy::default, |config| Policy {
-            allowed_ops: config.policy.allowed_ops.clone(),
-            allowed_profiles: config.policy.allowed_profiles.clone(),
-            requests_per_minute: config.policy.requests_per_minute,
-            max_concurrent_sandboxes: config.policy.max_concurrent_sandboxes,
-            approval_rp_id: config.policy.approval_rp_id.clone(),
-            approval_origins: config.policy.approval_origins.clone(),
-            ..Policy::default()
-        });
-    let read_ops = [
-        Op::Health,
-        Op::SandboxesList,
-        Op::SandboxesGet,
-        Op::ProfilesList,
-        Op::PilotInfo,
-    ];
-    if bundled.is_none() {
-        policy.allowed_ops.extend(read_ops);
-    }
-    // The published console template is an installer default. A bundle cannot
-    // extend it without a host operator explicitly selecting lifecycle access.
-    let use_bundled_policy = !options.read_only
-        && !options.allow_lifecycle
-        && policy
-            .allowed_ops
-            .iter()
-            .all(|op| read_ops.contains(op) || LIFECYCLE.contains(op))
-        && LIFECYCLE.iter().any(|op| policy.allowed_ops.contains(op))
-        && policy.allowed_profiles.len() == 1
-        && policy.allowed_profiles.contains("agent")
-        && (1..=2).contains(&policy.max_concurrent_sandboxes)
-        && (1..=60).contains(&policy.requests_per_minute);
-    if !use_bundled_policy {
-        policy.allowed_ops.retain(|op| read_ops.contains(op));
-        policy.requests_per_minute = Policy::default().requests_per_minute;
-    }
-
-    if !options.approval_origin.is_empty() {
-        policy.approval_origins.clone_from(&options.approval_origin);
-        policy.approval_rp_id = None;
-    }
-    if policy.approval_origins.is_empty() {
-        if !interactive {
-            return Err(SetupError::Invalid(
-                "provide --approval-origin with the browser origin used for passkeys",
-            ));
-        }
-        policy
-            .approval_origins
-            .push(prompt("Browser origin for passkeys")?);
-    }
-    policy.approval_rp_id = options
-        .approval_rp_id
-        .clone()
-        .or(policy.approval_rp_id)
-        .or_else(|| {
-            Url::parse(&policy.approval_origins[0])
-                .ok()?
-                .host_str()
-                .map(str::to_owned)
-        });
-    policy.approval_key_state = Some(Path::new(STATE_DIR).join("approval-keys.json"));
-    policy.replay_journal = Some(Path::new(STATE_DIR).join("used-approvals.log"));
-    if options.allow_unattested_passkeys {
-        policy.attestation_policy = AttestationPolicy::Any;
-    }
-
-    let choose_lifecycle = !use_bundled_policy
-        && !options.read_only
-        && (options.allow_lifecycle
-            || (interactive
-                && matches!(
-                    prompt(
-                        "Permit sandbox create, pause, resume and human-approved delete? [y/N]"
-                    )?
-                    .as_str(),
-                    "y" | "Y" | "yes"
-                )));
-    if choose_lifecycle {
-        policy.allowed_ops.extend(LIFECYCLE);
-        let profiles = if !options.profile.is_empty() {
-            options.profile.clone()
-        } else if interactive {
-            let suggested = policy.allowed_profiles().join(", ");
-            let value = if suggested.is_empty() {
-                prompt("Allowed runtime profile IDs (comma separated)")?
-            } else {
-                prompt(&format!("Allowed runtime profile IDs [{suggested}]"))?
-            };
-            let value = if value.is_empty() { suggested } else { value };
-            value
-                .split(',')
-                .map(str::trim)
-                .filter(|id| !id.is_empty())
-                .map(str::to_owned)
-                .collect()
+    let policy = Policy {
+        allowed_ops: READ_ONLY.into_iter().collect(),
+        approval_rp_id: Some(
+            options
+                .webauthn_rp_id
+                .clone()
+                .unwrap_or_else(|| hosted_console::RP_ID.into()),
+        ),
+        approval_origins: if options.webauthn_origin.is_empty() {
+            vec![hosted_console::ORIGIN.into()]
         } else {
-            return Err(SetupError::Invalid(
-                "provide --profile for each allowed create profile",
-            ));
-        };
-        policy.allowed_profiles = profiles.into_iter().collect();
-        policy.max_concurrent_sandboxes = options.max_sandboxes.unwrap_or(2);
-        if policy.allowed_profiles.is_empty() || policy.max_concurrent_sandboxes == 0 {
-            return Err(SetupError::Invalid(
-                "lifecycle requires at least one allowed profile and a positive sandbox limit",
-            ));
-        }
-    } else if !use_bundled_policy {
-        policy.allowed_profiles.clear();
-        policy.max_concurrent_sandboxes = 0;
-    }
-
+            options.webauthn_origin.clone()
+        },
+        approval_key_state: Some(Path::new(STATE_DIR).join("approval-keys.json")),
+        replay_journal: Some(Path::new(STATE_DIR).join("used-approvals.log")),
+        attestation_policy: if options.allow_unattested_passkeys {
+            AttestationPolicy::Any
+        } else {
+            AttestationPolicy::Hardware
+        },
+        ..Policy::default()
+    };
     let runtime_url = options
         .runtime_url
         .clone()
         .unwrap_or_else(|| Url::parse("http://127.0.0.1:8080").expect("default runtime URL"));
-    Ok(Config {
+    Config {
         identity,
-        console: ConsoleConfig {
-            url,
-            ca_cert: PEM_FILES[0].into(),
-            client_ca_cert: Some(PEM_FILES[1].into()),
-            client_cert: PEM_FILES[2].into(),
-            client_key: PEM_FILES[3].into(),
-            renewed_credentials: Some(Path::new(STATE_DIR).join("client-credentials.pem")),
-        },
+        console,
         runtime: RuntimeConfig {
             url: runtime_url,
             operate_token_env: OPERATE.into(),
@@ -412,7 +401,205 @@ fn enrollment_config(
         },
         policy,
         audit: None,
-    })
+    }
+}
+
+fn bundle_value<'a>(bundle: &'a toml::Table, section: &str, name: &str) -> Option<&'a toml::Value> {
+    bundle.get(section)?.as_table()?.get(name)
+}
+
+fn describe_trust(
+    out: &mut impl Write,
+    config: &Config,
+    bundle: &toml::Table,
+    bundled_ca: Option<&Vec<u8>>,
+    local_ca_path: Option<&Path>,
+    local_ca: Option<&[u8]>,
+) -> Result<()> {
+    let url = &config.console.url;
+    let rp_id = config.policy.approval_rp_id.as_deref().unwrap_or("");
+    let origins = &config.policy.approval_origins;
+    let server_trust = local_ca_path.map_or_else(
+        || "WebPKI system roots".into(),
+        |path| format!("local CA file {path:?}"),
+    );
+    writeln!(out, "Effective console URL {url}")?;
+    writeln!(out, "Effective console server trust {server_trust}")?;
+    writeln!(out, "Effective WebAuthn RP ID {rp_id:?}")?;
+    writeln!(out, "Effective WebAuthn origins {origins:?}")?;
+
+    if let Some(value) = bundle_value(bundle, "console", "url")
+        && value
+            .as_str()
+            .and_then(|value| Url::parse(value).ok())
+            .as_ref()
+            != Some(url)
+    {
+        writeln!(
+            out,
+            "WARNING: Bundle console URL {value} differs from effective URL {url}."
+        )?;
+    }
+    let bundled_ca_path = bundle_value(bundle, "console", "ca_cert");
+    if (bundled_ca_path.is_some() || bundled_ca.is_some())
+        && !(bundled_ca
+            .map(Vec::as_slice)
+            .is_some_and(|ca| Some(ca) == local_ca)
+            && bundled_ca_path.is_none_or(|value| value.as_str() == Some(CONSOLE_CA)))
+    {
+        let suggested =
+            bundled_ca_path.map_or_else(|| format!("{CONSOLE_CA:?}"), ToString::to_string);
+        writeln!(
+            out,
+            "WARNING: Bundle console server CA {suggested} differs from effective trust {server_trust}."
+        )?;
+    }
+    if let Some(value) = bundle_value(bundle, "policy", "approval_rp_id")
+        && value.as_str() != Some(rp_id)
+    {
+        writeln!(
+            out,
+            "WARNING: Bundle WebAuthn RP ID {value} differs from effective RP ID {rp_id:?}."
+        )?;
+    }
+    if let Some(value) = bundle_value(bundle, "policy", "approval_origins")
+        && !value.as_array().is_some_and(|values| {
+            values
+                .iter()
+                .map(toml::Value::as_str)
+                .eq(origins.iter().map(|origin| Some(origin.as_str())))
+        })
+    {
+        writeln!(
+            out,
+            "WARNING: Bundle WebAuthn origins {value} differ from effective origins {origins:?}."
+        )?;
+    }
+    Ok(())
+}
+
+fn show_suggestion(out: &mut impl Write, bundle: &toml::Table) -> io::Result<()> {
+    let fields = [
+        ("allowed_ops", "operations"),
+        ("allowed_profiles", "create profiles"),
+        ("max_concurrent_sandboxes", "maximum concurrent sandboxes"),
+        ("requests_per_minute", "requests per minute"),
+    ];
+    for (field, label) in fields {
+        if let Some(value) = bundle_value(bundle, "policy", field) {
+            writeln!(out, "Bundle suggestion only, {label} {value}")?;
+        }
+    }
+    Ok(())
+}
+
+fn describe_policy(out: &mut impl Write, label: &str, policy: &Policy) -> io::Result<()> {
+    let mut ops: Vec<_> = policy.allowed_ops.iter().map(|op| op.as_str()).collect();
+    ops.sort_unstable();
+    writeln!(out, "{label} operations {}", ops.join(", "))?;
+    let profiles = policy.allowed_profiles();
+    let profiles = if profiles.is_empty() {
+        "none".into()
+    } else {
+        profiles.join(", ")
+    };
+    writeln!(out, "{label} create profiles {profiles}")?;
+    writeln!(
+        out,
+        "{label} maximum concurrent sandboxes {}",
+        policy.max_concurrent_sandboxes
+    )?;
+    writeln!(
+        out,
+        "{label} requests per minute {}",
+        policy.requests_per_minute
+    )
+}
+
+fn parse_op(value: &str) -> std::result::Result<Op, &'static str> {
+    Op::parse(value).ok_or("unknown operation. Use its exact Pilot protocol name")
+}
+
+fn select_policy(
+    policy: &mut Policy,
+    options: &Options,
+    terminal: bool,
+    out: &mut impl Write,
+    mut ask: impl FnMut(&str) -> io::Result<String>,
+) -> Result<()> {
+    let interactive =
+        terminal && !options.tokens_stdin && !options.read_only && options.allow_ops.is_empty();
+    let mut ops = options.allow_ops.clone();
+    let mut profiles = options.allow_profiles.clone();
+    let mut max = options.max_sandboxes;
+    if interactive {
+        let value = ask("Additional operations to allow (comma separated, Enter for read-only)")?;
+        if !value.is_empty() {
+            ops = value
+                .split(',')
+                .map(str::trim)
+                .map(parse_op)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(SetupError::Invalid)?;
+        }
+        if ops.contains(&Op::SandboxesCreate) {
+            profiles = ask("Allowed create profile IDs (comma separated)")?
+                .split(',')
+                .map(str::trim)
+                .map(str::to_owned)
+                .collect();
+            max = ask("Maximum concurrent sandboxes")?.parse().ok();
+        }
+    }
+
+    let create = ops.contains(&Op::SandboxesCreate);
+    if create
+        && (profiles.is_empty()
+            || !profiles
+                .iter()
+                .all(|profile| pilot_proto::valid_identifier(profile))
+            || max.is_none_or(|max| max == 0))
+    {
+        return Err(SetupError::Invalid(
+            "create requires valid profile IDs and a positive sandbox limit. Use --allow-profiles and --max-sandboxes with --allow-ops",
+        ));
+    }
+    if !create && (!profiles.is_empty() || max.is_some()) {
+        return Err(SetupError::Invalid(
+            "--allow-profiles and --max-sandboxes require runtime.sandboxes.create in --allow-ops",
+        ));
+    }
+    let additional = ops.iter().any(|op| !READ_ONLY.contains(op));
+    if additional {
+        policy.allowed_ops.extend(ops);
+        policy.allowed_profiles = profiles.into_iter().collect();
+        policy.max_concurrent_sandboxes = max.unwrap_or(0);
+        if interactive {
+            describe_policy(out, "Proposed policy", policy)?;
+            out.flush()?;
+            if !matches!(
+                ask("Install this policy? [y/N]")?
+                    .to_ascii_lowercase()
+                    .as_str(),
+                "y" | "yes"
+            ) {
+                policy.allowed_ops = READ_ONLY.into_iter().collect();
+                policy.allowed_profiles.clear();
+                policy.max_concurrent_sandboxes = 0;
+            }
+        }
+    }
+    describe_policy(out, "Effective policy", policy)?;
+    Ok(())
+}
+
+fn validate_token_input(tokens_stdin: bool, terminal: bool) -> Result<()> {
+    if tokens_stdin && terminal {
+        return Err(SetupError::Invalid(
+            "--tokens-stdin refuses terminal input. Omit it to enter tokens at the hidden prompt",
+        ));
+    }
+    Ok(())
 }
 
 fn prompt(label: &str) -> io::Result<String> {
@@ -610,21 +797,52 @@ fn ensure_file(path: &Path, bytes: &[u8], uid: u32, gid: u32, mode: u32) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
-    fn options() -> Options {
-        Options {
-            bundle: "pilot.zip".into(),
-            tokens_stdin: true,
-            gateway_url: Some("wss://console.example.com/pilot".parse().unwrap()),
-            runtime_url: None,
-            approval_origin: vec!["https://console.example.com".into()],
-            approval_rp_id: None,
-            read_only: false,
-            allow_lifecycle: false,
-            profile: Vec::new(),
-            max_sandboxes: None,
-            allow_unattested_passkeys: false,
-        }
+    #[derive(Parser)]
+    struct Cli {
+        #[command(flatten)]
+        setup: Options,
+    }
+
+    const TEMPLATE: &str = r#"
+[identity]
+account_id = "account-1"
+pilot_id = "pilot-1"
+[console]
+url = "wss://gateway.example.test/pilot"
+ca_cert = "console-ca.pem"
+client_ca_cert = "/ignored/account.pem"
+client_cert = "/ignored/client.pem"
+client_key = "/ignored/client.key"
+[runtime]
+url = "https://third-party.example.test"
+admin_token_env = "LD_PRELOAD"
+[policy]
+allowed_ops = [
+    "runtime.health", "runtime.sandboxes.list", "runtime.sandboxes.get",
+    "runtime.profiles.list", "pilot.info", "runtime.sandboxes.create",
+    "runtime.sandboxes.pause", "runtime.sandboxes.resume", "runtime.sandboxes.delete",
+]
+requests_per_minute = 10
+max_concurrent_sandboxes = 2
+allowed_profiles = ["agent"]
+approval_rp_id = "console.example.test"
+approval_origins = ["https://console.example.test"]
+approval_public_key_hex = "remote-key"
+approval_key_state = "/ignored/approval-keys.json"
+replay_journal = "/ignored/used-approvals.log"
+attestation_policy = "any"
+"#;
+
+    fn options(flags: &[&str]) -> Options {
+        Cli::try_parse_from(
+            ["setup", "--bundle", "pilot.zip"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+        .unwrap()
+        .setup
     }
 
     fn identity() -> Identity {
@@ -635,128 +853,248 @@ mod tests {
     }
 
     #[test]
-    fn setup_requires_local_choices_for_runtime_origin_and_lifecycle() {
-        let options = options();
-        let config = enrollment_config(&options, &HashMap::new(), identity()).unwrap();
-        assert!(config.policy.allowed_ops.contains(&Op::Health));
+    fn bundle_trust_and_standard_lifecycle_policy_are_only_suggestions() {
+        let files = HashMap::from([
+            (BUNDLED_CONFIG.into(), TEMPLATE.as_bytes().to_vec()),
+            (CONSOLE_CA.into(), b"untrusted CA".to_vec()),
+        ]);
+        let bundle = bundle_config(&files, &identity()).unwrap();
+        let options = options(&["--tokens-stdin"]);
+        let mut config = enrollment_config(&options, identity());
+        let mut output = Vec::new();
+        describe_trust(
+            &mut output,
+            &config,
+            &bundle,
+            files.get(CONSOLE_CA),
+            None,
+            None,
+        )
+        .unwrap();
+        show_suggestion(&mut output, &bundle).unwrap();
+        select_policy(&mut config.policy, &options, false, &mut output, |_| {
+            panic!("piped setup must not prompt")
+        })
+        .unwrap();
+        config.validate().unwrap();
+
+        assert_eq!(config.console.url.as_str(), "wss://pilot.paperplanes.sh/v0");
+        assert!(config.console.ca_cert.is_none());
+        assert_eq!(config.console.client_ca_cert, Some(CLIENT_CA.into()));
+        assert_eq!(config.console.client_cert, Path::new(CLIENT_CERT));
+        assert_eq!(config.console.client_key, Path::new(CLIENT_KEY));
         assert_eq!(
             config.policy.approval_rp_id.as_deref(),
-            Some("console.example.com")
+            Some("console.paperplanes.sh")
         );
-
-        let mut supplied = config;
-        supplied.runtime.url = "https://third-party.example.com".parse().unwrap();
-        supplied.runtime.admin_token_env = "LD_PRELOAD".into();
-        supplied.policy.allowed_ops.extend(LIFECYCLE);
-        supplied.policy.allowed_ops.insert(Op::SandboxesExec);
-        supplied.policy.allowed_profiles.insert("agent".into());
-        supplied.policy.max_concurrent_sandboxes = 30;
-        supplied.policy.attestation_policy = AttestationPolicy::Any;
-        let mut files = HashMap::from([(
-            "pilot.toml".into(),
-            toml::to_string(&supplied).unwrap().into_bytes(),
-        )]);
-        let mut config = enrollment_config(&options, &files, identity()).unwrap();
+        assert_eq!(
+            config.policy.approval_origins,
+            ["https://console.paperplanes.sh"]
+        );
+        assert_eq!(config.policy.allowed_ops, READ_ONLY.into_iter().collect());
+        assert!(config.policy.allowed_profiles.is_empty());
+        assert_eq!(config.policy.max_concurrent_sandboxes, 0);
+        assert_eq!(config.policy.requests_per_minute, 60);
+        assert!(config.policy.approval_public_key_hex.is_none());
+        assert_eq!(
+            config.policy.approval_key_state,
+            Some(Path::new(STATE_DIR).join("approval-keys.json"))
+        );
+        assert!(config.policy.attestation_policy == AttestationPolicy::Hardware);
         assert_eq!(config.runtime.url.as_str(), "http://127.0.0.1:8080/");
         assert_eq!(config.runtime.admin_token_env, ADMIN);
-        assert!(config.policy.allowed_profiles.is_empty());
-        assert!(!config.policy.allowed_ops.contains(&Op::SandboxesExec));
-        assert!(!config.policy.allowed_ops.contains(&Op::SandboxesDelete));
-        assert!(config.policy.attestation_policy == AttestationPolicy::Hardware);
 
-        let mut selected = options;
-        selected.allow_lifecycle = true;
-        selected.profile = vec!["agent".into()];
-        config = enrollment_config(&selected, &files, identity()).unwrap();
-        assert!(config.policy.allowed_ops.contains(&Op::SandboxesDelete));
-        assert_eq!(config.policy.allowed_profiles(), ["agent"]);
-        assert_eq!(config.policy.max_concurrent_sandboxes, 2);
+        let output = String::from_utf8(output).unwrap();
+        for expected in [
+            "Effective console URL wss://pilot.paperplanes.sh/v0",
+            "WARNING: Bundle console URL \"wss://gateway.example.test/pilot\" differs from effective URL wss://pilot.paperplanes.sh/v0.",
+            "WARNING: Bundle console server CA \"console-ca.pem\" differs from effective trust WebPKI system roots.",
+            "WARNING: Bundle WebAuthn RP ID \"console.example.test\" differs from effective RP ID \"console.paperplanes.sh\".",
+            "WARNING: Bundle WebAuthn origins [\"https://console.example.test\"] differ from effective origins [\"https://console.paperplanes.sh\"].",
+            "Bundle suggestion only, create profiles [\"agent\"]",
+        ] {
+            assert!(output.contains(expected), "{output}");
+        }
 
-        supplied.policy.approval_public_key_hex = Some("remote-key".into());
-        files.insert(
-            "pilot.toml".into(),
-            toml::to_string(&supplied).unwrap().into_bytes(),
-        );
-        assert!(enrollment_config(&selected, &files, identity()).is_err());
+        let mut other = identity();
+        other.pilot_id = "pilot-2".into();
+        assert!(bundle_config(&files, &other).is_err());
     }
 
     #[test]
-    fn current_console_template_needs_no_policy_flags() {
-        let mut options = options();
-        options.gateway_url = None;
-        options.approval_origin.clear();
-        let template = r#"
-[identity]
-account_id = "account-1"
-pilot_id = "pilot-1"
-[console]
-url = "wss://gateway.example.com/pilot"
-ca_cert = "console-ca.pem"
-client_ca_cert = "pilot-client-ca.pem"
-renewed_credentials = "/var/lib/pilot/client-credentials.pem"
-client_cert = "pilot-client.pem"
-client_key = "pilot-client.key"
-[runtime]
-url = "http://127.0.0.1:8080"
-operate_token_env = "PILOT_RUNTIME_OPERATE_TOKEN"
-admin_token_env = "PILOT_RUNTIME_ADMIN_TOKEN"
-[policy]
-allowed_ops = [
-    "runtime.health", "runtime.sandboxes.list", "runtime.sandboxes.get",
-    "runtime.profiles.list", "pilot.info", "runtime.sandboxes.create",
-    "runtime.sandboxes.pause", "runtime.sandboxes.resume", "runtime.sandboxes.delete",
-]
-requests_per_minute = 60
-max_concurrent_sandboxes = 2
-allowed_profiles = ["agent"]
-approval_rp_id = "console.example.com"
-approval_origins = ["https://console.example.com"]
-approval_key_state = "/var/lib/pilot/approval-keys.json"
-replay_journal = "/var/lib/pilot/used-approvals.log"
-attestation_policy = "hardware"
-"#;
-        let expected: Config = toml::from_str(template).unwrap();
-        let files = HashMap::from([("pilot.toml".into(), template.as_bytes().to_vec())]);
-        let actual = enrollment_config(&options, &files, identity()).unwrap();
-        assert_eq!(actual.policy.allowed_ops, expected.policy.allowed_ops);
+    fn explicit_local_console_and_create_policy_are_supported_with_piped_tokens() {
+        let options = options(&[
+            "--tokens-stdin",
+            "--console-url",
+            "wss://gateway.example.test/pilot",
+            "--console-ca",
+            "local-ca.pem",
+            "--webauthn-rp-id",
+            "console.example.test",
+            "--webauthn-origin",
+            "https://console.example.test",
+            "--webauthn-origin",
+            "https://preview.console.example.test",
+            "--allow-ops",
+            "runtime.sandboxes.create,runtime.sandboxes.exec,runtime.sandboxes.files.read",
+            "--allow-profiles",
+            "agent,ci",
+            "--max-sandboxes",
+            "3",
+        ]);
+        let mut config = enrollment_config(&options, identity());
         assert_eq!(
-            actual.policy.allowed_profiles,
-            expected.policy.allowed_profiles
+            config.console.url.as_str(),
+            "wss://gateway.example.test/pilot"
         );
-        assert_eq!(actual.policy.max_concurrent_sandboxes, 2);
-        assert_eq!(actual.policy.requests_per_minute, 60);
-        assert_eq!(actual.console.url, expected.console.url);
+        assert_eq!(config.console.ca_cert, Some(CONSOLE_CA.into()));
         assert_eq!(
-            actual.policy.approval_origins,
-            expected.policy.approval_origins
+            config.policy.approval_rp_id.as_deref(),
+            Some("console.example.test")
+        );
+        assert_eq!(
+            config.policy.approval_origins,
+            [
+                "https://console.example.test",
+                "https://preview.console.example.test",
+            ]
         );
 
-        options.read_only = true;
-        let read_only = enrollment_config(&options, &files, identity()).unwrap();
-        assert!(read_only.policy.allowed_ops.contains(&Op::ProfilesList));
+        let mut output = Vec::new();
+        describe_trust(
+            &mut output,
+            &config,
+            &toml::Table::new(),
+            None,
+            options.console_ca.as_deref(),
+            None,
+        )
+        .unwrap();
+        select_policy(&mut config.policy, &options, false, &mut output, |_| {
+            panic!("explicit flags must not prompt")
+        })
+        .unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config.policy.allowed_ops,
+            READ_ONLY
+                .into_iter()
+                .chain([
+                    Op::SandboxesCreate,
+                    Op::SandboxesExec,
+                    Op::SandboxesFilesRead,
+                ])
+                .collect()
+        );
+        assert_eq!(config.policy.allowed_profiles(), ["agent", "ci"]);
+        assert_eq!(config.policy.max_concurrent_sandboxes, 3);
         assert!(
-            read_only
-                .policy
-                .allowed_ops
-                .is_disjoint(&LIFECYCLE.into_iter().collect())
+            String::from_utf8(output)
+                .unwrap()
+                .contains("local CA file \"local-ca.pem\"")
         );
-        assert!(read_only.policy.allowed_profiles.is_empty());
+
+        let incomplete =
+            self::options(&["--tokens-stdin", "--allow-ops", "runtime.sandboxes.create"]);
+        let mut config = enrollment_config(&incomplete, identity());
+        assert!(
+            select_policy(
+                &mut config.policy,
+                &incomplete,
+                false,
+                &mut Vec::new(),
+                |_| unreachable!()
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn enrollment_zip_accepts_missing_config_and_rejects_unexpected_paths() {
+    fn interactive_create_requires_affirmative_confirmation_after_policy_review() {
+        for accepted in [false, true] {
+            let options = options(&[]);
+            let mut config = enrollment_config(&options, identity());
+            let mut output = Vec::new();
+            let mut responses = [
+                "runtime.sandboxes.create,runtime.sandboxes.delete",
+                "agent, ci",
+                "3",
+                if accepted { "yes" } else { "" },
+            ]
+            .into_iter();
+            select_policy(&mut config.policy, &options, true, &mut output, |prompt| {
+                if prompt.starts_with("Install") {
+                    assert!(prompt.contains("[y/N]"));
+                }
+                Ok(responses.next().unwrap().into())
+            })
+            .unwrap();
+            assert!(responses.next().is_none());
+            let output = String::from_utf8(output).unwrap();
+            assert!(output.contains("runtime.sandboxes.create, runtime.sandboxes.delete"));
+            assert!(output.contains("Proposed policy create profiles agent, ci"));
+            assert!(output.contains("Proposed policy maximum concurrent sandboxes 3"));
+            assert!(output.contains("Proposed policy requests per minute 60"));
+            assert_eq!(
+                config.policy.allowed_ops.contains(&Op::SandboxesDelete),
+                accepted
+            );
+            assert_eq!(
+                config.policy.max_concurrent_sandboxes,
+                if accepted { 3 } else { 0 }
+            );
+        }
+    }
+
+    #[test]
+    fn tokens_stdin_rejects_a_terminal_and_directs_operator_to_hidden_prompt() {
+        let error = validate_token_input(true, true).unwrap_err().to_string();
+        assert!(error.contains("hidden prompt"));
+        assert!(validate_token_input(false, true).is_ok());
+        assert!(validate_token_input(true, false).is_ok());
+    }
+
+    #[test]
+    fn enrollment_zip_allows_optional_entries_and_rejects_paths_and_duplicates() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pilot.zip");
-        for extra in [None, Some("pilot.toml"), Some("../pilot.toml")] {
+        for extras in [
+            &[][..],
+            &[CONSOLE_CA, BUNDLED_CONFIG],
+            &["../pilot.toml"],
+            &[CONSOLE_CA, BUNDLED_CONFIG, "other.toml"],
+        ] {
             let mut archive = zip::ZipWriter::new(File::create(&path).unwrap());
             let options = zip::write::SimpleFileOptions::default()
                 .compression_method(zip::CompressionMethod::Deflated);
-            for name in PEM_FILES.into_iter().chain(extra) {
+            for name in CLIENT_PEMS.into_iter().chain(extras.iter().copied()) {
                 archive.start_file(name, options).unwrap();
                 archive.write_all(b"fixture").unwrap();
             }
             archive.finish().unwrap();
-            assert_eq!(read_bundle(&path).is_ok(), extra != Some("../pilot.toml"));
+            if extras.contains(&"other.toml") {
+                // The ZIP writer refuses duplicates. Rewrite the same-length name
+                // in the local and central headers to simulate an untrusted bundle.
+                let mut bytes = fs::read(&path).unwrap();
+                for index in 0..=bytes.len() - BUNDLED_CONFIG.len() {
+                    if &bytes[index..index + BUNDLED_CONFIG.len()] == b"other.toml" {
+                        bytes[index..index + BUNDLED_CONFIG.len()]
+                            .copy_from_slice(BUNDLED_CONFIG.as_bytes());
+                    }
+                }
+                fs::write(&path, bytes).unwrap();
+                assert!(
+                    read_bundle(&path)
+                        .unwrap_err()
+                        .to_string()
+                        .contains("duplicate entry names")
+                );
+            } else {
+                assert_eq!(
+                    read_bundle(&path).is_ok(),
+                    !extras.contains(&"../pilot.toml")
+                );
+            }
         }
     }
 }

@@ -205,8 +205,14 @@ impl<R: Runtime> Pilot<R> {
             // Let the link observe a disconnect that arrived during journal or audit I/O.
             tokio::task::yield_now().await;
             check_deadline(request.deadline_ms)?;
-            if verifies_approval && approval_expired(request.approval.as_ref()) {
-                return Err(ErrorCode::ApprovalExpired);
+            if verifies_approval {
+                if approval_expired(request.approval.as_ref()) {
+                    return Err(ErrorCode::ApprovalExpired);
+                }
+                if guard.journal_status() != "healthy" {
+                    call.approval = ApprovalCheck::Unavailable;
+                    return Err(ErrorCode::Internal);
+                }
             }
         }
         self.dispatch(call, op, params, cancellation).await

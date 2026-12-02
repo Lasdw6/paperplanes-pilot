@@ -141,7 +141,14 @@ mod tests {
             account_id: "account-1".into(),
             pilot_id: "pilot-1".into(),
         };
-        let guard = Guard::new(Policy::default(), identity.clone()).unwrap();
+        let journal = dir.path().join("used-approvals.log");
+        let policy = Policy {
+            allowed_ops: [pilot_proto::Op::SandboxesDelete].into(),
+            replay_journal: Some(journal.clone()),
+            ..Policy::default()
+        };
+        policy.init_state().unwrap();
+        let guard = Guard::new(policy, identity.clone()).unwrap();
         let runtime = HttpRuntime::new(
             "http://127.0.0.1:8080".parse().unwrap(),
             "operate".into(),
@@ -158,7 +165,17 @@ mod tests {
         let task = tokio::spawn(server.serve(link, pilot, identity.clone()));
         assert_eq!(
             status(&path, &identity).await,
-            Some((false, "inactive".into()))
+            Some((false, "healthy".into()))
+        );
+        fs::remove_file(&journal).unwrap();
+        assert_eq!(
+            status(&path, &identity).await,
+            Some((false, "missing or unavailable".into()))
+        );
+        fs::write(&journal, []).unwrap();
+        assert_eq!(
+            status(&path, &identity).await,
+            Some((false, "replaced or unavailable".into()))
         );
         assert_eq!(
             renew(&path).await.unwrap_err().to_string(),

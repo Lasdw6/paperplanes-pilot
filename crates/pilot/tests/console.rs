@@ -426,7 +426,7 @@ replay_journal = "replay.log"
     );
     assert!(!command("init-state")?.status.success());
     let tls = load_tls(
-        &dir.join("ca.pem"),
+        Some(&dir.join("ca.pem")),
         &dir.join("client.pem"),
         &dir.join("client.key"),
         &identity,
@@ -438,7 +438,7 @@ replay_journal = "replay.log"
     };
     assert!(
         load_tls(
-            &dir.join("ca.pem"),
+            Some(&dir.join("ca.pem")),
             &dir.join("client.pem"),
             &dir.join("client.key"),
             &wrong_identity
@@ -719,6 +719,45 @@ struct TestSession {
     client_leaf: Vec<u8>,
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn unlinking_the_live_journal_denies_a_valid_delete() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = dir.path().join("used-approvals.log");
+    let key = SigningKey::generate(&mut OsRng);
+    let identity = Identity {
+        account_id: "customer-1".into(),
+        pilot_id: "pilot-1".into(),
+    };
+    let policy = Policy {
+        allowed_ops: [Op::SandboxesDelete].into(),
+        approval_public_keys_hex: vec![hex::encode(key.verifying_key().to_bytes())],
+        replay_journal: Some(journal.clone()),
+        ..Policy::default()
+    };
+    policy.init_state().unwrap();
+    let runtime = ObservedRuntime::default();
+    runtime.insert(OTHER, false);
+    let mut session = TestSession::start(policy, runtime.clone()).await;
+    fs::remove_file(&journal).unwrap();
+
+    let token = approval(&identity, &key, OTHER, unix_ms() + 30_000, 1);
+    expect_denial(
+        &runtime,
+        call(
+            &mut session.socket,
+            "journal-unlinked",
+            Op::SandboxesDelete,
+            json!({ "sandbox_id": OTHER }),
+            Some(&token),
+        )
+        .await,
+        ErrorCode::Internal,
+    );
+    assert!(runtime.get_sandbox(OTHER).await.is_ok());
+    session.finish().await;
+}
+
 impl TestSession {
     async fn start(policy: Policy, runtime: ObservedRuntime) -> Self {
         let state = tempfile::tempdir().unwrap();
@@ -737,7 +776,7 @@ impl TestSession {
                 .parse()
                 .unwrap(),
             tls: load_tls(
-                &dir.join("ca.pem"),
+                Some(&dir.join("ca.pem")),
                 &dir.join("client.pem"),
                 &dir.join("client.key"),
                 &identity,
@@ -1039,7 +1078,7 @@ async fn exercise_certificate_renewal(accept_candidate: bool, early: bool) {
     let old_bundle = bootstrap.pem() + &client_issuer.pem() + &key.serialize_pem();
     fs::write(&bundle, &old_bundle).unwrap();
     let (tls, renewal) = Renewal::load(
-        &server_ca,
+        Some(&server_ca),
         &client_cert,
         &client_key,
         &client_ca,
@@ -1208,7 +1247,7 @@ async fn exercise_certificate_renewal(accept_candidate: bool, early: bool) {
         );
     }
     let (reloaded_tls, _) = Renewal::load(
-        &server_ca,
+        Some(&server_ca),
         &client_cert,
         &client_key,
         &client_ca,

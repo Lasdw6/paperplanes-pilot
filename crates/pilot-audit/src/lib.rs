@@ -75,8 +75,12 @@ pub struct IngressRecord<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalKeyEvent {
+    ApprovalKeyAddIntent,
     ApprovalKeyAdd,
+    ApprovalKeyAddFailed,
+    ApprovalKeyRemoveIntent,
     ApprovalKeyRemove,
+    ApprovalKeyRemoveFailed,
 }
 
 #[derive(Serialize)]
@@ -85,6 +89,7 @@ pub struct ApprovalKeyRecord<'a> {
     pub account_id: &'a str,
     pub pilot_id: &'a str,
     pub recorded_at_ms: u64,
+    pub change_id: &'a str,
     pub credential_id_sha256: &'a str,
     pub attestation_policy: &'static str,
     pub warning: Option<&'static str>,

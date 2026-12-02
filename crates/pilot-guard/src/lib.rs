@@ -55,7 +55,7 @@ pub struct Config {
 #[serde(deny_unknown_fields)]
 pub struct ConsoleConfig {
     pub url: Url,
-    pub ca_cert: PathBuf,
+    pub ca_cert: Option<PathBuf>,
     pub client_cert: PathBuf,
     pub client_key: PathBuf,
     pub client_ca_cert: Option<PathBuf>,
@@ -159,12 +159,12 @@ impl Config {
 
         let directory = path.parent().unwrap_or_else(|| Path::new("."));
         let relative_paths = [
-            &mut config.console.ca_cert,
             &mut config.console.client_cert,
             &mut config.console.client_key,
         ];
         for path in relative_paths
             .into_iter()
+            .chain(config.console.ca_cert.iter_mut())
             .chain(config.console.client_ca_cert.iter_mut())
             .chain(config.console.renewed_credentials.iter_mut())
             .chain(config.policy.replay_journal.iter_mut())
@@ -179,7 +179,7 @@ impl Config {
         }
         if let Some(bundle) = &config.console.renewed_credentials
             && [
-                Some(&config.console.ca_cert),
+                config.console.ca_cert.as_ref(),
                 Some(&config.console.client_cert),
                 Some(&config.console.client_key),
                 config.console.client_ca_cert.as_ref(),
@@ -239,7 +239,7 @@ impl Config {
             Some(state),
             Some(&lock),
             Some(audit),
-            Some(&self.console.ca_cert),
+            self.console.ca_cert.as_ref(),
             Some(&self.console.client_cert),
             Some(&self.console.client_key),
             self.console.client_ca_cert.as_ref(),
@@ -262,7 +262,7 @@ impl Config {
         Ok(())
     }
 
-    fn validate(&self) -> Result<(), ConfigError> {
+    pub fn validate(&self) -> Result<(), ConfigError> {
         if !self.identity.valid() {
             return Err(ConfigError::Invalid("invalid account_id or pilot_id"));
         }
@@ -477,6 +477,7 @@ fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
 }
 
 struct Journal {
+    path: PathBuf,
     file: File,
     seen: HashSet<[u8; 16]>,
     failed: bool,
@@ -512,6 +513,7 @@ impl Journal {
         Self::sync_parent(path)?;
         let seen = Self::read(&mut file)?;
         Ok(Self {
+            path: path.into(),
             file,
             seen,
             failed: false,
@@ -547,8 +549,30 @@ impl Journal {
         Ok(seen)
     }
 
-    fn consume(&mut self, nonce: [u8; 16]) -> Result<(), ErrorCode> {
+    fn status(&self) -> &'static str {
         if self.failed {
+            return "write failed";
+        }
+        let Ok(named) = fs::metadata(&self.path) else {
+            return "missing or unavailable";
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !self.file.metadata().is_ok_and(|locked| {
+                locked.dev() == named.dev() && locked.ino() == named.ino() && locked.nlink() > 0
+            }) {
+                return "replaced or unavailable";
+            }
+        }
+        if !named.is_file() {
+            return "replaced or unavailable";
+        }
+        "healthy"
+    }
+
+    fn consume(&mut self, nonce: [u8; 16]) -> Result<(), ErrorCode> {
+        if self.status() != "healthy" {
             return Err(ErrorCode::Internal);
         }
         if self.seen.contains(&nonce) {
@@ -565,6 +589,9 @@ impl Journal {
             return Err(ErrorCode::Internal);
         }
         self.seen.insert(nonce);
+        if self.status() != "healthy" {
+            return Err(ErrorCode::Internal);
+        }
         Ok(())
     }
 }
@@ -637,11 +664,7 @@ impl Guard {
     }
 
     pub fn journal_status(&self) -> &'static str {
-        match &self.journal {
-            Some(journal) if journal.failed => "write failed",
-            Some(_) => "healthy",
-            None => "inactive",
-        }
+        self.journal.as_ref().map_or("inactive", Journal::status)
     }
 
     // Keep this lock through the runtime call so a successful local removal
@@ -729,6 +752,9 @@ impl Guard {
             return Err(ErrorCode::ApprovalInvalid);
         }
         let journal = self.journal.as_ref().ok_or(ErrorCode::Internal)?;
+        if journal.status() != "healthy" {
+            return Err(ErrorCode::Internal);
+        }
         if journal.seen.contains(&nonce) {
             return Err(ErrorCode::ApprovalReplayed);
         }

@@ -18,8 +18,12 @@ serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 url.workspace = true
+uuid.workspace = true
 pilot-audit.workspace = true
 rustls-pemfile.workspace = true
 tempfile.workspace = true
 webauthn-rs-core = "0.6.2"
 webauthn-attestation-ca = "0.6.2"
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
