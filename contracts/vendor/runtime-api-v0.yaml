@@ -179,11 +179,12 @@ paths:
     post:
       tags:
       - sandboxes
+      description: Requires operate scope. Capacity conflicts use capacity_exceeded and include the scope, limit and current reservation count.
       operationId: createSandbox
       parameters:
       - name: Idempotency-Key
         in: header
-        description: 1–128 visible ASCII characters. Replay the original 201 for the same request, including after deletion.
+        description: 1–128 visible ASCII characters. For 24 hours, replay the original 201 for the same request, including after deletion.
         required: false
         schema:
           type:
@@ -216,6 +217,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Operate token scope required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '404':
           description: Profile not found
           content:
@@ -223,7 +230,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '409':
-          description: Key already used for a different request
+          description: Idempotency conflict or capacity exceeded
           content:
             application/json:
               schema:
@@ -280,7 +287,7 @@ paths:
     delete:
       tags:
       - sandboxes
-      description: The local caller must have authorization to delete. Pilot verifies human approval before issuing this request.
+      description: The local caller must use an admin token. Pilot verifies human approval before issuing this request.
       operationId: deleteSandbox
       parameters:
       - name: sandbox_id
@@ -300,6 +307,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '401':
           description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Admin token scope required
           content:
             application/json:
               schema:
@@ -326,6 +339,7 @@ paths:
     post:
       tags:
       - sandboxes
+      description: Runs a command inside the guest. Defaults to 30 seconds, up to 300 seconds. Each output stream is retained up to 128 KiB. A timed-out command returns exit code 124.
       operationId: execSandbox
       parameters:
       - name: sandbox_id
@@ -359,6 +373,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Operate token scope required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '404':
           description: Sandbox not found
           content:
@@ -378,7 +398,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '501':
-          description: Guest commands unavailable in phase 0
+          description: Guest commands unavailable on this driver
           content:
             application/json:
               schema:
@@ -387,6 +407,7 @@ paths:
     get:
       tags:
       - sandboxes
+      description: Reads up to 1 MiB from a regular guest file.
       operationId: readSandboxFile
       parameters:
       - name: sandbox_id
@@ -421,6 +442,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Operate token scope required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '404':
           description: Sandbox or guest file not found
           content:
@@ -440,7 +467,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '501':
-          description: Guest files unavailable in phase 0
+          description: Guest files unavailable on this driver
           content:
             application/json:
               schema:
@@ -448,6 +475,7 @@ paths:
     put:
       tags:
       - sandboxes
+      description: Writes up to 1 MiB to a regular guest file.
       operationId: writeSandboxFile
       parameters:
       - name: sandbox_id
@@ -484,6 +512,12 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Operate token scope required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
         '404':
           description: Sandbox not found
           content:
@@ -503,7 +537,7 @@ paths:
               schema:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '501':
-          description: Guest files unavailable in phase 0
+          description: Guest files unavailable on this driver
           content:
             application/json:
               schema:
@@ -535,6 +569,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '401':
           description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Operate token scope required
           content:
             application/json:
               schema:
@@ -584,6 +624,12 @@ paths:
                 $ref: '#/components/schemas/ErrorEnvelope'
         '401':
           description: Bearer token required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorEnvelope'
+        '403':
+          description: Operate token scope required
           content:
             application/json:
               schema:
@@ -682,8 +728,35 @@ components:
       properties:
         code:
           $ref: '#/components/schemas/ErrorCode'
+        details:
+          oneOf:
+          - type: 'null'
+          - $ref: '#/components/schemas/CapacityDetails'
         message:
           type: string
+    CapacityDetails:
+      type: object
+      required:
+      - scope
+      - limit
+      - current
+      properties:
+        current:
+          type: integer
+          format: int32
+          minimum: 0
+        limit:
+          type: integer
+          format: int32
+          minimum: 0
+        scope:
+          $ref: '#/components/schemas/CapacityScope'
+    CapacityScope:
+      type: string
+      enum:
+      - node
+      - server
+      - profile
     CreateSandbox:
       type: object
       required:
@@ -702,9 +775,11 @@ components:
       enum:
       - bad_request
       - unauthorized
+      - forbidden
       - not_found
       - method_not_allowed
       - conflict
+      - capacity_exceeded
       - not_implemented
       - internal
     ErrorEnvelope:
