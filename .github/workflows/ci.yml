@@ -38,3 +38,15 @@ jobs:
             exit 1
           fi
           "$pilot" version
+      - name: Package Pilot for Ubuntu
+        run: |
+          mkdir -p dist/pilot-linux-x86_64
+          install -m 0755 target/x86_64-unknown-linux-musl/release/pilot dist/pilot-linux-x86_64/pilot
+          install -m 0644 install/pilot.service dist/pilot-linux-x86_64/pilot.service
+          (cd dist/pilot-linux-x86_64 && sha256sum pilot pilot.service > SHA256SUMS)
+          tar -czf dist/pilot-linux-x86_64.tar.gz -C dist pilot-linux-x86_64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pilot-linux-x86_64
+          path: dist/pilot-linux-x86_64.tar.gz
+          if-no-files-found: error
