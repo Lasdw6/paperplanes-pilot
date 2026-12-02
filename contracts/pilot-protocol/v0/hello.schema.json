@@ -48,6 +48,21 @@
             "type": "string"
           }
         },
+        "allowed_ops": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowed_profiles": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+          }
+        },
         "pilot_version": {
           "type": "string",
           "minLength": 1

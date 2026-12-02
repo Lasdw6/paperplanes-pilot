@@ -23,7 +23,7 @@ target/release/pilot version
 
 Use [the commented config](examples/pilot.toml) as a starting point. Create the parent directories for any audit file and replay journal before starting Pilot. `check-config` validates the TOML, policy, certificate identity, and certificate/key pair without making network calls. Operational diagnostics go to stderr and audit records go to stdout.
 
-Enroll browser approval passkeys on the Pilot host before enabling deletes. See the [passkey instructions](docs/install.md#register-a-passkey-on-the-pilot-host).
+Enroll browser approval passkeys on the Pilot host while the service runs. See the [passkey instructions](docs/install.md#3-enroll-a-passkey-while-pilot-runs).
 
 For a new delete-enabled Pilot, provision its journal once with `target/release/pilot init-state --config /etc/pilot/pilot.toml`. The command refuses to overwrite an existing journal. `run` refuses to start with deletes enabled and a missing journal. Preserve the journal across deployments and restarts. If it is lost, see the [recovery guidance](docs/threat-model.md#compromised-console).
 

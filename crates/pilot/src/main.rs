@@ -2,9 +2,23 @@ use clap::{Parser, Subcommand};
 use pilot::Pilot;
 use pilot_audit::Audit;
 use pilot_guard::{Config, ConfigError, Enrollment, EnrollmentError, Guard};
-use pilot_link::{Link, Renewal, load_tls};
+use pilot_link::{Link, Renewal, certificate_expiry, load_tls};
 use runtime_client::HttpRuntime;
-use std::{path::PathBuf, process::ExitCode};
+use rustls::ClientConfig;
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::Arc,
+};
+
+#[cfg(unix)]
+mod admin;
+#[cfg(unix)]
+mod setup;
+
+const CONFIG: &str = "/etc/pilot/pilot.toml";
+#[cfg(unix)]
+const ADMIN_SOCKET: &str = "/run/pilot/admin.sock";
 use tokio::sync::watch;
 
 #[derive(Parser)]
@@ -16,27 +30,49 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Install an enrollment bundle and start the system service
+    #[cfg(unix)]
+    Setup(Box<setup::Options>),
     /// Start the outbound Pilot link
     Run {
-        #[arg(long)]
+        #[arg(long, default_value = CONFIG)]
         config: PathBuf,
+        #[cfg(unix)]
+        #[arg(long)]
+        admin_socket: Option<PathBuf>,
     },
     /// Validate the local policy and TLS files
     CheckConfig {
-        #[arg(long)]
+        #[arg(long, default_value = CONFIG)]
         config: PathBuf,
     },
     /// Provision the approval journal for a new Pilot with approval verification
     InitState {
-        #[arg(long)]
+        #[arg(long, default_value = CONFIG)]
         config: PathBuf,
     },
     /// Manage passkeys on the Pilot host
     ApprovalKey {
-        #[arg(long, global = true, default_value = "/etc/pilot/pilot.toml")]
+        #[arg(long, global = true, default_value = CONFIG)]
         config: PathBuf,
         #[command(subcommand)]
         command: ApprovalKeyCommand,
+    },
+    /// Show local config, credentials, connection, runtime and approval health
+    Status {
+        #[arg(long, default_value = CONFIG)]
+        config: PathBuf,
+        #[cfg(unix)]
+        #[arg(long, default_value = ADMIN_SOCKET)]
+        admin_socket: PathBuf,
+    },
+    /// Request early certificate renewal from the running service
+    #[cfg(unix)]
+    Renew {
+        #[arg(long, required = true)]
+        now: bool,
+        #[arg(long, default_value = ADMIN_SOCKET)]
+        admin_socket: PathBuf,
     },
     /// Print the Pilot version
     Version,
@@ -70,6 +106,14 @@ enum Error {
     Credential,
     #[error("could not open the audit output")]
     Audit(#[source] std::io::Error),
+    #[cfg(unix)]
+    #[error(transparent)]
+    Setup(#[from] setup::SetupError),
+    #[cfg(unix)]
+    #[error("local Pilot administration failed: {0}")]
+    Admin(#[from] std::io::Error),
+    #[error("Pilot status reported a problem")]
+    Status,
     #[error(transparent)]
     Handler(#[from] pilot_link::HandlerError),
 }
@@ -89,18 +133,37 @@ async fn main() -> ExitCode {
 }
 
 async fn execute(cli: Cli) -> Result<(), Error> {
-    let (path, check) = match cli.command {
+    match cli.command {
+        #[cfg(unix)]
+        Command::Setup(options) => setup::install(*options)?,
+        #[cfg(unix)]
+        Command::Renew {
+            now: _,
+            admin_socket,
+        } => {
+            admin::renew(&admin_socket).await?;
+            println!("Pilot certificate renewed");
+        }
+        Command::Status {
+            config,
+            #[cfg(unix)]
+            admin_socket,
+        } => {
+            show_status(
+                &config,
+                #[cfg(unix)]
+                &admin_socket,
+            )
+            .await?;
+        }
         Command::Version => {
             println!("pilot {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
         }
         Command::InitState { config } => {
-            let mut config = Config::load(&config)?;
-            let enrollment = Enrollment::lock(&config)?;
-            config.load_approval_keys(enrollment.as_ref())?;
+            let config = Config::load(&config)?;
+            config.approval_fingerprints()?;
             config.policy.init_state()?;
             println!("approval journal provisioned");
-            return Ok(());
         }
         Command::ApprovalKey { config, command } => {
             let config = Config::load(&config)?;
@@ -121,15 +184,162 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                     enrollment.remove(&credential_id)?
                 }
             }
-            return Ok(());
         }
-        Command::CheckConfig { config } => (config, true),
-        Command::Run { config } => (config, false),
+        Command::CheckConfig { config } => {
+            let config = Config::load(&config)?;
+            config.approval_fingerprints()?;
+            credentials(&config)?;
+            println!("configuration is valid");
+        }
+        Command::Run {
+            config,
+            #[cfg(unix)]
+            admin_socket,
+        } => {
+            run(
+                &config,
+                #[cfg(unix)]
+                admin_socket.as_deref(),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+fn credentials(
+    config: &Config,
+) -> Result<(Arc<ClientConfig>, Option<Renewal>), pilot_link::TlsError> {
+    let console = &config.console;
+    if let Some((ca, bundle)) = console
+        .client_ca_cert
+        .as_deref()
+        .zip(console.renewed_credentials.as_deref())
+    {
+        let (tls, renewal) = Renewal::load(
+            console.ca_cert.as_deref(),
+            &console.client_cert,
+            &console.client_key,
+            ca,
+            bundle,
+            &config.identity,
+        )?;
+        Ok((tls, Some(renewal)))
+    } else {
+        Ok((
+            load_tls(
+                console.ca_cert.as_deref(),
+                &console.client_cert,
+                &console.client_key,
+                &config.identity,
+            )?,
+            None,
+        ))
+    }
+}
+
+async fn show_status(path: &Path, #[cfg(unix)] socket: &Path) -> Result<(), Error> {
+    let config = match Config::load(path) {
+        Ok(config) => config,
+        Err(error) => {
+            println!("Configuration invalid");
+            return Err(error.into());
+        }
     };
-    let mut config = Config::load(&path)?;
-    // Hold the lock until the service exits so a removal cannot leave a live verifier.
-    let enrollment = Enrollment::lock(&config)?;
-    config.load_approval_keys(enrollment.as_ref())?;
+    let keys = config.approval_fingerprints();
+    let tls = credentials(&config);
+    println!(
+        "Configuration {}",
+        if tls.is_ok() && keys.is_ok() {
+            "valid"
+        } else {
+            "invalid"
+        }
+    );
+    let expires = certificate_expiry(
+        &config.console.client_cert,
+        config.console.renewed_credentials.as_deref(),
+    );
+    println!(
+        "Certificate expiry {}",
+        expires.as_deref().unwrap_or("unavailable")
+    );
+    #[cfg(unix)]
+    let live = admin::status(socket, &config.identity).await;
+    #[cfg(not(unix))]
+    let live: Option<(bool, String)> = None;
+    let connected = live
+        .as_ref()
+        .map_or("service unavailable", |(connected, _)| {
+            if *connected {
+                "connected"
+            } else {
+                "disconnected"
+            }
+        });
+    println!("Console {connected}");
+    let runtime_ok = HttpRuntime::probe_health(&config.runtime.url).await.is_ok();
+    println!(
+        "Runtime {}",
+        if runtime_ok {
+            "reachable"
+        } else {
+            "unreachable or unhealthy"
+        }
+    );
+    println!("Passkey policy {}", config.policy.attestation_policy.name());
+    if let Some(rp) = &config.policy.approval_rp_id {
+        println!("Passkey RP {rp}");
+        println!(
+            "Passkey origins {}",
+            config.policy.approval_origins.join(", ")
+        );
+    }
+    match &keys {
+        Ok(keys) if keys.is_empty() => println!("Approval keys none"),
+        Ok(keys) => {
+            println!("Approval key fingerprints (SHA-256)");
+            for key in keys {
+                println!("  {key}");
+            }
+        }
+        Err(_) => println!("Approval keys unavailable"),
+    }
+    let journal = live
+        .as_ref()
+        .and_then(|(_, journal)| (journal != "inactive").then_some(journal.as_str()))
+        .unwrap_or_else(|| config.policy.journal_status());
+    println!("Approval journal {journal}");
+    if config
+        .policy
+        .allowed_ops
+        .contains(&pilot_proto::Op::SandboxesDelete)
+    {
+        let ready = keys.as_ref().is_ok_and(|keys| !keys.is_empty()) && journal == "healthy";
+        println!(
+            "Sandbox deletes {}",
+            if ready {
+                "human approval required"
+            } else {
+                "disabled"
+            }
+        );
+    }
+    tls?;
+    keys?;
+    if !runtime_ok
+        || live.as_ref().is_none_or(|(connected, _)| !connected)
+        || !matches!(journal, "healthy" | "inactive" | "not configured")
+    {
+        return Err(Error::Status);
+    }
+    Ok(())
+}
+
+async fn run(path: &Path, #[cfg(unix)] socket: Option<&Path>) -> Result<(), Error> {
+    let config = Config::load(path)?;
+    config.approval_fingerprints()?;
+    let (tls, renewal) = credentials(&config)?;
     let Config {
         identity,
         console,
@@ -137,36 +347,8 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         policy,
         audit,
     } = config;
-    let (tls, renewal) = if let Some((ca, bundle)) = console
-        .client_ca_cert
-        .as_deref()
-        .zip(console.renewed_credentials.as_deref())
-    {
-        let (tls, renewal) = Renewal::load(
-            &console.ca_cert,
-            &console.client_cert,
-            &console.client_key,
-            ca,
-            bundle,
-            &identity,
-        )?;
-        (tls, Some(renewal))
-    } else {
-        (
-            load_tls(
-                &console.ca_cert,
-                &console.client_cert,
-                &console.client_key,
-                &identity,
-            )?,
-            None,
-        )
-    };
-    if check {
-        println!("configuration is valid");
-        return Ok(());
-    }
     let capabilities = policy.capabilities();
+    let allowed_profiles = policy.allowed_profiles();
     let guard = Guard::new(policy, identity.clone())?;
     let operate = std::env::var(&runtime.operate_token_env).map_err(|_| Error::Credential)?;
     let admin = std::env::var(&runtime.admin_token_env).map_err(|_| Error::Credential)?;
@@ -180,15 +362,29 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         renewal,
         identity: identity.clone(),
         capabilities,
+        allowed_profiles,
         pilot_version: env!("CARGO_PKG_VERSION"),
     };
-    let pilot = Pilot::new(identity, guard, runtime, audit);
+    let pilot = Arc::new(Pilot::new(identity.clone(), guard, runtime, audit));
     let (stop, shutdown) = watch::channel(false);
     let signal = tokio::spawn(async move {
         shutdown_signal().await;
         let _ = stop.send(true);
     });
-    let result = link.run(&pilot, shutdown).await;
+    #[cfg(unix)]
+    let result = if let Some(path) = socket {
+        let (control, local_link) = pilot_link::LinkControl::channel();
+        let admin = admin::Server::bind(path)?;
+        let server = tokio::spawn(admin.serve(local_link, pilot.clone(), identity));
+        let result = link.run_with_control(&*pilot, shutdown, control).await;
+        server.abort();
+        let _ = server.await;
+        result
+    } else {
+        link.run(&*pilot, shutdown).await
+    };
+    #[cfg(not(unix))]
+    let result = link.run(&*pilot, shutdown).await;
     signal.abort();
     result?;
     Ok(())

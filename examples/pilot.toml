@@ -31,7 +31,7 @@ requests_per_minute = 60
 max_concurrent_sandboxes = 0
 allowed_profiles = []
 # Deletes require a local approval key and replay journal. Provision the journal
-# once per Pilot identity with pilot init-state, after enrolling an approval key.
+# once per Pilot identity with pilot init-state. Passkeys can be enrolled later.
 # replay_journal = "/var/lib/pilot/used-approvals.log"
 #
 # To enroll passkeys, set the state path, trusted RP ID and exact origins, then

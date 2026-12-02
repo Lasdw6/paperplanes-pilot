@@ -40,7 +40,7 @@ impl AttestationPolicy {
         (self == Self::Any).then_some(TOFU_WARNING)
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Hardware => "hardware",
             Self::Any => "any",
@@ -53,11 +53,16 @@ pub enum EnrollmentError {
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(
-        "could not open or lock the approval key state; stop Pilot before managing passkeys: {0}"
+        "could not open or lock the approval key state; retry if a local change or approval is in progress: {0}"
     )]
     Lock(#[source] io::Error),
     #[error("could not read or write approval key state: {0}")]
     State(#[source] io::Error),
+    #[cfg(unix)]
+    #[error(
+        "run approval-key commands as the Pilot service user (for example, sudo -u pilot pilot approval-key). The service user must own the approval key state directory"
+    )]
+    ServiceUser,
     #[error("approval key state is invalid or belongs to another Pilot")]
     InvalidState,
     #[error("issue a fresh approval-key challenge before adding a passkey")]
@@ -119,6 +124,12 @@ struct State {
     keys: Vec<StoredPasskey>,
 }
 
+#[derive(Clone, Copy)]
+enum KeyChange {
+    Add,
+    Remove,
+}
+
 pub struct Enrollment {
     path: PathBuf,
     audit_path: PathBuf,
@@ -131,32 +142,17 @@ impl Enrollment {
         let Some(path) = &config.policy.approval_key_state else {
             return Ok(None);
         };
-        let mut options = OpenOptions::new();
-        options.create(true).read(true).write(true).truncate(false);
         #[cfg(unix)]
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let lock = options
-            .open(sidecar(path, ".lock"))
-            .map_err(EnrollmentError::Lock)?;
-        fs2::FileExt::try_lock_exclusive(&lock).map_err(EnrollmentError::Lock)?;
-        let state = match File::open(path) {
-            Ok(file) => {
-                let bytes = read_bounded(file, MAX_STATE_BYTES).map_err(EnrollmentError::State)?;
-                serde_json::from_slice(&bytes).map_err(|_| EnrollmentError::InvalidState)?
+            let user = rustix::process::geteuid();
+            if user.is_root()
+                || user.as_raw() != state_owner(path).map_err(EnrollmentError::State)?
+            {
+                return Err(EnrollmentError::ServiceUser);
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => State {
-                identity: config.identity.clone(),
-                challenge: None,
-                keys: Vec::new(),
-            },
-            Err(error) => return Err(EnrollmentError::State(error)),
-        };
-        if state.identity != config.identity {
-            return Err(EnrollmentError::InvalidState);
         }
+        let lock = state_lock(path, true)?;
+        let state = Self::read_state(path, &config.identity)?;
         Ok(Some(Self {
             path: path.clone(),
             audit_path: config
@@ -168,24 +164,51 @@ impl Enrollment {
         }))
     }
 
-    pub(super) fn load_keys(&self, policy: &mut Policy) -> Result<(), EnrollmentError> {
-        let (rp_id, origins) = relying_party(policy)?;
-        let (rp_id, origins) = (rp_id.to_owned(), origins.to_vec());
-        let hardware = policy.attestation_policy == AttestationPolicy::Hardware;
-        for key in &self.state.keys {
-            if key.rp_id != rp_id
-                || (hardware && key.attestation_policy != AttestationPolicy::Hardware)
-            {
-                return Err(EnrollmentError::AttestationPolicy);
+    fn read_state(path: &Path, identity: &Identity) -> Result<State, EnrollmentError> {
+        let state = match File::open(path) {
+            Ok(file) => {
+                #[cfg(unix)]
+                check_state_file(path, &file).map_err(EnrollmentError::State)?;
+                let bytes = read_bounded(file, MAX_STATE_BYTES).map_err(EnrollmentError::State)?;
+                serde_json::from_slice(&bytes).map_err(|_| EnrollmentError::InvalidState)?
             }
-            policy.approval_keys.push(ApprovalKeyConfig::WebAuthn {
-                credential_id: key.credential_id.clone(),
-                public_key_cose: key.public_key_cose.clone(),
-                rp_id: rp_id.clone(),
-                origins: origins.clone(),
-            });
+            Err(error) if error.kind() == io::ErrorKind::NotFound => State {
+                identity: identity.clone(),
+                challenge: None,
+                keys: Vec::new(),
+            },
+            Err(error) => return Err(EnrollmentError::State(error)),
+        };
+        if state.identity != *identity {
+            return Err(EnrollmentError::InvalidState);
         }
-        Ok(())
+        Ok(state)
+    }
+
+    pub(super) fn read_keys(
+        path: &Path,
+        identity: &Identity,
+        policy: &Policy,
+    ) -> Result<Vec<ApprovalKeyConfig>, EnrollmentError> {
+        let (rp_id, origins) = relying_party(policy)?;
+        let hardware = policy.attestation_policy == AttestationPolicy::Hardware;
+        Self::read_state(path, identity)?
+            .keys
+            .into_iter()
+            .map(|key| {
+                if key.rp_id != rp_id
+                    || (hardware && key.attestation_policy != AttestationPolicy::Hardware)
+                {
+                    return Err(EnrollmentError::AttestationPolicy);
+                }
+                Ok(ApprovalKeyConfig::WebAuthn {
+                    credential_id: key.credential_id,
+                    public_key_cose: key.public_key_cose,
+                    rp_id: rp_id.into(),
+                    origins: origins.to_vec(),
+                })
+            })
+            .collect()
     }
 
     pub fn challenge(&mut self, policy: &Policy) -> Result<String, EnrollmentError> {
@@ -241,11 +264,7 @@ impl Enrollment {
         let audit_digest = key.audit_digest()?;
         let attestation_policy = key.attestation_policy;
         self.state.keys.push(key);
-        self.save_key_change(
-            ApprovalKeyEvent::ApprovalKeyAdd,
-            &audit_digest,
-            attestation_policy,
-        )
+        self.save_key_change(KeyChange::Add, &audit_digest, attestation_policy)
     }
 
     pub fn remove(&mut self, credential_id: &str) -> Result<(), EnrollmentError> {
@@ -255,39 +274,64 @@ impl Enrollment {
             .iter()
             .position(|key| key.credential_id == credential_id)
             .ok_or(EnrollmentError::MissingKey)?;
+        let audit_digest = self.state.keys[index].audit_digest()?;
         let key = self.state.keys.remove(index);
-        self.save_key_change(
-            ApprovalKeyEvent::ApprovalKeyRemove,
-            &key.audit_digest()?,
-            key.attestation_policy,
-        )
+        self.save_key_change(KeyChange::Remove, &audit_digest, key.attestation_policy)
     }
 
     fn save_key_change(
         &self,
-        event: ApprovalKeyEvent,
+        change: KeyChange,
         audit_digest: &str,
         attestation_policy: AttestationPolicy,
     ) -> Result<(), EnrollmentError> {
         let temp = self.stage().map_err(EnrollmentError::State)?;
-        let warning = match event {
-            ApprovalKeyEvent::ApprovalKeyAdd => attestation_policy.warning(),
-            ApprovalKeyEvent::ApprovalKeyRemove => None,
+        self.commit_key_change(temp, change, audit_digest, attestation_policy)
+    }
+
+    fn commit_key_change(
+        &self,
+        temp: tempfile::NamedTempFile,
+        change: KeyChange,
+        audit_digest: &str,
+        attestation_policy: AttestationPolicy,
+    ) -> Result<(), EnrollmentError> {
+        use ApprovalKeyEvent::*;
+        let (intent, success, failure, warning) = match change {
+            KeyChange::Add => (
+                ApprovalKeyAddIntent,
+                ApprovalKeyAdd,
+                ApprovalKeyAddFailed,
+                attestation_policy.warning(),
+            ),
+            KeyChange::Remove => (
+                ApprovalKeyRemoveIntent,
+                ApprovalKeyRemove,
+                ApprovalKeyRemoveFailed,
+                None,
+            ),
         };
-        Audit::open(Some(&self.audit_path))
-            .and_then(|mut audit| {
-                audit.approval_key(&ApprovalKeyRecord {
+        let mut audit = Audit::open(Some(&self.audit_path)).map_err(EnrollmentError::Audit)?;
+        Journal::sync_parent(&self.audit_path).map_err(EnrollmentError::Audit)?;
+        let change_id = uuid::Uuid::new_v4().to_string();
+        let mut record = |event| {
+            audit
+                .approval_key(&ApprovalKeyRecord {
                     event,
                     account_id: &self.state.identity.account_id,
                     pilot_id: &self.state.identity.pilot_id,
                     recorded_at_ms: unix_ms(),
+                    change_id: &change_id,
                     credential_id_sha256: audit_digest,
                     attestation_policy: attestation_policy.name(),
                     warning,
                 })
-            })
-            .map_err(EnrollmentError::Audit)?;
-        self.persist(temp).map_err(EnrollmentError::State)
+                .map_err(EnrollmentError::Audit)
+        };
+        record(intent)?;
+        let result = self.persist(temp);
+        record(if result.is_ok() { success } else { failure })?;
+        result.map_err(EnrollmentError::State)
     }
 
     fn save(&self) -> io::Result<()> {
@@ -302,11 +346,14 @@ impl Enrollment {
                 "oversized approval key state",
             ));
         }
-        let parent = self
-            .path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty());
-        let mut temp = tempfile::NamedTempFile::new_in(parent.unwrap_or_else(|| Path::new(".")))?;
+        let mut temp = tempfile::NamedTempFile::new_in(state_parent(&self.path))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temp.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            check_state_file(&self.path, temp.as_file())?;
+        }
         temp.write_all(&bytes)?;
         temp.as_file().sync_all()?;
         Ok(temp)
@@ -324,6 +371,59 @@ impl StoredPasskey {
             .ok_or(EnrollmentError::InvalidState)?;
         Ok(hex::encode(Sha256::digest(bytes)))
     }
+}
+
+pub(super) fn state_lock(path: &Path, exclusive: bool) -> Result<File, EnrollmentError> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(unix)]
+    if state_owner(path).map_err(EnrollmentError::Lock)? != rustix::process::geteuid().as_raw() {
+        return Err(EnrollmentError::ServiceUser);
+    }
+    let lock = options
+        .open(sidecar(path, ".lock"))
+        .map_err(EnrollmentError::Lock)?;
+    #[cfg(unix)]
+    check_state_file(path, &lock).map_err(EnrollmentError::Lock)?;
+    if exclusive {
+        fs2::FileExt::try_lock_exclusive(&lock)
+    } else {
+        fs2::FileExt::try_lock_shared(&lock)
+    }
+    .map_err(EnrollmentError::Lock)?;
+    Ok(lock)
+}
+
+fn state_parent(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+#[cfg(unix)]
+fn state_owner(path: &Path) -> io::Result<u32> {
+    use std::os::unix::fs::MetadataExt;
+    Ok(std::fs::metadata(state_parent(path))?.uid())
+}
+
+#[cfg(unix)]
+fn check_state_file(path: &Path, file: &File) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.uid() != state_owner(path)?
+        || metadata.mode() & 0o777 != 0o600
+    {
+        return Err(io::Error::other(
+            "approval key state and lock must be regular files owned by the Pilot service user with mode 0600",
+        ));
+    }
+    Ok(())
 }
 
 fn relying_party(policy: &Policy) -> Result<(&str, &[String]), EnrollmentError> {
@@ -514,4 +614,89 @@ fn read_bounded(file: File, limit: usize) -> io::Result<Vec<u8>> {
         ));
     }
     Ok(bytes)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    #[test]
+    fn approval_state_and_lock_require_service_owned_private_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval-keys.json");
+        let lock_path = sidecar(&path, ".lock");
+        drop(state_lock(&path, true).unwrap());
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            state_lock(&path, true),
+            Err(EnrollmentError::Lock(_))
+        ));
+
+        let identity = Identity {
+            account_id: "account".into(),
+            pilot_id: "pilot".into(),
+        };
+        let state = State {
+            identity: identity.clone(),
+            challenge: None,
+            keys: Vec::new(),
+        };
+        fs::write(&path, serde_json::to_vec(&state).unwrap()).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            Enrollment::read_state(&path, &identity),
+            Err(EnrollmentError::State(_))
+        ));
+    }
+
+    #[test]
+    fn failed_atomic_replace_audits_intent_and_failure_and_keeps_active_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("approval-keys.json");
+        let mut enrollment = Enrollment {
+            _lock: state_lock(&path, true).unwrap(),
+            audit_path: sidecar(&path, ".audit.jsonl"),
+            path,
+            state: State {
+                identity: Identity {
+                    account_id: "account".into(),
+                    pilot_id: "pilot".into(),
+                },
+                challenge: None,
+                keys: vec![StoredPasskey {
+                    credential_id: "Y3JlZGVudGlhbA".into(),
+                    public_key_cose: "test".into(),
+                    rp_id: "console.example.test".into(),
+                    attestation_policy: AttestationPolicy::Hardware,
+                }],
+            },
+        };
+        enrollment.save().unwrap();
+        let digest = enrollment.state.keys.pop().unwrap().audit_digest().unwrap();
+        let replacement = enrollment.stage().unwrap();
+        fs::remove_file(replacement.path()).unwrap();
+
+        assert!(matches!(
+            enrollment.commit_key_change(
+                replacement,
+                KeyChange::Remove,
+                &digest,
+                AttestationPolicy::Hardware
+            ),
+            Err(EnrollmentError::State(_))
+        ));
+        let active = Enrollment::read_state(&enrollment.path, &enrollment.state.identity).unwrap();
+        assert_eq!(active.keys.len(), 1);
+        assert_eq!(active.keys[0].audit_digest().unwrap(), digest);
+        let audit = fs::read_to_string(&enrollment.audit_path).unwrap();
+        let audit: Vec<serde_json::Value> = audit
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(audit.len(), 2);
+        assert_eq!(audit[0]["event"], "approval_key_remove_intent");
+        assert_eq!(audit[1]["event"], "approval_key_remove_failed");
+        assert_eq!(audit[0]["change_id"], audit[1]["change_id"]);
+    }
 }

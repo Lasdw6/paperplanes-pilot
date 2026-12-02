@@ -2,7 +2,8 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use pilot_proto::{
     ApprovalToken, ErrorCode, Identity, MAX_SAFE_JSON_INTEGER, Op, Params, valid_identifier,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     fs::{self, File, OpenOptions},
@@ -39,7 +40,7 @@ pub enum ConfigError {
     ProvisionJournal(#[source] std::io::Error),
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub identity: Identity,
@@ -50,18 +51,18 @@ pub struct Config {
     pub audit: Option<AuditConfig>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsoleConfig {
     pub url: Url,
-    pub ca_cert: PathBuf,
+    pub ca_cert: Option<PathBuf>,
     pub client_cert: PathBuf,
     pub client_key: PathBuf,
     pub client_ca_cert: Option<PathBuf>,
     pub renewed_credentials: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct RuntimeConfig {
     pub url: Url,
@@ -70,13 +71,13 @@ pub struct RuntimeConfig {
     pub admin_token_env: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditConfig {
     pub file: PathBuf,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Policy {
     pub allowed_ops: HashSet<Op>,
@@ -94,7 +95,7 @@ pub struct Policy {
     pub attestation_roots: Option<PathBuf>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum ApprovalKeyConfig {
     Ed25519 {
@@ -158,12 +159,12 @@ impl Config {
 
         let directory = path.parent().unwrap_or_else(|| Path::new("."));
         let relative_paths = [
-            &mut config.console.ca_cert,
             &mut config.console.client_cert,
             &mut config.console.client_key,
         ];
         for path in relative_paths
             .into_iter()
+            .chain(config.console.ca_cert.iter_mut())
             .chain(config.console.client_ca_cert.iter_mut())
             .chain(config.console.renewed_credentials.iter_mut())
             .chain(config.policy.replay_journal.iter_mut())
@@ -178,7 +179,7 @@ impl Config {
         }
         if let Some(bundle) = &config.console.renewed_credentials
             && [
-                Some(&config.console.ca_cert),
+                config.console.ca_cert.as_ref(),
                 Some(&config.console.client_cert),
                 Some(&config.console.client_key),
                 config.console.client_ca_cert.as_ref(),
@@ -202,15 +203,26 @@ impl Config {
         Ok(config)
     }
 
-    pub fn load_approval_keys(
-        &mut self,
-        enrollment: Option<&Enrollment>,
-    ) -> Result<(), EnrollmentError> {
-        if let Some(enrollment) = enrollment {
-            enrollment.load_keys(&mut self.policy)?;
+    pub fn approval_fingerprints(&self) -> Result<Vec<String>, EnrollmentError> {
+        let mut fingerprints = self
+            .policy
+            .verification_keys()?
+            .ed25519
+            .iter()
+            .map(|key| format!("ed25519 {}", hex::encode(Sha256::digest(key.as_bytes()))))
+            .collect::<Vec<_>>();
+        if let Some(path) = &self.policy.approval_key_state {
+            let keys = Enrollment::read_keys(path, &self.identity, &self.policy)?;
+            let keys = self.policy.verification_keys_with(&keys)?;
+            for id in keys.webauthn.keys() {
+                let bytes = webauthn::decode(id, webauthn::MAX_CREDENTIAL_ID_BYTES)
+                    .ok_or(EnrollmentError::InvalidState)?;
+                fingerprints.push(format!("webauthn {}", hex::encode(Sha256::digest(bytes))));
+            }
         }
-        self.policy.validate()?;
-        Ok(())
+        fingerprints.sort();
+        fingerprints.dedup();
+        Ok(fingerprints)
     }
 
     fn validate_enrollment_paths(&self) -> Result<(), ConfigError> {
@@ -227,7 +239,7 @@ impl Config {
             Some(state),
             Some(&lock),
             Some(audit),
-            Some(&self.console.ca_cert),
+            self.console.ca_cert.as_ref(),
             Some(&self.console.client_cert),
             Some(&self.console.client_key),
             self.console.client_ca_cert.as_ref(),
@@ -250,7 +262,7 @@ impl Config {
         Ok(())
     }
 
-    fn validate(&self) -> Result<(), ConfigError> {
+    pub fn validate(&self) -> Result<(), ConfigError> {
         if !self.identity.valid() {
             return Err(ConfigError::Invalid("invalid account_id or pilot_id"));
         }
@@ -304,8 +316,7 @@ impl Config {
                 "remove WebAuthn blocks from the config and enroll passkeys with approval-key add",
             ));
         }
-        self.policy.validate_settings()?;
-        self.policy.verification_keys()?;
+        self.policy.validate()?;
         if self.policy.approval_key_state.is_some() {
             if !self
                 .policy
@@ -349,15 +360,7 @@ impl Policy {
 
     fn validate(&self) -> Result<(), ConfigError> {
         self.validate_settings()?;
-        let keys = self.verification_keys()?;
-        if self.allowed_ops.contains(&Op::SandboxesDelete)
-            && keys.ed25519.is_empty()
-            && keys.webauthn.is_empty()
-        {
-            return Err(ConfigError::Invalid(
-                "allowing sandbox deletes requires an approval public key",
-            ));
-        }
+        self.verification_keys()?;
         if self.uses_approval_journal() && self.replay_journal.is_none() {
             return Err(ConfigError::Invalid(
                 "approval verification requires a replay journal",
@@ -369,13 +372,21 @@ impl Policy {
     fn uses_approval_journal(&self) -> bool {
         self.allowed_ops.contains(&Op::SandboxesDelete)
             || (self.allowed_ops.iter().any(|op| op.accepts_webauthn())
-                && self
-                    .approval_keys
-                    .iter()
-                    .any(|key| matches!(key, ApprovalKeyConfig::WebAuthn { .. })))
+                && (self.approval_key_state.is_some()
+                    || self
+                        .approval_keys
+                        .iter()
+                        .any(|key| matches!(key, ApprovalKeyConfig::WebAuthn { .. }))))
     }
 
     fn verification_keys(&self) -> Result<ApprovalKeys, ConfigError> {
+        self.verification_keys_with(&[])
+    }
+
+    fn verification_keys_with(
+        &self,
+        local_keys: &[ApprovalKeyConfig],
+    ) -> Result<ApprovalKeys, ConfigError> {
         let ed25519 = self
             .approval_public_keys_hex
             .iter()
@@ -386,7 +397,7 @@ impl Policy {
             ed25519,
             ..ApprovalKeys::default()
         };
-        for key in &self.approval_keys {
+        for key in self.approval_keys.iter().chain(local_keys) {
             match key {
                 ApprovalKeyConfig::Ed25519 { public_key_hex } => {
                     keys.ed25519.push(decode_key(public_key_hex)?);
@@ -415,13 +426,28 @@ impl Policy {
             .collect()
     }
 
+    pub fn allowed_profiles(&self) -> Vec<String> {
+        let mut profiles: Vec<_> = self.allowed_profiles.iter().cloned().collect();
+        profiles.sort();
+        profiles
+    }
+
+    pub fn journal_status(&self) -> &'static str {
+        let Some(path) = &self.replay_journal else {
+            return "not configured";
+        };
+        match Journal::inspect(path) {
+            Ok(()) => "healthy",
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => "missing",
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                "locked by another process"
+            }
+            Err(_) => "unavailable or malformed",
+        }
+    }
+
     pub fn init_state(&self) -> Result<(), ConfigError> {
         self.validate()?;
-        if !self.uses_approval_journal() {
-            return Err(ConfigError::Invalid(
-                "init-state requires an operation that uses the approval journal",
-            ));
-        }
         let path = self
             .replay_journal
             .as_deref()
@@ -451,6 +477,7 @@ fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
 }
 
 struct Journal {
+    path: PathBuf,
     file: File,
     seen: HashSet<[u8; 16]>,
     failed: bool,
@@ -484,8 +511,25 @@ impl Journal {
         let mut file = OpenOptions::new().read(true).write(true).open(path)?;
         fs2::FileExt::try_lock_exclusive(&file)?;
         Self::sync_parent(path)?;
+        let seen = Self::read(&mut file)?;
+        Ok(Self {
+            path: path.into(),
+            file,
+            seen,
+            failed: false,
+        })
+    }
+
+    fn inspect(path: &Path) -> std::io::Result<()> {
+        let mut file = File::open(path)?;
+        fs2::FileExt::try_lock_shared(&file)?;
+        Self::read(&mut file)?;
+        Ok(())
+    }
+
+    fn read(file: &mut File) -> std::io::Result<HashSet<[u8; 16]>> {
         let mut seen = HashSet::new();
-        let mut reader = BufReader::new(&mut file);
+        let mut reader = BufReader::new(file);
         let mut record = [0; 33];
         while !reader.fill_buf()?.is_empty() {
             use std::io::Read;
@@ -502,15 +546,33 @@ impl Journal {
                 ));
             }
         }
-        Ok(Self {
-            file,
-            seen,
-            failed: false,
-        })
+        Ok(seen)
+    }
+
+    fn status(&self) -> &'static str {
+        if self.failed {
+            return "write failed";
+        }
+        let Ok(named) = fs::metadata(&self.path) else {
+            return "missing or unavailable";
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if !self.file.metadata().is_ok_and(|locked| {
+                locked.dev() == named.dev() && locked.ino() == named.ino() && locked.nlink() > 0
+            }) {
+                return "replaced or unavailable";
+            }
+        }
+        if !named.is_file() {
+            return "replaced or unavailable";
+        }
+        "healthy"
     }
 
     fn consume(&mut self, nonce: [u8; 16]) -> Result<(), ErrorCode> {
-        if self.failed {
+        if self.status() != "healthy" {
             return Err(ErrorCode::Internal);
         }
         if self.seen.contains(&nonce) {
@@ -527,6 +589,9 @@ impl Journal {
             return Err(ErrorCode::Internal);
         }
         self.seen.insert(nonce);
+        if self.status() != "healthy" {
+            return Err(ErrorCode::Internal);
+        }
         Ok(())
     }
 }
@@ -598,8 +663,49 @@ impl Guard {
         Ok(())
     }
 
+    pub fn journal_status(&self) -> &'static str {
+        self.journal.as_ref().map_or("inactive", Journal::status)
+    }
+
+    // Keep this lock through the runtime call so a successful local removal
+    // cannot race with dispatch of an approval verified using the retired key.
+    pub fn verify_current_approval(
+        &self,
+        op: Op,
+        params: &Params,
+        approval: Option<&ApprovalToken>,
+        now_ms: u64,
+    ) -> Result<([u8; 16], Option<File>), ErrorCode> {
+        if let Some(path) = &self.policy.approval_key_state
+            && matches!(approval, Some(ApprovalToken::WebAuthn(_)))
+        {
+            let lock = enrollment::state_lock(path, false).map_err(|_| ErrorCode::Internal)?;
+            let snapshot = Enrollment::read_keys(path, &self.identity, &self.policy)
+                .map_err(|_| ErrorCode::Internal)?;
+            let keys = self
+                .policy
+                .verification_keys_with(&snapshot)
+                .map_err(|_| ErrorCode::Internal)?;
+            let nonce = self.verify_with_keys(&keys, op, params, approval, now_ms)?;
+            return Ok((nonce, Some(lock)));
+        }
+        self.verify_approval(op, params, approval, now_ms)
+            .map(|nonce| (nonce, None))
+    }
+
     pub fn verify_approval(
         &self,
+        op: Op,
+        params: &Params,
+        approval: Option<&ApprovalToken>,
+        now_ms: u64,
+    ) -> Result<[u8; 16], ErrorCode> {
+        self.verify_with_keys(&self.keys, op, params, approval, now_ms)
+    }
+
+    fn verify_with_keys(
+        &self,
+        keys: &ApprovalKeys,
         op: Op,
         params: &Params,
         approval: Option<&ApprovalToken>,
@@ -623,16 +729,14 @@ impl Guard {
                     decode_hex::<64>(&approval.signature).ok_or(ErrorCode::ApprovalInvalid)?;
                 let signature = Signature::from_bytes(&signature);
                 op.always_human()
-                    && self
-                        .keys
+                    && keys
                         .ed25519
                         .iter()
                         .any(|key| key.verify_strict(&message, &signature).is_ok())
             }
             ApprovalToken::WebAuthn(approval) => {
                 op.accepts_webauthn()
-                    && self
-                        .keys
+                    && keys
                         .webauthn
                         .get(&approval.credential_id)
                         .is_some_and(|key| key.verify(approval, &message))
@@ -648,6 +752,9 @@ impl Guard {
             return Err(ErrorCode::ApprovalInvalid);
         }
         let journal = self.journal.as_ref().ok_or(ErrorCode::Internal)?;
+        if journal.status() != "healthy" {
+            return Err(ErrorCode::Internal);
+        }
         if journal.seen.contains(&nonce) {
             return Err(ErrorCode::ApprovalReplayed);
         }
