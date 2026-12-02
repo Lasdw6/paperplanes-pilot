@@ -439,6 +439,8 @@ pub enum FromPilot {
         versions: Vec<String>,
         capabilities: Vec<Op>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        allowed_ops: Option<Vec<Op>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         allowed_profiles: Option<Vec<String>>,
         pilot_version: String,
         #[serde(default, skip_serializing_if = "is_false")]

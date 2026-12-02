@@ -48,6 +48,13 @@
             "type": "string"
           }
         },
+        "allowed_ops": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        },
         "allowed_profiles": {
           "type": "array",
           "uniqueItems": true,

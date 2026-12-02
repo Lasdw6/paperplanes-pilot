@@ -54,6 +54,9 @@ pub struct Options {
     approval_origin: Vec<String>,
     #[arg(long)]
     approval_rp_id: Option<String>,
+    /// Install read-only access even if the bundle enables lifecycle operations
+    #[arg(long, conflicts_with = "allow_lifecycle")]
+    read_only: bool,
     /// Permit create, pause, resume and human-approved delete
     #[arg(long)]
     allow_lifecycle: bool,
@@ -278,6 +281,8 @@ fn enrollment_config(
         .map_or_else(Policy::default, |config| Policy {
             allowed_ops: config.policy.allowed_ops.clone(),
             allowed_profiles: config.policy.allowed_profiles.clone(),
+            requests_per_minute: config.policy.requests_per_minute,
+            max_concurrent_sandboxes: config.policy.max_concurrent_sandboxes,
             approval_rp_id: config.policy.approval_rp_id.clone(),
             approval_origins: config.policy.approval_origins.clone(),
             ..Policy::default()
@@ -292,7 +297,23 @@ fn enrollment_config(
     if bundled.is_none() {
         policy.allowed_ops.extend(read_ops);
     }
-    policy.allowed_ops.retain(|op| read_ops.contains(op));
+    // The published console template is an installer default. A bundle cannot
+    // extend it without a host operator explicitly selecting lifecycle access.
+    let use_bundled_policy = !options.read_only
+        && !options.allow_lifecycle
+        && policy
+            .allowed_ops
+            .iter()
+            .all(|op| read_ops.contains(op) || LIFECYCLE.contains(op))
+        && LIFECYCLE.iter().any(|op| policy.allowed_ops.contains(op))
+        && policy.allowed_profiles.len() == 1
+        && policy.allowed_profiles.contains("agent")
+        && (1..=2).contains(&policy.max_concurrent_sandboxes)
+        && (1..=60).contains(&policy.requests_per_minute);
+    if !use_bundled_policy {
+        policy.allowed_ops.retain(|op| read_ops.contains(op));
+        policy.requests_per_minute = Policy::default().requests_per_minute;
+    }
 
     if !options.approval_origin.is_empty() {
         policy.approval_origins.clone_from(&options.approval_origin);
@@ -324,14 +345,18 @@ fn enrollment_config(
         policy.attestation_policy = AttestationPolicy::Any;
     }
 
-    let lifecycle = options.allow_lifecycle
-        || (interactive
-            && matches!(
-                prompt("Permit sandbox create, pause, resume and human-approved delete? [y/N]")?
+    let choose_lifecycle = !use_bundled_policy
+        && !options.read_only
+        && (options.allow_lifecycle
+            || (interactive
+                && matches!(
+                    prompt(
+                        "Permit sandbox create, pause, resume and human-approved delete? [y/N]"
+                    )?
                     .as_str(),
-                "y" | "Y" | "yes"
-            ));
-    if lifecycle {
+                    "y" | "Y" | "yes"
+                )));
+    if choose_lifecycle {
         policy.allowed_ops.extend(LIFECYCLE);
         let profiles = if !options.profile.is_empty() {
             options.profile.clone()
@@ -361,7 +386,7 @@ fn enrollment_config(
                 "lifecycle requires at least one allowed profile and a positive sandbox limit",
             ));
         }
-    } else {
+    } else if !use_bundled_policy {
         policy.allowed_profiles.clear();
         policy.max_concurrent_sandboxes = 0;
     }
@@ -594,6 +619,7 @@ mod tests {
             runtime_url: None,
             approval_origin: vec!["https://console.example.com".into()],
             approval_rp_id: None,
+            read_only: false,
             allow_lifecycle: false,
             profile: Vec::new(),
             max_sandboxes: None,
@@ -652,6 +678,69 @@ mod tests {
             toml::to_string(&supplied).unwrap().into_bytes(),
         );
         assert!(enrollment_config(&selected, &files, identity()).is_err());
+    }
+
+    #[test]
+    fn current_console_template_needs_no_policy_flags() {
+        let mut options = options();
+        options.gateway_url = None;
+        options.approval_origin.clear();
+        let template = r#"
+[identity]
+account_id = "account-1"
+pilot_id = "pilot-1"
+[console]
+url = "wss://gateway.example.com/pilot"
+ca_cert = "console-ca.pem"
+client_ca_cert = "pilot-client-ca.pem"
+renewed_credentials = "/var/lib/pilot/client-credentials.pem"
+client_cert = "pilot-client.pem"
+client_key = "pilot-client.key"
+[runtime]
+url = "http://127.0.0.1:8080"
+operate_token_env = "PILOT_RUNTIME_OPERATE_TOKEN"
+admin_token_env = "PILOT_RUNTIME_ADMIN_TOKEN"
+[policy]
+allowed_ops = [
+    "runtime.health", "runtime.sandboxes.list", "runtime.sandboxes.get",
+    "runtime.profiles.list", "pilot.info", "runtime.sandboxes.create",
+    "runtime.sandboxes.pause", "runtime.sandboxes.resume", "runtime.sandboxes.delete",
+]
+requests_per_minute = 60
+max_concurrent_sandboxes = 2
+allowed_profiles = ["agent"]
+approval_rp_id = "console.example.com"
+approval_origins = ["https://console.example.com"]
+approval_key_state = "/var/lib/pilot/approval-keys.json"
+replay_journal = "/var/lib/pilot/used-approvals.log"
+attestation_policy = "hardware"
+"#;
+        let expected: Config = toml::from_str(template).unwrap();
+        let files = HashMap::from([("pilot.toml".into(), template.as_bytes().to_vec())]);
+        let actual = enrollment_config(&options, &files, identity()).unwrap();
+        assert_eq!(actual.policy.allowed_ops, expected.policy.allowed_ops);
+        assert_eq!(
+            actual.policy.allowed_profiles,
+            expected.policy.allowed_profiles
+        );
+        assert_eq!(actual.policy.max_concurrent_sandboxes, 2);
+        assert_eq!(actual.policy.requests_per_minute, 60);
+        assert_eq!(actual.console.url, expected.console.url);
+        assert_eq!(
+            actual.policy.approval_origins,
+            expected.policy.approval_origins
+        );
+
+        options.read_only = true;
+        let read_only = enrollment_config(&options, &files, identity()).unwrap();
+        assert!(read_only.policy.allowed_ops.contains(&Op::ProfilesList));
+        assert!(
+            read_only
+                .policy
+                .allowed_ops
+                .is_disjoint(&LIFECYCLE.into_iter().collect())
+        );
+        assert!(read_only.policy.allowed_profiles.is_empty());
     }
 
     #[test]

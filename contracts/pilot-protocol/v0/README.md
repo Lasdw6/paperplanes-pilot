@@ -10,7 +10,7 @@ Each message is a UTF-8 JSON object in one WebSocket text message of up to 256 K
 
 | Sender | Type | Contents |
 | --- | --- | --- |
-| Pilot | `hello` | `identity`, supported `versions`, local operation `capabilities`, optional `allowed_profiles`, and `pilot_version` |
+| Pilot | `hello` | `identity`, supported `versions`, local operation `capabilities`, optional `allowed_ops` and `allowed_profiles`, and `pilot_version` |
 | Console | `hello_ack` | Selected `version` |
 | Pilot | `cert_renewal_request` | `request_id` and `csr_pem` |
 | Console | `cert_renewal_response` | Same `request_id` and optional `cert_chain_pem` |
@@ -19,7 +19,7 @@ Each message is a UTF-8 JSON object in one WebSocket text message of up to 256 K
 | Console | `request` | `request` envelope |
 | Pilot | `response` | `response` envelope |
 
-The existing `capabilities` array lists operations. An empty `allowed_profiles` array means no profiles may be created. An omitted array means the Pilot does not report its allowlist. The console can intersect the advertised IDs with the runtime profile list. Pilot still enforces local policy on every request.
+The optional `allowed_ops` array mirrors the existing `capabilities` operation list for v0 compatibility. An empty `allowed_profiles` array means no profiles may be created. An omitted array means the Pilot does not report its allowlist. The console can intersect the advertised IDs with the runtime profile list. Pilot still enforces local policy on every request.
 
 Pilot sends `hello` immediately after the upgrade. The console must return `hello_ack` with `version: "v0"` before any operation. Capabilities advertise locally allowed operation names. Admitted requests go through the guard. Pilot sends a heartbeat every 10 seconds when no heartbeat is outstanding and reconnects after 30 seconds without its acknowledgment. Each reconnect delay is sampled uniformly from zero to the current cap. The cap starts at 1 second and doubles up to 30 seconds across short-lived failures. A stable session resets the cap.
 

@@ -493,6 +493,7 @@ replay_journal = "replay.log"
             identity: reported,
             versions,
             capabilities,
+            allowed_ops,
             allowed_profiles,
             pilot_version,
             cert_renewal: false,
@@ -502,6 +503,7 @@ replay_journal = "replay.log"
             assert_eq!(pilot_version, env!("CARGO_PKG_VERSION"));
             assert!(capabilities.contains(&Op::SandboxesDelete));
             assert!(!capabilities.contains(&Op::ProfilesList));
+            assert_eq!(allowed_ops.as_deref(), Some(capabilities.as_slice()));
             assert_eq!(allowed_profiles, Some(vec!["agent".into()]));
         }
         message => panic!("expected hello, got {message:?}"),

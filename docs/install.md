@@ -30,7 +30,7 @@ sudo pilot setup --bundle pilot-enrollment.zip
 
 Setup installs root-controlled configuration and credentials, provisions the replay journal, and enables and starts `pilot.service`. It prompts for tokens with input hidden. For automation, add `--tokens-stdin` and pipe the operate and admin tokens in that order, one per line. For a bundle without `pilot.toml`, also pass `--gateway-url wss://gateway.example.com/pilot` and `--approval-origin https://console.example.com`, or enter them at the prompts. Use `--approval-origin` with older configs that omit it and `--approval-rp-id` when the RP ID differs from the browser origin's host.
 
-Choose lifecycle access at the prompt, or pass `--allow-lifecycle --profile agent --max-sandboxes 2`. Repeat `--profile` for each allowed profile. Use `--runtime-url` for a different literal loopback or HTTPS runtime origin. Re-running setup for the same enrollment preserves the installed config, tokens, keys, and journal.
+The current console bundle enables create, pause, resume, and human-approved delete for the `agent` profile, with a two-sandbox cap. Add `--read-only` to keep inventory access only. With an older bundle, choose lifecycle access at the prompt or pass `--allow-lifecycle --profile agent --max-sandboxes 2`. Repeat `--profile` for each allowed profile. Use `--runtime-url` for a different literal loopback or HTTPS runtime origin. Re-running setup for the same enrollment preserves the installed config, tokens, keys, and journal.
 
 ## 3. Enroll a passkey while Pilot runs
 

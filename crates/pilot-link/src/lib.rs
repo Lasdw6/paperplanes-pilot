@@ -452,6 +452,7 @@ impl Link {
                 identity: self.identity.clone(),
                 versions: vec![VERSION.into()],
                 capabilities: self.capabilities.clone(),
+                allowed_ops: Some(self.capabilities.clone()),
                 allowed_profiles: Some(self.allowed_profiles.clone()),
                 pilot_version: self.pilot_version.into(),
                 cert_renewal: self.renewal.is_some(),
