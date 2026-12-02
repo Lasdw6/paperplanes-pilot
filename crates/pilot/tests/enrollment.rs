@@ -281,12 +281,12 @@ fn failure(output: &Output, error: &str) {
 #[test]
 fn cli_challenge_and_tofu_keys_survive_processes_and_are_audited() {
     let f = Fixture::new("attestation_policy = \"any\"");
+    success(&f.cmd(&["init-state"]));
     let challenge = f.challenge();
     let response = f.registration(&challenge).response(Attestation::None);
     let output = f.add(&response);
     success(&output);
     assert!(String::from_utf8_lossy(&output.stderr).contains("Trust on first use"));
-    success(&f.cmd(&["init-state"]));
 
     failure(&f.add(&response), "fresh approval-key challenge");
     let next = f.challenge();
@@ -301,7 +301,7 @@ fn cli_challenge_and_tofu_keys_survive_processes_and_are_audited() {
         "--credential-id",
         &f.credential_id(),
     ]));
-    failure(&f.cmd(&["init-state"]), "requires an approval public key");
+    failure(&f.cmd(&["init-state"]), "journal must be new");
 
     let audit = f.audit();
     assert_eq!(audit.len(), 2);

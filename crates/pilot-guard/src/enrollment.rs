@@ -40,7 +40,7 @@ impl AttestationPolicy {
         (self == Self::Any).then_some(TOFU_WARNING)
     }
 
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Hardware => "hardware",
             Self::Any => "any",
@@ -53,7 +53,7 @@ pub enum EnrollmentError {
     #[error(transparent)]
     Config(#[from] ConfigError),
     #[error(
-        "could not open or lock the approval key state; stop Pilot before managing passkeys: {0}"
+        "could not open or lock the approval key state; retry if a local change or approval is in progress: {0}"
     )]
     Lock(#[source] io::Error),
     #[error("could not read or write approval key state: {0}")]
@@ -131,32 +131,8 @@ impl Enrollment {
         let Some(path) = &config.policy.approval_key_state else {
             return Ok(None);
         };
-        let mut options = OpenOptions::new();
-        options.create(true).read(true).write(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let lock = options
-            .open(sidecar(path, ".lock"))
-            .map_err(EnrollmentError::Lock)?;
-        fs2::FileExt::try_lock_exclusive(&lock).map_err(EnrollmentError::Lock)?;
-        let state = match File::open(path) {
-            Ok(file) => {
-                let bytes = read_bounded(file, MAX_STATE_BYTES).map_err(EnrollmentError::State)?;
-                serde_json::from_slice(&bytes).map_err(|_| EnrollmentError::InvalidState)?
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => State {
-                identity: config.identity.clone(),
-                challenge: None,
-                keys: Vec::new(),
-            },
-            Err(error) => return Err(EnrollmentError::State(error)),
-        };
-        if state.identity != config.identity {
-            return Err(EnrollmentError::InvalidState);
-        }
+        let lock = state_lock(path, true)?;
+        let state = Self::read_state(path, &config.identity)?;
         Ok(Some(Self {
             path: path.clone(),
             audit_path: config
@@ -168,24 +144,49 @@ impl Enrollment {
         }))
     }
 
-    pub(super) fn load_keys(&self, policy: &mut Policy) -> Result<(), EnrollmentError> {
-        let (rp_id, origins) = relying_party(policy)?;
-        let (rp_id, origins) = (rp_id.to_owned(), origins.to_vec());
-        let hardware = policy.attestation_policy == AttestationPolicy::Hardware;
-        for key in &self.state.keys {
-            if key.rp_id != rp_id
-                || (hardware && key.attestation_policy != AttestationPolicy::Hardware)
-            {
-                return Err(EnrollmentError::AttestationPolicy);
+    fn read_state(path: &Path, identity: &Identity) -> Result<State, EnrollmentError> {
+        let state = match File::open(path) {
+            Ok(file) => {
+                let bytes = read_bounded(file, MAX_STATE_BYTES).map_err(EnrollmentError::State)?;
+                serde_json::from_slice(&bytes).map_err(|_| EnrollmentError::InvalidState)?
             }
-            policy.approval_keys.push(ApprovalKeyConfig::WebAuthn {
-                credential_id: key.credential_id.clone(),
-                public_key_cose: key.public_key_cose.clone(),
-                rp_id: rp_id.clone(),
-                origins: origins.clone(),
-            });
+            Err(error) if error.kind() == io::ErrorKind::NotFound => State {
+                identity: identity.clone(),
+                challenge: None,
+                keys: Vec::new(),
+            },
+            Err(error) => return Err(EnrollmentError::State(error)),
+        };
+        if state.identity != *identity {
+            return Err(EnrollmentError::InvalidState);
         }
-        Ok(())
+        Ok(state)
+    }
+
+    pub(super) fn read_keys(
+        path: &Path,
+        identity: &Identity,
+        policy: &Policy,
+    ) -> Result<Vec<ApprovalKeyConfig>, EnrollmentError> {
+        let (rp_id, origins) = relying_party(policy)?;
+        let hardware = policy.attestation_policy == AttestationPolicy::Hardware;
+        Self::read_state(path, identity)?
+            .keys
+            .into_iter()
+            .map(|key| {
+                if key.rp_id != rp_id
+                    || (hardware && key.attestation_policy != AttestationPolicy::Hardware)
+                {
+                    return Err(EnrollmentError::AttestationPolicy);
+                }
+                Ok(ApprovalKeyConfig::WebAuthn {
+                    credential_id: key.credential_id,
+                    public_key_cose: key.public_key_cose,
+                    rp_id: rp_id.into(),
+                    origins: origins.to_vec(),
+                })
+            })
+            .collect()
     }
 
     pub fn challenge(&mut self, policy: &Policy) -> Result<String, EnrollmentError> {
@@ -324,6 +325,26 @@ impl StoredPasskey {
             .ok_or(EnrollmentError::InvalidState)?;
         Ok(hex::encode(Sha256::digest(bytes)))
     }
+}
+
+pub(super) fn state_lock(path: &Path, exclusive: bool) -> Result<File, EnrollmentError> {
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let lock = options
+        .open(sidecar(path, ".lock"))
+        .map_err(EnrollmentError::Lock)?;
+    if exclusive {
+        fs2::FileExt::try_lock_exclusive(&lock)
+    } else {
+        fs2::FileExt::try_lock_shared(&lock)
+    }
+    .map_err(EnrollmentError::Lock)?;
+    Ok(lock)
 }
 
 fn relying_party(policy: &Policy) -> Result<(&str, &[String]), EnrollmentError> {

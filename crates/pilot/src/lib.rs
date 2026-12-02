@@ -68,6 +68,10 @@ impl<R: Runtime> Pilot<R> {
         }
     }
 
+    pub async fn journal_status(&self) -> &'static str {
+        self.guard.lock().await.journal_status()
+    }
+
     fn audit(
         &self,
         call: &Call,
@@ -149,9 +153,9 @@ impl<R: Runtime> Pilot<R> {
 
         let verifies_approval =
             op.always_human() || matches!(request.approval, Some(ApprovalToken::WebAuthn(_)));
-        let nonce = if verifies_approval {
+        let (nonce, _approval_key_lock) = if verifies_approval {
             let verification =
-                guard.verify_approval(op, &params, request.approval.as_ref(), unix_ms());
+                guard.verify_current_approval(op, &params, request.approval.as_ref(), unix_ms());
             call.approval = match verification {
                 Ok(_) => ApprovalCheck::Verified,
                 Err(ErrorCode::ApprovalRequired) => ApprovalCheck::Missing,
@@ -160,9 +164,10 @@ impl<R: Runtime> Pilot<R> {
                 Err(ErrorCode::ApprovalReplayed) => ApprovalCheck::Replayed,
                 Err(_) => ApprovalCheck::Unavailable,
             };
-            Some(verification?)
+            let (nonce, lock) = verification?;
+            (Some(nonce), lock)
         } else {
-            None
+            (None, None)
         };
 
         if let Params::Create(_) = &params {

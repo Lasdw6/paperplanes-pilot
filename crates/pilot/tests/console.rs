@@ -471,6 +471,7 @@ replay_journal = "replay.log"
         tls,
         identity: identity.clone(),
         capabilities: policy.capabilities(),
+        allowed_profiles: policy.allowed_profiles(),
         renewal: None,
         pilot_version: env!("CARGO_PKG_VERSION"),
     };
@@ -492,6 +493,7 @@ replay_journal = "replay.log"
             identity: reported,
             versions,
             capabilities,
+            allowed_profiles,
             pilot_version,
             cert_renewal: false,
         } => {
@@ -500,6 +502,7 @@ replay_journal = "replay.log"
             assert_eq!(pilot_version, env!("CARGO_PKG_VERSION"));
             assert!(capabilities.contains(&Op::SandboxesDelete));
             assert!(!capabilities.contains(&Op::ProfilesList));
+            assert_eq!(allowed_profiles, Some(vec!["agent".into()]));
         }
         message => panic!("expected hello, got {message:?}"),
     }
@@ -740,6 +743,7 @@ impl TestSession {
             .unwrap(),
             identity: identity.clone(),
             capabilities: policy.capabilities(),
+            allowed_profiles: policy.allowed_profiles(),
             renewal: None,
             pilot_version: env!("CARGO_PKG_VERSION"),
         };
@@ -989,15 +993,20 @@ async fn disconnect_drains_and_audits_a_dispatched_create() {
 
 #[tokio::test]
 async fn renews_a_pilot_certificate_and_reconnects_with_the_persisted_pair() {
-    exercise_certificate_renewal(true).await;
+    exercise_certificate_renewal(true, false).await;
 }
 
 #[tokio::test]
 async fn rejected_renewal_keeps_the_previous_bundle_across_restarts() {
-    exercise_certificate_renewal(false).await;
+    exercise_certificate_renewal(false, false).await;
 }
 
-async fn exercise_certificate_renewal(accept_candidate: bool) {
+#[tokio::test]
+async fn local_renewal_requests_a_csr_before_the_scheduled_date() {
+    exercise_certificate_renewal(true, true).await;
+}
+
+async fn exercise_certificate_renewal(accept_candidate: bool, early: bool) {
     let dir = tempfile::tempdir().unwrap();
     let identity = Identity {
         account_id: "customer-1".into(),
@@ -1011,8 +1020,8 @@ async fn exercise_certificate_renewal(accept_candidate: bool) {
     let console = MockConsole::with_client_ca(&server_issuer, &client_issuer).await;
     let now = time::OffsetDateTime::now_utc();
     let mut bootstrap = CertificateParams::default();
-    bootstrap.not_before = now - time::Duration::days(25);
-    bootstrap.not_after = now + time::Duration::days(5);
+    bootstrap.not_before = now - time::Duration::days(if early { 2 } else { 25 });
+    bootstrap.not_after = now + time::Duration::days(if early { 28 } else { 5 });
     bootstrap.subject_alt_names = vec![SanType::URI(identity.san_uri().try_into().unwrap())];
     bootstrap.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
     let key = KeyPair::generate().unwrap();
@@ -1045,6 +1054,7 @@ async fn exercise_certificate_renewal(accept_candidate: bool) {
         renewal: Some(renewal),
         identity: identity.clone(),
         capabilities: vec![Op::Health],
+        allowed_profiles: Vec::new(),
         pilot_version: "test",
     };
     let pilot = Pilot::new(
@@ -1061,7 +1071,12 @@ async fn exercise_certificate_renewal(accept_candidate: bool) {
         Audit::open(None).unwrap(),
     );
     let (stop, shutdown) = watch::channel(false);
-    let run = tokio::spawn(async move { link.run(&pilot, shutdown).await.unwrap() });
+    let (control, local) = pilot_link::LinkControl::channel();
+    let run = tokio::spawn(async move {
+        link.run_with_control(&pilot, shutdown, control)
+            .await
+            .unwrap()
+    });
 
     let mut socket = console.accept(bootstrap.der().as_ref()).await;
     assert!(matches!(
@@ -1079,6 +1094,18 @@ async fn exercise_certificate_renewal(accept_candidate: bool) {
         },
     )
     .await;
+    let manual = if early {
+        timeout(Duration::from_secs(5), async {
+            while !local.status().connected {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        Some(tokio::spawn(async move { local.renew().await }))
+    } else {
+        None
+    };
     let FromPilot::CertRenewalRequest {
         request_id,
         csr_pem,
@@ -1154,6 +1181,9 @@ async fn exercise_certificate_renewal(accept_candidate: bool) {
         ),
         json!({"status": "ok"})
     );
+    if let Some(manual) = manual {
+        manual.await.unwrap().unwrap();
+    }
     let persisted = fs::read_to_string(&bundle).unwrap();
     if accept_candidate {
         let leaf_pem = renewed.pem();
@@ -1195,6 +1225,7 @@ async fn exercise_certificate_renewal(accept_candidate: bool) {
         renewal: None,
         identity: identity.clone(),
         capabilities: vec![Op::Health],
+        allowed_profiles: Vec::new(),
         pilot_version: "test",
     };
     let pilot = Pilot::new(
@@ -1587,5 +1618,171 @@ async fn passkey_approvals_enforce_uv_origin_and_exact_payload_before_runtime_di
         audit
             .iter()
             .any(|row| row["request_id"] == "delete" && row["approval"] == "consumed")
+    );
+}
+
+#[tokio::test]
+async fn live_passkey_changes_enable_then_disable_human_approved_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("approval-keys.json");
+    let identity = Identity {
+        account_id: "customer-1".into(),
+        pilot_id: "pilot-1".into(),
+    };
+    let policy = Policy {
+        allowed_ops: [Op::SandboxesDelete].into(),
+        replay_journal: Some(dir.path().join("used-approvals.log")),
+        approval_key_state: Some(state.clone()),
+        approval_rp_id: Some(APPROVAL_RP_ID.into()),
+        approval_origins: vec![APPROVAL_ORIGIN.into()],
+        ..Policy::default()
+    };
+    policy.init_state().unwrap();
+    let runtime = ObservedRuntime::default();
+    let mut session = TestSession::start(policy, runtime.clone()).await;
+    let passkey = SoftwarePasskey::Ed25519(SigningKey::generate(&mut OsRng));
+    let approval = |sandbox_id: &str, nonce: u8| {
+        let params = json!({ "sandbox_id": sandbox_id });
+        let payload = ApprovalPayload {
+            op: Op::SandboxesDelete.as_str().into(),
+            account_id: identity.account_id.clone(),
+            pilot_id: identity.pilot_id.clone(),
+            params_sha256: Params::parse(Op::SandboxesDelete, &to_raw_value(&params).unwrap())
+                .unwrap()
+                .sha256(),
+            expires_at_ms: unix_ms() + 60_000,
+            nonce: hex::encode([nonce; 16]),
+        };
+        let challenge = Sha256::digest(payload.signing_bytes());
+        let signed = passkey.assertion(payload, &challenge, APPROVAL_ORIGIN, APPROVAL_RP_ID, 5);
+        (params, signed)
+    };
+    let first = "00000000-0000-0000-0000-000000000011";
+    runtime.insert(first, false);
+    let (params, signed) = approval(first, 1);
+    let rejected = passkey_call(
+        &mut session.socket,
+        "no-key",
+        Op::SandboxesDelete,
+        &params,
+        &signed,
+    )
+    .await;
+    assert!(matches!(
+        rejected,
+        Outcome::Error {
+            code: ErrorCode::ApprovalInvalid
+        }
+    ));
+    assert!(runtime.take_mutations().is_empty());
+
+    let ApprovalKeyConfig::WebAuthn {
+        public_key_cose, ..
+    } = passkey.config()
+    else {
+        unreachable!()
+    };
+    let snapshot = json!({
+        "identity": identity,
+        "challenge": null,
+        "keys": [{
+            "credential_id": passkey.credential_id(),
+            "public_key_cose": public_key_cose,
+            "rp_id": APPROVAL_RP_ID,
+            "attestation_policy": "hardware"
+        }],
+    });
+    let mut install = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    serde_json::to_writer(&mut install, &snapshot).unwrap();
+    install.persist(&state).unwrap();
+    expect_ok(
+        passkey_call(
+            &mut session.socket,
+            "with-key",
+            Op::SandboxesDelete,
+            &params,
+            &signed,
+        )
+        .await,
+    );
+    assert_eq!(runtime.take_mutations(), [Op::SandboxesDelete]);
+
+    let config = dir.path().join("config.toml");
+    let audit_file = toml::Value::String(
+        session
+            .state
+            .path()
+            .join("audit.jsonl")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    fs::write(
+        &config,
+        format!(
+            r#"
+[identity]
+account_id = "customer-1"
+pilot_id = "pilot-1"
+[console]
+url = "wss://console.example.test/pilot"
+ca_cert = "ca.pem"
+client_cert = "client.pem"
+client_key = "client.key"
+[runtime]
+url = "http://127.0.0.1:8080"
+operate_token_env = "PILOT_OPERATE_TOKEN"
+admin_token_env = "PILOT_ADMIN_TOKEN"
+[policy]
+allowed_ops = ["runtime.sandboxes.delete"]
+replay_journal = "used-approvals.log"
+approval_key_state = "approval-keys.json"
+approval_rp_id = "{APPROVAL_RP_ID}"
+approval_origins = ["{APPROVAL_ORIGIN}"]
+[audit]
+file = {audit_file}
+"#
+        ),
+    )
+    .unwrap();
+    let removed = std::process::Command::new(env!("CARGO_BIN_EXE_pilot"))
+        .args([
+            "approval-key",
+            "remove",
+            "--credential-id",
+            &passkey.credential_id(),
+            "--config",
+        ])
+        .arg(config)
+        .output()
+        .unwrap();
+    assert!(
+        removed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&removed.stderr)
+    );
+
+    let second = "00000000-0000-0000-0000-000000000012";
+    runtime.insert(second, false);
+    let (params, signed) = approval(second, 2);
+    let rejected = passkey_call(
+        &mut session.socket,
+        "removed-key",
+        Op::SandboxesDelete,
+        &params,
+        &signed,
+    )
+    .await;
+    assert!(matches!(
+        rejected,
+        Outcome::Error {
+            code: ErrorCode::ApprovalInvalid
+        }
+    ));
+    assert!(runtime.take_mutations().is_empty());
+    let audit = session.finish().await;
+    assert!(
+        audit
+            .iter()
+            .any(|record| record["event"] == "approval_key_remove")
     );
 }

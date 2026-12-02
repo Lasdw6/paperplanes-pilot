@@ -20,7 +20,7 @@ use std::{
 };
 use tokio::{
     net::TcpStream,
-    sync::watch,
+    sync::{mpsc, oneshot, watch},
     time::{Instant, MissedTickBehavior, interval_at, timeout},
 };
 use tokio_tungstenite::{
@@ -110,6 +110,51 @@ fn verified_identity<'a>(
     Ok(certificate)
 }
 
+pub fn enrollment_identity(path: &Path) -> Result<Identity, TlsError> {
+    let certs = certificates(path).map_err(|_| TlsError::Certificate)?;
+    let leaf = certs.first().ok_or(TlsError::Certificate)?;
+    let (_, cert) = X509Certificate::from_der(leaf.as_ref()).map_err(|_| TlsError::Certificate)?;
+    let san = cert
+        .subject_alternative_name()
+        .map_err(|_| TlsError::Identity)?
+        .ok_or(TlsError::Identity)?;
+    let [GeneralName::URI(uri)] = san.value.general_names.as_slice() else {
+        return Err(TlsError::Identity);
+    };
+    let (account_id, pilot_id) = uri
+        .strip_prefix("spiffe://paperplanes/account/")
+        .and_then(|suffix| suffix.split_once("/pilot/"))
+        .ok_or(TlsError::Identity)?;
+    let identity = Identity {
+        account_id: account_id.into(),
+        pilot_id: pilot_id.into(),
+    };
+    verified_identity(leaf, &identity, true)?;
+    Ok(identity)
+}
+
+pub fn certificate_expiry(bootstrap: &Path, bundle: Option<&Path>) -> Result<String, TlsError> {
+    let certs = if let Some(bundle) = bundle {
+        match File::open(bundle) {
+            Ok(file) => renewal::read_bundle(file)?.0,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                certificates(bootstrap).map_err(|_| TlsError::Certificate)?
+            }
+            Err(_) => return Err(TlsError::Storage),
+        }
+    } else {
+        certificates(bootstrap).map_err(|_| TlsError::Certificate)?
+    };
+    let leaf = certs.first().ok_or(TlsError::Certificate)?;
+    let (_, certificate) =
+        X509Certificate::from_der(leaf.as_ref()).map_err(|_| TlsError::Certificate)?;
+    certificate
+        .validity()
+        .not_after
+        .to_rfc2822()
+        .map_err(|_| TlsError::Certificate)
+}
+
 fn private_key(path: &Path) -> std::io::Result<Option<PrivateKeyDer<'static>>> {
     rustls_pemfile::private_key(&mut BufReader::new(File::open(path)?))
 }
@@ -196,12 +241,70 @@ pub trait Handler: Sync {
     fn ingress(&self, counts: IngressCounts, closed: bool) -> Result<(), HandlerError>;
 }
 
+#[derive(Clone, Copy, Default)]
+pub struct LinkStatus {
+    pub connected: bool,
+    pub renewal_supported: bool,
+}
+
+type RenewalReply = oneshot::Sender<Result<(), &'static str>>;
+
+pub struct LinkControl {
+    status: watch::Sender<LinkStatus>,
+    requests: mpsc::Receiver<RenewalReply>,
+}
+
+#[derive(Clone)]
+pub struct LocalLink {
+    status: watch::Receiver<LinkStatus>,
+    requests: mpsc::Sender<RenewalReply>,
+}
+
+impl LinkControl {
+    pub fn channel() -> (Self, LocalLink) {
+        let (status, state) = watch::channel(LinkStatus::default());
+        let (send, requests) = mpsc::channel(1);
+        (
+            Self { status, requests },
+            LocalLink {
+                status: state,
+                requests: send,
+            },
+        )
+    }
+}
+
+impl LocalLink {
+    pub fn status(&self) -> LinkStatus {
+        *self.status.borrow()
+    }
+
+    pub async fn renew(&self) -> Result<(), &'static str> {
+        let status = self.status();
+        if !status.connected {
+            return Err("Pilot is disconnected from the console");
+        }
+        if !status.renewal_supported {
+            return Err("certificate renewal is unavailable in this console session");
+        }
+        let (reply, result) = oneshot::channel();
+        self.requests
+            .try_send(reply)
+            .map_err(|_| "Pilot is busy or unavailable")?;
+        timeout(Duration::from_secs(55), result)
+            .await
+            .map_err(|_| "certificate renewal timed out")?
+            .map_err(|_| "console disconnected during certificate renewal")?
+    }
+}
+
 pub struct Link {
     pub url: Url,
     pub tls: Arc<ClientConfig>,
     pub renewal: Option<Renewal>,
     pub identity: Identity,
     pub capabilities: Vec<Op>,
+    pub allowed_profiles: Vec<String>,
     pub pilot_version: &'static str,
 }
 
@@ -349,6 +452,7 @@ impl Link {
                 identity: self.identity.clone(),
                 versions: vec![VERSION.into()],
                 capabilities: self.capabilities.clone(),
+                allowed_profiles: Some(self.allowed_profiles.clone()),
                 pilot_version: self.pilot_version.into(),
                 cert_renewal: self.renewal.is_some(),
             },
@@ -376,25 +480,35 @@ impl Link {
     pub async fn run(
         &self,
         handler: &impl Handler,
+        shutdown: watch::Receiver<bool>,
+    ) -> Result<(), HandlerError> {
+        self.run_with_control(handler, shutdown, LinkControl::channel().0)
+            .await
+    }
+
+    pub async fn run_with_control(
+        &self,
+        handler: &impl Handler,
         mut shutdown: watch::Receiver<bool>,
+        mut control: LinkControl,
     ) -> Result<(), HandlerError> {
         let mut backoff = BACKOFF_MIN;
         let mut tls = self.tls.clone();
         let mut validity = self.renewal.as_ref().map(Renewal::validity);
-        let mut candidate: Option<Credentials> = None;
+        let mut candidate: Option<(Credentials, Option<RenewalReply>)> = None;
         let mut retry_after = Instant::now();
         loop {
             if *shutdown.borrow() {
                 return Ok(());
             }
-            let attempt_tls = candidate.as_ref().map_or(&tls, |pair| &pair.tls);
+            let attempt_tls = candidate.as_ref().map_or(&tls, |(pair, _)| &pair.tls);
             let connected = tokio::select! {
                 _ = shutdown.changed() => return Ok(()),
                 result = timeout(CONNECT_TIMEOUT, self.connect(attempt_tls.clone())) => {
                     result.unwrap_or(Err(ConnectionError::Connect))
                 }
             };
-            let connected = if let Some(pair) = candidate.take() {
+            let connected = if let Some((pair, reply)) = candidate.take() {
                 let renewal = self.renewal.as_ref().expect("configured renewal");
                 match connected.and_then(|session| {
                     renewal.promote(&pair)?;
@@ -402,12 +516,18 @@ impl Link {
                 }) {
                     Ok(session) => {
                         tracing::info!("Pilot certificate renewed");
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Ok(()));
+                        }
                         tls = pair.tls;
                         validity = Some(pair.validity);
                         Ok(session)
                     }
                     Err(error) => {
                         tracing::warn!(%error, "Pilot credential trial failed; reconnecting with the previous pair");
+                        if let Some(reply) = reply {
+                            let _ = reply.send(Err("new certificate did not complete the console connection and promotion"));
+                        }
                         retry_after = Instant::now() + RENEWAL_RETRY;
                         continue;
                     }
@@ -427,6 +547,11 @@ impl Link {
                     };
                     let mut pending = None;
                     let renewal = self.renewal.as_ref().zip(validity).filter(|_| cert_renewal);
+                    control.status.send_replace(LinkStatus {
+                        connected: true,
+                        renewal_supported: renewal.is_some(),
+                    });
+                    let mut forced = None;
                     let result = tokio::select! {
                         biased;
                         _ = async { validity.expect("configured validity").wait_for_expiry().await }, if validity.is_some() => {
@@ -439,9 +564,17 @@ impl Link {
                             &mut shutdown,
                             &cancellation,
                             &mut ingress,
-                            renewal.map(|(renewal, validity)| RenewalSession::new(renewal, &self.identity, validity, retry_after)),
+                            SessionRenewal {
+                                session: renewal.map(|(renewal, validity)| RenewalSession::new(renewal, &self.identity, validity, retry_after)),
+                                requests: &mut control.requests,
+                                forced: &mut forced,
+                            },
                         ) => result,
                     };
+                    control.status.send_replace(LinkStatus::default());
+                    while let Ok(reply) = control.requests.try_recv() {
+                        let _ = reply.send(Err("console disconnected during certificate renewal"));
+                    }
                     drop(disconnect);
                     drop(socket);
                     // Keep polling a dispatched mutation so its outcome is audited.
@@ -464,7 +597,7 @@ impl Link {
                         Ok(None) => return Ok(()),
                         Ok(Some(credentials)) => {
                             tracing::info!("reconnecting to verify the new Pilot certificate");
-                            candidate = Some(credentials);
+                            candidate = Some((credentials, forced.take()));
                             backoff = BACKOFF_MIN;
                             continue;
                         }
@@ -485,6 +618,12 @@ impl Link {
     }
 }
 
+struct SessionRenewal<'a, 'b> {
+    session: Option<RenewalSession<'a>>,
+    requests: &'b mut mpsc::Receiver<RenewalReply>,
+    forced: &'b mut Option<RenewalReply>,
+}
+
 async fn session<'a>(
     socket: &mut Socket,
     handler: &'a impl Handler,
@@ -492,7 +631,7 @@ async fn session<'a>(
     shutdown: &mut watch::Receiver<bool>,
     cancellation: &'a Cancellation,
     ingress: &mut Ingress,
-    mut renewal: Option<RenewalSession<'_>>,
+    mut renewal: SessionRenewal<'_, '_>,
 ) -> Result<Option<Credentials>, ConnectionError> {
     let mut tick = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -517,8 +656,24 @@ async fn session<'a>(
                     next_seq = next_seq.wrapping_add(1);
                 }
             }
-            _ = async { renewal.as_mut().expect("configured renewal").wait().await }, if renewal.is_some() => {
-                if let Some(message) = renewal.as_mut().expect("configured renewal").request() {
+            Some(reply) = renewal.requests.recv() => {
+                match &mut renewal.session {
+                    Some(session) if renewal.forced.as_ref().is_none_or(|reply| reply.is_closed()) => {
+                        *renewal.forced = Some(reply);
+                        if !session.pending() {
+                            if let Some(message) = session.request() {
+                                send(socket, message).await?;
+                            } else if let Some(reply) = renewal.forced.take() {
+                                let _ = reply.send(Err("could not generate certificate renewal request"));
+                            }
+                        }
+                    }
+                    Some(_) => { let _ = reply.send(Err("certificate renewal is already in progress")); }
+                    None => { let _ = reply.send(Err("certificate renewal is unavailable in this console session")); }
+                }
+            }
+            _ = async { renewal.session.as_ref().expect("configured renewal").wait().await }, if renewal.session.is_some() => {
+                if let Some(message) = renewal.session.as_mut().expect("configured renewal").request() {
                     send(socket, message).await?;
                 }
             }
@@ -548,10 +703,17 @@ async fn session<'a>(
                             }
                         }
                         FromConsole::CertRenewalResponse { request_id, cert_chain_pem } => {
-                            if let Some(renewal) = renewal.as_mut()
-                                && let Some(credentials) = renewal.receive(request_id, cert_chain_pem.as_deref())
+                            if let Some(session) = renewal.session.as_mut()
+                                && let Some(result) = session.receive(request_id, cert_chain_pem.as_deref())
                             {
-                                return Ok(Some(credentials));
+                                match result {
+                                    Ok(credentials) => return Ok(Some(credentials)),
+                                    Err(reason) => {
+                                        if let Some(reply) = renewal.forced.take() {
+                                            let _ = reply.send(Err(reason));
+                                        }
+                                    }
+                                }
                             }
                         }
                         FromConsole::HelloAck { .. } => return Err(ConnectionError::Message),

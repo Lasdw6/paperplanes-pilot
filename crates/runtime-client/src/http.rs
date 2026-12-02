@@ -28,18 +28,37 @@ impl HttpRuntime {
         }
         let operate = authorization(&operate)?;
         let admin = authorization(&admin)?;
-        let client = Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(Duration::from_secs(10))
-            .build()
-            .map_err(|_| RuntimeError::Unavailable)?;
+        let client = Self::client()?;
         Ok(Self {
             origin,
             client,
             operate,
             admin,
+        })
+    }
+
+    fn client() -> Result<Client, RuntimeError> {
+        Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| RuntimeError::Unavailable)
+    }
+
+    pub async fn probe_health(origin: &Url) -> Result<Health, RuntimeError> {
+        Self::health_at(&Self::client()?, origin).await
+    }
+
+    async fn health_at(client: &Client, origin: &Url) -> Result<Health, RuntimeError> {
+        let url = origin
+            .join("/v0/healthz")
+            .map_err(|_| RuntimeError::InvalidResponse)?;
+        let response = Self::finish(client.get(url)).await?;
+        let wire: HealthWire = decode(response, MAX_RUNTIME_BODY).await?;
+        Ok(Health {
+            status: wire.status,
         })
     }
 
@@ -242,10 +261,7 @@ impl Runtime for HttpRuntime {
     }
 
     async fn health(&self) -> Result<Health, RuntimeError> {
-        let wire: HealthWire = self.get("/v0/healthz").await?;
-        Ok(Health {
-            status: wire.status,
-        })
+        Self::health_at(&self.client, &self.origin).await
     }
 
     async fn list_sandboxes(&self) -> Result<Vec<Sandbox>, RuntimeError> {
