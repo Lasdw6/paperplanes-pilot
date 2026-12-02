@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://paperplanes.dev/contracts/pilot-protocol/v0/cert-renewal.schema.json",
+  "oneOf": [
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "request_id",
+        "csr_pem"
+      ],
+      "properties": {
+        "type": {
+          "const": "cert_renewal_request"
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "csr_pem": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 4096
+        }
+      }
+    },
+    {
+      "type": "object",
+      "required": [
+        "type",
+        "request_id"
+      ],
+      "properties": {
+        "type": {
+          "const": "cert_renewal_response"
+        },
+        "request_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "cert_chain_pem": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536
+        }
+      }
+    }
+  ]
+}

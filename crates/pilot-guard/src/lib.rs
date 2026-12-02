@@ -50,6 +50,8 @@ pub struct ConsoleConfig {
     pub ca_cert: PathBuf,
     pub client_cert: PathBuf,
     pub client_key: PathBuf,
+    pub client_ca_cert: Option<PathBuf>,
+    pub renewed_credentials: Option<PathBuf>,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +125,8 @@ impl Config {
         ];
         for path in relative_paths
             .into_iter()
+            .chain(config.console.client_ca_cert.iter_mut())
+            .chain(config.console.renewed_credentials.iter_mut())
             .chain(config.policy.replay_journal.iter_mut())
             .chain(config.audit.iter_mut().map(|config| &mut config.file))
         {
@@ -130,6 +134,28 @@ impl Config {
                 return Err(ConfigError::Invalid("local file paths must not be empty"));
             }
             *path = directory.join(&*path);
+        }
+        if let Some(bundle) = &config.console.renewed_credentials
+            && [
+                Some(&config.console.ca_cert),
+                Some(&config.console.client_cert),
+                Some(&config.console.client_key),
+                config.console.client_ca_cert.as_ref(),
+                config.policy.replay_journal.as_ref(),
+                config.audit.as_ref().map(|audit| &audit.file),
+            ]
+            .into_iter()
+            .flatten()
+            .any(|path| {
+                path == bundle
+                    || fs::canonicalize(path).ok().is_some_and(|path| {
+                        fs::canonicalize(bundle).is_ok_and(|bundle| path == bundle)
+                    })
+            })
+        {
+            return Err(ConfigError::Invalid(
+                "console.renewed_credentials must be a dedicated file",
+            ));
         }
         Ok(config)
     }
@@ -140,6 +166,11 @@ impl Config {
         }
         if self.console.url.scheme() != "wss" || !clean_url(&self.console.url) {
             return Err(ConfigError::Invalid("console.url must be a clean wss URL"));
+        }
+        if self.console.client_ca_cert.is_some() != self.console.renewed_credentials.is_some() {
+            return Err(ConfigError::Invalid(
+                "configure both console.client_ca_cert and console.renewed_credentials to enable renewal",
+            ));
         }
         if !clean_url(&self.runtime.url)
             || !matches!(self.runtime.url.path(), "" | "/")

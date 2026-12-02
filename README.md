@@ -1,16 +1,18 @@
 # Paperplanes Pilot
 
-Pilot runs next to a self-hosted Paperplanes sandbox runtime. It connects out to the Paperplanes console over one mutually authenticated WebSocket. The console can ask Pilot to inspect and manage sandboxes through a fixed list of operations. Sandbox traffic stays in the customer environment.
+Pilot runs next to a self-hosted Paperplanes sandbox runtime. It connects out to the Paperplanes console over one mutually authenticated WebSocket. The console can ask Pilot to inspect and manage sandboxes through a fixed list of operations. The runtime and sandbox processes stay in the customer environment.
 
 ## What the console can do
 
-The customer owns Pilot's config. It starts with an empty operation allowlist. The customer can allow inventory, health, profile listing, and sandbox lifecycle operations. Pilot also enforces local rate, profile, and capacity limits and skips sandboxes labeled `ppr.ignore`.
+The customer owns Pilot's config. It starts with an empty operation allowlist. The customer can allow inventory, health, profile listing, sandbox lifecycle operations, and bounded guest exec and file access. Pilot also enforces local rate, profile, and capacity limits and skips sandboxes labeled `ppr.ignore`.
 
-Every delete needs a short-lived Ed25519 approval from a key the customer holds. Pilot verifies that the signature covers the exact sandbox, account, and Pilot. It records the approval nonce on disk before issuing the delete. The console can relay the signed approval. The signing key and runtime bearer token stay with the customer.
+Every delete needs a short-lived Ed25519 approval from a key the customer holds. Pilot verifies that the signature covers the exact sandbox, account, and Pilot. It records the approval nonce on disk before issuing the delete. The console can relay the signed approval. The signing key and both scoped runtime tokens stay with the customer. Pilot uses the admin token only for a verified, journaled delete.
 
 ## Run locally
 
-Phase 0 supports manual enrollment. Obtain the console CA and a client certificate for your account and Pilot ID. Keep the matching private key, the policy, and writable audit and replay state under the Pilot service account's control. Supply the runtime token in the local environment variable named by the config.
+Obtain the console TLS CA, per-account Pilot CA, and enrollment certificate for your account and Pilot ID. Pilot can generate a new key and renew its enrollment certificate over the console link. Keep the private key, policy, and writable state under the Pilot service account's control. Supply distinct operate and admin tokens in the local environment variables named by the config.
+
+For Ubuntu 24.04 and a static Linux build, follow the [installation instructions](docs/install.md).
 
 ```sh
 cargo build --locked --release

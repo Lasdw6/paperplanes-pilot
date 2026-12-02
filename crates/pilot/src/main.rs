@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use pilot::Pilot;
 use pilot_audit::Audit;
 use pilot_guard::{Config, Guard};
-use pilot_link::{Link, load_tls};
+use pilot_link::{Link, Renewal, load_tls};
 use runtime_client::HttpRuntime;
 use std::{path::PathBuf, process::ExitCode};
 use tokio::sync::watch;
@@ -84,12 +84,31 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         policy,
         audit,
     } = Config::load(&path)?;
-    let tls = load_tls(
-        &console.ca_cert,
-        &console.client_cert,
-        &console.client_key,
-        &identity,
-    )?;
+    let (tls, renewal) = if let Some((ca, bundle)) = console
+        .client_ca_cert
+        .as_deref()
+        .zip(console.renewed_credentials.as_deref())
+    {
+        let (tls, renewal) = Renewal::load(
+            &console.ca_cert,
+            &console.client_cert,
+            &console.client_key,
+            ca,
+            bundle,
+            &identity,
+        )?;
+        (tls, Some(renewal))
+    } else {
+        (
+            load_tls(
+                &console.ca_cert,
+                &console.client_cert,
+                &console.client_key,
+                &identity,
+            )?,
+            None,
+        )
+    };
     if check {
         println!("configuration is valid");
         return Ok(());
@@ -105,6 +124,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
     let link = Link {
         url: console.url,
         tls,
+        renewal,
         identity: identity.clone(),
         capabilities,
         pilot_version: env!("CARGO_PKG_VERSION"),

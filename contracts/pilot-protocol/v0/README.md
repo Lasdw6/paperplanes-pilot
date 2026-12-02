@@ -12,6 +12,8 @@ Each message is a UTF-8 JSON object in one WebSocket text message of up to 256 K
 | --- | --- | --- |
 | Pilot | `hello` | `identity`, supported `versions`, local `capabilities`, and `pilot_version` |
 | Console | `hello_ack` | Selected `version` |
+| Pilot | `cert_renewal_request` | `request_id` and `csr_pem` |
+| Console | `cert_renewal_response` | Same `request_id` and optional `cert_chain_pem` |
 | Pilot | `heartbeat` | Unsigned 32-bit `seq`, starting at zero |
 | Console | `heartbeat_ack` | The same `seq` |
 | Console | `request` | `request` envelope |
@@ -20,6 +22,12 @@ Each message is a UTF-8 JSON object in one WebSocket text message of up to 256 K
 Pilot sends `hello` immediately after the upgrade. The console must return `hello_ack` with `version: "v0"` before any operation. Capabilities advertise locally allowed operation names. Admitted requests go through the guard. Pilot sends a heartbeat every 10 seconds when no heartbeat is outstanding and reconnects after 30 seconds without its acknowledgment. Each reconnect delay is sampled uniformly from zero to the current cap. The cap starts at 1 second and doubles up to 30 seconds across short-lived failures. A stable session resets the cap.
 
 v0 allows additive optional envelope fields and new advertised operations. Peers ignore envelope fields they do not recognize and use the advertised operation list to decide what to send. Changing the meaning of an existing operation, its accepted parameters, or its approval requirements needs a new protocol version or operation. `host.*` and `cloud.*` are reserved.
+
+## Client certificate renewal
+
+The Pilot advertises renewal with `"cert_renewal":true` in `hello` when the per-account client CA and credential storage are configured. A console that supports it responds with the same field in `hello_ack`. Missing or false means renewal is inactive on that session. An already enrolled Pilot can keep using v0 with a peer that omits the field.
+
+At two-thirds of the current certificate's validity period, Pilot generates a fresh local key and sends a PKCS#10 PEM CSR with a new UUID as `request_id`. The console verifies the CSR signature and uses the authenticated, enrolled session identity to issue a 30-day client-auth certificate with the exact Pilot URI SAN. Certificate identity and authorization come from enrollment. The response uses the same request UUID and a PEM chain with the leaf first and intermediates after it. Omit `cert_chain_pem` to decline. The chain is limited to 64 KiB and eight certificates. Pilot only processes a response matching its pending request, validates the SAN, chain, lifetime, and key, then atomically persists the new pair and reconnects. The private key stays on the Pilot host. Invalid or declined issuance leaves the current pair in service and Pilot can retry in a minute.
 
 ## Requests and responses
 
@@ -34,14 +42,19 @@ A request has an `id`, `op`, `params` object, `deadline_ms` in Unix milliseconds
 | `runtime.sandboxes.pause` | `{"sandbox_id":"..."}` | `{}` |
 | `runtime.sandboxes.resume` | `{"sandbox_id":"..."}` | `{}` |
 | `runtime.sandboxes.delete` | `{"sandbox_id":"..."}` plus an approval | `{}` |
+| `runtime.sandboxes.exec` | `{"sandbox_id":"...","argv":["..."],"timeout_ms":5000}` | `{"exit_code":0,"stdout":"...","stderr":""}` |
+| `runtime.sandboxes.files.read` | `{"sandbox_id":"...","path":"/absolute/guest/path"}` | `{"data_base64":"..."}` |
+| `runtime.sandboxes.files.write` | `{"sandbox_id":"...","path":"/absolute/guest/path","data_base64":"..."}` | `{}` |
 | `runtime.profiles.list` | `{}` | `{"profiles":[{"id":"..."}]}` |
 | `pilot.info` | `{}` | `{"version":"..."}` |
 
 A sandbox summary contains `id`, `profile_id`, and `state` (`running` or `paused` in the pinned runtime API). Pilot rejects extra parameter keys. Response status is `ok` with a `result` object, or `error` with a stable `code`. Pilots copy a valid ID into the response and use `null` when the request ID cannot be used.
 
+Each guest operation requires its own allowlist entry and checks the sandbox's visibility before dispatch. Exec takes 1 to 64 arguments with a nonempty command, up to 4 KiB per argument and 16 KiB total. It takes a guest timeout of 1 to 5,000 ms and defaults to 5,000 ms. The combined stdout and stderr limit is 32 KiB. File paths are absolute with nonempty components, no dot or parent components, no control characters, and at most 1,024 UTF-8 bytes. File data uses standard padded base64 and is limited to 64 KiB of decoded bytes. If a result exceeds a limit, Pilot returns `result_unavailable`. An exec or write may already have taken effect by then.
+
 Pilot dispatches one request at a time and responds `busy` to overlapping requests within the ingress budget. After negotiation, it admits up to 32 inbound messages per rolling second, including heartbeat acknowledgments and WebSocket ping and pong messages. Over-budget requests receive no v0 response. Pilot closes the connection after 64 message drops in one audit window or three consecutive one-second windows with busy or dropped traffic. Each WebSocket frame is limited to 256 KiB.
 
-The deadline and session cancellation gate mutation dispatch. An operation already sent to the runtime may complete after its deadline or after the session disconnects. Pilot drains that operation for audit and does not retry it automatically. The console should reconcile state after losing a mutation result. For a create, Pilot passes the runtime an idempotency key derived from the Pilot identity and the request ID. The local capacity check still applies when a create is retried.
+The deadline and session cancellation gate mutation dispatch. An operation already sent to the runtime may complete after its deadline or after the session disconnects. Pilot drains that operation for audit and does not retry it automatically. The console should reconcile state after losing a mutation result. For a create, Pilot passes the runtime an idempotency key derived from the Pilot identity and the request ID. The local capacity check still applies when a create is retried. The runtime retains keys for 24 hours and enforces fleet-wide capacity independently.
 
 | Code | Meaning |
 | --- | --- |
@@ -50,7 +63,8 @@ The deadline and session cancellation gate mutation dispatch. An operation alrea
 | `invalid_params` | Parameter object does not match the operation |
 | `forbidden` | Operation or profile denied by local policy |
 | `rate_limited` | Pilot's sliding one-minute limit is full |
-| `capacity_exceeded` | Create would exceed the configured cap |
+| `capacity_exceeded` | Create would exceed the Pilot's local cap |
+| `runtime_capacity_exceeded` | Runtime refused a create at its authoritative capacity check |
 | `approval_required` | Delete has no approval |
 | `approval_invalid` | Approval signature, format, binding, or validity window is invalid |
 | `approval_expired` | Approval expiration has passed |
@@ -66,7 +80,7 @@ The deadline and session cancellation gate mutation dispatch. An operation alrea
 
 ## Delete approvals
 
-`runtime.sandboxes.delete` is `always_human`. The customer signs with an Ed25519 key held outside the console, and configures the raw 32-byte verification key as lowercase hex. The approval fields are `op`, `params_sha256`, `account_id`, `pilot_id`, `expires_at_ms`, `nonce`, and `signature`. The nonce is a fresh random 16-byte value in lowercase hex. The signature is the raw 64-byte Ed25519 signature in lowercase hex.
+`runtime.sandboxes.delete` is `always_human`. The customer signs with an Ed25519 key held outside the console, and configures one or more raw 32-byte verification keys as lowercase hex. Pilot accepts a signature from any configured key. The approval fields are `op`, `params_sha256`, `account_id`, `pilot_id`, `expires_at_ms`, `nonce`, and `signature`. The nonce is a fresh random 16-byte value in lowercase hex. The signature is the raw 64-byte Ed25519 signature in lowercase hex.
 
 First encode the validated params as compact JSON, using UTF-8 with no whitespace or trailing newline. For a delete this is exactly `{"sandbox_id":"<lowercase UUID>"}`. Hash those bytes with SHA-256 and encode the digest as lowercase hex. Sign the UTF-8 bytes of this compact JSON array, using a base-10 integer for the expiration:
 

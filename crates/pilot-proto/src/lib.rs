@@ -380,6 +380,10 @@ pub struct Response {
     pub outcome: Outcome,
 }
 
+fn is_false(value: &bool) -> bool {
+    !value
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromPilot {
@@ -388,6 +392,12 @@ pub enum FromPilot {
         versions: Vec<String>,
         capabilities: Vec<Op>,
         pilot_version: String,
+        #[serde(default, skip_serializing_if = "is_false")]
+        cert_renewal: bool,
+    },
+    CertRenewalRequest {
+        request_id: uuid::Uuid,
+        csr_pem: String,
     },
     Heartbeat {
         seq: u32,
@@ -400,9 +410,22 @@ pub enum FromPilot {
 #[derive(Debug, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FromConsole {
-    HelloAck { version: String },
-    HeartbeatAck { seq: u32 },
-    Request { request: Box<RawValue> },
+    HelloAck {
+        version: String,
+        #[serde(skip_serializing_if = "is_false")]
+        cert_renewal: bool,
+    },
+    CertRenewalResponse {
+        request_id: uuid::Uuid,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cert_chain_pem: Option<String>,
+    },
+    HeartbeatAck {
+        seq: u32,
+    },
+    Request {
+        request: Box<RawValue>,
+    },
 }
 
 impl<'de> Deserialize<'de> for FromConsole {
@@ -413,6 +436,7 @@ impl<'de> Deserialize<'de> for FromConsole {
         #[serde(rename_all = "snake_case")]
         enum Kind {
             HelloAck,
+            CertRenewalResponse,
             HeartbeatAck,
             Request,
         }
@@ -424,6 +448,10 @@ impl<'de> Deserialize<'de> for FromConsole {
             #[serde(rename = "type")]
             kind: Kind,
             version: Option<String>,
+            #[serde(default)]
+            cert_renewal: bool,
+            request_id: Option<uuid::Uuid>,
+            cert_chain_pem: Option<String>,
             seq: Option<u32>,
             request: Option<Box<RawValue>>,
         }
@@ -434,6 +462,13 @@ impl<'de> Deserialize<'de> for FromConsole {
                 version: wire
                     .version
                     .ok_or_else(|| D::Error::missing_field("version"))?,
+                cert_renewal: wire.cert_renewal,
+            }),
+            Kind::CertRenewalResponse => Ok(Self::CertRenewalResponse {
+                request_id: wire
+                    .request_id
+                    .ok_or_else(|| D::Error::missing_field("request_id"))?,
+                cert_chain_pem: wire.cert_chain_pem,
             }),
             Kind::HeartbeatAck => Ok(Self::HeartbeatAck {
                 seq: wire.seq.ok_or_else(|| D::Error::missing_field("seq"))?,

@@ -10,6 +10,9 @@ ca_cert = "console-ca.pem"
 # The leaf is first and carries the URI SAN for the identity above.
 client_cert = "pilot-client.pem"
 client_key = "pilot-client.key"
+# Enable renewal with the enrollment CA and a dedicated file in a writable state directory.
+# client_ca_cert = "pilot-client-ca.pem"
+# renewed_credentials = "/var/lib/pilot/client-credentials.pem"
 
 [runtime]
 # HTTP is accepted on literal loopback addresses. Use HTTPS across hosts.
