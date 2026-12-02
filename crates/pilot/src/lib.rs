@@ -1,7 +1,9 @@
 use async_trait::async_trait;
-use pilot_audit::{ApprovalCheck, Audit, Event, GuardDecision, Record};
+use pilot_audit::{
+    ApprovalCheck, Audit, Event, GuardDecision, IngressCounts, IngressEvent, IngressRecord, Record,
+};
 use pilot_guard::Guard;
-use pilot_link::{Handler, HandlerError, Received};
+use pilot_link::{Cancellation, Handler, HandlerError, Received};
 use pilot_proto::{
     ErrorCode, Identity, MAX_MESSAGE_BYTES, MAX_SAFE_JSON_INTEGER, Op, Outcome, Params, Request,
     Response, unix_ms, valid_identifier,
@@ -105,7 +107,10 @@ impl<R: Runtime> Pilot<R> {
             }
             Ok(value)
         });
-        self.audit(&call, Event::Complete, result.as_ref().err().copied())?;
+        let error = result.as_ref().err().copied();
+        if error != Some(ErrorCode::RateLimited) {
+            self.audit(&call, Event::Complete, error)?;
+        }
         Ok(Response {
             id: call.id,
             outcome: match result {
@@ -115,7 +120,12 @@ impl<R: Runtime> Pilot<R> {
         })
     }
 
-    async fn execute(&self, call: &mut Call, received: Received) -> Result<Value, ErrorCode> {
+    async fn execute(
+        &self,
+        call: &mut Call,
+        received: Received,
+        cancellation: &Cancellation,
+    ) -> Result<Value, ErrorCode> {
         let mut guard = self.guard.lock().await;
         guard
             .admit_request(call.started)
@@ -168,6 +178,9 @@ impl<R: Runtime> Pilot<R> {
         }
 
         check_deadline(request.deadline_ms)?;
+        if op.mutates() {
+            check_cancellation(cancellation)?;
+        }
         if let Some(nonce) = nonce {
             if approval_expired(request.approval.as_ref()) {
                 call.approval = ApprovalCheck::Expired;
@@ -181,12 +194,14 @@ impl<R: Runtime> Pilot<R> {
         if op.mutates() {
             self.audit(call, Event::Dispatch, None)
                 .map_err(|_| ErrorCode::Internal)?;
+            // Let the link observe a disconnect that arrived during journal or audit I/O.
+            tokio::task::yield_now().await;
             check_deadline(request.deadline_ms)?;
             if approval_expired(request.approval.as_ref()) && op.always_human() {
                 return Err(ErrorCode::ApprovalExpired);
             }
         }
-        self.dispatch(call, op, params).await
+        self.dispatch(call, op, params, cancellation).await
     }
 
     async fn visible_sandbox(&self, call: &mut Call, id: &str) -> Result<Sandbox, ErrorCode> {
@@ -201,7 +216,13 @@ impl<R: Runtime> Pilot<R> {
         Ok(sandbox)
     }
 
-    async fn dispatch(&self, call: &mut Call, op: Op, params: Params) -> Result<Value, ErrorCode> {
+    async fn dispatch(
+        &self,
+        call: &mut Call,
+        op: Op,
+        params: Params,
+        cancellation: &Cancellation,
+    ) -> Result<Value, ErrorCode> {
         let result = match (op, params) {
             (Op::Health, Params::Empty(_)) => {
                 json!(self.runtime.health().await.map_err(map_runtime)?)
@@ -226,6 +247,7 @@ impl<R: Runtime> Pilot<R> {
                 let key_input = serde_json::to_vec(&("pilot.v0.create", &self.identity, &call.id))
                     .map_err(|_| ErrorCode::Internal)?;
                 let key = hex::encode(Sha256::digest(key_input));
+                check_cancellation(cancellation)?;
                 let sandbox = self
                     .runtime
                     .create_sandbox(&params.profile_id, &key)
@@ -237,6 +259,7 @@ impl<R: Runtime> Pilot<R> {
                 json!(sandbox.summary)
             }
             (Op::SandboxesPause, Params::Sandbox(params)) => {
+                check_cancellation(cancellation)?;
                 self.runtime
                     .pause_sandbox(&params.sandbox_id)
                     .await
@@ -244,6 +267,7 @@ impl<R: Runtime> Pilot<R> {
                 json!({})
             }
             (Op::SandboxesResume, Params::Sandbox(params)) => {
+                check_cancellation(cancellation)?;
                 self.runtime
                     .resume_sandbox(&params.sandbox_id)
                     .await
@@ -251,6 +275,7 @@ impl<R: Runtime> Pilot<R> {
                 json!({})
             }
             (Op::SandboxesDelete, Params::Sandbox(params)) => {
+                check_cancellation(cancellation)?;
                 self.runtime
                     .delete_sandbox(&params.sandbox_id)
                     .await
@@ -265,6 +290,14 @@ impl<R: Runtime> Pilot<R> {
             _ => return Err(ErrorCode::Internal),
         };
         Ok(result)
+    }
+}
+
+fn check_cancellation(cancellation: &Cancellation) -> Result<(), ErrorCode> {
+    if cancellation.is_cancelled() {
+        Err(ErrorCode::Cancelled)
+    } else {
+        Ok(())
     }
 }
 
@@ -291,13 +324,40 @@ fn map_runtime(error: RuntimeError) -> ErrorCode {
 
 #[async_trait]
 impl<R: Runtime> Handler for Pilot<R> {
-    async fn handle(&self, received: Received) -> Result<Response, HandlerError> {
+    async fn handle(
+        &self,
+        received: Received,
+        cancellation: &Cancellation,
+    ) -> Result<Response, HandlerError> {
         let mut call = Call::new(&received);
-        let result = self.execute(&mut call, received).await;
+        let result = self.execute(&mut call, received, cancellation).await;
         self.finish(call, result)
     }
 
-    fn busy(&self, received: Received) -> Result<Response, HandlerError> {
-        self.finish(Call::new(&received), Err(ErrorCode::Busy))
+    fn busy(&self, received: Received) -> Response {
+        Response {
+            id: Call::new(&received).id,
+            outcome: Outcome::Error {
+                code: ErrorCode::Busy,
+            },
+        }
+    }
+
+    fn ingress(&self, counts: IngressCounts, closed: bool) -> Result<(), HandlerError> {
+        self.audit
+            .lock()
+            .map_err(|_| HandlerError)?
+            .ingress(&IngressRecord {
+                event: if closed {
+                    IngressEvent::IngressLimitClosed
+                } else {
+                    IngressEvent::IngressSummary
+                },
+                account_id: &self.identity.account_id,
+                pilot_id: &self.identity.pilot_id,
+                recorded_at_ms: unix_ms(),
+                counts,
+            })
+            .map_err(|_| HandlerError)
     }
 }

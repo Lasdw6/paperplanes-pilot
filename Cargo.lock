@@ -1011,7 +1011,9 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "futures-util",
+ "pilot-audit",
  "pilot-proto",
+ "rand 0.9.5",
  "rustls",
  "rustls-pemfile",
  "serde_json",

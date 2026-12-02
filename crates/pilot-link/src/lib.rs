@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use futures_util::{SinkExt, StreamExt, future::BoxFuture};
+use pilot_audit::IngressCounts;
 use pilot_proto::{
-    FromConsole, FromPilot, Identity, MAX_MESSAGE_BYTES, Op, Response, SUBPROTOCOL, VERSION,
-    unix_ms,
+    ErrorCode, FromConsole, FromPilot, Identity, MAX_MESSAGE_BYTES, Op, Outcome, Response,
+    SUBPROTOCOL, VERSION, unix_ms,
 };
 use rustls::{
     ClientConfig, RootCertStore,
@@ -10,6 +11,7 @@ use rustls::{
 };
 use serde_json::value::RawValue;
 use std::{
+    collections::VecDeque,
     fs::File,
     io::BufReader,
     path::Path,
@@ -40,6 +42,10 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
+const INGRESS_WINDOW: Duration = Duration::from_secs(1);
+const MAX_MESSAGES_PER_SECOND: usize = 32;
+const MAX_EXCESS_MESSAGES_PER_WINDOW: u32 = 64;
+const MAX_OVERLOADED_WINDOWS: u8 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum TlsError {
@@ -121,14 +127,32 @@ pub struct Received {
     pub instant: StdInstant,
 }
 
+pub struct Cancellation {
+    disconnected: watch::Receiver<()>,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl Cancellation {
+    pub fn is_cancelled(&self) -> bool {
+        self.disconnected.has_changed().is_err()
+            || *self.shutdown.borrow()
+            || self.shutdown.has_changed().is_err()
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 #[error("audit output is unavailable")]
 pub struct HandlerError;
 
 #[async_trait]
 pub trait Handler: Sync {
-    async fn handle(&self, received: Received) -> Result<Response, HandlerError>;
-    fn busy(&self, received: Received) -> Result<Response, HandlerError>;
+    async fn handle(
+        &self,
+        received: Received,
+        cancellation: &Cancellation,
+    ) -> Result<Response, HandlerError>;
+    fn busy(&self, received: Received) -> Response;
+    fn ingress(&self, counts: IngressCounts, closed: bool) -> Result<(), HandlerError>;
 }
 
 pub struct Link {
@@ -151,8 +175,74 @@ enum ConnectionError {
     Message,
     #[error("console heartbeat timed out")]
     Heartbeat,
+    #[error("console repeatedly exceeded the ingress budget")]
+    IngressLimit,
     #[error(transparent)]
     Handler(#[from] HandlerError),
+}
+
+#[derive(Default)]
+struct Ingress {
+    messages: VecDeque<Instant>,
+    counts: IngressCounts,
+    overloaded_windows: u8,
+}
+
+impl Ingress {
+    fn admit(&mut self, now: Instant) -> Result<bool, ConnectionError> {
+        while self
+            .messages
+            .front()
+            .is_some_and(|at| now - *at >= INGRESS_WINDOW)
+        {
+            self.messages.pop_front();
+        }
+        if self.messages.len() < MAX_MESSAGES_PER_SECOND {
+            self.messages.push_back(now);
+            return Ok(true);
+        }
+        self.counts.message_rate += 1;
+        if self.counts.message_rate >= MAX_EXCESS_MESSAGES_PER_WINDOW {
+            return Err(ConnectionError::IngressLimit);
+        }
+        Ok(false)
+    }
+
+    fn record_response(&mut self, response: &Response) {
+        if matches!(
+            response.outcome,
+            Outcome::Error {
+                code: ErrorCode::RateLimited
+            }
+        ) {
+            self.counts.policy_rate += 1;
+        }
+    }
+
+    fn finish_window(&mut self, handler: &impl Handler) -> Result<(), ConnectionError> {
+        if self.counts.busy > 0 || self.counts.message_rate > 0 {
+            self.overloaded_windows += 1;
+            if self.overloaded_windows >= MAX_OVERLOADED_WINDOWS {
+                return Err(ConnectionError::IngressLimit);
+            }
+        } else {
+            self.overloaded_windows = 0;
+        }
+        self.flush(handler, false)?;
+        Ok(())
+    }
+
+    fn flush(&mut self, handler: &impl Handler, closed: bool) -> Result<(), HandlerError> {
+        let counts = std::mem::take(&mut self.counts);
+        if closed || counts.busy > 0 || counts.message_rate > 0 || counts.policy_rate > 0 {
+            handler.ingress(counts, closed)?;
+        }
+        Ok(())
+    }
+}
+
+fn jittered_backoff(cap: Duration) -> Duration {
+    Duration::from_millis(rand::random_range(0..=cap.as_millis() as u64))
 }
 
 async fn send(socket: &mut Socket, message: FromPilot) -> Result<(), ConnectionError> {
@@ -166,26 +256,12 @@ async fn send(socket: &mut Socket, message: FromPilot) -> Result<(), ConnectionE
         .map_err(|_| ConnectionError::Closed)
 }
 
-async fn receive(socket: &mut Socket) -> Result<FromConsole, ConnectionError> {
-    loop {
-        match socket.next().await {
-            Some(Ok(Message::Text(text))) => {
-                return serde_json::from_str(&text).map_err(|_| ConnectionError::Message);
-            }
-            Some(Ok(Message::Ping(_))) => {
-                // Tungstenite queues a pong when it receives a ping.
-                timeout(WRITE_TIMEOUT, socket.flush())
-                    .await
-                    .map_err(|_| ConnectionError::Closed)?
-                    .map_err(|_| ConnectionError::Closed)?;
-            }
-            Some(Ok(Message::Pong(_))) => {}
-            Some(Ok(Message::Binary(_) | Message::Frame(_))) => {
-                return Err(ConnectionError::Message);
-            }
-            _ => return Err(ConnectionError::Closed),
-        }
-    }
+async fn flush_pong(socket: &mut Socket) -> Result<(), ConnectionError> {
+    // Tungstenite queues a pong when it receives a ping.
+    timeout(WRITE_TIMEOUT, socket.flush())
+        .await
+        .map_err(|_| ConnectionError::Closed)?
+        .map_err(|_| ConnectionError::Closed)
 }
 
 impl Link {
@@ -231,10 +307,20 @@ impl Link {
             },
         )
         .await?;
-        match receive(&mut socket).await? {
-            FromConsole::HelloAck { version } if version == VERSION => Ok(socket),
-            _ => Err(ConnectionError::Negotiation),
+        for _ in 0..MAX_MESSAGES_PER_SECOND {
+            match socket.next().await {
+                Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
+                    Ok(FromConsole::HelloAck { version }) if version == VERSION => {
+                        return Ok(socket);
+                    }
+                    _ => return Err(ConnectionError::Negotiation),
+                },
+                Some(Ok(Message::Ping(_))) => flush_pong(&mut socket).await?,
+                Some(Ok(Message::Pong(_))) => {}
+                _ => return Err(ConnectionError::Negotiation),
+            }
         }
+        Err(ConnectionError::Negotiation)
     }
 
     pub async fn run(
@@ -257,13 +343,37 @@ impl Link {
                 Ok(mut socket) => {
                     tracing::info!("console session established");
                     let started = Instant::now();
+                    let mut ingress = Ingress::default();
+                    let (disconnect, disconnected) = watch::channel(());
+                    let cancellation = Cancellation {
+                        disconnected,
+                        shutdown: shutdown.clone(),
+                    };
                     let mut pending = None;
-                    let result = session(&mut socket, handler, &mut pending, &mut shutdown).await;
+                    let result = session(
+                        &mut socket,
+                        handler,
+                        &mut pending,
+                        &mut shutdown,
+                        &cancellation,
+                        &mut ingress,
+                    )
+                    .await;
+                    drop(disconnect);
                     drop(socket);
-                    // A transport failure or shutdown must not cancel a dispatched mutation.
-                    if let Some(pending) = pending {
-                        pending.await?;
-                    }
+                    // Keep polling a dispatched mutation so its outcome is audited.
+                    let drained = if let Some(pending) = pending {
+                        pending
+                            .await
+                            .map(|response| ingress.record_response(&response))
+                    } else {
+                        Ok(())
+                    };
+                    ingress.flush(
+                        handler,
+                        matches!(result, Err(ConnectionError::IngressLimit)),
+                    )?;
+                    drained?;
                     if started.elapsed() >= HEARTBEAT_TIMEOUT {
                         backoff = BACKOFF_MIN;
                     }
@@ -275,10 +385,11 @@ impl Link {
                 }
                 Err(error) => error,
             };
-            tracing::warn!(%error, retry_seconds = backoff.as_secs(), "console reconnect scheduled");
+            let delay = jittered_backoff(backoff);
+            tracing::warn!(%error, retry_ms = delay.as_millis() as u64, "console reconnect scheduled");
             tokio::select! {
                 _ = shutdown.changed() => return Ok(()),
-                _ = tokio::time::sleep(backoff) => {}
+                _ = tokio::time::sleep(delay) => {}
             }
             backoff = (backoff * 2).min(BACKOFF_MAX);
         }
@@ -290,15 +401,21 @@ async fn session<'a>(
     handler: &'a impl Handler,
     pending: &mut Pending<'a>,
     shutdown: &mut watch::Receiver<bool>,
+    cancellation: &'a Cancellation,
+    ingress: &mut Ingress,
 ) -> Result<(), ConnectionError> {
     let mut tick = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut ingress_tick = interval_at(Instant::now() + INGRESS_WINDOW, INGRESS_WINDOW);
+    ingress_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut next_seq = 0_u32;
     let mut heartbeat = None;
 
     loop {
         tokio::select! {
+            biased;
             _ = shutdown.changed() => return Ok(()),
+            _ = ingress_tick.tick() => ingress.finish_window(handler)?,
             _ = tick.tick() => {
                 if let Some((_, sent)) = heartbeat {
                     if Instant::now() - sent >= HEARTBEAT_TIMEOUT {
@@ -310,27 +427,59 @@ async fn session<'a>(
                     next_seq = next_seq.wrapping_add(1);
                 }
             }
+            frame = socket.next() => {
+                let frame = match frame {
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return Err(ConnectionError::Closed),
+                    Some(Ok(frame)) => frame,
+                };
+                if !ingress.admit(Instant::now())? {
+                    continue;
+                }
+                match frame {
+                    Message::Text(text) => match serde_json::from_str(&text).map_err(|_| ConnectionError::Message)? {
+                        FromConsole::Request { request } => {
+                            let received = Received { request, unix_ms: unix_ms(), instant: StdInstant::now() };
+                            if pending.is_some() {
+                                ingress.counts.busy += 1;
+                                let response = handler.busy(received);
+                                send(socket, FromPilot::Response { response }).await?;
+                            } else {
+                                *pending = Some(handler.handle(received, cancellation));
+                            }
+                        }
+                        FromConsole::HeartbeatAck { seq } => {
+                            if heartbeat.is_some_and(|(pending, _)| pending == seq) {
+                                heartbeat = None;
+                            }
+                        }
+                        FromConsole::HelloAck { .. } => return Err(ConnectionError::Message),
+                    },
+                    Message::Ping(_) => flush_pong(socket).await?,
+                    Message::Pong(_) => {}
+                    _ => return Err(ConnectionError::Message),
+                }
+            }
             response = async { pending.as_mut().expect("pending request").await }, if pending.is_some() => {
                 *pending = None;
-                send(socket, FromPilot::Response { response: response? }).await?;
+                let response = response?;
+                ingress.record_response(&response);
+                send(socket, FromPilot::Response { response }).await?;
             }
-            message = receive(socket) => match message? {
-                FromConsole::Request { request } => {
-                    let received = Received { request, unix_ms: unix_ms(), instant: StdInstant::now() };
-                    if pending.is_some() {
-                        let response = handler.busy(received)?;
-                        send(socket, FromPilot::Response { response }).await?;
-                    } else {
-                        *pending = Some(handler.handle(received));
-                    }
-                }
-                FromConsole::HeartbeatAck { seq } => {
-                    if heartbeat.is_some_and(|(pending, _)| pending == seq) {
-                        heartbeat = None;
-                    }
-                }
-                FromConsole::HelloAck { .. } => return Err(ConnectionError::Message),
-            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_delay_has_full_jitter_within_cap() {
+        for cap in [BACKOFF_MIN, Duration::from_secs(8), BACKOFF_MAX] {
+            let samples: Vec<_> = (0..128).map(|_| jittered_backoff(cap)).collect();
+            assert!(samples.iter().all(|delay| *delay <= cap));
+            assert!(samples.iter().any(|delay| *delay < cap / 4));
+            assert!(samples.iter().any(|delay| *delay > cap * 3 / 4));
         }
     }
 }

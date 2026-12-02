@@ -17,7 +17,7 @@ Each message is a UTF-8 JSON object in one WebSocket text message of up to 256 K
 | Console | `request` | `request` envelope |
 | Pilot | `response` | `response` envelope |
 
-Pilot sends `hello` immediately after the upgrade. The console must return `hello_ack` with `version: "v0"` before any operation. Capabilities advertise locally allowed operation names. Each request still goes through the guard. Pilot sends a heartbeat every 10 seconds when no heartbeat is outstanding and reconnects after 30 seconds without its acknowledgment. Reconnect delay grows from 1 to 30 seconds across short-lived failures. A stable session resets the delay.
+Pilot sends `hello` immediately after the upgrade. The console must return `hello_ack` with `version: "v0"` before any operation. Capabilities advertise locally allowed operation names. Admitted requests go through the guard. Pilot sends a heartbeat every 10 seconds when no heartbeat is outstanding and reconnects after 30 seconds without its acknowledgment. Each reconnect delay is sampled uniformly from zero to the current cap. The cap starts at 1 second and doubles up to 30 seconds across short-lived failures. A stable session resets the cap.
 
 v0 allows additive optional envelope fields and new advertised operations. Peers ignore envelope fields they do not recognize and use the advertised operation list to decide what to send. Changing the meaning of an existing operation, its accepted parameters, or its approval requirements needs a new protocol version or operation. `host.*` and `cloud.*` are reserved.
 
@@ -39,7 +39,9 @@ A request has an `id`, `op`, `params` object, `deadline_ms` in Unix milliseconds
 
 A sandbox summary contains `id`, `profile_id`, and `state` (`running` or `paused` in the pinned runtime API). Pilot rejects extra parameter keys. Response status is `ok` with a `result` object, or `error` with a stable `code`. Pilots copy a valid ID into the response and use `null` when the request ID cannot be used.
 
-Pilot dispatches one request at a time and responds `busy` to overlapping requests. The deadline gates dispatch. An operation already sent to the runtime may complete after its deadline or after the session disconnects. Pilot drains that operation for audit and does not retry it automatically. The console should reconcile state after losing a mutation result. For a create, Pilot passes the runtime an idempotency key derived from the Pilot identity and the request ID. The local capacity check still applies when a create is retried.
+Pilot dispatches one request at a time and responds `busy` to overlapping requests within the ingress budget. After negotiation, it admits up to 32 inbound messages per rolling second, including heartbeat acknowledgments and WebSocket ping and pong messages. Over-budget requests receive no v0 response. Pilot closes the connection after 64 message drops in one audit window or three consecutive one-second windows with busy or dropped traffic. Each WebSocket frame is limited to 256 KiB.
+
+The deadline and session cancellation gate mutation dispatch. An operation already sent to the runtime may complete after its deadline or after the session disconnects. Pilot drains that operation for audit and does not retry it automatically. The console should reconcile state after losing a mutation result. For a create, Pilot passes the runtime an idempotency key derived from the Pilot identity and the request ID. The local capacity check still applies when a create is retried.
 
 | Code | Meaning |
 | --- | --- |
@@ -54,6 +56,7 @@ Pilot dispatches one request at a time and responds `busy` to overlapping reques
 | `approval_expired` | Approval expiration has passed |
 | `approval_replayed` | Approval nonce was already consumed |
 | `deadline_exceeded` | Request expired before dispatch |
+| `cancelled` | Session ended before dispatch |
 | `busy` | Another request is in flight |
 | `not_found` | Requested item missing or sandbox protected by `ppr.ignore` |
 | `runtime_conflict` | Runtime reported a conflict |
@@ -75,4 +78,6 @@ Pilot verifies the signature, operation, parameters, account, Pilot, and expirat
 
 ## Audit records
 
-Pilot writes a `complete` record per decoded request, including denied and busy requests, and a `dispatch` record before each mutation. A `dispatch` record without `complete` means the outcome is unknown. Each record contains account and Pilot IDs, a usable request ID and recognized operation when available, receipt time, guard decision, approval decision, stable error code or null, and elapsed milliseconds. Parameters, signatures, nonces, credentials, and raw runtime bodies stay out of audit records.
+Pilot writes a `complete` record for each admitted request except policy rate-limit denials and a `dispatch` record before each mutation. A `dispatch` record without `complete` means the outcome is unknown. These records contain account and Pilot IDs, a usable request ID and recognized operation when available, receipt time, guard decision, approval decision, stable error code or null, and elapsed milliseconds. Parameters, signatures, nonces, credentials, and raw runtime bodies stay out of audit records.
+
+Every second and when the session ends, Pilot writes one `ingress_summary` if it has any accumulated ingress rejections. The record contains account and Pilot IDs, the recording time, and `counts` for `busy` requests, `message_rate` drops, and `policy_rate` denials. If Pilot closes the session for exceeding the ingress budget, it writes `ingress_limit_closed` with the final counts.

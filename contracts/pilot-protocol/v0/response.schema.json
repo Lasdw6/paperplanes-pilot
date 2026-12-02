@@ -76,6 +76,7 @@
         "approval_expired",
         "approval_replayed",
         "deadline_exceeded",
+        "cancelled",
         "busy",
         "not_found",
         "runtime_conflict",

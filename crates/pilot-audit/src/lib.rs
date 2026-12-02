@@ -49,6 +49,29 @@ pub struct Record<'a> {
     pub duration_ms: u64,
 }
 
+#[derive(Default, Serialize)]
+pub struct IngressCounts {
+    pub busy: u32,
+    pub message_rate: u32,
+    pub policy_rate: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IngressEvent {
+    IngressSummary,
+    IngressLimitClosed,
+}
+
+#[derive(Serialize)]
+pub struct IngressRecord<'a> {
+    pub event: IngressEvent,
+    pub account_id: &'a str,
+    pub pilot_id: &'a str,
+    pub recorded_at_ms: u64,
+    pub counts: IngressCounts,
+}
+
 pub struct Audit {
     file: Option<File>,
 }
@@ -75,6 +98,14 @@ impl Audit {
     }
 
     pub fn record(&mut self, record: &Record<'_>) -> io::Result<()> {
+        self.write(record)
+    }
+
+    pub fn ingress(&mut self, record: &IngressRecord<'_>) -> io::Result<()> {
+        self.write(record)
+    }
+
+    fn write(&mut self, record: &impl Serialize) -> io::Result<()> {
         let mut line = serde_json::to_vec(record)?;
         line.push(b'\n');
         if let Some(file) = &mut self.file {

@@ -26,6 +26,11 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
+    /// Provision the approval journal for a new delete-enabled Pilot
+    InitState {
+        #[arg(long)]
+        config: PathBuf,
+    },
     /// Print the Pilot version
     Version,
 }
@@ -64,6 +69,11 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             println!("pilot {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        Command::InitState { config } => {
+            Config::load(&config)?.policy.init_state()?;
+            println!("approval journal provisioned");
+            return Ok(());
+        }
         Command::CheckConfig { config } => (config, true),
         Command::Run { config } => (config, false),
     };
@@ -84,10 +94,10 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         println!("configuration is valid");
         return Ok(());
     }
-    let token = std::env::var(&runtime.admin_token_env).map_err(|_| Error::Credential)?;
-    let runtime = HttpRuntime::new(runtime.url, token).map_err(|_| Error::Credential)?;
     let capabilities = policy.capabilities();
     let guard = Guard::new(policy, identity.clone())?;
+    let token = std::env::var(&runtime.admin_token_env).map_err(|_| Error::Credential)?;
+    let runtime = HttpRuntime::new(runtime.url, token).map_err(|_| Error::Credential)?;
     let audit =
         Audit::open(audit.as_ref().map(|audit| audit.file.as_path())).map_err(Error::Audit)?;
 

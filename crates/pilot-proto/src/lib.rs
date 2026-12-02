@@ -226,6 +226,8 @@ pub enum ErrorCode {
     ApprovalReplayed,
     #[error("request deadline elapsed")]
     DeadlineExceeded,
+    #[error("console session ended before mutation dispatch")]
+    Cancelled,
     #[error("another operation is in progress")]
     Busy,
     #[error("runtime resource missing")]

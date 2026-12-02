@@ -22,6 +22,14 @@ pub enum ConfigError {
     Invalid(&'static str),
     #[error("could not open or validate the locked approval journal")]
     Journal(#[source] std::io::Error),
+    #[error(
+        "approval journal is missing; provision it for a new Pilot with init-state or restore the existing journal"
+    )]
+    MissingJournal,
+    #[error(
+        "could not provision the approval journal (its parent must exist and the journal must be new): {0}"
+    )]
+    ProvisionJournal(#[source] std::io::Error),
 }
 
 #[derive(Deserialize)]
@@ -195,6 +203,20 @@ impl Policy {
             .filter(|op| self.allowed_ops.contains(op))
             .collect()
     }
+
+    pub fn init_state(&self) -> Result<(), ConfigError> {
+        self.validate()?;
+        if !self.allowed_ops.contains(&Op::SandboxesDelete) {
+            return Err(ConfigError::Invalid(
+                "init-state requires deletes to be enabled",
+            ));
+        }
+        let path = self
+            .replay_journal
+            .as_deref()
+            .ok_or(ConfigError::MissingJournal)?;
+        Journal::initialize(path).map_err(ConfigError::ProvisionJournal)
+    }
 }
 
 fn decode_hex<const N: usize>(value: &str) -> Option<[u8; N]> {
@@ -217,16 +239,33 @@ struct Journal {
 }
 
 impl Journal {
-    fn open(path: &Path) -> std::io::Result<Self> {
+    fn initialize(path: &Path) -> std::io::Result<()> {
         let mut options = OpenOptions::new();
-        options.create(true).read(true).write(true).truncate(false);
+        options.create_new(true).write(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let mut file = options.open(path)?;
+        let file = options.open(path)?;
         fs2::FileExt::try_lock_exclusive(&file)?;
+        file.sync_all()?;
+        Self::sync_parent(path)
+    }
+
+    fn sync_parent(_path: &Path) -> std::io::Result<()> {
+        #[cfg(unix)]
+        {
+            let parent = _path.parent().filter(|path| !path.as_os_str().is_empty());
+            File::open(parent.unwrap_or_else(|| Path::new(".")))?.sync_all()?;
+        }
+        Ok(())
+    }
+
+    fn open(path: &Path) -> std::io::Result<Self> {
+        let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+        fs2::FileExt::try_lock_exclusive(&file)?;
+        Self::sync_parent(path)?;
         let mut seen = HashSet::new();
         let mut reader = BufReader::new(&mut file);
         let mut record = [0; 33];
@@ -286,12 +325,18 @@ impl Guard {
     pub fn new(policy: Policy, identity: Identity) -> Result<Self, ConfigError> {
         policy.validate()?;
         let key = policy.verification_key()?;
-        let journal = policy
-            .replay_journal
-            .as_deref()
-            .map(Journal::open)
-            .transpose()
-            .map_err(ConfigError::Journal)?;
+        let journal = if policy.allowed_ops.contains(&Op::SandboxesDelete) {
+            let path = policy
+                .replay_journal
+                .as_deref()
+                .ok_or(ConfigError::MissingJournal)?;
+            Some(Journal::open(path).map_err(|error| match error.kind() {
+                std::io::ErrorKind::NotFound => ConfigError::MissingJournal,
+                _ => ConfigError::Journal(error),
+            })?)
+        } else {
+            None
+        };
         Ok(Self {
             policy,
             identity,
@@ -387,13 +432,30 @@ mod tests {
     fn approval_journal_reopens_and_rejects_reuse() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("replay.log");
+        assert_eq!(
+            Journal::open(&path).err().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(!path.exists());
+        Journal::initialize(&path).unwrap();
         {
             let mut journal = Journal::open(&path).unwrap();
             assert!(Journal::open(&path).is_err());
             journal.consume([42; 16]).unwrap();
         }
+        assert_eq!(
+            Journal::initialize(&path).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
         let mut journal = Journal::open(&path).unwrap();
         assert_eq!(journal.consume([42; 16]), Err(ErrorCode::ApprovalReplayed));
         journal.consume([43; 16]).unwrap();
+        drop(journal);
+        fs::remove_file(&path).unwrap();
+        assert_eq!(
+            Journal::open(&path).err().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+        assert!(!path.exists());
     }
 }
