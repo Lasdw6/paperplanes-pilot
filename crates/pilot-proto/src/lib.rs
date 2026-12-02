@@ -122,6 +122,16 @@ impl Op {
         self == Self::SandboxesDelete
     }
 
+    pub fn accepts_webauthn(self) -> bool {
+        matches!(
+            self,
+            Self::SandboxesCreate
+                | Self::SandboxesPause
+                | Self::SandboxesResume
+                | Self::SandboxesDelete
+        )
+    }
+
     pub fn mutates(self) -> bool {
         matches!(
             self,
@@ -287,18 +297,17 @@ impl Params {
     }
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-pub struct Approval {
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct ApprovalPayload {
     pub op: String,
     pub params_sha256: String,
     pub account_id: String,
     pub pilot_id: String,
     pub expires_at_ms: u64,
     pub nonce: String,
-    pub signature: String,
 }
 
-impl Approval {
+impl ApprovalPayload {
     pub fn signing_bytes(&self) -> Vec<u8> {
         serde_json::to_vec(&(
             "paperplanes.pilot.approval.v0",
@@ -310,6 +319,44 @@ impl Approval {
             &self.nonce,
         ))
         .expect("approval fields always serialize")
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct Approval {
+    #[serde(flatten)]
+    pub payload: ApprovalPayload,
+    pub signature: String,
+}
+
+impl Approval {
+    pub fn signing_bytes(&self) -> Vec<u8> {
+        self.payload.signing_bytes()
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct WebAuthnApproval {
+    pub payload: ApprovalPayload,
+    pub credential_id: String,
+    pub authenticator_data: String,
+    pub client_data_json: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum ApprovalToken {
+    WebAuthn(WebAuthnApproval),
+    Ed25519(Approval),
+}
+
+impl ApprovalToken {
+    pub fn payload(&self) -> &ApprovalPayload {
+        match self {
+            Self::WebAuthn(approval) => &approval.payload,
+            Self::Ed25519(approval) => &approval.payload,
+        }
     }
 }
 
@@ -363,7 +410,7 @@ pub struct Request {
     pub params: Box<RawValue>,
     pub deadline_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub approval: Option<Approval>,
+    pub approval: Option<ApprovalToken>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]

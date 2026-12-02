@@ -6,8 +6,8 @@ use pilot_audit::{
 use pilot_guard::Guard;
 use pilot_link::{Cancellation, Handler, HandlerError, Received};
 use pilot_proto::{
-    ErrorCode, Identity, MAX_EXEC_TIMEOUT_MS, MAX_MESSAGE_BYTES, MAX_SAFE_JSON_INTEGER, Op,
-    Outcome, Params, Request, Response, unix_ms, valid_identifier,
+    ApprovalToken, ErrorCode, Identity, MAX_EXEC_TIMEOUT_MS, MAX_MESSAGE_BYTES,
+    MAX_SAFE_JSON_INTEGER, Op, Outcome, Params, Request, Response, unix_ms, valid_identifier,
 };
 use runtime_client::{Runtime, RuntimeError, Sandbox};
 use serde_json::{Value, json};
@@ -147,7 +147,9 @@ impl<R: Runtime> Pilot<R> {
             .inspect_err(|_| call.guard = GuardDecision::Denied)?;
         call.guard = GuardDecision::Allowed;
 
-        let nonce = if op.always_human() {
+        let verifies_approval =
+            op.always_human() || matches!(request.approval, Some(ApprovalToken::WebAuthn(_)));
+        let nonce = if verifies_approval {
             let verification =
                 guard.verify_approval(op, &params, request.approval.as_ref(), unix_ms());
             call.approval = match verification {
@@ -198,7 +200,7 @@ impl<R: Runtime> Pilot<R> {
             // Let the link observe a disconnect that arrived during journal or audit I/O.
             tokio::task::yield_now().await;
             check_deadline(request.deadline_ms)?;
-            if approval_expired(request.approval.as_ref()) && op.always_human() {
+            if verifies_approval && approval_expired(request.approval.as_ref()) {
                 return Err(ErrorCode::ApprovalExpired);
             }
         }
@@ -341,8 +343,8 @@ fn check_deadline(deadline_ms: u64) -> Result<(), ErrorCode> {
     }
 }
 
-fn approval_expired(approval: Option<&pilot_proto::Approval>) -> bool {
-    approval.is_some_and(|approval| approval.expires_at_ms <= unix_ms())
+fn approval_expired(approval: Option<&ApprovalToken>) -> bool {
+    approval.is_some_and(|approval| approval.payload().expires_at_ms <= unix_ms())
 }
 
 fn map_runtime(error: RuntimeError) -> ErrorCode {

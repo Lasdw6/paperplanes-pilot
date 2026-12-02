@@ -1,17 +1,22 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
 use pilot::Pilot;
 use pilot_audit::Audit;
-use pilot_guard::{Guard, Policy};
+use pilot_guard::{ApprovalKeyConfig, Guard, Policy};
 use pilot_link::{Link, Renewal, load_tls};
 use pilot_proto::{
-    Approval, ErrorCode, FromConsole, FromPilot, Identity, Op, Outcome, Params, SUBPROTOCOL,
-    VERSION, unix_ms,
+    Approval, ApprovalPayload, ErrorCode, FromConsole, FromPilot, Identity, Op, Outcome, Params,
+    SUBPROTOCOL, VERSION, WebAuthnApproval, unix_ms,
 };
 use rand_core::OsRng;
 use rcgen::{
     BasicConstraints, CertificateParams, CertificateSigningRequestParams, CertifiedIssuer,
     ExtendedKeyUsagePurpose, IsCa, KeyPair, SanType,
+};
+use ring::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _},
 };
 use runtime_client::{
     Health, Profile, Runtime, RuntimeError, Sandbox, SandboxState, SandboxSummary,
@@ -21,6 +26,7 @@ use rustls::{
     RootCertStore, ServerConfig, pki_types::PrivatePkcs8KeyDer, server::WebPkiClientVerifier,
 };
 use serde_json::{Value, json, value::to_raw_value};
+use sha2::{Digest, Sha256};
 use std::{
     fs, io,
     path::Path,
@@ -307,12 +313,14 @@ fn approval(
     let params = to_raw_value(&json!({ "sandbox_id": sandbox_id })).unwrap();
     let params = Params::parse(Op::SandboxesDelete, &params).unwrap();
     let mut approval = Approval {
-        op: Op::SandboxesDelete.as_str().into(),
-        account_id: identity.account_id.clone(),
-        pilot_id: identity.pilot_id.clone(),
-        params_sha256: params.sha256(),
-        expires_at_ms,
-        nonce: hex::encode([nonce; 16]),
+        payload: ApprovalPayload {
+            op: Op::SandboxesDelete.as_str().into(),
+            account_id: identity.account_id.clone(),
+            pilot_id: identity.pilot_id.clone(),
+            params_sha256: params.sha256(),
+            expires_at_ms,
+            nonce: hex::encode([nonce; 16]),
+        },
         signature: String::new(),
     };
     approval.signature = hex::encode(key.sign(&approval.signing_bytes()).to_bytes());
@@ -678,7 +686,7 @@ replay_journal = "replay.log"
         .unwrap();
     let audit = fs::read_to_string(audit_path)?;
     assert!(!audit.contains(&valid.signature));
-    assert!(!audit.contains(&valid.nonce));
+    assert!(!audit.contains(&valid.payload.nonce));
     let delete_events: Vec<Value> = audit
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
@@ -1003,7 +1011,7 @@ async fn renews_a_pilot_certificate_and_reconnects_with_the_persisted_pair() {
     let bundle = dir.path().join("renewed.pem");
     fs::write(&server_ca, server_issuer.pem()).unwrap();
     fs::write(&client_ca, client_issuer.pem()).unwrap();
-    fs::write(&client_cert, bootstrap.pem()).unwrap();
+    fs::write(&client_cert, bootstrap.pem() + &client_issuer.pem()).unwrap();
     fs::write(&client_key, key.serialize_pem()).unwrap();
     let (tls, renewal) = Renewal::load(
         &server_ca,
@@ -1073,7 +1081,7 @@ async fn renews_a_pilot_certificate_and_reconnects_with_the_persisted_pair() {
             &mut socket,
             FromConsole::CertRenewalResponse {
                 request_id: id,
-                cert_chain_pem: Some(renewed.pem()),
+                cert_chain_pem: Some(renewed.pem() + &client_issuer.pem()),
             },
         )
         .await;
@@ -1259,4 +1267,242 @@ async fn guest_access_is_guarded_and_runtime_capacity_is_distinct() {
     assert!(audit.iter().any(
         |row| row["request_id"] == "fleet-full" && row["error"] == "runtime_capacity_exceeded"
     ));
+}
+
+const APPROVAL_RP_ID: &str = "console.example.test";
+const APPROVAL_ORIGIN: &str = "https://console.example.test";
+
+enum SoftwarePasskey {
+    Es256(EcdsaKeyPair),
+    Ed25519(SigningKey),
+}
+
+impl SoftwarePasskey {
+    fn config(&self) -> ApprovalKeyConfig {
+        use ciborium::Value as Cbor;
+        let number = |value: i64| Cbor::Integer(value.into());
+        let required_fields = match self {
+            Self::Es256(key) => {
+                let public = key.public_key().as_ref();
+                vec![
+                    (1, number(2)),
+                    (3, number(-7)),
+                    (-1, number(1)),
+                    (-2, Cbor::Bytes(public[1..33].to_vec())),
+                    (-3, Cbor::Bytes(public[33..].to_vec())),
+                ]
+            }
+            Self::Ed25519(key) => vec![
+                (1, number(1)),
+                (3, number(-8)),
+                (-1, number(6)),
+                (-2, Cbor::Bytes(key.verifying_key().to_bytes().to_vec())),
+            ],
+        };
+        let fields = required_fields
+            .into_iter()
+            .map(|(label, value)| (number(label), value))
+            .collect();
+        let mut cose = Vec::new();
+        ciborium::ser::into_writer(&Cbor::Map(fields), &mut cose).unwrap();
+        ApprovalKeyConfig::WebAuthn {
+            credential_id: self.credential_id(),
+            public_key_cose: URL_SAFE_NO_PAD.encode(cose),
+            rp_id: APPROVAL_RP_ID.into(),
+            origins: vec![APPROVAL_ORIGIN.into()],
+        }
+    }
+
+    fn credential_id(&self) -> String {
+        match self {
+            Self::Es256(_) => URL_SAFE_NO_PAD.encode([2; 32]),
+            Self::Ed25519(_) => URL_SAFE_NO_PAD.encode([1; 32]),
+        }
+    }
+
+    fn assertion(
+        &self,
+        payload: ApprovalPayload,
+        challenge: &[u8],
+        origin: &str,
+        flags: u8,
+    ) -> WebAuthnApproval {
+        let client_json = serde_json::to_vec(&json!({
+            "type":"webauthn.get",
+            "challenge":URL_SAFE_NO_PAD.encode(challenge),
+            "origin":origin,
+            "crossOrigin":false
+        }))
+        .unwrap();
+        let mut auth_data = Sha256::digest(APPROVAL_RP_ID).to_vec();
+        auth_data.push(flags);
+        auth_data.extend_from_slice(&0_u32.to_be_bytes());
+        let mut message = auth_data.clone();
+        message.extend_from_slice(&Sha256::digest(&client_json));
+        let signature = match self {
+            Self::Es256(key) => key
+                .sign(&SystemRandom::new(), &message)
+                .unwrap()
+                .as_ref()
+                .to_vec(),
+            Self::Ed25519(key) => key.sign(&message).to_bytes().to_vec(),
+        };
+        WebAuthnApproval {
+            payload,
+            credential_id: self.credential_id(),
+            authenticator_data: URL_SAFE_NO_PAD.encode(auth_data),
+            client_data_json: URL_SAFE_NO_PAD.encode(client_json),
+            signature: URL_SAFE_NO_PAD.encode(signature),
+        }
+    }
+}
+
+async fn passkey_call(
+    socket: &mut Socket,
+    id: &str,
+    op: Op,
+    params: &Value,
+    approval: &WebAuthnApproval,
+) -> Outcome {
+    send(socket, FromConsole::Request {
+        request: to_raw_value(&json!({
+            "id": id, "op": op, "params": params, "approval": approval, "deadline_ms": unix_ms() + 15_000
+        })).unwrap(),
+    }).await;
+    response(socket, id).await
+}
+
+#[tokio::test]
+async fn passkey_approvals_enforce_uv_origin_and_exact_payload_before_runtime_dispatch() {
+    const UP: u8 = 1;
+    const UV: u8 = 4;
+    let rng = SystemRandom::new();
+    let private = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let es256 = SoftwarePasskey::Es256(
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, private.as_ref(), &rng).unwrap(),
+    );
+    let ed25519 = SoftwarePasskey::Ed25519(SigningKey::generate(&mut OsRng));
+    let dir = tempfile::tempdir().unwrap();
+    let policy = Policy {
+        allowed_ops: [Op::SandboxesDelete, Op::SandboxesPause].into(),
+        approval_keys: vec![es256.config(), ed25519.config()],
+        replay_journal: Some(dir.path().join("used-approvals.log")),
+        ..Policy::default()
+    };
+    policy.init_state().unwrap();
+
+    let runtime = ObservedRuntime::default();
+    let sandbox_id = "00000000-0000-0000-0000-000000000011";
+    runtime.insert(sandbox_id, false);
+    let mut session = TestSession::start(policy, runtime.clone()).await;
+    let params = json!({ "sandbox_id": sandbox_id });
+    let payload = ApprovalPayload {
+        op: Op::SandboxesDelete.as_str().into(),
+        account_id: "customer-1".into(),
+        pilot_id: "pilot-1".into(),
+        params_sha256: Params::parse(Op::SandboxesDelete, &to_raw_value(&params).unwrap())
+            .unwrap()
+            .sha256(),
+        expires_at_ms: unix_ms() + 60_000,
+        nonce: hex::encode([1; 16]),
+    };
+    let challenge = Sha256::digest(payload.signing_bytes());
+    let other_params =
+        to_raw_value(&json!({"sandbox_id": "00000000-0000-0000-0000-000000000012"})).unwrap();
+    let other_payload = ApprovalPayload {
+        params_sha256: Params::parse(Op::SandboxesDelete, &other_params)
+            .unwrap()
+            .sha256(),
+        ..payload.clone()
+    };
+    let other_challenge = Sha256::digest(other_payload.signing_bytes());
+
+    for (id, digest, origin, flags) in [
+        ("no-uv", &challenge, APPROVAL_ORIGIN, UP),
+        ("no-up", &challenge, APPROVAL_ORIGIN, UV),
+        (
+            "wrong-origin",
+            &challenge,
+            "https://other.example.test",
+            UP | UV,
+        ),
+        (
+            "wrong-challenge",
+            &other_challenge,
+            APPROVAL_ORIGIN,
+            UP | UV,
+        ),
+    ] {
+        let signed = es256.assertion(payload.clone(), digest, origin, flags);
+        let outcome = passkey_call(
+            &mut session.socket,
+            id,
+            Op::SandboxesDelete,
+            &params,
+            &signed,
+        )
+        .await;
+        expect_denial(&runtime, outcome, ErrorCode::ApprovalInvalid);
+    }
+
+    let pause_payload = ApprovalPayload {
+        op: Op::SandboxesPause.as_str().into(),
+        nonce: hex::encode([2; 16]),
+        ..payload.clone()
+    };
+    let pause_challenge = Sha256::digest(pause_payload.signing_bytes());
+    let pause = es256.assertion(pause_payload, &pause_challenge, APPROVAL_ORIGIN, UP | UV);
+    expect_ok(
+        passkey_call(
+            &mut session.socket,
+            "pause",
+            Op::SandboxesPause,
+            &params,
+            &pause,
+        )
+        .await,
+    );
+    assert_eq!(runtime.take_mutations(), [Op::SandboxesPause]);
+    let replayed_pause = passkey_call(
+        &mut session.socket,
+        "pause-replay",
+        Op::SandboxesPause,
+        &params,
+        &pause,
+    )
+    .await;
+    expect_denial(&runtime, replayed_pause, ErrorCode::ApprovalReplayed);
+
+    let delete = ed25519.assertion(payload, &challenge, APPROVAL_ORIGIN, UP | UV);
+    expect_ok(
+        passkey_call(
+            &mut session.socket,
+            "delete",
+            Op::SandboxesDelete,
+            &params,
+            &delete,
+        )
+        .await,
+    );
+    assert_eq!(runtime.take_mutations(), [Op::SandboxesDelete]);
+    let replayed_delete = passkey_call(
+        &mut session.socket,
+        "delete-replay",
+        Op::SandboxesDelete,
+        &params,
+        &delete,
+    )
+    .await;
+    expect_denial(&runtime, replayed_delete, ErrorCode::ApprovalReplayed);
+    let audit = session.finish().await;
+    assert!(
+        audit
+            .iter()
+            .any(|row| row["request_id"] == "wrong-challenge" && row["approval"] == "invalid")
+    );
+    assert!(
+        audit
+            .iter()
+            .any(|row| row["request_id"] == "delete" && row["approval"] == "consumed")
+    );
 }

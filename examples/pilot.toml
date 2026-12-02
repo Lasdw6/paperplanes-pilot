@@ -32,9 +32,14 @@ max_concurrent_sandboxes = 0
 allowed_profiles = []
 # To allow runtime.sandboxes.delete, enable it above and set both fields below.
 # For a new Pilot, create the state directory and run pilot init-state once.
-# approval_public_keys_hex = ["<64 lowercase hex characters>"]
+# For browser approvals, add the passkey block copied from the console at the end of this file.
 # replay_journal = "/var/lib/pilot/used-approvals.log"
 
 # Pilot always writes audit JSON lines to stdout. To keep a local copy:
 # [audit]
 # file = "/var/lib/pilot/audit.jsonl"
+
+# A CLI signer can alternatively use an independently held Ed25519 key.
+# [[policy.approval_keys]]
+# type = "ed25519"
+# public_key_hex = "<64 lowercase hex characters>"

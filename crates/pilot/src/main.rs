@@ -26,7 +26,7 @@ enum Command {
         #[arg(long)]
         config: PathBuf,
     },
-    /// Provision the approval journal for a new delete-enabled Pilot
+    /// Provision the approval journal for a new Pilot with approval verification
     InitState {
         #[arg(long)]
         config: PathBuf,

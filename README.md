@@ -6,7 +6,7 @@ Pilot runs next to a self-hosted Paperplanes sandbox runtime. It connects out to
 
 The customer owns Pilot's config. It starts with an empty operation allowlist. The customer can allow inventory, health, profile listing, sandbox lifecycle operations, and bounded guest exec and file access. Pilot also enforces local rate, profile, and capacity limits and skips sandboxes labeled `ppr.ignore`.
 
-Every delete needs a short-lived Ed25519 approval from a key the customer holds. Pilot verifies that the signature covers the exact sandbox, account, and Pilot. It records the approval nonce on disk before issuing the delete. The console can relay the signed approval. The signing key and both scoped runtime tokens stay with the customer. Pilot uses the admin token only for a verified, journaled delete.
+Every delete needs a short-lived approval from a registered WebAuthn passkey with user verification or an independently held CLI signing key. Pilot verifies the signature covers the exact sandbox, account, and Pilot, and records the approval nonce before issuing the delete. The signing keys and both scoped runtime tokens stay with the customer. Pilot uses the admin token only for a verified, journaled delete.
 
 ## Run locally
 
