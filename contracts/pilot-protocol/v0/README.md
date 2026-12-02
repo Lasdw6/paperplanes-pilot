@@ -101,3 +101,20 @@ Pilot verifies either proof against the operation, parameters, account, Pilot, a
 Pilot writes a `complete` record for each admitted request except policy rate-limit denials and a `dispatch` record before each mutation. A `dispatch` record without `complete` means the outcome is unknown. These records contain account and Pilot IDs, a usable request ID and recognized operation when available, receipt time, guard decision, approval decision, stable error code or null, and elapsed milliseconds. Parameters, signatures, nonces, credentials, and raw runtime bodies stay out of audit records.
 
 Every second and when the session ends, Pilot writes one `ingress_summary` if it has any accumulated ingress rejections. The record contains account and Pilot IDs, the recording time, and `counts` for `busy` requests, `message_rate` drops, and `policy_rate` denials. If Pilot closes the session for exceeding the ingress budget, it writes `ingress_limit_closed` with the final counts.
+
+## Local passkey registration
+
+Run `pilot approval-key challenge --config /etc/pilot/pilot.toml` on the Pilot host. It prints one line containing 32 random bytes as 43 unpadded base64url characters. The challenge is single-use and expires 15 minutes after issuance. Paste it into the console registration page. The page decodes it to bytes and uses those bytes as the challenge for `navigator.credentials.create()` with user verification required. Request direct attestation for hardware enrollment.
+
+Export the original browser response as `paperplanes-passkey-registration.json` with this object shape:
+
+```json
+{
+  "format": "paperplanes.passkey-registration.v1",
+  "credential_id": "<base64url of rawId>",
+  "attestation_object": "<base64url of response.attestationObject>",
+  "client_data_json": "<base64url of response.clientDataJSON>"
+}
+```
+
+Encode all binary fields as unpadded base64url. Keep the original bytes of `clientDataJSON`. Pilot rejects unknown format versions and ignores unknown fields. Transfer the file to the host and run `pilot approval-key add --config /etc/pilot/pilot.toml --registration paperplanes-passkey-registration.json`. Pilot takes the RP ID and allowed origins from local policy. The WebSocket protocol carries no enrollment or key-management messages.
