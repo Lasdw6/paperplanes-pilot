@@ -49,6 +49,7 @@ pub struct Config {
     #[serde(default)]
     pub policy: Policy,
     pub audit: Option<AuditConfig>,
+    pub hosted_enrollment: Option<PathBuf>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -171,6 +172,7 @@ impl Config {
             .chain(config.policy.approval_key_state.iter_mut())
             .chain(config.policy.attestation_roots.iter_mut())
             .chain(config.audit.iter_mut().map(|config| &mut config.file))
+            .chain(config.hosted_enrollment.iter_mut())
         {
             if path.as_os_str().is_empty() {
                 return Err(ConfigError::Invalid("local file paths must not be empty"));

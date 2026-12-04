@@ -1,0 +1,110 @@
+use crate::{
+    RuntimeError,
+    http::{authorization, decode},
+};
+use reqwest::{Client, Method, StatusCode, header::HeaderValue};
+use serde_json::Value;
+use std::{net::IpAddr, time::Duration};
+use url::Url;
+
+pub enum HostedCredential {
+    Lifecycle,
+    CustomerDelete,
+    TrustAdmin,
+}
+
+#[derive(Debug)]
+pub enum HostedHttpError {
+    Status(StatusCode),
+    Transport,
+    InvalidResponse,
+}
+
+pub struct HostedHttp {
+    origin: Url,
+    client: Client,
+    lifecycle: HeaderValue,
+    customer_delete: HeaderValue,
+    trust_admin: HeaderValue,
+}
+
+impl HostedHttp {
+    pub fn new(
+        origin: Url,
+        lifecycle: &str,
+        customer_delete: &str,
+        trust_admin: &str,
+    ) -> Result<Self, RuntimeError> {
+        if origin.scheme() != "http"
+            || origin.path() != "/"
+            || !origin.username().is_empty()
+            || origin.password().is_some()
+            || origin.query().is_some()
+            || origin.fragment().is_some()
+            || !origin.host().is_some_and(|host| match host {
+                url::Host::Ipv4(ip) => IpAddr::from(ip).is_loopback(),
+                url::Host::Ipv6(ip) => IpAddr::from(ip).is_loopback(),
+                url::Host::Domain(_) => false,
+            })
+            || lifecycle == customer_delete
+            || lifecycle == trust_admin
+            || customer_delete == trust_admin
+        {
+            return Err(RuntimeError::InvalidResponse);
+        }
+        Ok(Self {
+            origin,
+            lifecycle: authorization(lifecycle)?,
+            customer_delete: authorization(customer_delete)?,
+            trust_admin: authorization(trust_admin)?,
+            client: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(2))
+                .build()
+                .map_err(|_| RuntimeError::Unavailable)?,
+        })
+    }
+
+    pub async fn send(
+        &self,
+        method: Method,
+        path: &'static str,
+        credential: HostedCredential,
+        request: &Value,
+        timeout: Duration,
+    ) -> Result<Value, HostedHttpError> {
+        let authorization = match credential {
+            HostedCredential::Lifecycle => &self.lifecycle,
+            HostedCredential::CustomerDelete => &self.customer_delete,
+            HostedCredential::TrustAdmin => &self.trust_admin,
+        };
+        let mut url = self.origin.clone();
+        url.set_path(path);
+        let response = self
+            .client
+            .request(method, url)
+            .header(reqwest::header::AUTHORIZATION, authorization.clone())
+            .json(request)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|_| HostedHttpError::Transport)?;
+        if !response.status().is_success() {
+            return Err(HostedHttpError::Status(response.status()));
+        }
+        decode(response, pilot_proto::MAX_MESSAGE_BYTES - 512)
+            .await
+            .map_err(|_| HostedHttpError::InvalidResponse)
+    }
+
+    pub fn contains_credential(&self, bytes: &[u8]) -> bool {
+        [&self.lifecycle, &self.customer_delete, &self.trust_admin]
+            .iter()
+            .any(|header| {
+                let token = &header.as_bytes()[7..];
+                bytes.windows(token.len()).any(|segment| segment == token)
+            })
+    }
+}

@@ -1,5 +1,6 @@
 use crate::{CONFIG, credentials};
 use clap::Args;
+use pilot::Hosted;
 use pilot_guard::{AttestationPolicy, Config, ConsoleConfig, Policy, RuntimeConfig};
 use pilot_proto::{Identity, Op};
 use runtime_client::HttpRuntime;
@@ -27,6 +28,7 @@ const MAX_ARCHIVE: u64 = 1024 * 1024;
 const MAX_ENTRY: u64 = 64 * 1024;
 const MAX_TOKENS: u64 = 16 * 1024;
 const BUNDLED_CONFIG: &str = "pilot.toml";
+const HOSTED_ENROLLMENT: &str = "hosted-enrollment.json";
 const CONSOLE_CA: &str = "console-ca.pem";
 const CLIENT_CA: &str = "pilot-client-ca.pem";
 const CLIENT_CERT: &str = "pilot-client.pem";
@@ -53,6 +55,12 @@ pub struct Options {
     /// Trust this local server CA PEM file in place of the system roots
     #[arg(long)]
     console_ca: Option<PathBuf>,
+    /// Install this independently sourced hosted runtime enrollment
+    #[arg(long, requires = "hosted_enrollment_sha256")]
+    hosted_enrollment: Option<PathBuf>,
+    /// Independently verified SHA-256 of the hosted runtime enrollment file
+    #[arg(long, requires = "hosted_enrollment")]
+    hosted_enrollment_sha256: Option<String>,
     #[arg(long)]
     runtime_url: Option<Url>,
     /// Override the passkey browser origin. Repeat for multiple origins.
@@ -88,6 +96,8 @@ pub enum SetupError {
     Config(#[from] pilot_guard::ConfigError),
     #[error(transparent)]
     Tls(#[from] pilot_link::TlsError),
+    #[error(transparent)]
+    Hosted(#[from] pilot::HostedEnrollmentError),
 }
 
 type Result<T> = std::result::Result<T, SetupError>;
@@ -111,6 +121,24 @@ pub fn install(options: Options) -> Result<()> {
     let bundled = bundle_config(&files, &identity)?;
     let config_path = Path::new(CONFIG);
     let installed = installed_config(config_path, &identity)?;
+    let hosted = options
+        .hosted_enrollment
+        .as_deref()
+        .zip(options.hosted_enrollment_sha256.as_deref())
+        .map(|(path, pin)| Hosted::pinned_enrollment(path, &identity, pin))
+        .transpose()?;
+    if let (Some((config, _)), Some(hosted)) = (&installed, &hosted)
+        && config
+            .hosted_enrollment
+            .as_ref()
+            .and_then(|path| fs::read(path).ok())
+            .as_ref()
+            != Some(hosted)
+    {
+        return Err(SetupError::Invalid(
+            "apply hosted enrollment changes in the local Pilot and runtime configuration",
+        ));
+    }
     let mut output = io::stderr();
     let (new_config, console_ca) = if let Some((config, _)) = &installed {
         let ca = config.console.ca_cert.as_ref().map(fs::read).transpose()?;
@@ -199,6 +227,9 @@ pub fn install(options: Options) -> Result<()> {
         if let Some(ca) = &console_ca {
             fs::write(staging.path().join(CONSOLE_CA), ca)?;
         }
+        if let Some(hosted) = &hosted {
+            fs::write(staging.path().join(HOSTED_ENROLLMENT), hosted)?;
+        }
         let staged = staging.path().join(BUNDLED_CONFIG);
         fs::write(&staged, &rendered)?;
         let mut validation = Config::load(&staged)?;
@@ -212,14 +243,30 @@ pub fn install(options: Options) -> Result<()> {
         if let Some(ca) = &console_ca {
             ensure_file(&config_dir.join(CONSOLE_CA), ca, 0, gid, 0o640)?;
         }
+        if let Some(hosted) = &hosted {
+            ensure_file(&config_dir.join(HOSTED_ENROLLMENT), hosted, 0, gid, 0o640)?;
+        }
         ensure_tokens(&config.runtime, options.tokens_stdin, false)?;
         ensure_file(config_path, rendered.as_bytes(), 0, gid, 0o640)?;
     }
 
     let config = Config::load(config_path)?;
-    service_cli("check-config")?;
+    if let Some(path) = &config.hosted_enrollment {
+        ensure_dir(&Hosted::state_identity_directory(path), uid, gid, 0o700)?;
+        if pending.exists() {
+            let args = options
+                .hosted_enrollment_sha256
+                .as_deref()
+                .map(|pin| ["--enrollment-sha256", pin]);
+            service_cli(
+                "init-hosted-state",
+                args.as_ref().map_or(&[], |args| args.as_slice()),
+            )?;
+        }
+    }
+    service_cli("check-config", &[])?;
     match config.policy.journal_status() {
-        "missing" if pending.exists() => service_cli("init-state")?,
+        "missing" if pending.exists() => service_cli("init-state", &[])?,
         "healthy" | "locked by another process" | "not configured" => {}
         _ => {
             return Err(SetupError::Invalid(
@@ -401,6 +448,10 @@ fn enrollment_config(options: &Options, identity: Identity) -> Config {
         },
         policy,
         audit: None,
+        hosted_enrollment: options
+            .hosted_enrollment
+            .as_ref()
+            .map(|_| HOSTED_ENROLLMENT.into()),
     }
 }
 
@@ -703,9 +754,10 @@ fn account_id(flag: &str) -> Result<u32> {
         ))
 }
 
-fn service_cli(command: &str) -> Result<()> {
+fn service_cli(command: &str, args: &[&str]) -> Result<()> {
     if !Command::new("runuser")
         .args(["-u", "pilot", "--", BINARY, command, "--config", CONFIG])
+        .args(args)
         .status()?
         .success()
     {

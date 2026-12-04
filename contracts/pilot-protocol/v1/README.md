@@ -1,8 +1,9 @@
 # Pilot protocol v1
 
 The hosted API extends the outbound Pilot mTLS link. It uses the [pinned runtime
-hosted contract](runtime-pin.json) for local management payloads. This directory
-defines messages and conformance tests for future implementation.
+hosted contract](runtime-pin.json) for local management payloads. The phase 1
+implementation and operator enrollment are described in
+[Hosted runtime enrollment](../../../docs/hosted-enrollment.md).
 
 ## Negotiate and authenticate
 
@@ -82,10 +83,11 @@ For runtime.hosted.delete, require the signed, exact-target customer ingress
 authorization alongside the runtime request. Pin ES256, typ, ingress issuer and
 audience per the runtime contract. Resolve kid only in the enrolled account's
 local customer-delete trust bundle. Verify expiry, account, host, sandbox,
-generation, operation ID and originating key ID. Deduplicate by account, host
-and operation ID, and bind the receipt to the full signed target and key ID
-before using the scoped local runtime credential. Verify absence and preserve
-the receipt for safe retries. A protected target stays hidden. Agent and
+generation, operation ID and original key ID. Journal the signed authorization
+ID before using the scoped local runtime credential, retaining it until expiry.
+A pending delete needs a fresh authorization ID. Record the current key in the
+dispatch audit and keep the original key and operation ID for runtime receipts.
+Verify absence and preserve the receipt for reconciliation. A protected target stays hidden. Agent and
 delegated calls still need a fresh human authorization for each new dispatch.
 
 ## Inventory and health
@@ -111,7 +113,8 @@ Reconcile in-flight outcomes and inventory first. Replay revocation messages
 in per-host sequence order and wait for the runtime's durable acknowledgment
 after sessions close. Send host.reconcile.ack for the applied inventory and
 revocation high-water marks only once reconciliation is complete. Pilot confirms
-those marks match the current session and locally enforced revocations before
+the inventory mark matches the session and the signed revocation watermark
+matches its fresh hello challenge and locally enforced sequence before
 enabling hosted admission. A signer set is a separately signed update from
 revocation. Activate newly configured hosted signers after durable acknowledgment.
 
@@ -141,3 +144,13 @@ The test checks the vendored runtime hashes, validates every forwarded request a
 outcome in the pinned runtime traces, checks session/report/usage examples, and
 runs existing wire messages through the v0 and mixed-version schemas.
 Run cargo test -p pilot-proto --locked for v0 serde compatibility.
+
+The revocation RPC wraps the unchanged runtime request in `request` and
+`authorization`. The authorizer signs the exact fields with ES256,
+`typ=pp-host-revocation+jwt` and `aud=paperplanes.pilot.revocation.v1`.
+The reconciliation acknowledgment carries an ES256 `revocation_watermark`
+with `typ=pp-revocation-watermark+jwt` and
+`aud=paperplanes.pilot.reconcile.v1`. Its claims include the account, host,
+session epoch, hello nonce and committed sequence. Both proofs use the locally
+pinned ingress authorizer keys and include the pinned issuer, `iat` and
+`exp` with a maximum lifetime of 30 seconds.

@@ -1,25 +1,30 @@
 use async_trait::async_trait;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use pilot_audit::{
-    ApprovalCheck, Audit, Event, GuardDecision, IngressCounts, IngressEvent, IngressRecord, Record,
+    ApprovalCheck, Audit, Event, GuardDecision, HostedRecord, IngressCounts, IngressEvent,
+    IngressRecord, Record,
 };
 use pilot_guard::Guard;
-use pilot_link::{Cancellation, Handler, HandlerError, Received};
+use pilot_link::{Cancellation, Handler, HandlerError, HostedHello, HostedRequest, Received};
 use pilot_proto::{
     ApprovalToken, ErrorCode, Identity, MAX_EXEC_TIMEOUT_MS, MAX_MESSAGE_BYTES,
     MAX_SAFE_JSON_INTEGER, Op, Outcome, Params, Request, Response, unix_ms, valid_identifier,
 };
-use runtime_client::{Runtime, RuntimeError, Sandbox};
+use runtime_client::{Runtime, RuntimeError, Sandbox, SandboxState};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{sync::Mutex, time::Instant};
 use tokio::sync::Mutex as AsyncMutex;
+
+mod hosted;
+pub use hosted::{EnrollmentError as HostedEnrollmentError, Hosted};
 
 pub struct Pilot<R> {
     identity: Identity,
     guard: AsyncMutex<Guard>,
     runtime: R,
     audit: Mutex<Audit>,
+    hosted: Option<Hosted>,
 }
 
 struct Call {
@@ -65,7 +70,13 @@ impl<R: Runtime> Pilot<R> {
             guard: AsyncMutex::new(guard),
             runtime,
             audit: Mutex::new(audit),
+            hosted: None,
         }
+    }
+
+    pub fn with_hosted(mut self, path: &std::path::Path) -> Result<Self, HostedEnrollmentError> {
+        self.hosted = Some(Hosted::load(path, &self.identity, &self.runtime)?);
+        Ok(self)
     }
 
     pub async fn journal_status(&self) -> &'static str {
@@ -146,10 +157,23 @@ impl<R: Runtime> Pilot<R> {
         let op = Op::parse(&request.op).ok_or(ErrorCode::UnsupportedOp)?;
         let params = Params::parse(op, &request.params)?;
         check_deadline(request.deadline_ms)?;
+        if let Some(hosted) = &self.hosted
+            && !hosted.permits_legacy(op, &params)
+        {
+            call.guard = GuardDecision::Denied;
+            return Err(ErrorCode::Forbidden);
+        }
         guard
             .authorize_op(op, &params)
             .inspect_err(|_| call.guard = GuardDecision::Denied)?;
         call.guard = GuardDecision::Allowed;
+
+        let _mutation = match &self.hosted {
+            Some(hosted) if op.mutates() => {
+                Some(hosted.mutation.try_lock().map_err(|_| ErrorCode::Busy)?)
+            }
+            _ => None,
+        };
 
         let verifies_approval =
             op.always_human() || matches!(request.approval, Some(ApprovalToken::WebAuthn(_)));
@@ -245,17 +269,22 @@ impl<R: Runtime> Pilot<R> {
                 let sandboxes = self.runtime.list_sandboxes().await.map_err(map_runtime)?;
                 let visible: Vec<_> = sandboxes
                     .into_iter()
-                    .filter(|sandbox| !sandbox.ignored)
+                    .filter(|sandbox| {
+                        !sandbox.ignored && sandbox.summary.state != SandboxState::Dead
+                    })
                     .map(|sandbox| sandbox.summary)
                     .collect();
                 json!({ "sandboxes": visible })
             }
             (Op::SandboxesGet, Params::Sandbox(params)) => {
-                json!(
-                    self.visible_sandbox(call, &params.sandbox_id)
-                        .await?
-                        .summary
-                )
+                let sandbox = self.visible_sandbox(call, &params.sandbox_id).await?;
+                // The v0 summary cannot represent retained disks. Keep the
+                // target available for approval-gated deletion and report a
+                // missing sandbox only when the runtime verifies absence.
+                if sandbox.summary.state == SandboxState::Dead {
+                    return Err(ErrorCode::ResultUnavailable);
+                }
+                json!(sandbox.summary)
             }
             (Op::SandboxesCreate, Params::Create(params)) => {
                 let key_input = serde_json::to_vec(&("pilot.v0.create", &self.identity, &call.id))
@@ -405,5 +434,102 @@ impl<R: Runtime> Handler for Pilot<R> {
                 counts,
             })
             .map_err(|_| HandlerError)
+    }
+
+    fn hosted_hello(&self) -> Option<HostedHello<'_>> {
+        self.hosted.as_ref().map(Hosted::hello)
+    }
+
+    fn begin_hosted_session(&self, epoch: u64) -> bool {
+        self.hosted
+            .as_ref()
+            .is_some_and(|hosted| hosted.begin(epoch))
+    }
+
+    fn hosted_revocations_verified(
+        &self,
+        epoch: u64,
+        nonce: &str,
+        through: u64,
+        proof: &str,
+    ) -> bool {
+        self.hosted
+            .as_ref()
+            .is_some_and(|hosted| hosted.verify_watermark(epoch, nonce, through, proof))
+    }
+
+    fn hosted_request_id_valid(&self, id: &str) -> bool {
+        !self.runtime.contains_credential(id.as_bytes())
+            && self
+                .hosted
+                .as_ref()
+                .is_some_and(|hosted| hosted.clean_request_id(id))
+    }
+
+    async fn hosted_report(&self, epoch: u64, sequence: u64) -> Result<Value, HandlerError> {
+        let hosted = self.hosted.as_ref().ok_or(HandlerError)?;
+        let (_, active) = tokio::join!(hosted.prepare_data(), self.runtime.list_sandboxes());
+        let healthy = active.is_ok();
+        let active = active.map_or(0, |items| {
+            items
+                .iter()
+                .filter(|sandbox| sandbox.summary.state != SandboxState::Dead)
+                .count() as u64
+        });
+        Ok(hosted.report(epoch, sequence, healthy, active))
+    }
+
+    async fn handle_hosted(
+        &self,
+        request: HostedRequest,
+        received_ms: u64,
+        received_at: Instant,
+        cancellation: &Cancellation,
+    ) -> Value {
+        let Some(hosted) = &self.hosted else {
+            return request.response(Err((ErrorCode::UnsupportedOp, false)));
+        };
+        let record = |event, customer_key_id: Option<String>, error| {
+            self.audit
+                .lock()
+                .map_err(|_| ErrorCode::Internal)?
+                .hosted(&HostedRecord {
+                    event,
+                    account_id: &self.identity.account_id,
+                    pilot_id: &self.identity.pilot_id,
+                    host_id: hosted.hello().host_id,
+                    session_epoch: request.session_epoch,
+                    request_id: &request.id,
+                    op: request.op.as_str(),
+                    customer_key_id: customer_key_id.as_deref(),
+                    received_at_ms: received_ms,
+                    duration_ms: received_at.elapsed().as_millis() as u64,
+                    error,
+                })
+                .map_err(|_| ErrorCode::Internal)
+        };
+        let outcome = hosted
+            .execute(
+                &request,
+                received_ms,
+                received_at,
+                cancellation,
+                &self.runtime,
+                |key_id| record(Event::Dispatch, key_id, None),
+            )
+            .await;
+        if record(
+            Event::Complete,
+            None,
+            outcome.as_ref().err().map(|(code, _)| *code),
+        )
+        .is_err()
+        {
+            return request.response(Err((
+                ErrorCode::Internal,
+                outcome.is_ok() || outcome.as_ref().is_err_and(|(_, sent)| *sent),
+            )));
+        }
+        request.response(outcome)
     }
 }

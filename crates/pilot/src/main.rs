@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use pilot::Pilot;
+use pilot::{Hosted, Pilot};
 use pilot_audit::Audit;
 use pilot_guard::{Config, ConfigError, Enrollment, EnrollmentError, Guard};
 use pilot_link::{Link, Renewal, certificate_expiry, load_tls};
@@ -51,6 +51,24 @@ enum Command {
         #[arg(long, default_value = CONFIG)]
         config: PathBuf,
     },
+    /// Provision a pinned first enrollment or record the identity of an intact journal
+    InitHostedState {
+        #[arg(long, default_value = CONFIG)]
+        config: PathBuf,
+        /// Independently verified SHA-256 of the enrollment, required at first enrollment
+        #[arg(long)]
+        enrollment_sha256: Option<String>,
+    },
+    /// Recover a stopped Pilot from a verified journal and fence old delete proofs
+    RecoverHostedState {
+        #[arg(long, default_value = CONFIG)]
+        config: PathBuf,
+        #[arg(long)]
+        backup: PathBuf,
+        /// Authorization issuer Unix time through which earlier proofs may have been issued
+        #[arg(long)]
+        fence_through: Option<u64>,
+    },
     /// Manage passkeys on the Pilot host
     ApprovalKey {
         #[arg(long, global = true, default_value = CONFIG)]
@@ -100,6 +118,8 @@ enum Error {
     Config(#[from] ConfigError),
     #[error(transparent)]
     Enrollment(#[from] EnrollmentError),
+    #[error(transparent)]
+    HostedEnrollment(#[from] pilot::HostedEnrollmentError),
     #[error(transparent)]
     Tls(#[from] pilot_link::TlsError),
     #[error("runtime operate/admin bearer tokens must both be set, valid and distinct")]
@@ -165,6 +185,35 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             config.policy.init_state()?;
             println!("approval journal provisioned");
         }
+        Command::InitHostedState {
+            config,
+            enrollment_sha256,
+        } => {
+            let config = Config::load(&config)?;
+            let path = config
+                .hosted_enrollment
+                .as_deref()
+                .ok_or(ConfigError::Invalid(
+                    "configure hosted_enrollment before initializing hosted state",
+                ))?;
+            Hosted::init_state(path, &config.identity, enrollment_sha256.as_deref())?;
+            println!("hosted state journal provisioned");
+        }
+        Command::RecoverHostedState {
+            config,
+            backup,
+            fence_through,
+        } => {
+            let config = Config::load(&config)?;
+            let path = config
+                .hosted_enrollment
+                .as_deref()
+                .ok_or(ConfigError::Invalid(
+                    "configure hosted_enrollment before recovering hosted state",
+                ))?;
+            Hosted::recover_state(path, &config.identity, &backup, fence_through)?;
+            println!("hosted state journal recovered and outstanding delete proofs fenced");
+        }
         Command::ApprovalKey { config, command } => {
             let config = Config::load(&config)?;
             let mut enrollment = Enrollment::lock(&config)?.ok_or(ConfigError::Invalid(
@@ -189,6 +238,9 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             let config = Config::load(&config)?;
             config.approval_fingerprints()?;
             credentials(&config)?;
+            if let Some(path) = &config.hosted_enrollment {
+                Hosted::check_enrollment(path, &config.identity)?;
+            }
             println!("configuration is valid");
         }
         Command::Run {
@@ -346,8 +398,12 @@ async fn run(path: &Path, #[cfg(unix)] socket: Option<&Path>) -> Result<(), Erro
         runtime,
         policy,
         audit,
+        hosted_enrollment,
     } = config;
-    let capabilities = policy.capabilities();
+    let mut capabilities = policy.capabilities();
+    if hosted_enrollment.is_some() {
+        capabilities.retain(|op| Hosted::legacy_allowed(*op));
+    }
     let allowed_profiles = policy.allowed_profiles();
     let guard = Guard::new(policy, identity.clone())?;
     let operate = std::env::var(&runtime.operate_token_env).map_err(|_| Error::Credential)?;
@@ -365,7 +421,11 @@ async fn run(path: &Path, #[cfg(unix)] socket: Option<&Path>) -> Result<(), Erro
         allowed_profiles,
         pilot_version: env!("CARGO_PKG_VERSION"),
     };
-    let pilot = Arc::new(Pilot::new(identity.clone(), guard, runtime, audit));
+    let mut pilot = Pilot::new(identity.clone(), guard, runtime, audit);
+    if let Some(path) = &hosted_enrollment {
+        pilot = pilot.with_hosted(path)?;
+    }
+    let pilot = Arc::new(pilot);
     let (stop, shutdown) = watch::channel(false);
     let signal = tokio::spawn(async move {
         shutdown_signal().await;

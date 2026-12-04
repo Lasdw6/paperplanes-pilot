@@ -1,14 +1,14 @@
 {
   "repository": "Lasdw6/Paperplanes",
-  "revision": "98402743eea0cba3be5163ba3dd7bb71991e24df",
+  "revision": "ed4b75d96c3290d62dbe8bed17d4023fb4b46ba2",
   "files": {
     "schema.json": {
       "path": "contracts/vendor/runtime-hosted-v1.schema.json",
-      "sha256": "977a08302eb608560188375330f152ae6cc842e478253667df43f750e79f3083"
+      "sha256": "f38e1fea9ef388eab304af5743ae84aef13de0441194e461eec5ca0bdc90064f"
     },
     "conformance.json": {
       "path": "contracts/vendor/runtime-hosted-v1.conformance.json",
-      "sha256": "ab1b36fce4d6658c6147996675cd7e4ee5ddd01b531ead6f475e656a6f337068"
+      "sha256": "8a0f1b63310fec4129a8784eee7307cc7544099ed49928b7ad42ca5f89a5e1c7"
     }
   }
 }

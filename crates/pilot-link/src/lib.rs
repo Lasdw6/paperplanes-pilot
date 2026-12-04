@@ -1,15 +1,16 @@
 use async_trait::async_trait;
-use futures_util::{SinkExt, StreamExt, future::BoxFuture};
+use futures_util::{SinkExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use pilot_audit::IngressCounts;
 use pilot_proto::{
     ErrorCode, FromConsole, FromPilot, Identity, MAX_MESSAGE_BYTES, Op, Outcome, Response,
-    SUBPROTOCOL, VERSION, unix_ms,
+    SUBPROTOCOL, VERSION, unix_ms, valid_identifier,
 };
 use rustls::{
     ClientConfig, RootCertStore,
     pki_types::{CertificateDer, PrivateKeyDer},
 };
-use serde_json::value::RawValue;
+use serde::Deserialize;
+use serde_json::{Value, json, value::RawValue};
 use std::{
     collections::VecDeque,
     fs::File,
@@ -33,12 +34,15 @@ use tokio_tungstenite::{
 use url::Url;
 use x509_parser::{extensions::GeneralName, prelude::*};
 
+mod hosted;
 mod renewal;
+pub use hosted::{HostedHello, HostedOp, HostedOutcome, HostedRequest};
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Pending<'a> = Option<BoxFuture<'a, Result<Response, HandlerError>>>;
+type HostedPending<'a> = FuturesUnordered<BoxFuture<'a, (usize, Value)>>;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -253,6 +257,42 @@ pub trait Handler: Sync {
     ) -> Result<Response, HandlerError>;
     fn busy(&self, received: Received) -> Response;
     fn ingress(&self, counts: IngressCounts, closed: bool) -> Result<(), HandlerError>;
+
+    fn hosted_hello(&self) -> Option<HostedHello<'_>> {
+        None
+    }
+
+    fn begin_hosted_session(&self, _epoch: u64) -> bool {
+        false
+    }
+
+    fn hosted_revocations_verified(
+        &self,
+        _epoch: u64,
+        _nonce: &str,
+        _through: u64,
+        _proof: &str,
+    ) -> bool {
+        false
+    }
+
+    fn hosted_request_id_valid(&self, _id: &str) -> bool {
+        true
+    }
+
+    async fn hosted_report(&self, _epoch: u64, _sequence: u64) -> Result<Value, HandlerError> {
+        Err(HandlerError)
+    }
+
+    async fn handle_hosted(
+        &self,
+        request: HostedRequest,
+        _received_ms: u64,
+        _received_at: StdInstant,
+        _cancellation: &Cancellation,
+    ) -> Value {
+        request.response(Err((ErrorCode::UnsupportedOp, false)))
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -409,7 +449,14 @@ fn jittered_backoff(cap: Duration) -> Duration {
 }
 
 async fn send(socket: &mut Socket, message: FromPilot) -> Result<(), ConnectionError> {
-    let payload = serde_json::to_string(&message).map_err(|_| ConnectionError::Message)?;
+    send_value(socket, &message).await
+}
+
+async fn send_value(
+    socket: &mut Socket,
+    message: &impl serde::Serialize,
+) -> Result<(), ConnectionError> {
+    let payload = serde_json::to_string(message).map_err(|_| ConnectionError::Message)?;
     if payload.len() > MAX_MESSAGE_BYTES {
         return Err(ConnectionError::Message);
     }
@@ -428,7 +475,11 @@ async fn flush_pong(socket: &mut Socket) -> Result<(), ConnectionError> {
 }
 
 impl Link {
-    async fn connect(&self, tls: Arc<ClientConfig>) -> Result<(Socket, bool), ConnectionError> {
+    async fn connect(
+        &self,
+        tls: Arc<ClientConfig>,
+        hosted: Option<HostedHello<'_>>,
+    ) -> Result<(Socket, bool, Option<HostedSession>), ConnectionError> {
         if self.url.scheme() != "wss" {
             return Err(ConnectionError::Connect);
         }
@@ -439,7 +490,13 @@ impl Link {
             .map_err(|_| ConnectionError::Connect)?;
         request.headers_mut().insert(
             SEC_WEBSOCKET_PROTOCOL,
-            SUBPROTOCOL.parse().expect("static header"),
+            if hosted.is_some() {
+                "paperplanes.pilot.v1, paperplanes.pilot.v0"
+            } else {
+                SUBPROTOCOL
+            }
+            .parse()
+            .expect("static header"),
         );
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE_BYTES))
@@ -452,35 +509,86 @@ impl Link {
         )
         .await
         .map_err(|_| ConnectionError::Connect)?;
-        if response
+        let protocol = response
             .headers()
             .get(SEC_WEBSOCKET_PROTOCOL)
-            .and_then(|value| value.to_str().ok())
-            != Some(SUBPROTOCOL)
-        {
-            return Err(ConnectionError::Negotiation);
-        }
-        send(
-            &mut socket,
-            FromPilot::Hello {
-                identity: self.identity.clone(),
-                versions: vec![VERSION.into()],
-                capabilities: self.capabilities.clone(),
-                allowed_ops: Some(self.capabilities.clone()),
-                allowed_profiles: Some(self.allowed_profiles.clone()),
-                pilot_version: self.pilot_version.into(),
-                cert_renewal: self.renewal.is_some(),
-            },
-        )
-        .await?;
+            .and_then(|value| value.to_str().ok());
+        let reconciliation_nonce = uuid::Uuid::new_v4().to_string();
+        let hosted = match (protocol, hosted) {
+            (Some(hosted::SUBPROTOCOL), Some(hello)) => {
+                let capabilities: Vec<_> = hello
+                    .capabilities
+                    .iter()
+                    .copied()
+                    .chain(self.capabilities.iter().map(|op| op.as_str()))
+                    .collect();
+                send_value(
+                    &mut socket,
+                    &json!({
+                        "type": "hello",
+                        "identity": self.identity,
+                        "host_id": hello.host_id,
+                        "versions": ["v1", VERSION],
+                        "capabilities": capabilities,
+                        "runtime_contract_revision": hello.runtime_revision,
+                        "reconciliation_nonce": reconciliation_nonce,
+                        "revocation_sequence": hello.revocation_sequence,
+                        "pilot_version": self.pilot_version,
+                        "create_credit": hosted::CREATE_CREDIT,
+                        "usage_event_credit": hosted::USAGE_EVENT_CREDIT,
+                        "cert_renewal": self.renewal.is_some(),
+                    }),
+                )
+                .await?;
+                Some(hello)
+            }
+            (Some(SUBPROTOCOL), _) => {
+                send(
+                    &mut socket,
+                    FromPilot::Hello {
+                        identity: self.identity.clone(),
+                        versions: vec![VERSION.into()],
+                        capabilities: self.capabilities.clone(),
+                        allowed_ops: Some(self.capabilities.clone()),
+                        allowed_profiles: Some(self.allowed_profiles.clone()),
+                        pilot_version: self.pilot_version.into(),
+                        cert_renewal: self.renewal.is_some(),
+                    },
+                )
+                .await?;
+                None
+            }
+            _ => return Err(ConnectionError::Negotiation),
+        };
         for _ in 0..MAX_MESSAGES_PER_SECOND {
             match socket.next().await {
+                Some(Ok(Message::Text(text))) if hosted.is_some() => {
+                    let hello = hosted.as_ref().expect("hosted hello");
+                    let ack: hosted::HelloAck =
+                        serde_json::from_str(&text).map_err(|_| ConnectionError::Negotiation)?;
+                    if !ack.valid(hello) {
+                        return Err(ConnectionError::Negotiation);
+                    }
+                    return Ok((
+                        socket,
+                        ack.cert_renewal,
+                        Some(HostedSession {
+                            host_id: hello.host_id.to_owned(),
+                            epoch: ack.session_epoch,
+                            capabilities: ack.capabilities,
+                            inventory_sequence: 0,
+                            reconciliation_nonce,
+                            reconciled: false,
+                            busy: [false; 3],
+                        }),
+                    ));
+                }
                 Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                     Ok(FromConsole::HelloAck {
                         version,
                         cert_renewal,
                     }) if version == VERSION => {
-                        return Ok((socket, cert_renewal));
+                        return Ok((socket, cert_renewal, None));
                     }
                     _ => return Err(ConnectionError::Negotiation),
                 },
@@ -519,10 +627,19 @@ impl Link {
             let attempt_tls = candidate.as_ref().map_or(&tls, |(pair, _)| &pair.tls);
             let connected = tokio::select! {
                 _ = shutdown.changed() => return Ok(()),
-                result = timeout(CONNECT_TIMEOUT, self.connect(attempt_tls.clone())) => {
+                result = timeout(CONNECT_TIMEOUT, self.connect(attempt_tls.clone(), handler.hosted_hello())) => {
                     result.unwrap_or(Err(ConnectionError::Connect))
                 }
             };
+            let connected = connected.and_then(|(socket, renewal, hosted)| {
+                if hosted
+                    .as_ref()
+                    .is_some_and(|session| !handler.begin_hosted_session(session.epoch))
+                {
+                    return Err(ConnectionError::Negotiation);
+                }
+                Ok((socket, renewal, hosted))
+            });
             let connected = if let Some((pair, reply)) = candidate.take() {
                 let renewal = self.renewal.as_ref().expect("configured renewal");
                 match connected.and_then(|session| {
@@ -551,7 +668,7 @@ impl Link {
                 connected
             };
             let error = match connected {
-                Ok((mut socket, cert_renewal)) => {
+                Ok((mut socket, cert_renewal, hosted)) => {
                     tracing::info!("console session established");
                     let started = Instant::now();
                     let mut ingress = Ingress::default();
@@ -560,7 +677,7 @@ impl Link {
                         disconnected,
                         shutdown: shutdown.clone(),
                     };
-                    let mut pending = None;
+                    let mut pending = PendingRequests::default();
                     let renewal = self.renewal.as_ref().zip(validity).filter(|_| cert_renewal);
                     control.status.send_replace(LinkStatus {
                         connected: true,
@@ -579,6 +696,7 @@ impl Link {
                             &mut shutdown,
                             &cancellation,
                             &mut ingress,
+                            hosted,
                             SessionRenewal {
                                 session: renewal.map(|(renewal, validity)| RenewalSession::new(renewal, &self.identity, validity, retry_after)),
                                 requests: &mut control.requests,
@@ -593,13 +711,14 @@ impl Link {
                     drop(disconnect);
                     drop(socket);
                     // Keep polling a dispatched mutation so its outcome is audited.
-                    let drained = if let Some(pending) = pending {
+                    let drained = if let Some(pending) = pending.legacy {
                         pending
                             .await
                             .map(|response| ingress.record_response(&response))
                     } else {
                         Ok(())
                     };
+                    while pending.hosted.next().await.is_some() {}
                     ingress.flush(
                         handler,
                         matches!(result, Err(ConnectionError::IngressLimit)),
@@ -639,13 +758,120 @@ struct SessionRenewal<'a, 'b> {
     forced: &'b mut Option<RenewalReply>,
 }
 
+#[derive(Default)]
+struct PendingRequests<'a> {
+    legacy: Pending<'a>,
+    hosted: HostedPending<'a>,
+}
+
+struct HostedSession {
+    host_id: String,
+    epoch: u64,
+    capabilities: Vec<String>,
+    inventory_sequence: u64,
+    reconciliation_nonce: String,
+    reconciled: bool,
+    busy: [bool; 3],
+}
+
+impl HostedSession {
+    fn supports(&self, op: HostedOp) -> bool {
+        self.capabilities
+            .iter()
+            .any(|feature| feature == op.capability())
+    }
+
+    fn reconciliation_matches(
+        &self,
+        ack: &hosted::ReconcileAck,
+        verified: impl FnOnce(u64, &str, u64, &str) -> bool,
+    ) -> bool {
+        ack.kind == "host.reconcile.ack"
+            && ack.session_epoch == self.epoch
+            && ack.host_id == self.host_id
+            && (1..=self.inventory_sequence).contains(&ack.inventory_sequence)
+            && !self.busy[1]
+            && verified(
+                self.epoch,
+                &self.reconciliation_nonce,
+                ack.revocation_sequence,
+                &ack.revocation_watermark,
+            )
+    }
+
+    async fn receive<'a>(
+        &mut self,
+        socket: &mut Socket,
+        text: &str,
+        handler: &'a impl Handler,
+        pending: &mut HostedPending<'a>,
+        cancellation: &'a Cancellation,
+    ) -> Result<bool, ConnectionError> {
+        #[derive(Deserialize)]
+        struct Frame {
+            #[serde(rename = "type")]
+            kind: String,
+        }
+        let frame: Frame = serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
+        match frame.kind.as_str() {
+            "hosted.request" => {
+                let request: HostedRequest =
+                    serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
+                if request.session_epoch != self.epoch
+                    || !valid_identifier(&request.id)
+                    || !handler.hosted_request_id_valid(&request.id)
+                {
+                    return Err(ConnectionError::Message);
+                }
+                let lane = request.op.lane();
+                let denial = if !self.supports(request.op) {
+                    Some(ErrorCode::UnsupportedOp)
+                } else if self.busy[lane] || (lane == 2 && (!self.reconciled || self.busy[1])) {
+                    Some(ErrorCode::Busy)
+                } else {
+                    None
+                };
+                if let Some(code) = denial {
+                    send_value(socket, &request.response(Err((code, false)))).await?;
+                } else {
+                    self.busy[lane] = true;
+                    let received_ms = unix_ms();
+                    let received_at = StdInstant::now();
+                    pending.push(Box::pin(async move {
+                        (
+                            lane,
+                            handler
+                                .handle_hosted(request, received_ms, received_at, cancellation)
+                                .await,
+                        )
+                    }));
+                }
+            }
+            "host.reconcile.ack" => {
+                let ack: hosted::ReconcileAck =
+                    serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
+                if !self.reconciliation_matches(&ack, |epoch, nonce, through, proof| {
+                    handler.hosted_revocations_verified(epoch, nonce, through, proof)
+                }) {
+                    return Err(ConnectionError::Message);
+                }
+                self.reconciled = true;
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn session<'a>(
     socket: &mut Socket,
     handler: &'a impl Handler,
-    pending: &mut Pending<'a>,
+    pending: &mut PendingRequests<'a>,
     shutdown: &mut watch::Receiver<bool>,
     cancellation: &'a Cancellation,
     ingress: &mut Ingress,
+    mut hosted: Option<HostedSession>,
     mut renewal: SessionRenewal<'_, '_>,
 ) -> Result<Option<Credentials>, ConnectionError> {
     let mut tick = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
@@ -654,6 +880,10 @@ async fn session<'a>(
     ingress_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut next_seq = 0_u32;
     let mut heartbeat = None;
+    let mut report = hosted
+        .as_ref()
+        .filter(|session| session.supports(HostedOp::List))
+        .map(|session| handler.hosted_report(session.epoch, 1));
 
     loop {
         tokio::select! {
@@ -661,6 +891,9 @@ async fn session<'a>(
             _ = shutdown.changed() => return Ok(None),
             _ = ingress_tick.tick() => ingress.finish_window(handler)?,
             _ = tick.tick() => {
+                if let Some(session) = &hosted && session.supports(HostedOp::List) && report.is_none() {
+                    report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1));
+                }
                 if let Some((_, sent)) = heartbeat {
                     if Instant::now() - sent >= HEARTBEAT_TIMEOUT {
                         return Err(ConnectionError::Heartbeat);
@@ -701,15 +934,21 @@ async fn session<'a>(
                     continue;
                 }
                 match frame {
-                    Message::Text(text) => match serde_json::from_str(&text).map_err(|_| ConnectionError::Message)? {
+                    Message::Text(text) => {
+                        if let Some(session) = &mut hosted
+                            && session.receive(socket, &text, handler, &mut pending.hosted, cancellation).await?
+                        {
+                            continue;
+                        }
+                        match serde_json::from_str(&text).map_err(|_| ConnectionError::Message)? {
                         FromConsole::Request { request } => {
                             let received = Received { request, unix_ms: unix_ms(), instant: StdInstant::now() };
-                            if pending.is_some() {
+                            if pending.legacy.is_some() {
                                 ingress.counts.busy += 1;
                                 let response = handler.busy(received);
                                 send(socket, FromPilot::Response { response }).await?;
                             } else {
-                                *pending = Some(handler.handle(received, cancellation));
+                                pending.legacy = Some(handler.handle(received, cancellation));
                             }
                         }
                         FromConsole::HeartbeatAck { seq } => {
@@ -732,17 +971,27 @@ async fn session<'a>(
                             }
                         }
                         FromConsole::HelloAck { .. } => return Err(ConnectionError::Message),
-                    },
+                        }
+                    }
                     Message::Ping(_) => flush_pong(socket).await?,
                     Message::Pong(_) => {}
                     _ => return Err(ConnectionError::Message),
                 }
             }
-            response = async { pending.as_mut().expect("pending request").await }, if pending.is_some() => {
-                *pending = None;
+            response = async { pending.legacy.as_mut().expect("pending request").await }, if pending.legacy.is_some() => {
+                pending.legacy = None;
                 let response = response?;
                 ingress.record_response(&response);
                 send(socket, FromPilot::Response { response }).await?;
+            }
+            Some((lane, response)) = pending.hosted.next(), if !pending.hosted.is_empty() => {
+                hosted.as_mut().expect("hosted request").busy[lane] = false;
+                send_value(socket, &response).await?;
+            }
+            message = async { report.as_mut().expect("pending report").await }, if report.is_some() => {
+                report = None;
+                send_value(socket, &message?).await?;
+                hosted.as_mut().expect("hosted report").inventory_sequence += 1;
             }
         }
     }
@@ -750,6 +999,31 @@ async fn session<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reconciliation_checks_the_session_bound_watermark_and_local_progress() {
+        let session = super::HostedSession {
+            host_id: "host".into(),
+            epoch: 3,
+            capabilities: vec![],
+            inventory_sequence: 1,
+            reconciliation_nonce: "test-session".into(),
+            reconciled: false,
+            busy: [false; 3],
+        };
+        let mut ack: super::hosted::ReconcileAck = serde_json::from_value(serde_json::json!({
+            "type": "host.reconcile.ack", "host_id": "host", "session_epoch": 3,
+            "inventory_sequence": 1, "revocation_sequence": 1, "revocation_watermark": "proof-of-two",
+        })).unwrap();
+        let proof_check = |epoch, nonce: &str, through, proof: &str| {
+            epoch == 3 && nonce == "test-session" && through == 2 && proof == "proof-of-two"
+        };
+        assert!(!session.reconciliation_matches(&ack, proof_check));
+        ack.revocation_sequence = 2;
+        assert!(session.reconciliation_matches(&ack, proof_check));
+        ack.session_epoch = 2;
+        assert!(!session.reconciliation_matches(&ack, proof_check));
+    }
+
     use super::*;
 
     #[test]

@@ -1,0 +1,156 @@
+use pilot_proto::{ErrorCode, MAX_SAFE_JSON_INTEGER};
+use serde::Deserialize;
+use serde_json::{Value, json, value::RawValue};
+
+pub(crate) const SUBPROTOCOL: &str = "paperplanes.pilot.v1";
+pub const CREATE_CREDIT: u32 = 1;
+pub const USAGE_EVENT_CREDIT: u32 = 32;
+
+pub struct HostedHello<'a> {
+    pub host_id: &'a str,
+    pub runtime_revision: &'a str,
+    pub revocation_sequence: u64,
+    pub capabilities: &'a [&'static str],
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct HelloAck {
+    #[serde(rename = "type")]
+    kind: String,
+    version: String,
+    pub session_epoch: u64,
+    pub capabilities: Vec<String>,
+    create_credit: u32,
+    usage_event_credit: u32,
+    #[serde(default)]
+    pub cert_renewal: bool,
+}
+
+impl HelloAck {
+    pub fn valid(&self, hello: &HostedHello<'_>) -> bool {
+        self.kind == "hello_ack"
+            && self.version == "v1"
+            && (1..=MAX_SAFE_JSON_INTEGER).contains(&self.session_epoch)
+            && self.create_credit <= CREATE_CREDIT
+            && self.create_credit > 0
+            && (1..=USAGE_EVENT_CREDIT).contains(&self.usage_event_credit)
+            && self.capabilities.len() <= hello.capabilities.len()
+            && self
+                .capabilities
+                .iter()
+                .enumerate()
+                .all(|(index, feature)| {
+                    hello.capabilities.contains(&feature.as_str())
+                        && !self.capabilities[..index].contains(feature)
+                })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub enum HostedOp {
+    #[serde(rename = "runtime.hosted.create")]
+    Create,
+    #[serde(rename = "runtime.hosted.create_status")]
+    CreateStatus,
+    #[serde(rename = "runtime.hosted.get")]
+    Get,
+    #[serde(rename = "runtime.hosted.list")]
+    List,
+    #[serde(rename = "runtime.hosted.patch")]
+    Patch,
+    #[serde(rename = "runtime.hosted.set_drain")]
+    SetDrain,
+    #[serde(rename = "runtime.hosted.revoke_access")]
+    RevokeAccess,
+    #[serde(rename = "runtime.hosted.delete")]
+    Delete,
+    #[serde(rename = "runtime.hosted.install_signers")]
+    InstallSigners,
+}
+
+impl HostedOp {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Create => "runtime.hosted.create",
+            Self::CreateStatus => "runtime.hosted.create_status",
+            Self::Get => "runtime.hosted.get",
+            Self::List => "runtime.hosted.list",
+            Self::Patch => "runtime.hosted.patch",
+            Self::SetDrain => "runtime.hosted.set_drain",
+            Self::RevokeAccess => "runtime.hosted.revoke_access",
+            Self::Delete => "runtime.hosted.delete",
+            Self::InstallSigners => "runtime.hosted.install_signers",
+        }
+    }
+
+    pub fn capability(self) -> &'static str {
+        match self {
+            Self::List => "hosted.inventory.v1",
+            Self::RevokeAccess => "hosted.revocation.v1",
+            Self::Delete => "hosted.customer_delete.v1",
+            Self::InstallSigners => "hosted.signers.v1",
+            _ => "hosted.lifecycle.v1",
+        }
+    }
+
+    pub(crate) fn lane(self) -> usize {
+        match self {
+            Self::Get | Self::List | Self::CreateStatus => 0,
+            Self::RevokeAccess | Self::InstallSigners => 1,
+            _ => 2,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostedRequest {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub session_epoch: u64,
+    pub id: String,
+    pub op: HostedOp,
+    pub params: Box<RawValue>,
+}
+
+impl HostedRequest {
+    pub fn response(&self, outcome: HostedOutcome) -> Value {
+        let mut response = json!({
+            "type": "hosted.response",
+            "session_epoch": self.session_epoch,
+            "id": self.id,
+            "op": self.op.as_str(),
+        });
+        match outcome {
+            Ok(result) => {
+                response["status"] = json!("ok");
+                response["result"] = result;
+            }
+            Err((code, dispatched)) => {
+                response["status"] = json!("error");
+                response["code"] = json!(code);
+                response["dispatch"] = json!(if dispatched {
+                    "outcome_unknown"
+                } else {
+                    "not_dispatched"
+                });
+            }
+        }
+        response
+    }
+}
+
+pub type HostedOutcome = Result<Value, (ErrorCode, bool)>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReconcileAck {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub host_id: String,
+    pub session_epoch: u64,
+    pub inventory_sequence: u64,
+    pub revocation_sequence: u64,
+    pub revocation_watermark: String,
+}

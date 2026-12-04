@@ -1,4 +1,8 @@
 # All paths are relative to this file unless absolute.
+# Hosted runtime enrollment is opt-in. The operator installs this file independently
+# of the console enrollment bundle. See docs/hosted-enrollment.md.
+# hosted_enrollment = "hosted-enrollment.json"
+
 [identity]
 account_id = "customer-1"
 pilot_id = "site-1"
