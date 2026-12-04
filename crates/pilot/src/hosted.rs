@@ -1,10 +1,13 @@
+mod authority;
 mod enrollment;
 mod schema;
 mod state;
 
 pub use enrollment::EnrollmentError;
 use enrollment::{Enrollment, verified_claims};
-use pilot_link::{Cancellation, HostedHello, HostedOp, HostedOutcome, HostedRequest};
+use pilot_link::{
+    Cancellation, HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
+};
 use pilot_proto::{ErrorCode, Identity, MAX_SAFE_JSON_INTEGER, Op, Params, unix_ms};
 use reqwest::{Method, StatusCode};
 use runtime_client::{HostedCredential, HostedHttp, HostedHttpError, Runtime};
@@ -27,6 +30,7 @@ const CAPABILITIES: &[&str] = &[
     "hosted.lifecycle.v1",
     "hosted.inventory.v1",
     "hosted.revocation.v1",
+    authority::CAPABILITY,
     "hosted.customer_delete.v1",
     "hosted.signers.v1",
 ];
@@ -52,6 +56,7 @@ struct DeleteAuthorization {
 
 pub struct Hosted {
     enrollment: Enrollment,
+    authority: authority::Authority,
     runtime: HostedHttp,
     state: Mutex<StateFile>,
     incarnation: String,
@@ -70,7 +75,19 @@ impl Hosted {
         Self::state_identity_directory(path).join("identity.json")
     }
 
+    pub fn authority_key_path(enrollment: &Path) -> PathBuf {
+        enrollment.with_added_extension("authority.der")
+    }
+
+    #[cfg(unix)]
+    pub fn checked_authority_key(path: &Path) -> Result<Vec<u8>, EnrollmentError> {
+        let encoded = authority::Authority::read(path)?;
+        authority::Authority::from_der(&encoded)?;
+        Ok(encoded)
+    }
+
     pub fn check_enrollment(path: &Path, identity: &Identity) -> Result<(), EnrollmentError> {
+        authority::Authority::load(path)?;
         let (enrollment, _) = Enrollment::read(path, identity, None)?;
         enrollment.http(None)?;
         StateFile::check(&enrollment, identity, &Self::state_identity_path(path))?;
@@ -82,6 +99,7 @@ impl Hosted {
         identity: &Identity,
         pin: Option<&str>,
     ) -> Result<(), EnrollmentError> {
+        authority::Authority::load(path)?;
         let (enrollment, _) = Enrollment::read(path, identity, pin)?;
         enrollment.http(None)?;
         StateFile::initialize(
@@ -127,11 +145,13 @@ impl Hosted {
         identity: &Identity,
         legacy: &impl Runtime,
     ) -> Result<Self, EnrollmentError> {
+        let authority = authority::Authority::load(path)?;
         let (enrollment, _) = Enrollment::read(path, identity, None)?;
         let runtime = enrollment.http(Some(legacy))?;
         let state = StateFile::open(&enrollment, identity, &Self::state_identity_path(path))?;
         Ok(Self {
             enrollment,
+            authority,
             runtime,
             state: Mutex::new(state),
             incarnation: uuid::Uuid::new_v4().to_string(),
@@ -159,6 +179,24 @@ impl Hosted {
             revocation_sequence: self.revocation_sequence().unwrap_or(0),
             capabilities: CAPABILITIES,
         }
+    }
+
+    pub(crate) fn authority_proof(
+        &self,
+        request: &HostAuthorityChallenge,
+        epoch: u64,
+        nonce: &str,
+    ) -> Option<Value> {
+        let state = self.state.lock().ok()?;
+        let current = state.get().filter(|state| state.epoch == epoch)?;
+        self.authority.proof(
+            request,
+            &self.enrollment.account_id,
+            &self.enrollment.host_id,
+            epoch,
+            nonce,
+            current.revocation_sequence(),
+        )
     }
 
     pub(crate) fn clean_request_id(&self, id: &str) -> bool {

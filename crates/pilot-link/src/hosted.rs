@@ -3,6 +3,7 @@ use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 
 pub(crate) const SUBPROTOCOL: &str = "paperplanes.pilot.v1";
+pub(crate) const AUTHORITY_CAPABILITY: &str = "hosted.authority_proof.v1";
 pub const CREATE_CREDIT: u32 = 1;
 pub const USAGE_EVENT_CREDIT: u32 = 32;
 
@@ -142,6 +143,16 @@ impl HostedRequest {
 }
 
 pub type HostedOutcome = Result<Value, (ErrorCode, bool)>;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostAuthorityChallenge {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub request_id: String,
+    pub path: String,
+    pub body: String,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

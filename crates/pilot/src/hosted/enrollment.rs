@@ -18,6 +18,10 @@ use url::Url;
 pub enum EnrollmentError {
     #[error("could not read the local hosted enrollment or credentials")]
     Read(#[source] std::io::Error),
+    #[error(
+        "hosted enrollment requires an Ed25519 authority key at {0}; see the hosted enrollment guide"
+    )]
+    MissingAuthorityKey(PathBuf),
     #[error("invalid local hosted enrollment")]
     Invalid,
     #[error("hosted trust bundle does not match the independently verified SHA-256 pin")]
@@ -68,7 +72,7 @@ pub(super) struct Enrollment {
     pub max_sandboxes: u32,
 }
 
-fn read_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>, EnrollmentError> {
+pub(super) fn read_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>, EnrollmentError> {
     let mut contents = Vec::new();
     let file = File::open(path).map_err(EnrollmentError::Read)?;
     if !file.metadata().map_err(EnrollmentError::Read)?.is_file() {

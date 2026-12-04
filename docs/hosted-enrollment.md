@@ -21,6 +21,60 @@ only by the operator and the Pilot service where applicable. Configure the
 runtime with the corresponding hash files. The v0 operate and admin
 credentials remain separate from these three bearers.
 
+## Provision the host authority key
+
+Every hosted Pilot needs its own Ed25519 key in PKCS#8 DER format. Generate
+it on the Pilot host with restrictive file permissions. The following
+commands run in a root shell. Keep the private file on the host and send
+only the printed public key through the authenticated enrollment channel.
+Have the enrollment operator pin that public key to the matching account
+and host before starting Pilot.
+
+```sh
+umask 077
+key=/root/pilot-host-authority.der
+openssl genpkey -algorithm Ed25519 -outform DER -out "$key"
+openssl pkey -inform DER -in "$key" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'
+printf '\n'
+```
+
+Setup installs the key at
+`/etc/pilot/hosted-enrollment.json.authority.der` with owner `pilot` and
+mode 0600. For an existing installation, provision it at the same path
+before upgrading the binary or restarting the service.
+
+```sh
+sudo install -o pilot -g pilot -m 0600 /root/pilot-host-authority.der \
+  /etc/pilot/hosted-enrollment.json.authority.der
+sudo -u pilot pilot check-config
+```
+
+A missing file produces a hosted configuration error. Reconciliation
+requires a signed request even when Pilot connects to an older gateway.
+
+### Rotate or remove the key
+
+Drain work for the host and stop `pilot.service`. Generate a fresh key
+at a different protected path using the provisioning commands. Give the
+new public key to the enrollment operator. The console must update the
+pin and fence the old session in one transaction. After confirmation,
+install the new private key as a sibling of the installed key and rename
+it over the old path while Pilot is stopped.
+
+```sh
+sudo install -o pilot -g pilot -m 0600 /root/pilot-host-authority-next.der \
+  /etc/pilot/hosted-enrollment.json.authority.der.next
+sudo mv /etc/pilot/hosted-enrollment.json.authority.der.next \
+  /etc/pilot/hosted-enrollment.json.authority.der
+sudo -u pilot pilot check-config
+sudo systemctl start pilot.service
+```
+
+Verify that the gateway announces a higher session epoch and receives a
+signed reconciliation watermark before reopening hosted writes. To remove
+authority, stop Pilot and have the operator clear the pin. The host
+remains fenced until it enrolls a key and reconnects.
+
 ## Pin the enrollment
 
 Create a local JSON file with the following shape. Replace the example values
@@ -77,6 +131,7 @@ the file and its verified SHA-256 digest to initial setup.
 ```sh
 sudo pilot setup --bundle pilot.zip \
   --hosted-enrollment hosted-enrollment.json \
+  --hosted-authority-key /root/pilot-host-authority.der \
   --hosted-enrollment-sha256 "$VERIFIED_ENROLLMENT_SHA256"
 ```
 

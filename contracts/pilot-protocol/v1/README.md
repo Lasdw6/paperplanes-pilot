@@ -118,6 +118,37 @@ matches its fresh hello challenge and locally enforced sequence before
 enabling hosted admission. A signer set is a separately signed update from
 revocation. Activate newly configured hosted signers after durable acknowledgment.
 
+### Host authority proof
+
+Every hosted Pilot advertises
+`hosted.authority_proof.v1` in its hello. For each authority call, the
+gateway sends `host.authority.challenge` with a UUIDv4 `request_id`, the
+authority `path` and the exact UTF-8 JSON `body`. Pilot checks the local
+account, host, session epoch and reconciliation nonce. It signs a watermark
+for its applied sequence, or a revocation for the next or most recently
+applied sequence.
+
+The returned `host.authority.proof` carries the request ID, Unix-seconds
+`issued_at` and an unpadded base64url signature. The signed Ed25519 bytes
+are six lines joined by a single newline with no trailing newline.
+
+1. `paperplanes.host-authority.v1`
+2. `POST`
+3. The authority path
+4. The lowercase hexadecimal SHA-256 of the request body
+5. The request ID
+6. The issued-at timestamp as a decimal integer
+
+The gateway relays the same UTF-8 body and the
+`X-PPR-Host-Proof: request_id.issued_at.signature` header to the authorizer.
+Pilot requires a watermark challenge on its session before accepting the
+reconciliation acknowledgment.
+
+See the [hosted enrollment guide](../../../docs/hosted-enrollment.md#provision-the-host-authority-key)
+for key provisioning and rotation. The canonical
+[authority proof vector](authority-proof.json) is verified by both the
+Pilot signer and the console verifier. Its seed is public test data.
+
 ## Usage
 
 Replay at least once from a durable spool using runtime UsageEvent and the

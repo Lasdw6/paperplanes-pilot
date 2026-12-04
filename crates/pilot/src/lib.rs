@@ -5,7 +5,10 @@ use pilot_audit::{
     IngressRecord, Record,
 };
 use pilot_guard::Guard;
-use pilot_link::{Cancellation, Handler, HandlerError, HostedHello, HostedRequest, Received};
+use pilot_link::{
+    Cancellation, Handler, HandlerError, HostAuthorityChallenge, HostedHello, HostedRequest,
+    Received,
+};
 use pilot_proto::{
     ApprovalToken, ErrorCode, Identity, MAX_EXEC_TIMEOUT_MS, MAX_MESSAGE_BYTES,
     MAX_SAFE_JSON_INTEGER, Op, Outcome, Params, Request, Response, unix_ms, valid_identifier,
@@ -456,6 +459,15 @@ impl<R: Runtime> Handler for Pilot<R> {
         self.hosted
             .as_ref()
             .is_some_and(|hosted| hosted.verify_watermark(epoch, nonce, through, proof))
+    }
+
+    fn hosted_authority_proof(
+        &self,
+        request: &HostAuthorityChallenge,
+        epoch: u64,
+        nonce: &str,
+    ) -> Option<serde_json::Value> {
+        self.hosted.as_ref()?.authority_proof(request, epoch, nonce)
     }
 
     fn hosted_request_id_valid(&self, id: &str) -> bool {
