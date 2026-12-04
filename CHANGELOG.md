@@ -1,0 +1,17 @@
+# Changelog
+
+## v0.1.0-alpha.3
+
+- Hosted enrollment now requires a provisioned per-host Ed25519 authority key at
+  `/etc/pilot/hosted-enrollment.json.authority.der`. Pin the public key to the
+  enrollment before starting Pilot. Follow the
+  [provisioning](docs/hosted-enrollment.md#provision-the-host-authority-key) and
+  [rotation](docs/hosted-enrollment.md#rotate-or-remove-the-key) steps.
+- The console counterpart is [Lasdw6/pprplanes PR #16](https://github.com/Lasdw6/pprplanes/pull/16).
+  Roll out the authorizer first, then the gateway, then migrations 016 and 017,
+  then Pilot clients.
+- For hosted mode, pair Pilot with a runtime that implements the pinned hosted
+  v1 contract, including lifecycle operations, signer-set installation, durable
+  revocation, and delete receipts. [Runtime contract pin](contracts/pilot-protocol/v1/runtime-pin.json)
+- `pilot --version` reports the full prerelease version. The `pilot version`
+  command reports the same version.

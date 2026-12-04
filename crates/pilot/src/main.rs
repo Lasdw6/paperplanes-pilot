@@ -22,7 +22,10 @@ const ADMIN_SOCKET: &str = "/run/pilot/admin.sock";
 use tokio::sync::watch;
 
 #[derive(Parser)]
-#[command(about = "Operate a self-hosted Paperplanes runtime through an outbound console link")]
+#[command(
+    version,
+    about = "Operate a self-hosted Paperplanes runtime through an outbound console link"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
