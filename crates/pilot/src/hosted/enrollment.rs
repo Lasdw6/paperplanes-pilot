@@ -28,6 +28,20 @@ pub enum EnrollmentError {
     MissingJournal,
     #[error("hosted enrollment marker and journal do not match; use recover-hosted-state")]
     RecoveryRequired,
+    #[error("new hosted state requires an independently verified enrollment SHA-256 pin")]
+    InitialPinRequired,
+    #[error(
+        "create the protected identity directory beside the hosted enrollment file before initializing"
+    )]
+    MissingIdentityDirectory,
+    #[error(
+        "hosted enrollment identity record is missing; initialize a verified journal or recover from backup"
+    )]
+    MissingIdentity,
+    #[error(
+        "recovery without an enrollment marker requires --fence-through from the authorization issuer"
+    )]
+    RecoveryCutoffRequired,
     #[error("could not open or update the hosted state journal")]
     Journal(#[source] std::io::Error),
 }

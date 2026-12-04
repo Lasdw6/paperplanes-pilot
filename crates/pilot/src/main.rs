@@ -51,10 +51,13 @@ enum Command {
         #[arg(long, default_value = CONFIG)]
         config: PathBuf,
     },
-    /// Provision the hosted state journal at first enrollment
+    /// Provision a pinned first enrollment or record the identity of an intact journal
     InitHostedState {
         #[arg(long, default_value = CONFIG)]
         config: PathBuf,
+        /// Independently verified SHA-256 of the enrollment, required at first enrollment
+        #[arg(long)]
+        enrollment_sha256: Option<String>,
     },
     /// Recover a stopped Pilot from a verified journal and fence old delete proofs
     RecoverHostedState {
@@ -62,6 +65,9 @@ enum Command {
         config: PathBuf,
         #[arg(long)]
         backup: PathBuf,
+        /// Authorization issuer Unix time through which earlier proofs may have been issued
+        #[arg(long)]
+        fence_through: Option<u64>,
     },
     /// Manage passkeys on the Pilot host
     ApprovalKey {
@@ -179,7 +185,10 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             config.policy.init_state()?;
             println!("approval journal provisioned");
         }
-        Command::InitHostedState { config } => {
+        Command::InitHostedState {
+            config,
+            enrollment_sha256,
+        } => {
             let config = Config::load(&config)?;
             let path = config
                 .hosted_enrollment
@@ -187,10 +196,14 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 .ok_or(ConfigError::Invalid(
                     "configure hosted_enrollment before initializing hosted state",
                 ))?;
-            Hosted::init_state(path, &config.identity)?;
+            Hosted::init_state(path, &config.identity, enrollment_sha256.as_deref())?;
             println!("hosted state journal provisioned");
         }
-        Command::RecoverHostedState { config, backup } => {
+        Command::RecoverHostedState {
+            config,
+            backup,
+            fence_through,
+        } => {
             let config = Config::load(&config)?;
             let path = config
                 .hosted_enrollment
@@ -198,7 +211,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 .ok_or(ConfigError::Invalid(
                     "configure hosted_enrollment before recovering hosted state",
                 ))?;
-            Hosted::recover_state(path, &config.identity, &backup)?;
+            Hosted::recover_state(path, &config.identity, &backup, fence_through)?;
             println!("hosted state journal recovered and outstanding delete proofs fenced");
         }
         Command::ApprovalKey { config, command } => {

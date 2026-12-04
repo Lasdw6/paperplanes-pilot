@@ -251,12 +251,22 @@ pub fn install(options: Options) -> Result<()> {
     }
 
     let config = Config::load(config_path)?;
-    if pending.exists() && config.hosted_enrollment.is_some() {
-        service_cli("init-hosted-state")?;
+    if let Some(path) = &config.hosted_enrollment {
+        ensure_dir(&Hosted::state_identity_directory(path), uid, gid, 0o700)?;
+        if pending.exists() {
+            let args = options
+                .hosted_enrollment_sha256
+                .as_deref()
+                .map(|pin| ["--enrollment-sha256", pin]);
+            service_cli(
+                "init-hosted-state",
+                args.as_ref().map_or(&[], |args| args.as_slice()),
+            )?;
+        }
     }
-    service_cli("check-config")?;
+    service_cli("check-config", &[])?;
     match config.policy.journal_status() {
-        "missing" if pending.exists() => service_cli("init-state")?,
+        "missing" if pending.exists() => service_cli("init-state", &[])?,
         "healthy" | "locked by another process" | "not configured" => {}
         _ => {
             return Err(SetupError::Invalid(
@@ -744,9 +754,10 @@ fn account_id(flag: &str) -> Result<u32> {
         ))
 }
 
-fn service_cli(command: &str) -> Result<()> {
+fn service_cli(command: &str, args: &[&str]) -> Result<()> {
     if !Command::new("runuser")
         .args(["-u", "pilot", "--", BINARY, command, "--config", CONFIG])
+        .args(args)
         .status()?
         .success()
     {

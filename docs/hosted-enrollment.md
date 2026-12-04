@@ -83,19 +83,30 @@ sudo pilot setup --bundle pilot.zip \
 For an existing installation, the local operator can install the verified file
 under `/etc/pilot`, add `hosted_enrollment = "hosted-enrollment.json"` at the
 top of `pilot.toml`, and stop Pilot before activating hosted mode. Put the
-journal in a service-owned directory (mode 0700). Run these commands for a
-first hosted enrollment.
+journal in a service-owned directory (mode 0700). Provision the
+identity directory beside the installed enrollment file, in the protected
+configuration tree, and pass the verified pin for first hosted enrollment.
 
 ```sh
-sudo -u pilot pilot init-hosted-state
+sudo install -d -o pilot -g pilot -m 0700 /etc/pilot/hosted-enrollment.json.state
+sudo -u pilot pilot init-hosted-state --enrollment-sha256 "$VERIFIED_ENROLLMENT_SHA256"
 sudo -u pilot pilot check-config
 sudo systemctl restart pilot.service
 ```
 
 Initial `pilot setup` provisions the journal and its sibling
-`<state_file>.enrollment` marker. Keep the marker on durable local storage and
-exclude it from journal restores. Pilot verifies the active journal against the
-marker. Initial enrollment cannot recreate a journal once the marker exists.
+`<state_file>.enrollment` marker. The independent identity record at
+`<enrollment_file>.state/identity.json` binds the account, Pilot certificate
+identity and runtime host. Preserve it with the installed configuration on
+durable storage. Exclude the identity record and marker from journal restores.
+Pilot refuses to initialize a new journal for that identity even if both
+journal files are gone. Synchronize host and issuer clocks, then wait at
+least six seconds after initial provisioning before requesting delete proofs.
+
+To upgrade a Pilot with a healthy journal and marker, stop it, create the
+identity directory, and run `sudo -u pilot pilot init-hosted-state`. Pilot
+verifies the existing pair before recording its identity. Run
+`check-config` and restart Pilot.
 
 Back up the journal and runtime database while Pilot and the runtime are
 quiesced. For recovery, stop Pilot, verify the backup belongs to this host and
@@ -111,11 +122,19 @@ sudo systemctl restart pilot.service
 
 The command preserves the enrollment marker's time high-water mark and fences
 all outstanding customer-delete proofs, including those issued within the
-five-second clock-skew window. Wait at least six seconds after recovery before
-requesting fresh proofs, and check that the host and issuer clocks agree. For
-an upgrade from an unmarked journal, use the stopped Pilot's current journal
-as `--backup`. If the marker or backup cannot be trusted, keep Pilot stopped
-and coordinate re-enrollment with a new authorization pin.
+five-second clock-skew window. If the marker is missing, consult the
+authorization issuer while Pilot is stopped. Reconcile its clock and issuance
+history, then set `--fence-through` to the latest Unix second at which any
+outstanding proof could have been issued. This is required if both journal
+files are lost. For an upgrade from an unmarked journal, use the verified
+current journal as `--backup` and supply the same cutoff.
+
+Wait at least six seconds beyond the greater of the recovery time and the
+supplied issuer cutoff before requesting fresh proofs. If the host or issuer
+clock stepped backward, also wait until both clocks have passed the
+reconciled high-water mark. If the backup or issuance cutoff cannot be
+established, keep Pilot stopped and coordinate re-enrollment with a new
+Pilot identity and authorization pin.
 
 Pilot installs the signed initial set on its first v1 connection and reports
 endpoint readiness after the runtime acknowledges it. Subsequent
@@ -131,7 +150,10 @@ On reconnect, Pilot publishes its durable revocation sequence, a fresh
 challenge, and an inventory snapshot. Pilot allows reads and verifies each
 signed revocation before forwarding it. Hosted mutations open once the
 runtime has durably applied every revocation through the authorizer's signed
-watermark for that session and challenge. The console and
+watermark for that session and challenge. Subsequent inventory reports use
+that watermark's signed issuance time to estimate issuer time minus local
+time in milliseconds, including the effects of transit time and the proof's
+one-second timestamp resolution. The console and
 runtime keep the original attempt and mutation identities across reconnects.
 Customer deletes require a short-lived signed authorization for the exact
 account, host, sandbox generation, operation, and customer key. The runtime

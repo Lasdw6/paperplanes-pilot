@@ -5,17 +5,17 @@ mod state;
 pub use enrollment::EnrollmentError;
 use enrollment::{Enrollment, verified_claims};
 use pilot_link::{Cancellation, HostedHello, HostedOp, HostedOutcome, HostedRequest};
-use pilot_proto::{ErrorCode, Identity, Op, Params, unix_ms};
+use pilot_proto::{ErrorCode, Identity, MAX_SAFE_JSON_INTEGER, Op, Params, unix_ms};
 use reqwest::{Method, StatusCode};
 use runtime_client::{HostedCredential, HostedHttp, HostedHttpError, Runtime};
 use schema::{strict_json, valid};
 use serde_json::{Value, json};
 use state::StateFile;
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicI64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -31,13 +31,16 @@ const CAPABILITIES: &[&str] = &[
     "hosted.signers.v1",
 ];
 
-fn authorization_expiry(claims: &Value, now: u64) -> Option<u64> {
-    let issued = claims["iat"].as_u64()?;
-    let expires = claims["exp"].as_u64()?;
-    (issued <= now + AUTHORIZATION_CLOCK_SKEW
+fn authorization_fresh(issued: u64, expires: u64, now: u64) -> bool {
+    expires <= MAX_SAFE_JSON_INTEGER
+        && issued <= now + AUTHORIZATION_CLOCK_SKEW
         && now < expires
-        && (1..=30).contains(&expires.saturating_sub(issued)))
-    .then_some(expires)
+        && (1..=30).contains(&expires.saturating_sub(issued))
+}
+
+fn issuer_clock_skew_ms(issued: u64, received_ms: u64) -> i64 {
+    let max = i128::from(MAX_SAFE_JSON_INTEGER);
+    (i128::from(issued) * 1000 - i128::from(received_ms)).clamp(-max, max) as i64
 }
 
 struct DeleteAuthorization {
@@ -53,32 +56,59 @@ pub struct Hosted {
     state: Mutex<StateFile>,
     incarnation: String,
     data_ready: AtomicBool,
+    clock_skew_ms: AtomicI64,
     security: AsyncMutex<()>,
     pub(crate) mutation: AsyncMutex<()>,
 }
 
 impl Hosted {
+    pub fn state_identity_directory(path: &Path) -> PathBuf {
+        path.with_added_extension("state")
+    }
+
+    fn state_identity_path(path: &Path) -> PathBuf {
+        Self::state_identity_directory(path).join("identity.json")
+    }
+
     pub fn check_enrollment(path: &Path, identity: &Identity) -> Result<(), EnrollmentError> {
         let (enrollment, _) = Enrollment::read(path, identity, None)?;
         enrollment.http(None)?;
-        StateFile::check(&enrollment, identity)?;
+        StateFile::check(&enrollment, identity, &Self::state_identity_path(path))?;
         Ok(())
     }
 
-    pub fn init_state(path: &Path, identity: &Identity) -> Result<(), EnrollmentError> {
-        let (enrollment, _) = Enrollment::read(path, identity, None)?;
+    pub fn init_state(
+        path: &Path,
+        identity: &Identity,
+        pin: Option<&str>,
+    ) -> Result<(), EnrollmentError> {
+        let (enrollment, _) = Enrollment::read(path, identity, pin)?;
         enrollment.http(None)?;
-        StateFile::initialize(&enrollment, identity)
+        StateFile::initialize(
+            &enrollment,
+            identity,
+            &Self::state_identity_path(path),
+            pin.is_some(),
+            unix_ms() / 1000,
+        )
     }
 
     pub fn recover_state(
         path: &Path,
         identity: &Identity,
         backup: &Path,
+        fence_through: Option<u64>,
     ) -> Result<(), EnrollmentError> {
         let (enrollment, _) = Enrollment::read(path, identity, None)?;
         enrollment.http(None)?;
-        StateFile::recover(&enrollment, identity, backup, unix_ms() / 1000)
+        StateFile::recover(
+            &enrollment,
+            identity,
+            &Self::state_identity_path(path),
+            backup,
+            unix_ms() / 1000,
+            fence_through,
+        )
     }
 
     #[cfg(unix)]
@@ -99,13 +129,14 @@ impl Hosted {
     ) -> Result<Self, EnrollmentError> {
         let (enrollment, _) = Enrollment::read(path, identity, None)?;
         let runtime = enrollment.http(Some(legacy))?;
-        let state = StateFile::open(&enrollment, identity)?;
+        let state = StateFile::open(&enrollment, identity, &Self::state_identity_path(path))?;
         Ok(Self {
             enrollment,
             runtime,
             state: Mutex::new(state),
             incarnation: uuid::Uuid::new_v4().to_string(),
             data_ready: AtomicBool::new(false),
+            clock_skew_ms: AtomicI64::new(0),
             security: AsyncMutex::new(()),
             mutation: AsyncMutex::new(()),
         })
@@ -159,7 +190,7 @@ impl Hosted {
     ) -> bool {
         self.data_ready.load(Ordering::Acquire)
             && self.revocation_sequence() == Some(through)
-            && self.verify_authority(
+            && self.authority_times(
                 proof,
                 "pp-revocation-watermark+jwt",
                 "paperplanes.pilot.reconcile.v1",
@@ -168,23 +199,33 @@ impl Hosted {
                     "session_epoch": epoch, "nonce": nonce, "sequence": through,
                 }),
             )
+            .is_some_and(|(issued, expires)| {
+                let now = unix_ms();
+                self.clock_skew_ms
+                    .store(issuer_clock_skew_ms(issued, now), Ordering::Relaxed);
+                authorization_fresh(issued, expires, now / 1000)
+            })
     }
 
-    fn verify_authority(&self, proof: &str, typ: &str, audience: &str, expected: &Value) -> bool {
-        let Some(claims) = verified_claims(proof, typ, |kid| {
+    fn authority_times(
+        &self,
+        proof: &str,
+        typ: &str,
+        audience: &str,
+        expected: &Value,
+    ) -> Option<(u64, u64)> {
+        let claims = verified_claims(proof, typ, |kid| {
             self.enrollment.customer_delete_keys.get(kid)
-        }) else {
-            return false;
-        };
-        self.bound(&claims)
+        })?;
+        (self.bound(&claims)
             && claims["iss"] == self.enrollment.delete_issuer
             && claims["aud"] == audience
             && expected
                 .as_object()
                 .unwrap()
                 .iter()
-                .all(|(key, value)| claims[key] == *value)
-            && authorization_expiry(&claims, unix_ms() / 1000).is_some()
+                .all(|(key, value)| claims[key] == *value))
+        .then_some((claims["iat"].as_u64()?, claims["exp"].as_u64()?))
     }
 
     pub fn legacy_allowed(op: Op) -> bool {
@@ -233,7 +274,7 @@ impl Hosted {
             "endpoint": { "data_origin": self.enrollment.data_origin, "ready": ready },
             "health": if healthy { "ready" } else { "degraded" },
             "draining": draining,
-            "clock_skew_ms": 0,
+            "clock_skew_ms": self.clock_skew_ms.load(Ordering::Relaxed),
             "headroom": {
                 "slots": if healthy { u64::from(self.enrollment.max_sandboxes).saturating_sub(active) } else { 0 },
                 "cpu_millis": 0,
@@ -387,12 +428,16 @@ impl Hosted {
         };
         if op == HostedOp::RevokeAccess {
             if body["kind"] == "trust_root"
-                || !self.verify_authority(
-                    params["authorization"].as_str().unwrap_or_default(),
-                    "pp-host-revocation+jwt",
-                    "paperplanes.pilot.revocation.v1",
-                    &body,
-                )
+                || !self
+                    .authority_times(
+                        params["authorization"].as_str().unwrap_or_default(),
+                        "pp-host-revocation+jwt",
+                        "paperplanes.pilot.revocation.v1",
+                        &body,
+                    )
+                    .is_some_and(|(issued, expires)| {
+                        authorization_fresh(issued, expires, unix_ms() / 1000)
+                    })
             {
                 return Err((ErrorCode::Forbidden, false));
             }
@@ -406,6 +451,9 @@ impl Hosted {
         let delete_authorization = if op == HostedOp::Delete {
             Some(
                 self.authorize_delete(&params)
+                    .filter(|proof| {
+                        authorization_fresh(proof.issued, proof.expires, unix_ms() / 1000)
+                    })
                     .ok_or((ErrorCode::Forbidden, false))?,
             )
         } else {
@@ -570,7 +618,7 @@ impl Hosted {
             id: uuid::Uuid::parse_str(claims["jti"].as_str()?).ok()?,
             key_id: claims["key_id"].as_str()?.to_owned(),
             issued: claims["iat"].as_u64()?,
-            expires: authorization_expiry(&claims, unix_ms() / 1000)?,
+            expires: claims["exp"].as_u64()?,
         })
     }
 
@@ -688,6 +736,16 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reports_signed_issuer_time_relative_to_the_host_clock() {
+        assert_eq!(issuer_clock_skew_ms(105, 103_250), 1_750);
+        assert_eq!(issuer_clock_skew_ms(105, 107_500), -2_500);
+        assert_eq!(
+            issuer_clock_skew_ms(u64::MAX, 0),
+            MAX_SAFE_JSON_INTEGER as i64
+        );
+    }
 
     #[test]
     fn remaining_budget_is_consumed_from_frame_receipt() {
