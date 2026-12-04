@@ -966,6 +966,8 @@
         "generation",
         "operation_id",
         "key_id",
+        "originating_key_id",
+        "jti",
         "iat",
         "exp"
       ],
@@ -1011,6 +1013,17 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "originating_key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "jti": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$"
         },
         "iat": {
           "type": "integer",
@@ -1169,9 +1182,27 @@
           "maxLength": 128
         }
       },
-      "if": { "properties": { "kind": { "const": "binding" } } },
-      "then": { "properties": { "subject_id": { "pattern": "^[A-Za-z0-9_-]{43}$" } } },
-      "else": { "properties": { "subject_id": { "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$" } } },
+      "if": {
+        "properties": {
+          "kind": {
+            "const": "binding"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "subject_id": {
+            "pattern": "^[A-Za-z0-9_-]{43}$"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "subject_id": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+          }
+        }
+      },
       "additionalProperties": false
     },
     "RevocationApplied": {

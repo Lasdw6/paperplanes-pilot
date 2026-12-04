@@ -83,10 +83,11 @@ For runtime.hosted.delete, require the signed, exact-target customer ingress
 authorization alongside the runtime request. Pin ES256, typ, ingress issuer and
 audience per the runtime contract. Resolve kid only in the enrolled account's
 local customer-delete trust bundle. Verify expiry, account, host, sandbox,
-generation, operation ID and originating key ID. Deduplicate by account, host
-and operation ID, and bind the receipt to the full signed target and key ID
-before using the scoped local runtime credential. Verify absence and preserve
-the receipt for safe retries. A protected target stays hidden. Agent and
+generation, operation ID and original key ID. Journal the signed authorization
+ID before using the scoped local runtime credential, retaining it until expiry.
+A pending delete needs a fresh authorization ID. Record the current key in the
+dispatch audit and keep the original key and operation ID for runtime receipts.
+Verify absence and preserve the receipt for reconciliation. A protected target stays hidden. Agent and
 delegated calls still need a fresh human authorization for each new dispatch.
 
 ## Inventory and health

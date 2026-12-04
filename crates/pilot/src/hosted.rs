@@ -37,6 +37,12 @@ fn authorization_expiry(claims: &Value, now: u64) -> Option<u64> {
         .then_some(expires)
 }
 
+struct DeleteAuthorization {
+    id: uuid::Uuid,
+    key_id: String,
+    expires: u64,
+}
+
 pub struct Hosted {
     enrollment: Enrollment,
     runtime: HostedHttp,
@@ -376,7 +382,7 @@ impl Hosted {
                 return Err((ErrorCode::InvalidParams, false));
             }
         }
-        let delete_expires = if op == HostedOp::Delete {
+        let delete_authorization = if op == HostedOp::Delete {
             Some(
                 self.authorize_delete(&params)
                     .ok_or((ErrorCode::Forbidden, false))?,
@@ -384,7 +390,10 @@ impl Hosted {
         } else {
             None
         };
-        let key_id = body["originating_key_id"].as_str().map(str::to_owned);
+        let key_id = delete_authorization
+            .as_ref()
+            .map(|proof| proof.key_id.clone())
+            .or_else(|| body["originating_key_id"].as_str().map(str::to_owned));
         let budget = Budget::new(&body["budget"], received_ms, received_at);
         budget.remaining()?;
         audit_dispatch(key_id).map_err(|code| (code, false))?;
@@ -392,8 +401,16 @@ impl Hosted {
         if cancellation.is_cancelled() {
             return Err((ErrorCode::Cancelled, false));
         }
-        if delete_expires.is_some_and(|expiration| unix_ms() / 1000 >= expiration) {
-            return Err((ErrorCode::Forbidden, false));
+        if let Some(proof) = delete_authorization {
+            let consumed = self
+                .state
+                .lock()
+                .map_err(|_| (ErrorCode::Internal, false))?
+                .consume_delete(proof.id, proof.expires, unix_ms() / 1000)
+                .map_err(|_| (ErrorCode::Internal, false))?;
+            if !consumed || unix_ms() / 1000 >= proof.expires {
+                return Err((ErrorCode::Forbidden, false));
+            }
         }
         let remaining = budget.remaining()?;
         if let Some(deadline) = budget.deadline_ms {
@@ -510,7 +527,7 @@ impl Hosted {
         }
     }
 
-    fn authorize_delete(&self, params: &Value) -> Option<u64> {
+    fn authorize_delete(&self, params: &Value) -> Option<DeleteAuthorization> {
         let claims = verified_claims(
             params["authorization"].as_str()?,
             "pp-customer-delete+jwt",
@@ -524,11 +541,15 @@ impl Hosted {
             || claims["sandbox_id"] != target["sandbox_id"]
             || claims["generation"] != target["generation"]
             || claims["operation_id"] != body["operation_id"]
-            || claims["key_id"] != body["originating_key_id"]
+            || claims["originating_key_id"] != body["originating_key_id"]
         {
             return None;
         }
-        authorization_expiry(&claims, unix_ms() / 1000)
+        Some(DeleteAuthorization {
+            id: uuid::Uuid::parse_str(claims["jti"].as_str()?).ok()?,
+            key_id: claims["key_id"].as_str()?.to_owned(),
+            expires: authorization_expiry(&claims, unix_ms() / 1000)?,
+        })
     }
 
     fn commit(&self, change: impl FnOnce(&mut state::State)) -> Result<(), (ErrorCode, bool)> {
