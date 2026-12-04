@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+serde.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 pilot-audit.workspace = true

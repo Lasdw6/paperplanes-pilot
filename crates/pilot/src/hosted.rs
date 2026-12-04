@@ -1,0 +1,624 @@
+mod enrollment;
+mod schema;
+mod state;
+
+pub use enrollment::EnrollmentError;
+use enrollment::{Enrollment, verified_claims};
+use pilot_link::{Cancellation, HostedHello, HostedOp, HostedOutcome, HostedRequest};
+use pilot_proto::{ErrorCode, Identity, Op, Params, unix_ms};
+use reqwest::{Method, StatusCode};
+use runtime_client::{HostedCredential, HostedHttp, HostedHttpError, Runtime};
+use schema::{strict_json, valid};
+use serde_json::{Value, json};
+use state::StateFile;
+use std::{
+    path::Path,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex as AsyncMutex;
+
+const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const CAPABILITIES: &[&str] = &[
+    "hosted.lifecycle.v1",
+    "hosted.inventory.v1",
+    "hosted.revocation.v1",
+    "hosted.customer_delete.v1",
+    "hosted.signers.v1",
+];
+
+pub struct Hosted {
+    enrollment: Enrollment,
+    runtime: HostedHttp,
+    state: Mutex<StateFile>,
+    incarnation: String,
+    data_ready: AtomicBool,
+    security: AsyncMutex<()>,
+    pub(crate) mutation: AsyncMutex<()>,
+}
+
+impl Hosted {
+    pub fn check_enrollment(path: &Path, identity: &Identity) -> Result<(), EnrollmentError> {
+        let (enrollment, _) = Enrollment::read(path, identity, None)?;
+        enrollment.http(None)?;
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    pub fn pinned_enrollment(
+        path: &Path,
+        identity: &Identity,
+        pin: &str,
+    ) -> Result<Vec<u8>, EnrollmentError> {
+        let (enrollment, bytes) = Enrollment::read(path, identity, Some(pin))?;
+        enrollment.http(None)?;
+        Ok(bytes)
+    }
+
+    pub fn load(
+        path: &Path,
+        identity: &Identity,
+        legacy: &impl Runtime,
+    ) -> Result<Self, EnrollmentError> {
+        let (enrollment, _) = Enrollment::read(path, identity, None)?;
+        let runtime = enrollment.http(Some(legacy))?;
+        let state = StateFile::open(&enrollment, identity)?;
+        Ok(Self {
+            enrollment,
+            runtime,
+            state: Mutex::new(state),
+            incarnation: uuid::Uuid::new_v4().to_string(),
+            data_ready: AtomicBool::new(false),
+            security: AsyncMutex::new(()),
+            mutation: AsyncMutex::new(()),
+        })
+    }
+
+    pub(crate) fn hello(&self) -> HostedHello<'_> {
+        // The contract pin is immutable for this wire revision.
+        static REVISION: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+            serde_json::from_str::<Value>(include_str!(
+                "../../../contracts/pilot-protocol/v1/runtime-pin.json"
+            ))
+            .expect("runtime contract pin")["revision"]
+                .as_str()
+                .expect("runtime contract revision")
+                .to_owned()
+        });
+        HostedHello {
+            host_id: &self.enrollment.host_id,
+            runtime_revision: &REVISION,
+            capabilities: CAPABILITIES,
+        }
+    }
+
+    pub(crate) fn clean_request_id(&self, id: &str) -> bool {
+        !self.runtime.contains_credential(id.as_bytes())
+    }
+
+    pub(crate) fn begin(&self, epoch: u64) -> bool {
+        self.data_ready.store(false, Ordering::Release);
+        self.state.lock().is_ok_and(|mut file| {
+            file.get().is_some_and(|state| epoch > state.epoch)
+                && file.update(|state| state.epoch = epoch).is_ok()
+        })
+    }
+
+    pub(crate) fn revocation_sequence(&self) -> Option<u64> {
+        self.state
+            .lock()
+            .ok()?
+            .get()
+            .map(state::State::revocation_sequence)
+    }
+
+    pub(crate) fn verified_revocation_sequence(&self) -> Option<u64> {
+        if self.data_ready.load(Ordering::Acquire) {
+            self.revocation_sequence()
+        } else {
+            None
+        }
+    }
+
+    pub fn legacy_allowed(op: Op) -> bool {
+        !matches!(
+            op,
+            Op::SandboxesExec | Op::SandboxesFilesRead | Op::SandboxesFilesWrite
+        )
+    }
+
+    pub(crate) fn permits_legacy(&self, op: Op, params: &Params) -> bool {
+        Self::legacy_allowed(op)
+            && match params {
+                Params::Create(params) => self.profile(&params.profile_id).is_none(),
+                _ => true,
+            }
+    }
+
+    pub(crate) fn report(
+        &self,
+        epoch: u64,
+        sequence: u64,
+        runtime_healthy: bool,
+        active: u64,
+    ) -> Value {
+        let now = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("UTC timestamp");
+        let ready = self.data_ready.load(Ordering::Acquire);
+        let healthy = runtime_healthy && ready;
+        let draining = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|file| file.get().map(|state| state.draining))
+            .unwrap_or(true);
+        json!({
+            "type": "host.inventory.report",
+            "kind": "snapshot",
+            "host_id": self.enrollment.host_id,
+            "session_epoch": epoch,
+            "sequence": sequence,
+            "observed_at": now,
+            "incarnation": self.incarnation,
+            "placement": self.enrollment.placement,
+            "profiles": self.enrollment.profiles,
+            "endpoint": { "data_origin": self.enrollment.data_origin, "ready": ready },
+            "health": if healthy { "ready" } else { "degraded" },
+            "draining": draining,
+            "clock_skew_ms": 0,
+            "headroom": {
+                "slots": if healthy { u64::from(self.enrollment.max_sandboxes).saturating_sub(active) } else { 0 },
+                "cpu_millis": 0,
+                "memory_bytes": 0,
+                "disk_bytes": 0
+            },
+            "active_reservations": active,
+        })
+    }
+
+    pub(crate) async fn prepare_data(&self) -> bool {
+        if self.data_ready.load(Ordering::Acquire) {
+            return true;
+        }
+        let _lane = self.security.lock().await;
+        let state = self.state.lock().ok().and_then(|file| file.get().cloned());
+        let Some(state) = state else { return false };
+        let initial = &self.enrollment.initial_signer_set;
+        let saved = state.signed_set.as_deref().filter(|saved| {
+            self.enrollment.signer_version(saved) >= self.enrollment.signer_version(initial)
+        });
+        let params = json!({
+            "account_id": self.enrollment.account_id, "host_id": self.enrollment.host_id,
+            "signed_set": saved.unwrap_or(initial),
+        });
+        if self
+            .install_signers(&params, Duration::from_secs(5))
+            .await
+            .is_err()
+        {
+            return false;
+        }
+        // Verify the last durable receipt against the running runtime. A reset
+        // or incomplete restore must not reopen admissions with a stale cutoff.
+        if let Some(revocation) = &state.last_revocation
+            && !self
+                .forward(HostedOp::RevokeAccess, revocation, Duration::from_secs(5))
+                .await
+                .is_ok_and(|result| {
+                    self.matches_result(HostedOp::RevokeAccess, revocation, &result)
+                })
+        {
+            return false;
+        }
+        self.data_ready.store(true, Ordering::Release);
+        true
+    }
+
+    async fn install_signers(&self, params: &Value, timeout: Duration) -> HostedOutcome {
+        let signed = params["signed_set"]
+            .as_str()
+            .ok_or((ErrorCode::InvalidParams, false))?;
+        let version = self
+            .enrollment
+            .signer_version(signed)
+            .ok_or((ErrorCode::Forbidden, false))?;
+        let saved = self
+            .state
+            .lock()
+            .map_err(|_| (ErrorCode::Internal, false))?
+            .get()
+            .ok_or((ErrorCode::Internal, false))?
+            .signed_set
+            .clone();
+        if let Some(saved) = saved.as_deref() {
+            let prior = self
+                .enrollment
+                .signer_version(saved)
+                .ok_or((ErrorCode::Internal, false))?;
+            if version < prior || (version == prior && signed != saved) {
+                return Err((ErrorCode::Forbidden, false));
+            }
+        }
+        let result = self
+            .forward(HostedOp::InstallSigners, params, timeout)
+            .await?;
+        if !self.bound(&result) || result["version"].as_u64() != Some(version) {
+            return Err((ErrorCode::ResultUnavailable, true));
+        }
+        if saved.as_deref() != Some(signed) {
+            self.commit(|state| state.signed_set = Some(signed.into()))?;
+        }
+        Ok(result)
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        request: &HostedRequest,
+        received_ms: u64,
+        received_at: Instant,
+        cancellation: &Cancellation,
+        legacy: &impl Runtime,
+        audit_dispatch: impl FnOnce(Option<String>) -> Result<(), ErrorCode>,
+    ) -> HostedOutcome {
+        let op = request.op;
+        if self
+            .state
+            .lock()
+            .ok()
+            .and_then(|file| file.get().map(|state| state.epoch))
+            != Some(request.session_epoch)
+        {
+            return Err((ErrorCode::Cancelled, false));
+        }
+        let params_raw = request.params.get().as_bytes();
+        if self.runtime.contains_credential(params_raw)
+            || legacy.contains_credential(params_raw)
+            || self.runtime.contains_credential(request.id.as_bytes())
+            || legacy.contains_credential(request.id.as_bytes())
+        {
+            return Err((ErrorCode::InvalidParams, false));
+        }
+        let params = strict_json(params_raw).ok_or((ErrorCode::InvalidParams, false))?;
+        let wire = json!({
+            "type": request.kind, "session_epoch": request.session_epoch,
+            "id": request.id, "op": op.as_str(), "params": params,
+        });
+        if !valid(&format!("{}.request", op.as_str()), &wire) {
+            return Err((ErrorCode::InvalidParams, false));
+        }
+        let mut body = if op == HostedOp::Delete {
+            params["request"].clone()
+        } else {
+            params.clone()
+        };
+        let identity = match op {
+            HostedOp::Create | HostedOp::CreateStatus => &body["attempt"],
+            HostedOp::Get | HostedOp::Patch | HostedOp::Delete => &body["target"],
+            _ => &body,
+        };
+        if !self.bound(identity) {
+            return Err((ErrorCode::Forbidden, false));
+        }
+        if op == HostedOp::Create {
+            self.check_profile(&body)?;
+            if !self.data_ready.load(Ordering::Acquire) {
+                return Err((ErrorCode::RuntimeUnavailable, false));
+            }
+        }
+        let _mutation = match op {
+            HostedOp::Create | HostedOp::Patch | HostedOp::Delete | HostedOp::SetDrain => Some(
+                self.mutation
+                    .try_lock()
+                    .map_err(|_| (ErrorCode::Busy, false))?,
+            ),
+            _ => None,
+        };
+        let _security = match op {
+            HostedOp::InstallSigners | HostedOp::RevokeAccess => Some(self.security.lock().await),
+            _ => None,
+        };
+        if op == HostedOp::RevokeAccess {
+            if body["kind"] == "trust_root" {
+                return Err((ErrorCode::Forbidden, false));
+            }
+            let through = self
+                .revocation_sequence()
+                .ok_or((ErrorCode::Internal, false))?;
+            if body["sequence"].as_u64().unwrap() > through + 1 {
+                return Err((ErrorCode::InvalidParams, false));
+            }
+        }
+        let delete_expires = if op == HostedOp::Delete {
+            Some(
+                self.authorize_delete(&params)
+                    .ok_or((ErrorCode::Forbidden, false))?,
+            )
+        } else {
+            None
+        };
+        let key_id = body["originating_key_id"].as_str().map(str::to_owned);
+        let budget = Budget::new(&body["budget"], received_ms, received_at);
+        budget.remaining()?;
+        audit_dispatch(key_id).map_err(|code| (code, false))?;
+        tokio::task::yield_now().await;
+        if cancellation.is_cancelled() {
+            return Err((ErrorCode::Cancelled, false));
+        }
+        if delete_expires.is_some_and(|expiration| unix_ms() / 1000 >= expiration) {
+            return Err((ErrorCode::Forbidden, false));
+        }
+        let remaining = budget.remaining()?;
+        if let Some(deadline) = budget.deadline_ms {
+            body["budget"] =
+                json!({"deadline_ms": deadline, "remaining_ms": remaining.as_millis() as u64});
+        }
+        if op == HostedOp::InstallSigners {
+            return self.install_signers(&body, remaining).await;
+        }
+        let result = self
+            .forward_bounded(op, &mut body, &budget, remaining)
+            .await?;
+        if !self.matches_result(op, &body, &result)
+            || serde_json::to_vec(&result).is_ok_and(|bytes| {
+                self.runtime.contains_credential(&bytes) || legacy.contains_credential(&bytes)
+            })
+        {
+            return Err((ErrorCode::ResultUnavailable, true));
+        }
+        match op {
+            HostedOp::RevokeAccess => {
+                let sequence = result["sequence"].as_u64().unwrap();
+                let applied = self
+                    .revocation_sequence()
+                    .ok_or((ErrorCode::Internal, true))?;
+                if sequence > applied {
+                    self.commit(|state| state.last_revocation = Some(body))?;
+                }
+            }
+            HostedOp::SetDrain => {
+                self.commit(|state| state.draining = result["draining"].as_bool().unwrap())?
+            }
+            _ => {}
+        }
+        Ok(result)
+    }
+
+    fn profile(&self, id: &str) -> Option<&Value> {
+        self.enrollment
+            .profiles
+            .iter()
+            .find(|profile| profile["profile_id"] == id)
+    }
+
+    fn check_profile(&self, body: &Value) -> Result<(), (ErrorCode, bool)> {
+        let profile = self
+            .profile(body["profile_id"].as_str().unwrap())
+            .ok_or((ErrorCode::Forbidden, false))?;
+        if profile["profile_revision"] != body["profile_revision"]
+            || !body["binding"]["customer_intent"].is_null()
+            || body["binding"]["operations"]
+                .as_array()
+                .is_some_and(|requested| {
+                    let supported = profile["data_operations"].as_array().unwrap();
+                    requested.iter().any(|op| !supported.contains(op))
+                })
+        {
+            return Err((ErrorCode::Forbidden, false));
+        }
+        // The runtime owns atomic slot, lease and disk checks. Forward even when
+        // it is full so the durable attempt can return a previous create outcome.
+        Ok(())
+    }
+
+    fn bound(&self, value: &Value) -> bool {
+        value["account_id"] == self.enrollment.account_id
+            && value["host_id"] == self.enrollment.host_id
+    }
+
+    fn sandbox(&self, value: &Value) -> bool {
+        self.bound(&value["target"])
+            && value["data_origin"] == self.enrollment.data_origin
+            && value["metadata"].get("ppr.ignore").is_none()
+    }
+
+    fn matches_result(&self, op: HostedOp, request: &Value, result: &Value) -> bool {
+        match op {
+            HostedOp::Create | HostedOp::CreateStatus => {
+                result["attempt"] == request["attempt"]
+                    && (result["state"] != "ready"
+                        || (self.sandbox(&result["sandbox"])
+                            && (op != HostedOp::Create
+                                || (result["sandbox"]["profile_id"] == request["profile_id"]
+                                    && result["sandbox"]["profile_revision"]
+                                        == request["profile_revision"]))))
+            }
+            HostedOp::Get => self.sandbox(result) && result["target"] == request["target"],
+            HostedOp::List => result["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|item| self.sandbox(item)),
+            HostedOp::Patch => {
+                result["mutation_id"] == request["mutation_id"]
+                    && (result["state"] != "applied"
+                        || (self.sandbox(&result["sandbox"])
+                            && result["sandbox"]["target"] == request["target"]))
+            }
+            HostedOp::Delete => {
+                result["operation_id"] == request["operation_id"]
+                    && (result["state"] != "absent" || result["target"] == request["target"])
+            }
+            HostedOp::SetDrain => {
+                self.bound(result)
+                    && result["mutation_id"] == request["mutation_id"]
+                    && result["draining"] == request["draining"]
+            }
+            HostedOp::RevokeAccess => {
+                self.bound(result) && result["sequence"] == request["sequence"]
+            }
+            HostedOp::InstallSigners => {
+                unreachable!("signer acknowledgments checked with the signed version")
+            }
+        }
+    }
+
+    fn authorize_delete(&self, params: &Value) -> Option<u64> {
+        let claims = verified_claims(
+            params["authorization"].as_str()?,
+            "pp-customer-delete+jwt",
+            |kid| self.enrollment.customer_delete_keys.get(kid),
+        )?;
+        let body = &params["request"];
+        let target = &body["target"];
+        if !valid("DeleteAuthorizationClaims", &claims)
+            || claims["iss"] != self.enrollment.delete_issuer
+            || !self.bound(&claims)
+            || claims["sandbox_id"] != target["sandbox_id"]
+            || claims["generation"] != target["generation"]
+            || claims["operation_id"] != body["operation_id"]
+            || claims["key_id"] != body["originating_key_id"]
+        {
+            return None;
+        }
+        let now = unix_ms() / 1000;
+        let issued = claims["iat"].as_u64()?;
+        let expires = claims["exp"].as_u64()?;
+        (issued <= now + 5 && now < expires && (1..=30).contains(&expires.saturating_sub(issued)))
+            .then_some(expires)
+    }
+
+    fn commit(&self, change: impl FnOnce(&mut state::State)) -> Result<(), (ErrorCode, bool)> {
+        let result = self
+            .state
+            .lock()
+            .map_err(|_| (ErrorCode::Internal, true))?
+            .update(change)
+            .map_err(|_| (ErrorCode::Internal, true));
+        if result.is_err() {
+            self.data_ready.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    async fn forward_bounded(
+        &self,
+        op: HostedOp,
+        body: &mut Value,
+        budget: &Budget,
+        mut remaining: Duration,
+    ) -> HostedOutcome {
+        loop {
+            let result = self.forward(op, body, remaining).await;
+            if op != HostedOp::List || result != Err((ErrorCode::ResultUnavailable, true)) {
+                return result;
+            }
+            // Inventory is read-only. Shorten an oversized page without changing
+            // its starting cursor or spending more than the original budget.
+            let limit = body["limit"].as_u64().unwrap();
+            if limit == 1 {
+                return result;
+            }
+            body["limit"] = json!(limit / 2);
+            remaining = budget.remaining()?;
+        }
+    }
+
+    async fn forward(&self, op: HostedOp, body: &Value, timeout: Duration) -> HostedOutcome {
+        use HostedCredential::{CustomerDelete, Lifecycle, TrustAdmin};
+        let (method, path, credential) = match op {
+            HostedOp::Create => (Method::POST, "/hosted/v1/sandboxes", Lifecycle),
+            HostedOp::CreateStatus => (Method::POST, "/hosted/v1/create-status", Lifecycle),
+            HostedOp::Get => (Method::POST, "/hosted/v1/sandboxes/get", Lifecycle),
+            HostedOp::List => (Method::POST, "/hosted/v1/sandboxes/list", Lifecycle),
+            HostedOp::Patch => (Method::PATCH, "/hosted/v1/sandboxes", Lifecycle),
+            HostedOp::SetDrain => (Method::PUT, "/hosted/v1/drain", Lifecycle),
+            HostedOp::RevokeAccess => (Method::POST, "/hosted/v1/revocations", Lifecycle),
+            HostedOp::Delete => (Method::POST, "/hosted/v1/sandboxes/delete", CustomerDelete),
+            HostedOp::InstallSigners => (Method::PUT, "/hosted/v1/signer-set", TrustAdmin),
+        };
+        let result = self
+            .runtime
+            .send(method, path, credential, body, timeout)
+            .await
+            .map_err(|error| match error {
+                HostedHttpError::Status(StatusCode::NOT_FOUND) if op == HostedOp::Get => {
+                    (ErrorCode::NotFound, false)
+                }
+                HostedHttpError::Status(
+                    StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY,
+                ) => (ErrorCode::InvalidParams, false),
+                HostedHttpError::Status(StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => {
+                    (ErrorCode::Forbidden, false)
+                }
+                HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
+                _ => (ErrorCode::RuntimeUnavailable, true),
+            })?;
+        let reply = json!({
+            "type": "hosted.response", "session_epoch": 1, "id": "reply",
+            "op": op.as_str(), "status": "ok", "result": result,
+        });
+        if !valid(&format!("{}.response", op.as_str()), &reply) {
+            return Err((ErrorCode::ResultUnavailable, true));
+        }
+        Ok(result)
+    }
+}
+
+struct Budget {
+    deadline_ms: Option<u64>,
+    expires: Instant,
+}
+
+impl Budget {
+    fn new(wire: &Value, received_ms: u64, received_at: Instant) -> Self {
+        let deadline_ms = wire["deadline_ms"].as_u64();
+        let remaining_ms = wire["remaining_ms"]
+            .as_u64()
+            .unwrap_or(RPC_TIMEOUT.as_millis() as u64);
+        let wall_budget = deadline_ms.map_or(remaining_ms, |deadline| {
+            deadline.saturating_sub(received_ms)
+        });
+        let available = Duration::from_millis(remaining_ms.min(wall_budget)).min(RPC_TIMEOUT);
+        Self {
+            deadline_ms,
+            expires: received_at + available,
+        }
+    }
+
+    fn remaining(&self) -> Result<Duration, (ErrorCode, bool)> {
+        let local = self.expires.saturating_duration_since(Instant::now());
+        let remaining = self.deadline_ms.map_or(local, |deadline| {
+            local.min(Duration::from_millis(deadline.saturating_sub(unix_ms())))
+        });
+        if remaining.as_millis() == 0 {
+            Err((ErrorCode::DeadlineExceeded, false))
+        } else {
+            Ok(remaining)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remaining_budget_is_consumed_from_frame_receipt() {
+        let now = unix_ms();
+        let wire = json!({"deadline_ms": now + 10000, "remaining_ms": 100});
+        let queued = Instant::now() - Duration::from_millis(101);
+        assert_eq!(
+            Budget::new(&wire, now, queued).remaining(),
+            Err((ErrorCode::DeadlineExceeded, false))
+        );
+        let wire = json!({"deadline_ms": now - 1, "remaining_ms": 10000});
+        assert_eq!(
+            Budget::new(&wire, now, Instant::now()).remaining(),
+            Err((ErrorCode::DeadlineExceeded, false))
+        );
+    }
+}

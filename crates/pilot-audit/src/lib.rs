@@ -73,6 +73,21 @@ pub struct IngressRecord<'a> {
 }
 
 #[derive(Serialize)]
+pub struct HostedRecord<'a> {
+    pub event: Event,
+    pub account_id: &'a str,
+    pub pilot_id: &'a str,
+    pub host_id: &'a str,
+    pub session_epoch: u64,
+    pub request_id: &'a str,
+    pub op: &'static str,
+    pub customer_key_id: Option<&'a str>,
+    pub received_at_ms: u64,
+    pub duration_ms: u64,
+    pub error: Option<ErrorCode>,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalKeyEvent {
     ApprovalKeyAddIntent,
@@ -121,6 +136,10 @@ impl Audit {
     }
 
     pub fn ingress(&mut self, record: &IngressRecord<'_>) -> io::Result<()> {
+        self.write(record)
+    }
+
+    pub fn hosted(&mut self, record: &HostedRecord<'_>) -> io::Result<()> {
         self.write(record)
     }
 

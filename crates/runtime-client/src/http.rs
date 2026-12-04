@@ -165,7 +165,7 @@ impl HttpRuntime {
     }
 }
 
-fn authorization(token: &str) -> Result<HeaderValue, RuntimeError> {
+pub(crate) fn authorization(token: &str) -> Result<HeaderValue, RuntimeError> {
     if token.is_empty() || token.bytes().any(|byte| !byte.is_ascii_graphic()) {
         return Err(RuntimeError::InvalidResponse);
     }
@@ -175,7 +175,10 @@ fn authorization(token: &str) -> Result<HeaderValue, RuntimeError> {
     Ok(value)
 }
 
-async fn decode<T: DeserializeOwned>(response: Response, limit: usize) -> Result<T, RuntimeError> {
+pub(crate) async fn decode<T: DeserializeOwned>(
+    response: Response,
+    limit: usize,
+) -> Result<T, RuntimeError> {
     serde_json::from_slice(&read_body(response, limit).await?)
         .map_err(|_| RuntimeError::InvalidResponse)
 }

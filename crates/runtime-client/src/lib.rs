@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+mod hosted;
 mod http;
+pub use hosted::{HostedCredential, HostedHttp, HostedHttpError};
 pub use http::HttpRuntime;
 
 #[cfg(feature = "mock")]
@@ -32,11 +34,12 @@ pub struct Health {
     pub status: HealthStatus,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SandboxState {
     Running,
     Paused,
+    Dead,
 }
 
 #[derive(Clone, Debug, Serialize)]

@@ -1,8 +1,9 @@
 # Pilot protocol v1
 
 The hosted API extends the outbound Pilot mTLS link. It uses the [pinned runtime
-hosted contract](runtime-pin.json) for local management payloads. This directory
-defines messages and conformance tests for future implementation.
+hosted contract](runtime-pin.json) for local management payloads. The phase 1
+implementation and operator enrollment are described in
+[Hosted runtime enrollment](../../../docs/hosted-enrollment.md).
 
 ## Negotiate and authenticate
 

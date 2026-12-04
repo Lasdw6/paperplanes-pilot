@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand};
-use pilot::Pilot;
+use pilot::{Hosted, Pilot};
 use pilot_audit::Audit;
 use pilot_guard::{Config, ConfigError, Enrollment, EnrollmentError, Guard};
 use pilot_link::{Link, Renewal, certificate_expiry, load_tls};
@@ -101,6 +101,8 @@ enum Error {
     #[error(transparent)]
     Enrollment(#[from] EnrollmentError),
     #[error(transparent)]
+    HostedEnrollment(#[from] pilot::HostedEnrollmentError),
+    #[error(transparent)]
     Tls(#[from] pilot_link::TlsError),
     #[error("runtime operate/admin bearer tokens must both be set, valid and distinct")]
     Credential,
@@ -189,6 +191,9 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             let config = Config::load(&config)?;
             config.approval_fingerprints()?;
             credentials(&config)?;
+            if let Some(path) = &config.hosted_enrollment {
+                Hosted::check_enrollment(path, &config.identity)?;
+            }
             println!("configuration is valid");
         }
         Command::Run {
@@ -346,8 +351,12 @@ async fn run(path: &Path, #[cfg(unix)] socket: Option<&Path>) -> Result<(), Erro
         runtime,
         policy,
         audit,
+        hosted_enrollment,
     } = config;
-    let capabilities = policy.capabilities();
+    let mut capabilities = policy.capabilities();
+    if hosted_enrollment.is_some() {
+        capabilities.retain(|op| Hosted::legacy_allowed(*op));
+    }
     let allowed_profiles = policy.allowed_profiles();
     let guard = Guard::new(policy, identity.clone())?;
     let operate = std::env::var(&runtime.operate_token_env).map_err(|_| Error::Credential)?;
@@ -365,7 +374,11 @@ async fn run(path: &Path, #[cfg(unix)] socket: Option<&Path>) -> Result<(), Erro
         allowed_profiles,
         pilot_version: env!("CARGO_PKG_VERSION"),
     };
-    let pilot = Arc::new(Pilot::new(identity.clone(), guard, runtime, audit));
+    let mut pilot = Pilot::new(identity.clone(), guard, runtime, audit);
+    if let Some(path) = &hosted_enrollment {
+        pilot = pilot.with_hosted(path)?;
+    }
+    let pilot = Arc::new(pilot);
     let (stop, shutdown) = watch::channel(false);
     let signal = tokio::spawn(async move {
         shutdown_signal().await;
