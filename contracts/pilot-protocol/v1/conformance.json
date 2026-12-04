@@ -1,0 +1,298 @@
+{
+  "messages": {
+    "hello": {
+      "type": "hello",
+      "identity": {
+        "account_id": "acme",
+        "pilot_id": "pilot-1"
+      },
+      "host_id": "host-1",
+      "versions": [
+        "v1",
+        "v0"
+      ],
+      "capabilities": [
+        "hosted.lifecycle.v1",
+        "hosted.inventory.v1",
+        "hosted.revocation.v1",
+        "hosted.customer_delete.v1",
+        "hosted.signers.v1",
+        "hosted.usage.v1",
+        "hosted.customer_binding.v1",
+        "future.feature.v5"
+      ],
+      "runtime_contract_revision": "b1b76db36aef1933f3eecac6ac0e66142ee8238b",
+      "pilot_version": "0.1.0",
+      "create_credit": 8,
+      "usage_event_credit": 64,
+      "cert_renewal": true
+    },
+    "hello_ack": {
+      "type": "hello_ack",
+      "version": "v1",
+      "session_epoch": 3,
+      "capabilities": [
+        "hosted.lifecycle.v1",
+        "hosted.inventory.v1",
+        "hosted.revocation.v1",
+        "hosted.customer_delete.v1",
+        "hosted.signers.v1",
+        "hosted.usage.v1",
+        "hosted.customer_binding.v1"
+      ],
+      "create_credit": 4,
+      "usage_event_credit": 32,
+      "cert_renewal": true
+    },
+    "inventory_snapshot": {
+      "type": "host.inventory.report",
+      "host_id": "host-1",
+      "session_epoch": 3,
+      "kind": "snapshot",
+      "sequence": 1,
+      "observed_at": "2026-12-03T17:59:50Z",
+      "incarnation": "boot-1",
+      "placement": {
+        "region": "us-east-2",
+        "zone": "us-east-2a",
+        "labels": {
+          "network": "ci"
+        }
+      },
+      "endpoint": {
+        "data_origin": "https://h1.sandboxes.example.net",
+        "ready": true,
+        "certificate_expires_at": "2027-01-03T00:00:00Z"
+      },
+      "profiles": [
+        {
+          "profile_id": "agent",
+          "profile_revision": "rev-1",
+          "lease_policy": {
+            "default_seconds": 1800,
+            "maximum_seconds": 14400
+          },
+          "resources": {
+            "slots": 1,
+            "cpu_millis": 1000,
+            "memory_bytes": 536870912,
+            "disk_bytes": 1073741824
+          },
+          "warm_slots": 1,
+          "binding_tier": "customer_signed",
+          "data_operations": [
+            "exec",
+            "files:read"
+          ]
+        }
+      ],
+      "health": "ready",
+      "draining": false,
+      "clock_skew_ms": -22,
+      "headroom": {
+        "slots": 3,
+        "cpu_millis": 6000,
+        "memory_bytes": 3221225472,
+        "disk_bytes": 10737418240
+      },
+      "active_reservations": 0
+    },
+    "ready": {
+      "type": "host.reconcile.ack",
+      "host_id": "host-1",
+      "session_epoch": 3,
+      "inventory_sequence": 1,
+      "revocation_sequence": 1
+    },
+    "inventory_delta": {
+      "type": "host.inventory.report",
+      "host_id": "host-1",
+      "session_epoch": 3,
+      "kind": "delta",
+      "sequence": 2,
+      "base_sequence": 1,
+      "observed_at": "2026-12-03T18:00:00Z",
+      "changes": {
+        "active_reservations": 1
+      }
+    },
+    "lost_reply": {
+      "type": "hosted.response",
+      "session_epoch": 3,
+      "id": "create-1",
+      "op": "runtime.hosted.create",
+      "status": "error",
+      "code": "runtime_unavailable",
+      "dispatch": "outcome_unknown"
+    },
+    "pre_dispatch": {
+      "type": "hosted.response",
+      "session_epoch": 3,
+      "id": "create-2",
+      "op": "runtime.hosted.create",
+      "status": "error",
+      "code": "deadline_exceeded",
+      "dispatch": "not_dispatched"
+    },
+    "usage_ack": {
+      "type": "usage.ack",
+      "host_id": "host-1",
+      "session_epoch": 3,
+      "incarnation": "boot-1",
+      "through_sequence": 5,
+      "credit": 32
+    },
+    "usage_gap": {
+      "type": "usage.gap",
+      "host_id": "host-1",
+      "session_epoch": 3,
+      "incarnation": "boot-1",
+      "first_unavailable_sequence": 6,
+      "last_unavailable_sequence": 9,
+      "from_at": "2026-12-03T18:50:00Z",
+      "to_at": "2026-12-03T19:10:00Z"
+    }
+  },
+  "runtime_forwarding": {
+    "Create": {
+      "op": "runtime.hosted.create",
+      "response_schema": "CreateOutcome",
+      "capability": "hosted.lifecycle.v1"
+    },
+    "CreateStatus": {
+      "op": "runtime.hosted.create_status",
+      "response_schema": "CreateOutcome",
+      "capability": "hosted.lifecycle.v1"
+    },
+    "Get": {
+      "op": "runtime.hosted.get",
+      "response_schema": "Sandbox",
+      "capability": "hosted.lifecycle.v1"
+    },
+    "List": {
+      "op": "runtime.hosted.list",
+      "response_schema": "InventoryPage",
+      "capability": "hosted.inventory.v1"
+    },
+    "Patch": {
+      "op": "runtime.hosted.patch",
+      "response_schema": "PatchOutcome",
+      "capability": "hosted.lifecycle.v1"
+    },
+    "SetDrain": {
+      "op": "runtime.hosted.set_drain",
+      "response_schema": "DrainState",
+      "capability": "hosted.lifecycle.v1"
+    },
+    "RevokeAccess": {
+      "op": "runtime.hosted.revoke_access",
+      "response_schema": "RevocationApplied",
+      "capability": "hosted.revocation.v1"
+    },
+    "Delete": {
+      "op": "runtime.hosted.delete",
+      "response_schema": "DeleteOutcome",
+      "capability": "hosted.customer_delete.v1"
+    },
+    "InstallSignerSet": {
+      "op": "runtime.hosted.install_signers",
+      "response_schema": "SignerSetApplied",
+      "capability": "hosted.signers.v1"
+    }
+  },
+  "invalid": [
+    {
+      "type": "hello_ack",
+      "version": "v1",
+      "session_epoch": 3,
+      "capabilities": [
+        "future.feature.v5"
+      ],
+      "create_credit": 4,
+      "usage_event_credit": 32,
+      "cert_renewal": true
+    },
+    {
+      "type": "host.inventory.report",
+      "host_id": "host-1",
+      "session_epoch": 3,
+      "kind": "delta",
+      "sequence": 2,
+      "base_sequence": 1,
+      "observed_at": "2026-12-03T18:00:00Z",
+      "changes": {
+        "exec_output": "guest data"
+      }
+    },
+    {
+      "type": "usage.ack",
+      "host_id": "host-1",
+      "session_epoch": 3,
+      "incarnation": "boot-1",
+      "through_sequence": -1,
+      "credit": 32
+    },
+    {
+      "type": "hosted.response",
+      "session_epoch": 3,
+      "id": "create-1",
+      "op": "runtime.hosted.create",
+      "status": "error",
+      "code": "runtime_unavailable",
+      "dispatch": "failed"
+    },
+    {
+      "type": "host.inventory.report",
+      "host_id": "host-1",
+      "session_epoch": 3,
+      "kind": "snapshot",
+      "sequence": 1,
+      "observed_at": "2026-12-03T17:59:50Z",
+      "incarnation": "boot-1",
+      "placement": {
+        "region": "us-east-2",
+        "zone": "us-east-2a",
+        "labels": {
+          "network": "ci"
+        }
+      },
+      "endpoint": {
+        "data_origin": "http://localhost",
+        "ready": true,
+        "certificate_expires_at": "2027-01-03T00:00:00Z"
+      },
+      "profiles": [
+        {
+          "profile_id": "agent",
+          "profile_revision": "rev-1",
+          "lease_policy": {
+            "default_seconds": 1800,
+            "maximum_seconds": 14400
+          },
+          "resources": {
+            "slots": 1,
+            "cpu_millis": 1000,
+            "memory_bytes": 536870912,
+            "disk_bytes": 1073741824
+          },
+          "warm_slots": 1,
+          "binding_tier": "customer_signed",
+          "data_operations": [
+            "exec",
+            "files:read"
+          ]
+        }
+      ],
+      "health": "ready",
+      "draining": false,
+      "clock_skew_ms": -22,
+      "headroom": {
+        "slots": 3,
+        "cpu_millis": 6000,
+        "memory_bytes": 3221225472,
+        "disk_bytes": 10737418240
+      },
+      "active_reservations": 0
+    }
+  ]
+}

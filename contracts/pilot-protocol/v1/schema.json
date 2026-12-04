@@ -1,0 +1,1481 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.paperplanes.sh/pilot/v1.json",
+  "title": "Paperplanes Pilot v1 messages",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/runtime.hosted.create.request"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.create.response"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.create_status.request"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.create_status.response"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.get.request"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.get.response"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.list.request"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.list.response"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.patch.request"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.patch.response"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.set_drain.request"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.set_drain.response"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.revoke_access.request"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.revoke_access.response"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.delete.request"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.delete.response"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.install_signers.request"
+    },
+    {
+      "$ref": "#/$defs/runtime.hosted.install_signers.response"
+    },
+    {
+      "$ref": "#/$defs/Hello"
+    },
+    {
+      "$ref": "#/$defs/HelloAck"
+    },
+    {
+      "$ref": "#/$defs/RpcError"
+    },
+    {
+      "$ref": "#/$defs/InventorySnapshot"
+    },
+    {
+      "$ref": "#/$defs/InventoryDelta"
+    },
+    {
+      "$ref": "#/$defs/InventoryReady"
+    },
+    {
+      "$ref": "#/$defs/UsageBatch"
+    },
+    {
+      "$ref": "#/$defs/UsageAck"
+    },
+    {
+      "$ref": "#/$defs/UsageGap"
+    },
+    {
+      "$ref": "#/$defs/LegacyRequest"
+    },
+    {
+      "$ref": "https://paperplanes.dev/contracts/pilot-protocol/v0/response.schema.json"
+    },
+    {
+      "$ref": "https://paperplanes.dev/contracts/pilot-protocol/v0/heartbeat.schema.json"
+    },
+    {
+      "$ref": "https://paperplanes.dev/contracts/pilot-protocol/v0/cert-renewal.schema.json"
+    }
+  ],
+  "$defs": {
+    "Capability": {
+      "type": "string",
+      "enum": [
+        "hosted.lifecycle.v1",
+        "hosted.inventory.v1",
+        "hosted.revocation.v1",
+        "hosted.customer_delete.v1",
+        "hosted.signers.v1",
+        "hosted.usage.v1",
+        "hosted.customer_binding.v1"
+      ]
+    },
+    "Hello": {
+      "type": "object",
+      "required": [
+        "type",
+        "identity",
+        "host_id",
+        "versions",
+        "capabilities",
+        "runtime_contract_revision",
+        "pilot_version",
+        "create_credit",
+        "usage_event_credit"
+      ],
+      "properties": {
+        "type": {
+          "const": "hello"
+        },
+        "identity": {
+          "type": "object",
+          "required": [
+            "account_id",
+            "pilot_id"
+          ],
+          "properties": {
+            "account_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+            },
+            "pilot_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128,
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+            }
+          },
+          "additionalProperties": false
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "versions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": [
+              "v0",
+              "v1"
+            ]
+          },
+          "minItems": 0,
+          "maxItems": 2,
+          "uniqueItems": true,
+          "contains": {
+            "const": "v1"
+          }
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+          },
+          "minItems": 0,
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "runtime_contract_revision": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{40}$"
+        },
+        "pilot_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "create_credit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "usage_event_credit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        },
+        "cert_renewal": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "HelloAck": {
+      "type": "object",
+      "required": [
+        "type",
+        "version",
+        "session_epoch",
+        "capabilities",
+        "create_credit",
+        "usage_event_credit"
+      ],
+      "properties": {
+        "type": {
+          "const": "hello_ack"
+        },
+        "version": {
+          "const": "v1"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Capability"
+          },
+          "minItems": 0,
+          "maxItems": 32,
+          "uniqueItems": true
+        },
+        "create_credit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
+        "usage_event_credit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024
+        },
+        "cert_renewal": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "runtime.hosted.create.request": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "params"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.request"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.create"
+        },
+        "params": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Create"
+        }
+      },
+      "additionalProperties": false,
+      "x-capability": "hosted.lifecycle.v1"
+    },
+    "runtime.hosted.create.response": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "status",
+        "result"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.response"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.create"
+        },
+        "status": {
+          "const": "ok"
+        },
+        "result": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/CreateOutcome"
+        }
+      },
+      "additionalProperties": false
+    },
+    "runtime.hosted.create_status.request": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "params"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.request"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.create_status"
+        },
+        "params": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/CreateStatus"
+        }
+      },
+      "additionalProperties": false,
+      "x-capability": "hosted.lifecycle.v1"
+    },
+    "runtime.hosted.create_status.response": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "status",
+        "result"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.response"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.create_status"
+        },
+        "status": {
+          "const": "ok"
+        },
+        "result": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/CreateOutcome"
+        }
+      },
+      "additionalProperties": false
+    },
+    "runtime.hosted.get.request": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "params"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.request"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.get"
+        },
+        "params": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Get"
+        }
+      },
+      "additionalProperties": false,
+      "x-capability": "hosted.lifecycle.v1"
+    },
+    "runtime.hosted.get.response": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "status",
+        "result"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.response"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.get"
+        },
+        "status": {
+          "const": "ok"
+        },
+        "result": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Sandbox"
+        }
+      },
+      "additionalProperties": false
+    },
+    "runtime.hosted.list.request": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "params"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.request"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.list"
+        },
+        "params": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/List"
+        }
+      },
+      "additionalProperties": false,
+      "x-capability": "hosted.inventory.v1"
+    },
+    "runtime.hosted.list.response": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "status",
+        "result"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.response"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.list"
+        },
+        "status": {
+          "const": "ok"
+        },
+        "result": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/InventoryPage"
+        }
+      },
+      "additionalProperties": false
+    },
+    "runtime.hosted.patch.request": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "params"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.request"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.patch"
+        },
+        "params": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Patch"
+        }
+      },
+      "additionalProperties": false,
+      "x-capability": "hosted.lifecycle.v1"
+    },
+    "runtime.hosted.patch.response": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "status",
+        "result"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.response"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.patch"
+        },
+        "status": {
+          "const": "ok"
+        },
+        "result": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/PatchOutcome"
+        }
+      },
+      "additionalProperties": false
+    },
+    "runtime.hosted.set_drain.request": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "params"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.request"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.set_drain"
+        },
+        "params": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/SetDrain"
+        }
+      },
+      "additionalProperties": false,
+      "x-capability": "hosted.lifecycle.v1"
+    },
+    "runtime.hosted.set_drain.response": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "status",
+        "result"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.response"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.set_drain"
+        },
+        "status": {
+          "const": "ok"
+        },
+        "result": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/DrainState"
+        }
+      },
+      "additionalProperties": false
+    },
+    "runtime.hosted.revoke_access.request": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "params"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.request"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.revoke_access"
+        },
+        "params": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/RevokeAccess"
+        }
+      },
+      "additionalProperties": false,
+      "x-capability": "hosted.revocation.v1"
+    },
+    "runtime.hosted.revoke_access.response": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "status",
+        "result"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.response"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.revoke_access"
+        },
+        "status": {
+          "const": "ok"
+        },
+        "result": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/RevocationApplied"
+        }
+      },
+      "additionalProperties": false
+    },
+    "runtime.hosted.delete.request": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "params"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.request"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.delete"
+        },
+        "params": {
+          "type": "object",
+          "required": [
+            "request",
+            "authorization"
+          ],
+          "properties": {
+            "request": {
+              "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Delete"
+            },
+            "authorization": {
+              "type": "string",
+              "maxLength": 8192,
+              "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false,
+      "x-capability": "hosted.customer_delete.v1"
+    },
+    "runtime.hosted.delete.response": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "status",
+        "result"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.response"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.delete"
+        },
+        "status": {
+          "const": "ok"
+        },
+        "result": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/DeleteOutcome"
+        }
+      },
+      "additionalProperties": false
+    },
+    "runtime.hosted.install_signers.request": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "params"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.request"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.install_signers"
+        },
+        "params": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/InstallSignerSet"
+        }
+      },
+      "additionalProperties": false,
+      "x-capability": "hosted.signers.v1"
+    },
+    "runtime.hosted.install_signers.response": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "status",
+        "result"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.response"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.install_signers"
+        },
+        "status": {
+          "const": "ok"
+        },
+        "result": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/SignerSetApplied"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RpcError": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "status",
+        "code",
+        "dispatch"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.response"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "type": "string",
+          "enum": [
+            "runtime.hosted.create",
+            "runtime.hosted.create_status",
+            "runtime.hosted.get",
+            "runtime.hosted.list",
+            "runtime.hosted.patch",
+            "runtime.hosted.set_drain",
+            "runtime.hosted.revoke_access",
+            "runtime.hosted.delete",
+            "runtime.hosted.install_signers"
+          ]
+        },
+        "status": {
+          "const": "error"
+        },
+        "code": {
+          "type": "string",
+          "enum": [
+            "invalid_request",
+            "unsupported_op",
+            "invalid_params",
+            "forbidden",
+            "rate_limited",
+            "not_found",
+            "busy",
+            "runtime_unavailable",
+            "result_unavailable",
+            "deadline_exceeded",
+            "cancelled",
+            "internal"
+          ]
+        },
+        "dispatch": {
+          "type": "string",
+          "enum": [
+            "not_dispatched",
+            "outcome_unknown"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Profile": {
+      "type": "object",
+      "required": [
+        "profile_id",
+        "profile_revision",
+        "lease_policy",
+        "resources",
+        "warm_slots",
+        "binding_tier",
+        "data_operations"
+      ],
+      "properties": {
+        "profile_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "profile_revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "lease_policy": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/LeasePolicy"
+        },
+        "resources": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Resources"
+        },
+        "warm_slots": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "binding_tier": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/BindingTier"
+        },
+        "data_operations": {
+          "type": "array",
+          "items": {
+            "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/DataOperation"
+          },
+          "minItems": 0,
+          "maxItems": 5,
+          "uniqueItems": true
+        }
+      },
+      "additionalProperties": false
+    },
+    "Placement": {
+      "type": "object",
+      "required": [
+        "region",
+        "zone",
+        "labels"
+      ],
+      "properties": {
+        "region": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "zone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "labels": {
+          "type": "object",
+          "maxProperties": 32,
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 256
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "Endpoint": {
+      "type": "object",
+      "required": [
+        "data_origin",
+        "ready"
+      ],
+      "properties": {
+        "data_origin": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$"
+        },
+        "ready": {
+          "type": "boolean"
+        },
+        "certificate_expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "InventorySnapshot": {
+      "type": "object",
+      "required": [
+        "type",
+        "host_id",
+        "session_epoch",
+        "sequence",
+        "observed_at",
+        "kind",
+        "incarnation",
+        "placement",
+        "endpoint",
+        "profiles",
+        "health",
+        "draining",
+        "clock_skew_ms",
+        "headroom",
+        "active_reservations"
+      ],
+      "properties": {
+        "type": {
+          "const": "host.inventory.report"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "kind": {
+          "const": "snapshot"
+        },
+        "incarnation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "placement": {
+          "$ref": "#/$defs/Placement"
+        },
+        "endpoint": {
+          "$ref": "#/$defs/Endpoint"
+        },
+        "profiles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Profile"
+          },
+          "minItems": 0,
+          "maxItems": 100
+        },
+        "health": {
+          "type": "string",
+          "enum": [
+            "ready",
+            "unhealthy",
+            "degraded"
+          ]
+        },
+        "draining": {
+          "type": "boolean"
+        },
+        "clock_skew_ms": {
+          "type": "integer",
+          "minimum": -9007199254740991,
+          "maximum": 9007199254740991
+        },
+        "headroom": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Resources"
+        },
+        "active_reservations": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "InventoryDelta": {
+      "type": "object",
+      "required": [
+        "type",
+        "host_id",
+        "session_epoch",
+        "sequence",
+        "observed_at",
+        "kind",
+        "base_sequence",
+        "changes"
+      ],
+      "properties": {
+        "type": {
+          "const": "host.inventory.report"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "kind": {
+          "const": "delta"
+        },
+        "base_sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "changes": {
+          "type": "object",
+          "required": [],
+          "properties": {
+            "placement": {
+              "$ref": "#/$defs/Placement"
+            },
+            "endpoint": {
+              "$ref": "#/$defs/Endpoint"
+            },
+            "profiles": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Profile"
+              },
+              "minItems": 0,
+              "maxItems": 100
+            },
+            "health": {
+              "type": "string",
+              "enum": [
+                "ready",
+                "unhealthy",
+                "degraded"
+              ]
+            },
+            "draining": {
+              "type": "boolean"
+            },
+            "clock_skew_ms": {
+              "type": "integer",
+              "minimum": -9007199254740991,
+              "maximum": 9007199254740991
+            },
+            "headroom": {
+              "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Resources"
+            },
+            "active_reservations": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "additionalProperties": false,
+          "minProperties": 1
+        }
+      },
+      "additionalProperties": false
+    },
+    "InventoryReady": {
+      "type": "object",
+      "required": [
+        "type",
+        "host_id",
+        "session_epoch",
+        "inventory_sequence",
+        "revocation_sequence"
+      ],
+      "properties": {
+        "type": {
+          "const": "host.reconcile.ack"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "inventory_sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "revocation_sequence": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "UsageBatch": {
+      "type": "object",
+      "required": [
+        "type",
+        "host_id",
+        "session_epoch",
+        "incarnation",
+        "events"
+      ],
+      "properties": {
+        "type": {
+          "const": "usage.batch"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "incarnation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/UsageEvent"
+          },
+          "minItems": 1,
+          "maxItems": 100
+        }
+      },
+      "additionalProperties": false
+    },
+    "UsageAck": {
+      "type": "object",
+      "required": [
+        "type",
+        "host_id",
+        "session_epoch",
+        "incarnation",
+        "through_sequence",
+        "credit"
+      ],
+      "properties": {
+        "type": {
+          "const": "usage.ack"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "incarnation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "through_sequence": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "credit": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1024
+        }
+      },
+      "additionalProperties": false
+    },
+    "UsageGap": {
+      "type": "object",
+      "required": [
+        "type",
+        "host_id",
+        "session_epoch",
+        "incarnation",
+        "first_unavailable_sequence",
+        "last_unavailable_sequence",
+        "from_at",
+        "to_at"
+      ],
+      "properties": {
+        "type": {
+          "const": "usage.gap"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "incarnation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "first_unavailable_sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "last_unavailable_sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "from_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "to_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "LegacyRequest": {
+      "allOf": [
+        {
+          "$ref": "https://paperplanes.dev/contracts/pilot-protocol/v0/request.schema.json"
+        },
+        {
+          "properties": {
+            "request": {
+              "properties": {
+                "op": {
+                  "not": {
+                    "type": "string",
+                    "enum": [
+                      "runtime.sandboxes.exec",
+                      "runtime.sandboxes.files.read",
+                      "runtime.sandboxes.files.write"
+                    ]
+                  }
+                }
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}

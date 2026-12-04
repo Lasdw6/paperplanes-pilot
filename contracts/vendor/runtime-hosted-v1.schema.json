@@ -1,0 +1,1695 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.paperplanes.sh/runtime/hosted-v1.json",
+  "title": "Paperplanes runtime hosted v1 payloads",
+  "$defs": {
+    "DataOperation": {
+      "type": "string",
+      "enum": [
+        "exec",
+        "files:read",
+        "files:write",
+        "ports",
+        "pty"
+      ]
+    },
+    "SandboxState": {
+      "type": "string",
+      "enum": [
+        "running",
+        "expired",
+        "stopped",
+        "deleted"
+      ]
+    },
+    "BindingTier": {
+      "type": "string",
+      "enum": [
+        "hosted",
+        "customer_signed"
+      ]
+    },
+    "Target": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "host_id",
+        "sandbox_id",
+        "generation"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "sandbox_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "Attempt": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "host_id",
+        "operation_id",
+        "attempt_key"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "attempt_key": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Budget": {
+      "type": "object",
+      "required": [
+        "deadline_ms",
+        "remaining_ms"
+      ],
+      "properties": {
+        "deadline_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "remaining_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      },
+      "additionalProperties": false
+    },
+    "Resources": {
+      "type": "object",
+      "required": [
+        "slots",
+        "cpu_millis",
+        "memory_bytes",
+        "disk_bytes"
+      ],
+      "properties": {
+        "slots": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "cpu_millis": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "memory_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "disk_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "LeasePolicy": {
+      "type": "object",
+      "required": [
+        "default_seconds",
+        "maximum_seconds"
+      ],
+      "properties": {
+        "default_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "maximum_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      },
+      "additionalProperties": false
+    },
+    "Lease": {
+      "type": "object",
+      "required": [
+        "ready_at",
+        "expires_at",
+        "maximum_expires_at"
+      ],
+      "properties": {
+        "ready_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "maximum_expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CustomerIntentClaims": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "create_nonce",
+        "profile_id",
+        "operations",
+        "client_key_thumbprint",
+        "exp"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "create_nonce": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "profile_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DataOperation"
+          },
+          "minItems": 1,
+          "maxItems": 5,
+          "uniqueItems": true
+        },
+        "client_key_thumbprint": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "BindingRequest": {
+      "type": "object",
+      "required": [
+        "grant_id",
+        "originating_key_id",
+        "client_key_thumbprint",
+        "operations"
+      ],
+      "properties": {
+        "grant_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "originating_key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "client_key_thumbprint": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DataOperation"
+          },
+          "minItems": 1,
+          "maxItems": 5,
+          "uniqueItems": true
+        },
+        "customer_intent": {
+          "type": "string",
+          "maxLength": 8192,
+          "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "ContinuationGrant": {
+      "type": "object",
+      "required": [
+        "target",
+        "grant_id",
+        "originating_key_id",
+        "client_key_thumbprint",
+        "operations",
+        "lease_expires_at",
+        "tier",
+        "trust_root_id"
+      ],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "grant_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "originating_key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "client_key_thumbprint": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DataOperation"
+          },
+          "minItems": 1,
+          "maxItems": 5,
+          "uniqueItems": true
+        },
+        "lease_expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "tier": {
+          "$ref": "#/$defs/BindingTier"
+        },
+        "trust_root_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Create": {
+      "type": "object",
+      "required": [
+        "attempt",
+        "budget",
+        "profile_id",
+        "profile_revision",
+        "metadata"
+      ],
+      "properties": {
+        "attempt": {
+          "$ref": "#/$defs/Attempt"
+        },
+        "budget": {
+          "$ref": "#/$defs/Budget"
+        },
+        "profile_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "profile_revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "metadata": {
+          "type": "object",
+          "maxProperties": 32,
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "not": {
+              "const": "ppr.ignore"
+            }
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        },
+        "binding": {
+          "$ref": "#/$defs/BindingRequest"
+        }
+      },
+      "additionalProperties": false
+    },
+    "CreateStatus": {
+      "type": "object",
+      "required": [
+        "attempt"
+      ],
+      "properties": {
+        "attempt": {
+          "$ref": "#/$defs/Attempt"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Sandbox": {
+      "type": "object",
+      "required": [
+        "target",
+        "profile_id",
+        "profile_revision",
+        "revision",
+        "state",
+        "metadata",
+        "lease",
+        "data_origin",
+        "observed_at"
+      ],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "profile_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "profile_revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "state": {
+          "$ref": "#/$defs/SandboxState"
+        },
+        "metadata": {
+          "type": "object",
+          "maxProperties": 32,
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "not": {
+              "const": "ppr.ignore"
+            }
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "lease": {
+          "$ref": "#/$defs/Lease"
+        },
+        "data_origin": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?$"
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Ready": {
+      "type": "object",
+      "required": [
+        "state",
+        "attempt",
+        "sandbox"
+      ],
+      "properties": {
+        "state": {
+          "const": "ready"
+        },
+        "attempt": {
+          "$ref": "#/$defs/Attempt"
+        },
+        "sandbox": {
+          "$ref": "#/$defs/Sandbox"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Pending": {
+      "type": "object",
+      "required": [
+        "state",
+        "attempt"
+      ],
+      "properties": {
+        "state": {
+          "const": "pending"
+        },
+        "attempt": {
+          "$ref": "#/$defs/Attempt"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Rejected": {
+      "type": "object",
+      "required": [
+        "state",
+        "attempt",
+        "reason"
+      ],
+      "properties": {
+        "state": {
+          "const": "rejected"
+        },
+        "attempt": {
+          "$ref": "#/$defs/Attempt"
+        },
+        "reason": {
+          "$ref": "#/$defs/RejectionReason"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Failed": {
+      "type": "object",
+      "required": [
+        "state",
+        "attempt",
+        "reason"
+      ],
+      "properties": {
+        "state": {
+          "const": "failed"
+        },
+        "attempt": {
+          "$ref": "#/$defs/Attempt"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "readiness_failed",
+            "creation_failed"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "Unknown": {
+      "type": "object",
+      "required": [
+        "state",
+        "attempt"
+      ],
+      "properties": {
+        "state": {
+          "const": "unknown"
+        },
+        "attempt": {
+          "$ref": "#/$defs/Attempt"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Fenced": {
+      "type": "object",
+      "required": [
+        "state",
+        "attempt",
+        "fenced_at"
+      ],
+      "properties": {
+        "state": {
+          "const": "fenced_no_effect"
+        },
+        "attempt": {
+          "$ref": "#/$defs/Attempt"
+        },
+        "fenced_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RejectionReason": {
+      "type": "string",
+      "enum": [
+        "capacity",
+        "profile_unavailable",
+        "policy_denied",
+        "invalid_lease",
+        "idempotency_conflict",
+        "draining",
+        "deadline_exceeded"
+      ]
+    },
+    "CreateOutcome": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Ready"
+        },
+        {
+          "$ref": "#/$defs/Pending"
+        },
+        {
+          "$ref": "#/$defs/Rejected"
+        },
+        {
+          "$ref": "#/$defs/Failed"
+        },
+        {
+          "$ref": "#/$defs/Unknown"
+        },
+        {
+          "$ref": "#/$defs/Fenced"
+        }
+      ]
+    },
+    "Patch": {
+      "type": "object",
+      "required": [
+        "target",
+        "budget",
+        "mutation_id",
+        "expected_revision"
+      ],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "budget": {
+          "$ref": "#/$defs/Budget"
+        },
+        "mutation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "expected_revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "metadata": {
+          "type": "object",
+          "maxProperties": 32,
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "not": {
+              "const": "ppr.ignore"
+            }
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "metadata"
+          ]
+        },
+        {
+          "required": [
+            "expires_at"
+          ]
+        }
+      ]
+    },
+    "MutationApplied": {
+      "type": "object",
+      "required": [
+        "state",
+        "mutation_id",
+        "sandbox"
+      ],
+      "properties": {
+        "state": {
+          "const": "applied"
+        },
+        "mutation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "sandbox": {
+          "$ref": "#/$defs/Sandbox"
+        }
+      },
+      "additionalProperties": false
+    },
+    "MutationRejected": {
+      "type": "object",
+      "required": [
+        "state",
+        "mutation_id",
+        "reason"
+      ],
+      "properties": {
+        "state": {
+          "const": "rejected"
+        },
+        "mutation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "not_found",
+            "revision_mismatch",
+            "invalid_state",
+            "invalid_lease",
+            "policy_denied",
+            "mutation_conflict",
+            "deadline_exceeded"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PatchOutcome": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/MutationApplied"
+        },
+        {
+          "$ref": "#/$defs/MutationRejected"
+        }
+      ]
+    },
+    "Get": {
+      "type": "object",
+      "required": [
+        "target"
+      ],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        }
+      },
+      "additionalProperties": false
+    },
+    "List": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "host_id",
+        "limit"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 100
+        },
+        "cursor": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "additionalProperties": false
+    },
+    "InventoryPage": {
+      "type": "object",
+      "required": [
+        "items",
+        "next_cursor"
+      ],
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Sandbox"
+          },
+          "minItems": 0,
+          "maxItems": 100
+        },
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "minLength": 1,
+          "maxLength": 1024
+        }
+      },
+      "additionalProperties": false
+    },
+    "SetDrain": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "host_id",
+        "budget",
+        "mutation_id",
+        "draining"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "budget": {
+          "$ref": "#/$defs/Budget"
+        },
+        "mutation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "draining": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DrainState": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "host_id",
+        "mutation_id",
+        "draining"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "mutation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "draining": {
+          "type": "boolean"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DeleteAuthorizationClaims": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "host_id",
+        "sandbox_id",
+        "generation",
+        "operation_id",
+        "key_id",
+        "exp"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "sandbox_id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "Delete": {
+      "type": "object",
+      "required": [
+        "target",
+        "budget",
+        "operation_id",
+        "originating_key_id"
+      ],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "budget": {
+          "$ref": "#/$defs/Budget"
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "originating_key_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Absent": {
+      "type": "object",
+      "required": [
+        "state",
+        "target",
+        "operation_id",
+        "observed_at"
+      ],
+      "properties": {
+        "state": {
+          "const": "absent"
+        },
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DeleteRejected": {
+      "type": "object",
+      "required": [
+        "state",
+        "operation_id",
+        "reason"
+      ],
+      "properties": {
+        "state": {
+          "const": "rejected"
+        },
+        "operation_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "not_found",
+            "policy_denied",
+            "operation_conflict",
+            "deadline_exceeded"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "DeleteOutcome": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/Absent"
+        },
+        {
+          "$ref": "#/$defs/DeleteRejected"
+        }
+      ]
+    },
+    "RevocationKind": {
+      "type": "string",
+      "enum": [
+        "grant",
+        "account_key",
+        "signer",
+        "binding",
+        "trust_root"
+      ]
+    },
+    "RevokeAccess": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "host_id",
+        "sequence",
+        "kind",
+        "subject_id"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "kind": {
+          "$ref": "#/$defs/RevocationKind"
+        },
+        "subject_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RevocationApplied": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "host_id",
+        "sequence",
+        "applied_at"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "applied_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Signer": {
+      "type": "object",
+      "required": [
+        "kid",
+        "public_jwk"
+      ],
+      "properties": {
+        "kid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "public_jwk": {
+          "$ref": "#/$defs/PublicJwk"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SignerSetClaims": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "root_id",
+        "version",
+        "signers"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "root_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "signers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Signer"
+          },
+          "minItems": 1,
+          "maxItems": 32
+        }
+      },
+      "additionalProperties": false
+    },
+    "InstallSignerSet": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "host_id",
+        "signed_set"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "signed_set": {
+          "type": "string",
+          "maxLength": 8192,
+          "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SignerSetApplied": {
+      "type": "object",
+      "required": [
+        "account_id",
+        "host_id",
+        "version",
+        "applied_at"
+      ],
+      "properties": {
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "version": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "applied_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "BootstrapHeader": {
+      "type": "object",
+      "required": [
+        "alg",
+        "typ",
+        "kid"
+      ],
+      "properties": {
+        "alg": {
+          "const": "ES256"
+        },
+        "typ": {
+          "const": "pp-bootstrap+jwt"
+        },
+        "kid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SessionHeader": {
+      "type": "object",
+      "required": [
+        "alg",
+        "typ",
+        "kid"
+      ],
+      "properties": {
+        "alg": {
+          "const": "ES256"
+        },
+        "typ": {
+          "const": "pp-session+jwt"
+        },
+        "kid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Confirmation": {
+      "type": "object",
+      "required": [
+        "jkt"
+      ],
+      "properties": {
+        "jkt": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "TokenClaims": {
+      "type": "object",
+      "required": [
+        "iss",
+        "aud",
+        "account_id",
+        "sub",
+        "host_id",
+        "generation",
+        "operations",
+        "cnf",
+        "grant_id",
+        "jti",
+        "iat",
+        "nbf",
+        "exp"
+      ],
+      "properties": {
+        "iss": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 512
+        },
+        "aud": {
+          "const": "paperplanes.runtime.data.v1"
+        },
+        "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "sub": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$"
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "operations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DataOperation"
+          },
+          "minItems": 1,
+          "maxItems": 5,
+          "uniqueItems": true
+        },
+        "cnf": {
+          "$ref": "#/$defs/Confirmation"
+        },
+        "grant_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "jti": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "nbf": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
+    "PublicJwk": {
+      "type": "object",
+      "required": [
+        "kty",
+        "crv",
+        "x",
+        "y"
+      ],
+      "properties": {
+        "kty": {
+          "const": "EC"
+        },
+        "crv": {
+          "const": "P-256"
+        },
+        "x": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
+        },
+        "y": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DpopHeader": {
+      "type": "object",
+      "required": [
+        "typ",
+        "alg",
+        "jwk"
+      ],
+      "properties": {
+        "typ": {
+          "const": "dpop+jwt"
+        },
+        "alg": {
+          "const": "ES256"
+        },
+        "jwk": {
+          "$ref": "#/$defs/PublicJwk"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DpopClaims": {
+      "type": "object",
+      "required": [
+        "jti",
+        "htm",
+        "htu",
+        "iat"
+      ],
+      "properties": {
+        "jti": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "htm": {
+          "type": "string",
+          "enum": [
+            "GET",
+            "POST",
+            "PUT"
+          ]
+        },
+        "htu": {
+          "type": "string",
+          "format": "uri",
+          "pattern": "^https://[^?#]+$",
+          "maxLength": 2048
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "ath": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
+        },
+        "nonce": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      },
+      "additionalProperties": false
+    },
+    "SessionChallengeRequest": {
+      "type": "object",
+      "required": [
+        "grant_id"
+      ],
+      "properties": {
+        "grant_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SessionChallenge": {
+      "type": "object",
+      "required": [
+        "nonce",
+        "expires_at"
+      ],
+      "properties": {
+        "nonce": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "SessionRequest": {
+      "type": "object",
+      "required": [
+        "grant_id"
+      ],
+      "properties": {
+        "grant_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "Credential": {
+      "type": "object",
+      "required": [
+        "token_type",
+        "access_token",
+        "expires_at"
+      ],
+      "properties": {
+        "token_type": {
+          "const": "DPoP"
+        },
+        "access_token": {
+          "type": "string",
+          "maxLength": 8192,
+          "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"
+        },
+        "expires_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        }
+      },
+      "additionalProperties": false
+    },
+    "DataError": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "invalid_token",
+            "invalid_dpop_proof",
+            "use_dpop_nonce",
+            "insufficient_scope",
+            "not_found",
+            "lease_expired",
+            "grant_revoked",
+            "invalid_request",
+            "result_unavailable"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      },
+      "additionalProperties": false
+    },
+    "LifecycleKind": {
+      "type": "string",
+      "enum": [
+        "admitted",
+        "ready",
+        "lease_changed",
+        "expired",
+        "stopped",
+        "deleted",
+        "resources_changed"
+      ]
+    },
+    "UsageEvent": {
+      "type": "object",
+      "required": [
+        "target",
+        "incarnation",
+        "event_id",
+        "event_sequence",
+        "kind",
+        "profile_id",
+        "profile_revision",
+        "occurred_at",
+        "resources"
+      ],
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "incarnation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "event_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "event_sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "kind": {
+          "$ref": "#/$defs/LifecycleKind"
+        },
+        "profile_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "profile_revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "occurred_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "resources": {
+          "$ref": "#/$defs/Resources"
+        }
+      },
+      "additionalProperties": false
+    },
+    "HostedError": {
+      "type": "object",
+      "required": [
+        "code",
+        "message"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "enum": [
+            "not_found",
+            "invalid_request",
+            "policy_denied",
+            "conflict",
+            "unavailable"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
