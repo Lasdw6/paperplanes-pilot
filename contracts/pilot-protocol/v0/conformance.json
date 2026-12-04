@@ -1,0 +1,122 @@
+{
+  "pilot": [
+    {
+      "type": "hello",
+      "identity": {
+        "account_id": "acme",
+        "pilot_id": "pilot-1"
+      },
+      "versions": [
+        "v0"
+      ],
+      "capabilities": [
+        "runtime.sandboxes.create",
+        "runtime.sandboxes.delete"
+      ],
+      "allowed_profiles": [
+        "agent"
+      ],
+      "pilot_version": "0.1.0"
+    },
+    {
+      "type": "heartbeat",
+      "seq": 0
+    },
+    {
+      "type": "response",
+      "response": {
+        "id": "req-1",
+        "status": "ok",
+        "result": {
+          "id": "c7503192-8eca-4c98-8ff1-df4ea70d0954",
+          "profile_id": "agent",
+          "state": "running"
+        }
+      }
+    },
+    {
+      "type": "response",
+      "response": {
+        "id": "req-1",
+        "status": "error",
+        "code": "approval_required"
+      }
+    },
+    {
+      "type": "cert_renewal_request",
+      "request_id": "c7503192-8eca-4c98-8ff1-df4ea70d0954",
+      "csr_pem": "-----BEGIN CERTIFICATE REQUEST-----\nfixture\n-----END CERTIFICATE REQUEST-----"
+    }
+  ],
+  "console": [
+    {
+      "type": "hello_ack",
+      "version": "v0"
+    },
+    {
+      "type": "heartbeat_ack",
+      "seq": 0
+    },
+    {
+      "type": "request",
+      "request": {
+        "id": "req-1",
+        "op": "runtime.sandboxes.create",
+        "params": {
+          "profile_id": "agent"
+        },
+        "deadline_ms": 1796320830000
+      }
+    },
+    {
+      "type": "request",
+      "request": {
+        "id": "req-1",
+        "op": "runtime.sandboxes.delete",
+        "params": {
+          "sandbox_id": "c7503192-8eca-4c98-8ff1-df4ea70d0954"
+        },
+        "deadline_ms": 1796320830000,
+        "approval": {
+          "op": "runtime.sandboxes.delete",
+          "params_sha256": "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a",
+          "account_id": "acme",
+          "pilot_id": "pilot-1",
+          "expires_at_ms": 1796320830000,
+          "nonce": "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b",
+          "signature": "7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c7c"
+        }
+      }
+    },
+    {
+      "type": "request",
+      "request": {
+        "id": "req-1",
+        "op": "runtime.sandboxes.get",
+        "params": {
+          "sandbox_id": "c7503192-8eca-4c98-8ff1-df4ea70d0954"
+        },
+        "deadline_ms": 1796320830000
+      }
+    },
+    {
+      "type": "request",
+      "request": {
+        "id": "req-1",
+        "op": "runtime.sandboxes.exec",
+        "params": {
+          "sandbox_id": "c7503192-8eca-4c98-8ff1-df4ea70d0954",
+          "argv": [
+            "true"
+          ],
+          "timeout_ms": 1000
+        },
+        "deadline_ms": 1796320830000
+      }
+    },
+    {
+      "type": "cert_renewal_response",
+      "request_id": "c7503192-8eca-4c98-8ff1-df4ea70d0954"
+    }
+  ]
+}

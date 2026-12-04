@@ -1,0 +1,14 @@
+{
+  "repository": "Lasdw6/Paperplanes",
+  "revision": "98402743eea0cba3be5163ba3dd7bb71991e24df",
+  "files": {
+    "schema.json": {
+      "path": "contracts/vendor/runtime-hosted-v1.schema.json",
+      "sha256": "977a08302eb608560188375330f152ae6cc842e478253667df43f750e79f3083"
+    },
+    "conformance.json": {
+      "path": "contracts/vendor/runtime-hosted-v1.conformance.json",
+      "sha256": "ab1b36fce4d6658c6147996675cd7e4ee5ddd01b531ead6f475e656a6f337068"
+    }
+  }
+}
