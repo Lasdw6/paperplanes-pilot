@@ -21,6 +21,7 @@ use std::{
 };
 use tokio::sync::Mutex as AsyncMutex;
 
+const AUTHORIZATION_CLOCK_SKEW: u64 = 5;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const CAPABILITIES: &[&str] = &[
     "hosted.lifecycle.v1",
@@ -33,13 +34,16 @@ const CAPABILITIES: &[&str] = &[
 fn authorization_expiry(claims: &Value, now: u64) -> Option<u64> {
     let issued = claims["iat"].as_u64()?;
     let expires = claims["exp"].as_u64()?;
-    (issued <= now + 5 && now < expires && (1..=30).contains(&expires.saturating_sub(issued)))
-        .then_some(expires)
+    (issued <= now + AUTHORIZATION_CLOCK_SKEW
+        && now < expires
+        && (1..=30).contains(&expires.saturating_sub(issued)))
+    .then_some(expires)
 }
 
 struct DeleteAuthorization {
     id: uuid::Uuid,
     key_id: String,
+    issued: u64,
     expires: u64,
 }
 
@@ -65,6 +69,16 @@ impl Hosted {
         let (enrollment, _) = Enrollment::read(path, identity, None)?;
         enrollment.http(None)?;
         StateFile::initialize(&enrollment, identity)
+    }
+
+    pub fn recover_state(
+        path: &Path,
+        identity: &Identity,
+        backup: &Path,
+    ) -> Result<(), EnrollmentError> {
+        let (enrollment, _) = Enrollment::read(path, identity, None)?;
+        enrollment.http(None)?;
+        StateFile::recover(&enrollment, identity, backup, unix_ms() / 1000)
     }
 
     #[cfg(unix)]
@@ -413,7 +427,7 @@ impl Hosted {
                 .state
                 .lock()
                 .map_err(|_| (ErrorCode::Internal, false))?
-                .consume_delete(proof.id, proof.expires, unix_ms() / 1000)
+                .consume_delete(proof.id, proof.issued, proof.expires, unix_ms() / 1000)
                 .map_err(|_| (ErrorCode::Internal, false))?;
             if !consumed || unix_ms() / 1000 >= proof.expires {
                 return Err((ErrorCode::Forbidden, false));
@@ -555,6 +569,7 @@ impl Hosted {
         Some(DeleteAuthorization {
             id: uuid::Uuid::parse_str(claims["jti"].as_str()?).ok()?,
             key_id: claims["key_id"].as_str()?.to_owned(),
+            issued: claims["iat"].as_u64()?,
             expires: authorization_expiry(&claims, unix_ms() / 1000)?,
         })
     }

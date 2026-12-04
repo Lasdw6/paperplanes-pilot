@@ -56,6 +56,13 @@ enum Command {
         #[arg(long, default_value = CONFIG)]
         config: PathBuf,
     },
+    /// Recover a stopped Pilot from a verified journal and fence old delete proofs
+    RecoverHostedState {
+        #[arg(long, default_value = CONFIG)]
+        config: PathBuf,
+        #[arg(long)]
+        backup: PathBuf,
+    },
     /// Manage passkeys on the Pilot host
     ApprovalKey {
         #[arg(long, global = true, default_value = CONFIG)]
@@ -182,6 +189,17 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 ))?;
             Hosted::init_state(path, &config.identity)?;
             println!("hosted state journal provisioned");
+        }
+        Command::RecoverHostedState { config, backup } => {
+            let config = Config::load(&config)?;
+            let path = config
+                .hosted_enrollment
+                .as_deref()
+                .ok_or(ConfigError::Invalid(
+                    "configure hosted_enrollment before recovering hosted state",
+                ))?;
+            Hosted::recover_state(path, &config.identity, &backup)?;
+            println!("hosted state journal recovered and outstanding delete proofs fenced");
         }
         Command::ApprovalKey { config, command } => {
             let config = Config::load(&config)?;

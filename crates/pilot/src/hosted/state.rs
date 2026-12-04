@@ -3,6 +3,9 @@ use super::{
     schema::valid,
 };
 use pilot_proto::{Identity, MAX_SAFE_JSON_INTEGER};
+use sha2::{Digest, Sha256};
+
+use super::AUTHORIZATION_CLOCK_SKEW;
 
 const MAX_STATE_BYTES: usize = 32 * 1024;
 const MAX_DELETE_AUTHORIZATIONS: usize = 128;
@@ -39,8 +42,49 @@ impl State {
     }
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Marker {
+    identity: Identity,
+    host_id: String,
+    journal_digest: String,
+    delete_not_before: u64,
+    delete_clock: u64,
+}
+
+impl Marker {
+    fn record(state: &State, bytes: &[u8], delete_not_before: u64) -> Self {
+        Self {
+            identity: state.identity.clone(),
+            host_id: state.host_id.clone(),
+            journal_digest: hex::encode(Sha256::digest(bytes)),
+            delete_not_before,
+            delete_clock: state.delete_clock,
+        }
+    }
+
+    fn load(
+        path: &Path,
+        enrollment: &Enrollment,
+        identity: &Identity,
+    ) -> Result<Self, EnrollmentError> {
+        let marker: Self =
+            serde_json::from_slice(&read(path)?).map_err(|_| EnrollmentError::Invalid)?;
+        if marker.identity != *identity
+            || marker.host_id != enrollment.host_id
+            || marker.delete_clock > MAX_SAFE_JSON_INTEGER
+            || marker.delete_not_before > MAX_SAFE_JSON_INTEGER + AUTHORIZATION_CLOCK_SKEW + 1
+        {
+            return Err(EnrollmentError::Invalid);
+        }
+        Ok(marker)
+    }
+}
+
 pub(super) struct StateFile {
     path: PathBuf,
+    marker_path: PathBuf,
+    delete_not_before: u64,
     _lock: File,
     state: State,
     healthy: bool,
@@ -50,9 +94,15 @@ impl StateFile {
     pub fn initialize(enrollment: &Enrollment, identity: &Identity) -> Result<(), EnrollmentError> {
         let path = &enrollment.state_file;
         let _lock = Self::lock(path)?;
-        match Self::check(enrollment, identity) {
-            Ok(_) => Ok(()),
+        let marker_path = path.with_added_extension("enrollment");
+        match Marker::load(&marker_path, enrollment, identity) {
+            Ok(marker) => Self::checked_state(enrollment, identity, &marker).map(|_| ()),
             Err(EnrollmentError::MissingJournal) => {
+                match path.symlink_metadata() {
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(EnrollmentError::Journal(error)),
+                    Ok(_) => return Err(EnrollmentError::RecoveryRequired),
+                }
                 let state = State {
                     identity: identity.clone(),
                     host_id: enrollment.host_id.clone(),
@@ -63,21 +113,65 @@ impl StateFile {
                     delete_clock: 0,
                     delete_authorizations: BTreeMap::new(),
                 };
-                write(path, &state, true).map_err(EnrollmentError::Journal)
+                // Establish the enrollment before creating a journal. An interrupted
+                // initialization leaves the enrollment fenced.
+                let bytes = encode(&state).map_err(EnrollmentError::Journal)?;
+                let marker = Marker::record(&state, &bytes, 0);
+                write(
+                    &marker_path,
+                    &encode(&marker).map_err(EnrollmentError::Journal)?,
+                    true,
+                )
+                .and_then(|()| write(path, &bytes, true))
+                .map_err(EnrollmentError::Journal)
             }
             Err(error) => Err(error),
         }
     }
 
+    pub fn recover(
+        enrollment: &Enrollment,
+        identity: &Identity,
+        backup: &Path,
+        now: u64,
+    ) -> Result<(), EnrollmentError> {
+        let path = &enrollment.state_file;
+        let _lock = Self::lock(path)?;
+        let (mut state, _) = Self::read_state(backup, enrollment, identity)?;
+        let marker_path = path.with_added_extension("enrollment");
+        let (previous_cutoff, previous_clock) =
+            match Marker::load(&marker_path, enrollment, identity) {
+                Ok(marker) => (marker.delete_not_before, marker.delete_clock),
+                // Upgrade a journal created before the enrollment marker was introduced.
+                Err(EnrollmentError::MissingJournal) => (0, 0),
+                Err(error) => return Err(error),
+            };
+        state.delete_clock = state.delete_clock.max(previous_clock).max(now);
+        let cutoff = previous_cutoff.max(state.delete_clock + AUTHORIZATION_CLOCK_SKEW + 1);
+        state.delete_authorizations.clear();
+        let bytes = encode(&state).map_err(EnrollmentError::Journal)?;
+        let marker = Marker::record(&state, &bytes, cutoff);
+        // Persist the fence first. If interrupted, startup either sees the
+        // recovered journal with its fence or refuses the mismatched pair.
+        write(
+            &marker_path,
+            &encode(&marker).map_err(EnrollmentError::Journal)?,
+            false,
+        )
+        .and_then(|()| write(path, &bytes, false))
+        .map_err(EnrollmentError::Journal)
+    }
+
     pub fn open(enrollment: &Enrollment, identity: &Identity) -> Result<Self, EnrollmentError> {
         let path = &enrollment.state_file;
-        if !path.try_exists().map_err(EnrollmentError::Journal)? {
-            return Err(EnrollmentError::MissingJournal);
-        }
         let lock = Self::lock(path)?;
-        let state = Self::check(enrollment, identity)?;
+        let marker_path = path.with_added_extension("enrollment");
+        let marker = Self::required_marker(enrollment, identity)?;
+        let state = Self::checked_state(enrollment, identity, &marker)?;
         Ok(Self {
             path: path.clone(),
+            marker_path,
+            delete_not_before: marker.delete_not_before,
             _lock: lock,
             state,
             healthy: true,
@@ -104,24 +198,51 @@ impl StateFile {
     }
 
     pub fn check(enrollment: &Enrollment, identity: &Identity) -> Result<State, EnrollmentError> {
+        let marker = Self::required_marker(enrollment, identity)?;
+        Self::checked_state(enrollment, identity, &marker)
+    }
+
+    fn required_marker(
+        enrollment: &Enrollment,
+        identity: &Identity,
+    ) -> Result<Marker, EnrollmentError> {
         let path = &enrollment.state_file;
-        let metadata = path.symlink_metadata().map_err(journal_error)?;
-        if !metadata.is_file() {
-            return Err(EnrollmentError::Invalid);
+        if !path.try_exists().map_err(EnrollmentError::Journal)? {
+            return Err(EnrollmentError::MissingJournal);
         }
-        let mut bytes = Vec::new();
-        File::open(path)
-            .map_err(journal_error)?
-            .take(MAX_STATE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(EnrollmentError::Journal)?;
-        if bytes.len() > MAX_STATE_BYTES {
-            return Err(EnrollmentError::Invalid);
+        match Marker::load(
+            &path.with_added_extension("enrollment"),
+            enrollment,
+            identity,
+        ) {
+            Err(EnrollmentError::MissingJournal) => Err(EnrollmentError::RecoveryRequired),
+            result => result,
         }
+    }
+
+    fn checked_state(
+        enrollment: &Enrollment,
+        identity: &Identity,
+        marker: &Marker,
+    ) -> Result<State, EnrollmentError> {
+        let (state, bytes) = Self::read_state(&enrollment.state_file, enrollment, identity)?;
+        if marker.journal_digest != hex::encode(Sha256::digest(&bytes)) {
+            return Err(EnrollmentError::RecoveryRequired);
+        }
+        Ok(state)
+    }
+
+    fn read_state(
+        path: &Path,
+        enrollment: &Enrollment,
+        identity: &Identity,
+    ) -> Result<(State, Vec<u8>), EnrollmentError> {
+        let bytes = read(path)?;
         let state: State = serde_json::from_slice(&bytes).map_err(|_| EnrollmentError::Invalid)?;
         if state.identity != *identity
             || state.host_id != enrollment.host_id
             || state.epoch > MAX_SAFE_JSON_INTEGER
+            || state.delete_clock > MAX_SAFE_JSON_INTEGER
             || state.last_revocation.as_ref().is_some_and(|record| {
                 !valid("RevokeAccess", record)
                     || record["account_id"] != identity.account_id
@@ -134,7 +255,7 @@ impl StateFile {
         {
             return Err(EnrollmentError::Invalid);
         }
-        Ok(state)
+        Ok((state, bytes))
     }
 
     pub fn get(&self) -> Option<&State> {
@@ -142,15 +263,26 @@ impl StateFile {
             && self
                 .path
                 .symlink_metadata()
+                .is_ok_and(|info| info.is_file())
+            && self
+                .marker_path
+                .symlink_metadata()
                 .is_ok_and(|info| info.is_file()))
         .then_some(&self.state)
     }
 
-    pub fn consume_delete(&mut self, id: uuid::Uuid, expires: u64, now: u64) -> io::Result<bool> {
+    pub fn consume_delete(
+        &mut self,
+        id: uuid::Uuid,
+        issued: u64,
+        expires: u64,
+        now: u64,
+    ) -> io::Result<bool> {
         let state = self
             .get()
             .ok_or_else(|| io::Error::other("hosted state journal is unavailable"))?;
-        if now < state.delete_clock
+        if issued < self.delete_not_before
+            || now < state.delete_clock
             || now >= expires
             || state.delete_authorizations.contains_key(&id)
             || state
@@ -179,7 +311,13 @@ impl StateFile {
         }
         let mut updated = self.state.clone();
         change(&mut updated);
-        match write(&self.path, &updated, false) {
+        let persist = || {
+            let bytes = encode(&updated)?;
+            let marker = Marker::record(&updated, &bytes, self.delete_not_before);
+            write(&self.path, &bytes, false)?;
+            write(&self.marker_path, &encode(&marker)?, false)
+        };
+        match persist() {
             Ok(()) => {
                 self.state = updated;
                 Ok(())
@@ -200,17 +338,37 @@ fn journal_error(error: io::Error) -> EnrollmentError {
     }
 }
 
-fn write(path: &Path, state: &State, initialize: bool) -> io::Result<()> {
+fn read(path: &Path) -> Result<Vec<u8>, EnrollmentError> {
+    if !path.symlink_metadata().map_err(journal_error)?.is_file() {
+        return Err(EnrollmentError::Invalid);
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .map_err(journal_error)?
+        .take(MAX_STATE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(EnrollmentError::Journal)?;
+    if bytes.len() > MAX_STATE_BYTES {
+        return Err(EnrollmentError::Invalid);
+    }
+    Ok(bytes)
+}
+
+fn encode(record: &impl Serialize) -> io::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(record)?;
+    if bytes.len() >= MAX_STATE_BYTES {
+        return Err(io::Error::other("hosted state journal is full"));
+    }
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+fn write(path: &Path, bytes: &[u8], initialize: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("expected journal directory"))?;
     let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    let bytes = serde_json::to_vec(state)?;
-    if bytes.len() >= MAX_STATE_BYTES {
-        return Err(io::Error::other("hosted state journal is full"));
-    }
-    staged.write_all(&bytes)?;
-    staged.write_all(b"\n")?;
+    staged.write_all(bytes)?;
     staged.as_file().sync_all()?;
     if initialize {
         staged
@@ -247,35 +405,81 @@ mod tests {
     }
 
     #[test]
-    fn missing_journal_stays_closed_until_the_operator_restores_it() {
+    fn recovering_a_backup_taken_before_consumption_fences_outstanding_proofs() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hosted-state.json");
+        let backup = dir.path().join("backup.json");
+        let (enrollment, identity) = fixture(&path);
+
+        StateFile::initialize(&enrollment, &identity).unwrap();
+        fs::copy(&path, &backup).unwrap();
+        let mut journal = StateFile::open(&enrollment, &identity).unwrap();
+        let proof = Uuid::new_v4();
+        assert!(journal.consume_delete(proof, 105, 130, 100).unwrap());
+        fs::remove_file(&path).unwrap();
+        assert!(journal.consume_delete(proof, 105, 130, 101).is_err());
+        drop(journal);
+        assert!(matches!(
+            StateFile::initialize(&enrollment, &identity),
+            Err(EnrollmentError::MissingJournal)
+        ));
+        assert!(!path.exists());
+
+        fs::copy(&backup, &path).unwrap();
+        assert!(matches!(
+            StateFile::open(&enrollment, &identity),
+            Err(EnrollmentError::RecoveryRequired)
+        ));
+        assert!(StateFile::initialize(&enrollment, &identity).is_err());
+
+        StateFile::recover(&enrollment, &identity, &backup, 101).unwrap();
+        let mut journal = StateFile::open(&enrollment, &identity).unwrap();
+        assert!(!journal.consume_delete(proof, 105, 130, 107).unwrap());
+        assert!(
+            !journal
+                .consume_delete(Uuid::new_v4(), 106, 130, 107)
+                .unwrap()
+        );
+        assert!(
+            journal
+                .consume_delete(Uuid::new_v4(), 107, 131, 107)
+                .unwrap()
+        );
+        drop(journal);
+
+        StateFile::recover(&enrollment, &identity, &backup, 102).unwrap();
+        let mut journal = StateFile::open(&enrollment, &identity).unwrap();
+        assert!(
+            !journal
+                .consume_delete(Uuid::new_v4(), 107, 131, 113)
+                .unwrap()
+        );
+        assert!(
+            journal
+                .consume_delete(Uuid::new_v4(), 113, 131, 113)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn upgrading_an_unmarked_journal_requires_recovery() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("hosted-state.json");
         let (enrollment, identity) = fixture(&path);
-        assert!(matches!(
-            StateFile::open(&enrollment, &identity),
-            Err(EnrollmentError::MissingJournal)
-        ));
-        assert!(!path.exists());
-
         StateFile::initialize(&enrollment, &identity).unwrap();
-        let mut journal = StateFile::open(&enrollment, &identity).unwrap();
-        let proof = Uuid::new_v4();
-        assert!(journal.consume_delete(proof, 130, 100).unwrap());
-        let backup = fs::read(&path).unwrap();
-        fs::remove_file(&path).unwrap();
-        assert!(journal.consume_delete(proof, 130, 101).is_err());
-        drop(journal);
+        fs::remove_file(path.with_added_extension("enrollment")).unwrap();
         assert!(matches!(
-            StateFile::open(&enrollment, &identity),
-            Err(EnrollmentError::MissingJournal)
+            StateFile::check(&enrollment, &identity),
+            Err(EnrollmentError::RecoveryRequired)
         ));
-        assert!(!path.exists());
-
-        fs::write(&path, backup).unwrap();
-        StateFile::initialize(&enrollment, &identity).unwrap();
+        assert!(StateFile::initialize(&enrollment, &identity).is_err());
+        StateFile::recover(&enrollment, &identity, &path, 101).unwrap();
         let mut journal = StateFile::open(&enrollment, &identity).unwrap();
-        assert!(!journal.consume_delete(proof, 130, 102).unwrap());
-        assert!(journal.consume_delete(Uuid::new_v4(), 131, 102).unwrap());
+        assert!(
+            !journal
+                .consume_delete(Uuid::new_v4(), 100, 130, 108)
+                .unwrap()
+        );
     }
 
     #[test]
@@ -285,14 +489,22 @@ mod tests {
         StateFile::initialize(&enrollment, &identity).unwrap();
         let mut journal = StateFile::open(&enrollment, &identity).unwrap();
         let proof = Uuid::new_v4();
-        assert!(journal.consume_delete(proof, 130, 100).unwrap());
+        assert!(journal.consume_delete(proof, 100, 130, 100).unwrap());
 
         // Only the dispatch authorization has been recorded. There is no runtime receipt.
         drop(journal);
         let mut journal = StateFile::open(&enrollment, &identity).unwrap();
-        assert!(!journal.consume_delete(proof, 130, 101).unwrap());
-        assert!(journal.consume_delete(Uuid::new_v4(), 131, 101).unwrap());
-        assert!(journal.consume_delete(Uuid::new_v4(), 161, 131).unwrap());
-        assert!(!journal.consume_delete(proof, 130, 102).unwrap());
+        assert!(!journal.consume_delete(proof, 100, 130, 101).unwrap());
+        assert!(
+            journal
+                .consume_delete(Uuid::new_v4(), 101, 131, 101)
+                .unwrap()
+        );
+        assert!(
+            journal
+                .consume_delete(Uuid::new_v4(), 131, 161, 131)
+                .unwrap()
+        );
+        assert!(!journal.consume_delete(proof, 100, 130, 102).unwrap());
     }
 }

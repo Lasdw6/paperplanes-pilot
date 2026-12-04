@@ -92,15 +92,30 @@ sudo -u pilot pilot check-config
 sudo systemctl restart pilot.service
 ```
 
-Initial `pilot setup` provisions the journal automatically. Keep it with
-the runtime database in protected backups. If the journal disappears later,
-Pilot refuses to start and closes hosted mutations on an existing connection.
-Stop Pilot, restore the journal with Pilot ownership and mode 0600, and
-reconcile the host's revocation high-water mark with the console and runtime
-before restarting. Recover a journal that includes all outstanding delete
-authorizations. If that is impossible, keep the host fenced and have the
-operator reconcile or re-enroll it after outstanding authorizations expire.
-Use `init-hosted-state` only at first enrollment.
+Initial `pilot setup` provisions the journal and its sibling
+`<state_file>.enrollment` marker. Keep the marker on durable local storage and
+exclude it from journal restores. Pilot verifies the active journal against the
+marker. Initial enrollment cannot recreate a journal once the marker exists.
+
+Back up the journal and runtime database while Pilot and the runtime are
+quiesced. For recovery, stop Pilot, verify the backup belongs to this host and
+enrollment, and reconcile its revocation high-water mark and signer state with
+the console and runtime. Give the Pilot service user read access to the
+protected backup and run:
+
+```sh
+sudo -u pilot pilot recover-hosted-state --backup /path/to/verified-hosted-state.json
+sudo -u pilot pilot check-config
+sudo systemctl restart pilot.service
+```
+
+The command preserves the enrollment marker's time high-water mark and fences
+all outstanding customer-delete proofs, including those issued within the
+five-second clock-skew window. Wait at least six seconds after recovery before
+requesting fresh proofs, and check that the host and issuer clocks agree. For
+an upgrade from an unmarked journal, use the stopped Pilot's current journal
+as `--backup`. If the marker or backup cannot be trusted, keep Pilot stopped
+and coordinate re-enrollment with a new authorization pin.
 
 Pilot installs the signed initial set on its first v1 connection and reports
 endpoint readiness after the runtime acknowledges it. Subsequent
