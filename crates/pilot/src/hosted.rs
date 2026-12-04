@@ -1,10 +1,13 @@
+mod authority;
 mod enrollment;
 mod schema;
 mod state;
 
 pub use enrollment::EnrollmentError;
 use enrollment::{Enrollment, verified_claims};
-use pilot_link::{Cancellation, HostedHello, HostedOp, HostedOutcome, HostedRequest};
+use pilot_link::{
+    Cancellation, HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
+};
 use pilot_proto::{ErrorCode, Identity, MAX_SAFE_JSON_INTEGER, Op, Params, unix_ms};
 use reqwest::{Method, StatusCode};
 use runtime_client::{HostedCredential, HostedHttp, HostedHttpError, Runtime};
@@ -52,6 +55,8 @@ struct DeleteAuthorization {
 
 pub struct Hosted {
     enrollment: Enrollment,
+    authority: Option<authority::Authority>,
+    capabilities: Vec<&'static str>,
     runtime: HostedHttp,
     state: Mutex<StateFile>,
     incarnation: String,
@@ -130,8 +135,15 @@ impl Hosted {
         let (enrollment, _) = Enrollment::read(path, identity, None)?;
         let runtime = enrollment.http(Some(legacy))?;
         let state = StateFile::open(&enrollment, identity, &Self::state_identity_path(path))?;
+        let authority = authority::Authority::load(path)?;
+        let mut capabilities = CAPABILITIES.to_vec();
+        if authority.is_some() {
+            capabilities.push(authority::CAPABILITY);
+        }
         Ok(Self {
             enrollment,
+            authority,
+            capabilities,
             runtime,
             state: Mutex::new(state),
             incarnation: uuid::Uuid::new_v4().to_string(),
@@ -157,8 +169,26 @@ impl Hosted {
             host_id: &self.enrollment.host_id,
             runtime_revision: &REVISION,
             revocation_sequence: self.revocation_sequence().unwrap_or(0),
-            capabilities: CAPABILITIES,
+            capabilities: &self.capabilities,
         }
+    }
+
+    pub(crate) fn authority_proof(
+        &self,
+        request: &HostAuthorityChallenge,
+        epoch: u64,
+        nonce: &str,
+    ) -> Option<Value> {
+        let state = self.state.lock().ok()?;
+        let current = state.get().filter(|state| state.epoch == epoch)?;
+        self.authority.as_ref()?.proof(
+            request,
+            &self.enrollment.account_id,
+            &self.enrollment.host_id,
+            epoch,
+            nonce,
+            current.revocation_sequence(),
+        )
     }
 
     pub(crate) fn clean_request_id(&self, id: &str) -> bool {

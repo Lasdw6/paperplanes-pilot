@@ -36,7 +36,7 @@ use x509_parser::{extensions::GeneralName, prelude::*};
 
 mod hosted;
 mod renewal;
-pub use hosted::{HostedHello, HostedOp, HostedOutcome, HostedRequest};
+pub use hosted::{HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest};
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
 
@@ -274,6 +274,15 @@ pub trait Handler: Sync {
         _proof: &str,
     ) -> bool {
         false
+    }
+
+    fn hosted_authority_proof(
+        &self,
+        _request: &HostAuthorityChallenge,
+        _epoch: u64,
+        _nonce: &str,
+    ) -> Option<Value> {
+        None
     }
 
     fn hosted_request_id_valid(&self, _id: &str) -> bool {
@@ -579,6 +588,10 @@ impl Link {
                             inventory_sequence: 0,
                             reconciliation_nonce,
                             reconciled: false,
+                            requires_authority_proof: hello
+                                .capabilities
+                                .contains(&hosted::AUTHORITY_CAPABILITY),
+                            signed_watermark: false,
                             busy: [false; 3],
                         }),
                     ));
@@ -771,6 +784,8 @@ struct HostedSession {
     inventory_sequence: u64,
     reconciliation_nonce: String,
     reconciled: bool,
+    requires_authority_proof: bool,
+    signed_watermark: bool,
     busy: [bool; 3],
 }
 
@@ -791,6 +806,7 @@ impl HostedSession {
             && ack.host_id == self.host_id
             && (1..=self.inventory_sequence).contains(&ack.inventory_sequence)
             && !self.busy[1]
+            && (!self.requires_authority_proof || self.signed_watermark)
             && verified(
                 self.epoch,
                 &self.reconciliation_nonce,
@@ -846,6 +862,15 @@ impl HostedSession {
                         )
                     }));
                 }
+            }
+            "host.authority.challenge" if self.requires_authority_proof => {
+                let request: HostAuthorityChallenge =
+                    serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
+                let proof = handler
+                    .hosted_authority_proof(&request, self.epoch, &self.reconciliation_nonce)
+                    .ok_or(ConnectionError::Message)?;
+                send_value(socket, &proof).await?;
+                self.signed_watermark |= request.path == "/authorize/watermark";
             }
             "host.reconcile.ack" => {
                 let ack: hosted::ReconcileAck =
@@ -1001,13 +1026,15 @@ async fn session<'a>(
 mod tests {
     #[test]
     fn reconciliation_checks_the_session_bound_watermark_and_local_progress() {
-        let session = super::HostedSession {
+        let mut session = super::HostedSession {
             host_id: "host".into(),
             epoch: 3,
             capabilities: vec![],
             inventory_sequence: 1,
             reconciliation_nonce: "test-session".into(),
             reconciled: false,
+            requires_authority_proof: false,
+            signed_watermark: false,
             busy: [false; 3],
         };
         let mut ack: super::hosted::ReconcileAck = serde_json::from_value(serde_json::json!({
@@ -1019,6 +1046,10 @@ mod tests {
         };
         assert!(!session.reconciliation_matches(&ack, proof_check));
         ack.revocation_sequence = 2;
+        assert!(session.reconciliation_matches(&ack, proof_check));
+        session.requires_authority_proof = true;
+        assert!(!session.reconciliation_matches(&ack, proof_check));
+        session.signed_watermark = true;
         assert!(session.reconciliation_matches(&ack, proof_check));
         ack.session_epoch = 2;
         assert!(!session.reconciliation_matches(&ack, proof_check));

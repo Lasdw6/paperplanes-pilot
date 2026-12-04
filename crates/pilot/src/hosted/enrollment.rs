@@ -68,7 +68,7 @@ pub(super) struct Enrollment {
     pub max_sandboxes: u32,
 }
 
-fn read_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>, EnrollmentError> {
+pub(super) fn read_bounded(path: &Path, maximum: usize) -> Result<Vec<u8>, EnrollmentError> {
     let mut contents = Vec::new();
     let file = File::open(path).map_err(EnrollmentError::Read)?;
     if !file.metadata().map_err(EnrollmentError::Read)?.is_file() {
