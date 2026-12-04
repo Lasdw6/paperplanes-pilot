@@ -21,7 +21,7 @@
         "hosted.customer_binding.v1",
         "future.feature.v5"
       ],
-      "runtime_contract_revision": "b1b76db36aef1933f3eecac6ac0e66142ee8238b",
+      "runtime_contract_revision": "98402743eea0cba3be5163ba3dd7bb71991e24df",
       "pilot_version": "0.1.0",
       "create_credit": 8,
       "usage_event_credit": 64,
@@ -293,6 +293,59 @@
         "disk_bytes": 10737418240
       },
       "active_reservations": 0
+    }
+  ],
+  "authorization_cases": [
+    {
+      "version": "v0",
+      "enrollment": "standalone",
+      "target": "standalone",
+      "op": "runtime.sandboxes.exec",
+      "allowed": true
+    },
+    {
+      "version": "v0",
+      "enrollment": "hosted",
+      "target": "hosted",
+      "op": "runtime.sandboxes.exec",
+      "allowed": false
+    },
+    {
+      "version": "v1",
+      "enrollment": "hosted",
+      "target": "hosted",
+      "op": "runtime.sandboxes.exec",
+      "allowed": false
+    },
+    {
+      "version": "v0",
+      "enrollment": "hosted",
+      "target": "hosted",
+      "op": "runtime.sandboxes.create",
+      "allowed": false
+    },
+    {
+      "version": "v0",
+      "enrollment": "hosted",
+      "target": "hosted",
+      "op": "runtime.sandboxes.get",
+      "allowed": true
+    },
+    {
+      "version": "v0",
+      "enrollment": "hosted",
+      "target": "hosted",
+      "op": "runtime.sandboxes.delete",
+      "approval": false,
+      "allowed": false
+    },
+    {
+      "version": "v0",
+      "enrollment": "hosted",
+      "target": "hosted",
+      "op": "runtime.sandboxes.delete",
+      "approval": true,
+      "allowed": true
     }
   ]
 }

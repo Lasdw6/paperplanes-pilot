@@ -200,15 +200,35 @@
     "CustomerIntentClaims": {
       "type": "object",
       "required": [
+        "iss",
+        "aud",
         "account_id",
+        "host_id",
         "create_nonce",
         "profile_id",
+        "profile_revision",
+        "metadata",
         "operations",
         "client_key_thumbprint",
+        "iat",
         "exp"
       ],
       "properties": {
+        "iss": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 512
+        },
+        "aud": {
+          "const": "paperplanes.runtime.create.v1"
+        },
         "account_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "host_id": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
@@ -216,15 +236,38 @@
         },
         "create_nonce": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+          "pattern": "^[A-Za-z0-9_-]{22}$"
         },
         "profile_id": {
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "profile_revision": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "metadata": {
+          "type": "object",
+          "maxProperties": 32,
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "not": {
+              "const": "ppr.ignore"
+            }
+          },
+          "additionalProperties": {
+            "type": "string",
+            "maxLength": 256
+          }
+        },
+        "timeout_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
         },
         "operations": {
           "type": "array",
@@ -238,6 +281,11 @@
         "client_key_thumbprint": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{43}$"
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
         },
         "exp": {
           "type": "integer",
@@ -900,15 +948,26 @@
     "DeleteAuthorizationClaims": {
       "type": "object",
       "required": [
+        "iss",
+        "aud",
         "account_id",
         "host_id",
         "sandbox_id",
         "generation",
         "operation_id",
         "key_id",
+        "iat",
         "exp"
       ],
       "properties": {
+        "iss": {
+          "type": "string",
+          "format": "uri",
+          "maxLength": 512
+        },
+        "aud": {
+          "const": "paperplanes.pilot.customer-delete.v1"
+        },
         "account_id": {
           "type": "string",
           "minLength": 1,
@@ -942,6 +1001,11 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
         },
         "exp": {
           "type": "integer",

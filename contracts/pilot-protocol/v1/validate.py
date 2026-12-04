@@ -61,6 +61,20 @@ for message in v0_messages["pilot"] + v0_messages["console"]:
     is_guest = message.get("request", {}).get("op") == "runtime.sandboxes.exec"
     assert protocol.is_valid(message) == (kind != "hello" and not is_guest)
 
+
+def legacy_allowed(case):
+    # Contract policy evaluated after wire negotiation and local target lookup.
+    action = case["op"].removeprefix("runtime.sandboxes.")
+    if action in {"exec", "files.read", "files.write"}:
+        return case["version"] == "v0" and case["enrollment"] == "standalone"
+    if action == "delete":
+        return case["approval"]
+    return case["target"] == "standalone" or action == "get"
+
+
+for case in fixtures["authorization_cases"]:
+    assert legacy_allowed(case) == case["allowed"], case
+
 runtime = pinned["conformance.json"]
 seen = set()
 for case, trace in runtime["cases"].items():
@@ -73,11 +87,13 @@ for case, trace in runtime["cases"].items():
         seen.add(request["schema"])
         params = request["value"]
         if mapping["op"] == "runtime.hosted.delete":
-            # This fixture's protected target is rejected before the ingress can
-            # issue an authorization. Only valid delete requests are forwarded.
-            if step["response"]["value"].get("reason") == "not_found":
-                continue
-            params = {"request": params, "authorization": runtime["signed_examples"]["delete_authorization"]}
+            # The runtime may discover local protection after ingress authorized
+            # the exact target. It must still refuse the operation.
+            protected = step["response"]["value"].get("reason") == "not_found"
+            name = "protected_delete_authorization" if protected else "delete_authorization"
+            params = {"request": params, "authorization": runtime["signed_examples"][name]}
+        if mapping["op"] == "runtime.hosted.create" and "customer_intent" in params.get("binding", {}):
+            assert "hosted.customer_binding.v1" in ack["capabilities"]
         frame = {"id": f"{case}-{index}", "op": mapping["op"], "session_epoch": ack["session_epoch"]}
         if case == "lost_reply" and request["schema"] == "Create":
             frame["id"] = "create-1"
@@ -97,12 +113,21 @@ base = {"session_epoch": ack["session_epoch"], "host_id": hello["host_id"], "inc
 batch = {"type": "usage.batch", "events": events, **base}
 protocol.validate(batch)
 protocol.validate(batch)  # The exact same events can be replayed until acknowledged.
-assert all(
-    event["target"]["host_id"] == hello["host_id"]
-    and event["target"]["account_id"] == hello["identity"]["account_id"]
-    and event["incarnation"] == snapshot["incarnation"]
-    for event in events
-)
+def usage_matches_enrollment(frame):
+    return frame["session_epoch"] == ack["session_epoch"] and frame["host_id"] == hello["host_id"] and all(
+        event["target"]["host_id"] == hello["host_id"]
+        and event["target"]["account_id"] == hello["identity"]["account_id"]
+        and event["incarnation"] == frame["incarnation"]
+        for event in frame["events"]
+    )
+
+
+assert usage_matches_enrollment(batch)
+for conflicting in ({"account_id": "other-account"}, {"host_id": "other-host"}):
+    forged_event = {**events[0], "target": {**events[0]["target"], **conflicting}}
+    conflicting_batch = {**batch, "events": [forged_event, *events[1:]]}
+    protocol.validate(conflicting_batch)
+    assert not usage_matches_enrollment(conflicting_batch)
 assert [event["event_sequence"] for event in events] == list(range(1, len(events) + 1))
 assert len(events) <= ack["usage_event_credit"]
 usage_ack = messages["usage_ack"]
