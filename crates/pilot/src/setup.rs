@@ -251,6 +251,9 @@ pub fn install(options: Options) -> Result<()> {
     }
 
     let config = Config::load(config_path)?;
+    if pending.exists() && config.hosted_enrollment.is_some() {
+        service_cli("init-hosted-state")?;
+    }
     service_cli("check-config")?;
     match config.policy.journal_status() {
         "missing" if pending.exists() => service_cli("init-state")?,

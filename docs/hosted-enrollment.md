@@ -82,11 +82,25 @@ sudo pilot setup --bundle pilot.zip \
 
 For an existing installation, the local operator can install the verified file
 under `/etc/pilot`, add `hosted_enrollment = "hosted-enrollment.json"` at the
-top of `pilot.toml`, run `pilot check-config` as the service account, and
-restart Pilot. Provision the dedicated journal in a service-writable directory
-and retain it alongside the runtime database. A restored pair must agree with
-the console on the host's revocation high-water mark. Reconcile with the
-operator if either journal is lost.
+top of `pilot.toml`, and stop Pilot before activating hosted mode. Put the
+journal in a service-owned directory (mode 0700). Run these commands for a
+first hosted enrollment.
+
+```sh
+sudo -u pilot pilot init-hosted-state
+sudo -u pilot pilot check-config
+sudo systemctl restart pilot.service
+```
+
+Initial `pilot setup` provisions the journal automatically. Keep it with
+the runtime database in protected backups. If the journal disappears later,
+Pilot refuses to start and closes hosted mutations on an existing connection.
+Stop Pilot, restore the journal with Pilot ownership and mode 0600, and
+reconcile the host's revocation high-water mark with the console and runtime
+before restarting. Recover a journal that includes all outstanding delete
+authorizations. If that is impossible, keep the host fenced and have the
+operator reconcile or re-enroll it after outstanding authorizations expire.
+Use `init-hosted-state` only at first enrollment.
 
 Pilot installs the signed initial set on its first v1 connection and reports
 endpoint readiness after the runtime acknowledges it. Subsequent

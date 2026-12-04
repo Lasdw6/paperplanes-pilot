@@ -57,7 +57,14 @@ impl Hosted {
     pub fn check_enrollment(path: &Path, identity: &Identity) -> Result<(), EnrollmentError> {
         let (enrollment, _) = Enrollment::read(path, identity, None)?;
         enrollment.http(None)?;
+        StateFile::check(&enrollment, identity)?;
         Ok(())
+    }
+
+    pub fn init_state(path: &Path, identity: &Identity) -> Result<(), EnrollmentError> {
+        let (enrollment, _) = Enrollment::read(path, identity, None)?;
+        enrollment.http(None)?;
+        StateFile::initialize(&enrollment, identity)
     }
 
     #[cfg(unix)]

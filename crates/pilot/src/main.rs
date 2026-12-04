@@ -51,6 +51,11 @@ enum Command {
         #[arg(long, default_value = CONFIG)]
         config: PathBuf,
     },
+    /// Provision the hosted state journal at first enrollment
+    InitHostedState {
+        #[arg(long, default_value = CONFIG)]
+        config: PathBuf,
+    },
     /// Manage passkeys on the Pilot host
     ApprovalKey {
         #[arg(long, global = true, default_value = CONFIG)]
@@ -166,6 +171,17 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             config.approval_fingerprints()?;
             config.policy.init_state()?;
             println!("approval journal provisioned");
+        }
+        Command::InitHostedState { config } => {
+            let config = Config::load(&config)?;
+            let path = config
+                .hosted_enrollment
+                .as_deref()
+                .ok_or(ConfigError::Invalid(
+                    "configure hosted_enrollment before initializing hosted state",
+                ))?;
+            Hosted::init_state(path, &config.identity)?;
+            println!("hosted state journal provisioned");
         }
         Command::ApprovalKey { config, command } => {
             let config = Config::load(&config)?;

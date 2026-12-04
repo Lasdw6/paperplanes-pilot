@@ -22,6 +22,10 @@ pub enum EnrollmentError {
     Invalid,
     #[error("hosted trust bundle does not match the independently verified SHA-256 pin")]
     Fingerprint,
+    #[error(
+        "hosted state journal is missing; restore it locally before starting an enrolled Pilot"
+    )]
+    MissingJournal,
     #[error("could not open or update the hosted state journal")]
     Journal(#[source] std::io::Error),
 }
