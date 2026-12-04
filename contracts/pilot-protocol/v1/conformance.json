@@ -79,7 +79,7 @@
             "disk_bytes": 1073741824
           },
           "warm_slots": 1,
-          "binding_tier": "customer_signed",
+          "binding_tier": "hosted",
           "data_operations": [
             "exec",
             "files:read"
@@ -276,7 +276,7 @@
             "disk_bytes": 1073741824
           },
           "warm_slots": 1,
-          "binding_tier": "customer_signed",
+          "binding_tier": "hosted",
           "data_operations": [
             "exec",
             "files:read"
