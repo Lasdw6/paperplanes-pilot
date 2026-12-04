@@ -120,7 +120,7 @@ revocation. Activate newly configured hosted signers after durable acknowledgmen
 
 ### Host authority proof
 
-For a host enrolled with an authority key, Pilot advertises
+Every hosted Pilot advertises
 `hosted.authority_proof.v1` in its hello. For each authority call, the
 gateway sends `host.authority.challenge` with a UUIDv4 `request_id`, the
 authority `path` and the exact UTF-8 JSON `body`. Pilot checks the local
@@ -144,21 +144,10 @@ The gateway relays the same UTF-8 body and the
 Pilot requires a watermark challenge on its session before accepting the
 reconciliation acknowledgment.
 
-Generate a fresh Ed25519 PKCS#8 DER file on the enrolled Pilot host. For a
-hosted enrollment at `/etc/paperplanes/hosted-enrollment.json`, use the
-following from a shell with permission to write to that directory. Give
-the Pilot service user read access while keeping the key's mode at 0600.
-
-```sh
-umask 077
-key=/etc/paperplanes/hosted-enrollment.json.authority.der
-openssl genpkey -algorithm Ed25519 -outform DER -out "$key"
-openssl pkey -inform DER -in "$key" -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \n'
-printf '\n'
-```
-
-Share only the printed public key with the enrollment operator. The private
-key stays on the Pilot host. Restart Pilot after provisioning the key.
+See the [hosted enrollment guide](../../../docs/hosted-enrollment.md#provision-the-host-authority-key)
+for key provisioning and rotation. The canonical
+[authority proof vector](authority-proof.json) is verified by both the
+Pilot signer and the console verifier. Its seed is public test data.
 
 ## Usage
 

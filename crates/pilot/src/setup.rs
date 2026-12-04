@@ -56,11 +56,14 @@ pub struct Options {
     #[arg(long)]
     console_ca: Option<PathBuf>,
     /// Install this independently sourced hosted runtime enrollment
-    #[arg(long, requires = "hosted_enrollment_sha256")]
+    #[arg(long, requires_all = ["hosted_enrollment_sha256", "hosted_authority_key"])]
     hosted_enrollment: Option<PathBuf>,
     /// Independently verified SHA-256 of the hosted runtime enrollment file
     #[arg(long, requires = "hosted_enrollment")]
     hosted_enrollment_sha256: Option<String>,
+    /// Provision a local PKCS#8 DER Ed25519 key for hosted reconciliation
+    #[arg(long, requires = "hosted_enrollment")]
+    hosted_authority_key: Option<PathBuf>,
     #[arg(long)]
     runtime_url: Option<Url>,
     /// Override the passkey browser origin. Repeat for multiple origins.
@@ -126,6 +129,11 @@ pub fn install(options: Options) -> Result<()> {
         .as_deref()
         .zip(options.hosted_enrollment_sha256.as_deref())
         .map(|(path, pin)| Hosted::pinned_enrollment(path, &identity, pin))
+        .transpose()?;
+    let authority_key = options
+        .hosted_authority_key
+        .as_deref()
+        .map(Hosted::checked_authority_key)
         .transpose()?;
     if let (Some((config, _)), Some(hosted)) = (&installed, &hosted)
         && config
@@ -252,6 +260,9 @@ pub fn install(options: Options) -> Result<()> {
 
     let config = Config::load(config_path)?;
     if let Some(path) = &config.hosted_enrollment {
+        if let Some(key) = &authority_key {
+            ensure_file(&Hosted::authority_key_path(path), key, uid, gid, 0o600)?;
+        }
         ensure_dir(&Hosted::state_identity_directory(path), uid, gid, 0o700)?;
         if pending.exists() {
             let args = options

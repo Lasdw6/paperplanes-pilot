@@ -575,7 +575,9 @@ impl Link {
                     let hello = hosted.as_ref().expect("hosted hello");
                     let ack: hosted::HelloAck =
                         serde_json::from_str(&text).map_err(|_| ConnectionError::Negotiation)?;
-                    if !ack.valid(hello) {
+                    if !ack.valid(hello)
+                        || !hello.capabilities.contains(&hosted::AUTHORITY_CAPABILITY)
+                    {
                         return Err(ConnectionError::Negotiation);
                     }
                     return Ok((
@@ -588,9 +590,6 @@ impl Link {
                             inventory_sequence: 0,
                             reconciliation_nonce,
                             reconciled: false,
-                            requires_authority_proof: hello
-                                .capabilities
-                                .contains(&hosted::AUTHORITY_CAPABILITY),
                             signed_watermark: false,
                             busy: [false; 3],
                         }),
@@ -784,7 +783,6 @@ struct HostedSession {
     inventory_sequence: u64,
     reconciliation_nonce: String,
     reconciled: bool,
-    requires_authority_proof: bool,
     signed_watermark: bool,
     busy: [bool; 3],
 }
@@ -806,7 +804,7 @@ impl HostedSession {
             && ack.host_id == self.host_id
             && (1..=self.inventory_sequence).contains(&ack.inventory_sequence)
             && !self.busy[1]
-            && (!self.requires_authority_proof || self.signed_watermark)
+            && self.signed_watermark
             && verified(
                 self.epoch,
                 &self.reconciliation_nonce,
@@ -863,7 +861,7 @@ impl HostedSession {
                     }));
                 }
             }
-            "host.authority.challenge" if self.requires_authority_proof => {
+            "host.authority.challenge" => {
                 let request: HostAuthorityChallenge =
                     serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
                 let proof = handler
@@ -1033,7 +1031,6 @@ mod tests {
             inventory_sequence: 1,
             reconciliation_nonce: "test-session".into(),
             reconciled: false,
-            requires_authority_proof: false,
             signed_watermark: false,
             busy: [false; 3],
         };
@@ -1046,8 +1043,6 @@ mod tests {
         };
         assert!(!session.reconciliation_matches(&ack, proof_check));
         ack.revocation_sequence = 2;
-        assert!(session.reconciliation_matches(&ack, proof_check));
-        session.requires_authority_proof = true;
         assert!(!session.reconciliation_matches(&ack, proof_check));
         session.signed_watermark = true;
         assert!(session.reconciliation_matches(&ack, proof_check));

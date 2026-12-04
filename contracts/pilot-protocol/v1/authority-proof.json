@@ -1,0 +1,9 @@
+{
+  "path": "/authorize/watermark",
+  "body": "{\n  \"account_id\": \"alice\",\n  \"host_id\": \"host-a\",\n  \"session_epoch\": 2,\n  \"nonce\": \"be1b82f7-644f-417c-8a34-836c94ae0a74\",\n  \"sequence\": 3\n}",
+  "request_id": "9383ebad-f7bc-4c66-934b-dfb037147ae9",
+  "issued_at": 1796415000,
+  "test_seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+  "signature": "0-fxVYYsF33pNn3mRHCKJTTczCDXKoJOdNJK-TH0GwLiokdKLndeSdmHBnaL-1AJi9Ypn56_ZBYkfUuOaQUWDw"
+}

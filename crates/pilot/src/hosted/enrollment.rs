@@ -18,6 +18,10 @@ use url::Url;
 pub enum EnrollmentError {
     #[error("could not read the local hosted enrollment or credentials")]
     Read(#[source] std::io::Error),
+    #[error(
+        "hosted enrollment requires an Ed25519 authority key at {0}; see the hosted enrollment guide"
+    )]
+    MissingAuthorityKey(PathBuf),
     #[error("invalid local hosted enrollment")]
     Invalid,
     #[error("hosted trust bundle does not match the independently verified SHA-256 pin")]

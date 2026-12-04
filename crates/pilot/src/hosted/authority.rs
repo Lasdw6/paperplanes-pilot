@@ -24,11 +24,12 @@ struct Claim {
 }
 
 impl Authority {
-    pub(super) fn load(enrollment: &Path) -> Result<Option<Self>, EnrollmentError> {
-        let path = enrollment.with_added_extension("authority.der");
-        let metadata = match fs::symlink_metadata(&path) {
+    pub(super) fn read(path: &Path) -> Result<Vec<u8>, EnrollmentError> {
+        let metadata = match fs::symlink_metadata(path) {
             Ok(metadata) => metadata,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                return Err(EnrollmentError::MissingAuthorityKey(path.to_owned()));
+            }
             Err(error) => return Err(EnrollmentError::Read(error)),
         };
         if !metadata.is_file() {
@@ -41,10 +42,17 @@ impl Authority {
                 return Err(EnrollmentError::Invalid);
             }
         }
-        let encoded = read_bounded(&path, 4096)?;
-        Ed25519KeyPair::from_pkcs8_maybe_unchecked(&encoded)
-            .map(|key| Some(Self(key)))
+        read_bounded(path, 4096)
+    }
+
+    pub(super) fn from_der(encoded: &[u8]) -> Result<Self, EnrollmentError> {
+        Ed25519KeyPair::from_pkcs8_maybe_unchecked(encoded)
+            .map(Self)
             .map_err(|_| EnrollmentError::Invalid)
+    }
+
+    pub(super) fn load(enrollment: &Path) -> Result<Self, EnrollmentError> {
+        Self::from_der(&Self::read(&super::Hosted::authority_key_path(enrollment))?)
     }
 
     pub(super) fn proof(
@@ -83,18 +91,22 @@ impl Authority {
             _ => return None,
         }
         let issued_at = unix_ms() / 1000;
-        let digest = hex::encode(Sha256::digest(request.body.as_bytes()));
-        let input = format!(
-            "paperplanes.host-authority.v1\nPOST\n{}\n{}\n{}\n{}",
-            request.path, digest, request.request_id, issued_at
-        );
-        let signature = URL_SAFE_NO_PAD.encode(self.0.sign(input.as_bytes()).as_ref());
+        let signature = self.sign(request, issued_at);
         Some(json!({
             "type": "host.authority.proof",
             "request_id": request.request_id,
             "issued_at": issued_at,
             "signature": signature,
         }))
+    }
+
+    fn sign(&self, request: &HostAuthorityChallenge, issued_at: u64) -> String {
+        let digest = hex::encode(Sha256::digest(request.body.as_bytes()));
+        let input = format!(
+            "paperplanes.host-authority.v1\nPOST\n{}\n{}\n{}\n{}",
+            request.path, digest, request.request_id, issued_at
+        );
+        URL_SAFE_NO_PAD.encode(self.0.sign(input.as_bytes()).as_ref())
     }
 }
 
@@ -105,6 +117,38 @@ mod tests {
         rand::SystemRandom,
         signature::{ED25519, KeyPair, UnparsedPublicKey},
     };
+
+    #[test]
+    fn signs_the_shared_authority_proof_vector() {
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/pilot-protocol/v1/authority-proof.json"
+        ))
+        .unwrap();
+        let field = |name: &str| fixture[name].as_str().unwrap();
+        let key =
+            Ed25519KeyPair::from_seed_unchecked(&hex::decode(field("test_seed")).unwrap()).unwrap();
+        assert_eq!(hex::encode(key.public_key()), field("public_key"));
+        let request = HostAuthorityChallenge {
+            kind: "host.authority.challenge".into(),
+            request_id: field("request_id").into(),
+            path: field("path").into(),
+            body: field("body").into(),
+        };
+        assert_eq!(
+            Authority(key).sign(&request, fixture["issued_at"].as_u64().unwrap()),
+            field("signature")
+        );
+    }
+
+    #[test]
+    fn missing_key_names_the_hosted_configuration_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let enrollment = temp.path().join("hosted-enrollment.json");
+        let expected = enrollment.with_added_extension("authority.der");
+        assert!(
+            matches!(Authority::load(&enrollment), Err(EnrollmentError::MissingAuthorityKey(path)) if path == expected)
+        );
+    }
 
     #[test]
     fn signs_exact_requests_for_the_active_local_host() {
