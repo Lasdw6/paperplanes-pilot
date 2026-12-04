@@ -350,7 +350,8 @@
               "host_id": "host-1",
               "operation_id": "op-fenced",
               "attempt_key": "attempt-fenced"
-            }
+            },
+            "fence_if_missing": true
           }
         },
         "response": {
@@ -1143,6 +1144,26 @@
     ]
   },
   "samples": [
+    {
+      "schema": "RevokeAccess",
+      "value": {
+        "account_id": "acme",
+        "host_id": "host-1",
+        "sequence": 2,
+        "kind": "binding",
+        "subject_id": "-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
+    {
+      "schema": "RevokeAccess",
+      "value": {
+        "account_id": "acme",
+        "host_id": "host-1",
+        "sequence": 3,
+        "kind": "binding",
+        "subject_id": "_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+      }
+    },
     {
       "schema": "LeasePolicy",
       "value": {

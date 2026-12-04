@@ -26,8 +26,9 @@ credentials remain separate from these three bearers.
 Create a local JSON file with the following shape. Replace the example values
 with your account's values. The signed initial signer set is an ES256
 `pp-signers+jwt` under the pinned root. The customer-delete keys are separate
-ES256 public keys for the console ingress authorizer. Never place private
-signing keys in the enrollment.
+ES256 public keys for the isolated ingress authorizer. This authorizer also
+signs committed revocations and reconnect watermarks with distinct token
+purposes. Keep private signing keys outside the enrollment.
 
 ```json
 {
@@ -97,9 +98,11 @@ Pilot. Root changes require coordinated local re-enrollment of Pilot and the
 runtime with the new pin. The runtime pins enrollment and data trust in its
 database. Root revocation uses the runtime's local operator interface.
 
-On reconnect, Pilot publishes a snapshot and allows reads and revocation
-delivery. Hosted mutations open once the console confirms the snapshot and
-the runtime's durably acknowledged revocation sequence. The console and
+On reconnect, Pilot publishes its durable revocation sequence, a fresh
+challenge, and an inventory snapshot. Pilot allows reads and verifies each
+signed revocation before forwarding it. Hosted mutations open once the
+runtime has durably applied every revocation through the authorizer's signed
+watermark for that session and challenge. The console and
 runtime keep the original attempt and mutation identities across reconnects.
 Customer deletes require a short-lived signed authorization for the exact
 account, host, sandbox generation, operation, and customer key. The runtime

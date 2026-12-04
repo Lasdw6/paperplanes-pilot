@@ -112,7 +112,8 @@ Reconcile in-flight outcomes and inventory first. Replay revocation messages
 in per-host sequence order and wait for the runtime's durable acknowledgment
 after sessions close. Send host.reconcile.ack for the applied inventory and
 revocation high-water marks only once reconciliation is complete. Pilot confirms
-those marks match the current session and locally enforced revocations before
+the inventory mark matches the session and the signed revocation watermark
+matches its fresh hello challenge and locally enforced sequence before
 enabling hosted admission. A signer set is a separately signed update from
 revocation. Activate newly configured hosted signers after durable acknowledgment.
 
@@ -142,3 +143,13 @@ The test checks the vendored runtime hashes, validates every forwarded request a
 outcome in the pinned runtime traces, checks session/report/usage examples, and
 runs existing wire messages through the v0 and mixed-version schemas.
 Run cargo test -p pilot-proto --locked for v0 serde compatibility.
+
+The revocation RPC wraps the unchanged runtime request in `request` and
+`authorization`. The authorizer signs the exact fields with ES256,
+`typ=pp-host-revocation+jwt` and `aud=paperplanes.pilot.revocation.v1`.
+The reconciliation acknowledgment carries an ES256 `revocation_watermark`
+with `typ=pp-revocation-watermark+jwt` and
+`aud=paperplanes.pilot.reconcile.v1`. Its claims include the account, host,
+session epoch, hello nonce and committed sequence. Both proofs use the locally
+pinned ingress authorizer keys and include the pinned issuer, `iat` and
+`exp` with a maximum lifetime of 30 seconds.

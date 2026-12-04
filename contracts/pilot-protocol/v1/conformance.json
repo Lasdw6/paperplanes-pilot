@@ -21,7 +21,9 @@
         "hosted.customer_binding.v1",
         "future.feature.v5"
       ],
-      "runtime_contract_revision": "98402743eea0cba3be5163ba3dd7bb71991e24df",
+      "runtime_contract_revision": "4a1173d44b93f1a97898fad447b996bcd15dc7e2",
+      "reconciliation_nonce": "10000000-0000-4000-8000-000000000001",
+      "revocation_sequence": 0,
       "pilot_version": "0.1.0",
       "create_credit": 8,
       "usage_event_credit": 64,
@@ -102,7 +104,8 @@
       "host_id": "host-1",
       "session_epoch": 3,
       "inventory_sequence": 1,
-      "revocation_sequence": 1
+      "revocation_sequence": 1,
+      "revocation_watermark": "fixture.watermark.signature"
     },
     "inventory_delta": {
       "type": "host.inventory.report",

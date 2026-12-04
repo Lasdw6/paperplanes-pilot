@@ -266,8 +266,14 @@ pub trait Handler: Sync {
         false
     }
 
-    fn hosted_revocation_sequence(&self) -> Option<u64> {
-        None
+    fn hosted_revocations_verified(
+        &self,
+        _epoch: u64,
+        _nonce: &str,
+        _through: u64,
+        _proof: &str,
+    ) -> bool {
+        false
     }
 
     fn hosted_request_id_valid(&self, _id: &str) -> bool {
@@ -507,6 +513,7 @@ impl Link {
             .headers()
             .get(SEC_WEBSOCKET_PROTOCOL)
             .and_then(|value| value.to_str().ok());
+        let reconciliation_nonce = uuid::Uuid::new_v4().to_string();
         let hosted = match (protocol, hosted) {
             (Some(hosted::SUBPROTOCOL), Some(hello)) => {
                 let capabilities: Vec<_> = hello
@@ -524,6 +531,8 @@ impl Link {
                         "versions": ["v1", VERSION],
                         "capabilities": capabilities,
                         "runtime_contract_revision": hello.runtime_revision,
+                        "reconciliation_nonce": reconciliation_nonce,
+                        "revocation_sequence": hello.revocation_sequence,
                         "pilot_version": self.pilot_version,
                         "create_credit": hosted::CREATE_CREDIT,
                         "usage_event_credit": hosted::USAGE_EVENT_CREDIT,
@@ -568,6 +577,7 @@ impl Link {
                             epoch: ack.session_epoch,
                             capabilities: ack.capabilities,
                             inventory_sequence: 0,
+                            reconciliation_nonce,
                             reconciled: false,
                             busy: [false; 3],
                         }),
@@ -759,6 +769,7 @@ struct HostedSession {
     epoch: u64,
     capabilities: Vec<String>,
     inventory_sequence: u64,
+    reconciliation_nonce: String,
     reconciled: bool,
     busy: [bool; 3],
 }
@@ -768,6 +779,24 @@ impl HostedSession {
         self.capabilities
             .iter()
             .any(|feature| feature == op.capability())
+    }
+
+    fn reconciliation_matches(
+        &self,
+        ack: &hosted::ReconcileAck,
+        verified: impl FnOnce(u64, &str, u64, &str) -> bool,
+    ) -> bool {
+        ack.kind == "host.reconcile.ack"
+            && ack.session_epoch == self.epoch
+            && ack.host_id == self.host_id
+            && (1..=self.inventory_sequence).contains(&ack.inventory_sequence)
+            && !self.busy[1]
+            && verified(
+                self.epoch,
+                &self.reconciliation_nonce,
+                ack.revocation_sequence,
+                &ack.revocation_watermark,
+            )
     }
 
     async fn receive<'a>(
@@ -821,13 +850,9 @@ impl HostedSession {
             "host.reconcile.ack" => {
                 let ack: hosted::ReconcileAck =
                     serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
-                if ack.kind != frame.kind
-                    || ack.session_epoch != self.epoch
-                    || ack.host_id != self.host_id
-                    || !(1..=self.inventory_sequence).contains(&ack.inventory_sequence)
-                    || self.busy[1]
-                    || handler.hosted_revocation_sequence() != Some(ack.revocation_sequence)
-                {
+                if !self.reconciliation_matches(&ack, |epoch, nonce, through, proof| {
+                    handler.hosted_revocations_verified(epoch, nonce, through, proof)
+                }) {
                     return Err(ConnectionError::Message);
                 }
                 self.reconciled = true;
@@ -974,6 +999,31 @@ async fn session<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn reconciliation_checks_the_session_bound_watermark_and_local_progress() {
+        let session = super::HostedSession {
+            host_id: "host".into(),
+            epoch: 3,
+            capabilities: vec![],
+            inventory_sequence: 1,
+            reconciliation_nonce: "test-session".into(),
+            reconciled: false,
+            busy: [false; 3],
+        };
+        let mut ack: super::hosted::ReconcileAck = serde_json::from_value(serde_json::json!({
+            "type": "host.reconcile.ack", "host_id": "host", "session_epoch": 3,
+            "inventory_sequence": 1, "revocation_sequence": 1, "revocation_watermark": "proof-of-two",
+        })).unwrap();
+        let proof_check = |epoch, nonce: &str, through, proof: &str| {
+            epoch == 3 && nonce == "test-session" && through == 2 && proof == "proof-of-two"
+        };
+        assert!(!session.reconciliation_matches(&ack, proof_check));
+        ack.revocation_sequence = 2;
+        assert!(session.reconciliation_matches(&ack, proof_check));
+        ack.session_epoch = 2;
+        assert!(!session.reconciliation_matches(&ack, proof_check));
+    }
+
     use super::*;
 
     #[test]

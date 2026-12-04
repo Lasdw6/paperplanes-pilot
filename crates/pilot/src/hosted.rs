@@ -30,6 +30,13 @@ const CAPABILITIES: &[&str] = &[
     "hosted.signers.v1",
 ];
 
+fn authorization_expiry(claims: &Value, now: u64) -> Option<u64> {
+    let issued = claims["iat"].as_u64()?;
+    let expires = claims["exp"].as_u64()?;
+    (issued <= now + 5 && now < expires && (1..=30).contains(&expires.saturating_sub(issued)))
+        .then_some(expires)
+}
+
 pub struct Hosted {
     enrollment: Enrollment,
     runtime: HostedHttp,
@@ -91,6 +98,7 @@ impl Hosted {
         HostedHello {
             host_id: &self.enrollment.host_id,
             runtime_revision: &REVISION,
+            revocation_sequence: self.revocation_sequence().unwrap_or(0),
             capabilities: CAPABILITIES,
         }
     }
@@ -115,12 +123,41 @@ impl Hosted {
             .map(state::State::revocation_sequence)
     }
 
-    pub(crate) fn verified_revocation_sequence(&self) -> Option<u64> {
-        if self.data_ready.load(Ordering::Acquire) {
-            self.revocation_sequence()
-        } else {
-            None
-        }
+    pub(crate) fn verify_watermark(
+        &self,
+        epoch: u64,
+        nonce: &str,
+        through: u64,
+        proof: &str,
+    ) -> bool {
+        self.data_ready.load(Ordering::Acquire)
+            && self.revocation_sequence() == Some(through)
+            && self.verify_authority(
+                proof,
+                "pp-revocation-watermark+jwt",
+                "paperplanes.pilot.reconcile.v1",
+                &json!({
+                    "account_id": self.enrollment.account_id, "host_id": self.enrollment.host_id,
+                    "session_epoch": epoch, "nonce": nonce, "sequence": through,
+                }),
+            )
+    }
+
+    fn verify_authority(&self, proof: &str, typ: &str, audience: &str, expected: &Value) -> bool {
+        let Some(claims) = verified_claims(proof, typ, |kid| {
+            self.enrollment.customer_delete_keys.get(kid)
+        }) else {
+            return false;
+        };
+        self.bound(&claims)
+            && claims["iss"] == self.enrollment.delete_issuer
+            && claims["aud"] == audience
+            && expected
+                .as_object()
+                .unwrap()
+                .iter()
+                .all(|(key, value)| claims[key] == *value)
+            && authorization_expiry(&claims, unix_ms() / 1000).is_some()
     }
 
     pub fn legacy_allowed(op: Op) -> bool {
@@ -290,7 +327,7 @@ impl Hosted {
         if !valid(&format!("{}.request", op.as_str()), &wire) {
             return Err((ErrorCode::InvalidParams, false));
         }
-        let mut body = if op == HostedOp::Delete {
+        let mut body = if matches!(op, HostedOp::Delete | HostedOp::RevokeAccess) {
             params["request"].clone()
         } else {
             params.clone()
@@ -322,7 +359,14 @@ impl Hosted {
             _ => None,
         };
         if op == HostedOp::RevokeAccess {
-            if body["kind"] == "trust_root" {
+            if body["kind"] == "trust_root"
+                || !self.verify_authority(
+                    params["authorization"].as_str().unwrap_or_default(),
+                    "pp-host-revocation+jwt",
+                    "paperplanes.pilot.revocation.v1",
+                    &body,
+                )
+            {
                 return Err((ErrorCode::Forbidden, false));
             }
             let through = self
@@ -484,11 +528,7 @@ impl Hosted {
         {
             return None;
         }
-        let now = unix_ms() / 1000;
-        let issued = claims["iat"].as_u64()?;
-        let expires = claims["exp"].as_u64()?;
-        (issued <= now + 5 && now < expires && (1..=30).contains(&expires.saturating_sub(issued)))
-            .then_some(expires)
+        authorization_expiry(&claims, unix_ms() / 1000)
     }
 
     fn commit(&self, change: impl FnOnce(&mut state::State)) -> Result<(), (ErrorCode, bool)> {

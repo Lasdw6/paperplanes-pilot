@@ -446,8 +446,16 @@ impl<R: Runtime> Handler for Pilot<R> {
             .is_some_and(|hosted| hosted.begin(epoch))
     }
 
-    fn hosted_revocation_sequence(&self) -> Option<u64> {
-        self.hosted.as_ref()?.verified_revocation_sequence()
+    fn hosted_revocations_verified(
+        &self,
+        epoch: u64,
+        nonce: &str,
+        through: u64,
+        proof: &str,
+    ) -> bool {
+        self.hosted
+            .as_ref()
+            .is_some_and(|hosted| hosted.verify_watermark(epoch, nonce, through, proof))
     }
 
     fn hosted_request_id_valid(&self, id: &str) -> bool {

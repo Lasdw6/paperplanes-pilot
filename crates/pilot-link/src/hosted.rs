@@ -9,6 +9,7 @@ pub const USAGE_EVENT_CREDIT: u32 = 32;
 pub struct HostedHello<'a> {
     pub host_id: &'a str,
     pub runtime_revision: &'a str,
+    pub revocation_sequence: u64,
     pub capabilities: &'a [&'static str],
 }
 
@@ -151,4 +152,5 @@ pub(crate) struct ReconcileAck {
     pub session_epoch: u64,
     pub inventory_sequence: u64,
     pub revocation_sequence: u64,
+    pub revocation_watermark: String,
 }

@@ -76,6 +76,15 @@ for case in fixtures["authorization_cases"]:
     assert legacy_allowed(case) == case["allowed"], case
 
 runtime = pinned["conformance.json"]
+for index, sample in enumerate(runtime["samples"]):
+    if sample["schema"] == "RevokeAccess":
+        request = sample["value"]
+        protocol.validate({
+            "type": "hosted.request", "session_epoch": 3, "id": f"binding-{index}",
+            "op": "runtime.hosted.revoke_access",
+            "params": {"request": request, "authorization": "fixture.revocation.signature"},
+        })
+
 seen = set()
 for case, trace in runtime["cases"].items():
     for index, step in enumerate(trace):
@@ -86,6 +95,8 @@ for case, trace in runtime["cases"].items():
             continue
         seen.add(request["schema"])
         params = request["value"]
+        if mapping["op"] == "runtime.hosted.revoke_access":
+            params = {"request": params, "authorization": "fixture.revocation.signature"}
         if mapping["op"] == "runtime.hosted.delete":
             # The runtime may discover local protection after ingress authorized
             # the exact target. It must still refuse the operation.
