@@ -312,7 +312,8 @@
               "operation_id": "op-failed",
               "attempt_key": "attempt-failed"
             },
-            "reason": "readiness_failed"
+            "reason": "readiness_failed",
+            "released_at": "2026-12-03T16:40:00Z"
           }
         }
       },

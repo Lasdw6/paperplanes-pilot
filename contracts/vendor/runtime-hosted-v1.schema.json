@@ -604,8 +604,15 @@
           "type": "string",
           "enum": [
             "readiness_failed",
-            "creation_failed"
+            "creation_failed",
+            "interrupted_create",
+            "policy_denied"
           ]
+        },
+        "released_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
         }
       },
       "additionalProperties": false
