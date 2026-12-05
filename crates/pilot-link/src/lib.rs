@@ -36,7 +36,10 @@ use x509_parser::{extensions::GeneralName, prelude::*};
 
 mod hosted;
 mod renewal;
-pub use hosted::{HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest};
+pub use hosted::{
+    HEALTH_CAPABILITY, HealthReport, HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome,
+    HostedRequest, OPERATIONS_CAPABILITY,
+};
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
 
@@ -289,7 +292,16 @@ pub trait Handler: Sync {
         true
     }
 
-    async fn hosted_report(&self, _epoch: u64, _sequence: u64) -> Result<Value, HandlerError> {
+    fn host_operation(&self, _text: &str, _epoch: u64) -> bool {
+        false
+    }
+
+    async fn hosted_report(
+        &self,
+        _epoch: u64,
+        _sequence: u64,
+        _health: Option<HealthReport>,
+    ) -> Result<Value, HandlerError> {
         Err(HandlerError)
     }
 
@@ -709,6 +721,7 @@ impl Link {
                             &cancellation,
                             &mut ingress,
                             hosted,
+                            validity.map(|validity| validity.expires_at),
                             SessionRenewal {
                                 session: renewal.map(|(renewal, validity)| RenewalSession::new(renewal, &self.identity, validity, retry_after)),
                                 requests: &mut control.requests,
@@ -789,9 +802,13 @@ struct HostedSession {
 
 impl HostedSession {
     fn supports(&self, op: HostedOp) -> bool {
+        self.has_capability(op.capability())
+    }
+
+    fn has_capability(&self, capability: &str) -> bool {
         self.capabilities
             .iter()
-            .any(|feature| feature == op.capability())
+            .any(|feature| feature == capability)
     }
 
     fn reconciliation_matches(
@@ -828,6 +845,14 @@ impl HostedSession {
         }
         let frame: Frame = serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
         match frame.kind.as_str() {
+            "host.operation.request" => {
+                if !self.has_capability(OPERATIONS_CAPABILITY)
+                    || !self.reconciled
+                    || !handler.host_operation(text, self.epoch)
+                {
+                    return Err(ConnectionError::Message);
+                }
+            }
             "hosted.request" => {
                 let request: HostedRequest =
                     serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
@@ -895,6 +920,7 @@ async fn session<'a>(
     cancellation: &'a Cancellation,
     ingress: &mut Ingress,
     mut hosted: Option<HostedSession>,
+    certificate_expires_at_unix: Option<u64>,
     mut renewal: SessionRenewal<'_, '_>,
 ) -> Result<Option<Credentials>, ConnectionError> {
     let mut tick = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
@@ -903,10 +929,17 @@ async fn session<'a>(
     ingress_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut next_seq = 0_u32;
     let mut heartbeat = None;
+    let health = hosted
+        .as_ref()
+        .filter(|session| session.has_capability(HEALTH_CAPABILITY))
+        .map(|session| HealthReport {
+            certificate_expires_at_unix,
+            operations: session.has_capability(OPERATIONS_CAPABILITY),
+        });
     let mut report = hosted
         .as_ref()
         .filter(|session| session.supports(HostedOp::List))
-        .map(|session| handler.hosted_report(session.epoch, 1));
+        .map(|session| handler.hosted_report(session.epoch, 1, health));
 
     loop {
         tokio::select! {
@@ -915,7 +948,7 @@ async fn session<'a>(
             _ = ingress_tick.tick() => ingress.finish_window(handler)?,
             _ = tick.tick() => {
                 if let Some(session) = &hosted && session.supports(HostedOp::List) && report.is_none() {
-                    report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1));
+                    report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health));
                 }
                 if let Some((_, sent)) = heartbeat {
                     if Instant::now() - sent >= HEARTBEAT_TIMEOUT {
