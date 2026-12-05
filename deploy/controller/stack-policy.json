@@ -1,0 +1,17 @@
+{
+  "Statement": [
+    { "Effect": "Allow", "Action": "Update:*", "Principal": "*", "Resource": "*" },
+    {
+      "Effect": "Deny",
+      "Action": ["Update:Replace", "Update:Delete"],
+      "Principal": "*",
+      "Resource": [
+        "LogicalResourceId/Controller",
+        "LogicalResourceId/ControllerLaunch",
+        "LogicalResourceId/ControllerRole",
+        "LogicalResourceId/ControllerProfile",
+        "LogicalResourceId/StatusRole"
+      ]
+    }
+  ]
+}
