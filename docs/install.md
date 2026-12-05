@@ -22,18 +22,21 @@ tar -xzf "$archive"
 sudo install -m 0755 pilot-linux-x86_64/pilot /usr/local/bin/pilot
 ```
 
-If the Pilot host has no GitHub CLI credentials, run the download, checksum and attestation commands on your workstation. Capture the digest of the attested archive with `sha256sum "$archive"`. Download the same pinned archive on the Pilot host and compare it with that digest before unpacking it.
+If the Pilot host has no GitHub CLI credentials, run the download, checksum and attestation commands on your workstation. Capture the digest of the attested archive with `sha256sum "$archive"`. On the Pilot host, run the following as one Bash block from a private staging directory. It downloads the same pinned archive and verifies it before unpacking it.
 
-```sh
+```bash
+(
+set -euo pipefail
 umask 077
 version='REPLACE_WITH_RELEASE_TAG'
 archive=pilot-linux-x86_64.tar.gz
 verified_sha256='REPLACE_WITH_VERIFIED_SHA256'
 curl --fail --silent --show-error --location --proto '=https' \
   "https://github.com/Lasdw6/paperplanes-pilot/releases/download/$version/$archive" -o "$archive"
-printf '%s  %s\n' "$verified_sha256" "$archive" | sha256sum --check
+printf '%s  %s\n' "$verified_sha256" "$archive" | sha256sum --strict --check
 tar -xzf "$archive"
 sudo install -m 0755 pilot-linux-x86_64/pilot /usr/local/bin/pilot
+)
 ```
 
 ## 2. Enroll and start Pilot
