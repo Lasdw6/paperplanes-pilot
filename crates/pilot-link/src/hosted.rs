@@ -4,6 +4,14 @@ use serde_json::{Value, json, value::RawValue};
 
 pub(crate) const SUBPROTOCOL: &str = "paperplanes.pilot.v1";
 pub(crate) const AUTHORITY_CAPABILITY: &str = "hosted.authority_proof.v1";
+pub const HEALTH_CAPABILITY: &str = "hosted.health.v1";
+pub const OPERATIONS_CAPABILITY: &str = "hosted.operations.v1";
+
+#[derive(Clone, Copy)]
+pub struct HealthReport {
+    pub certificate_expires_at_unix: Option<u64>,
+    pub operations: bool,
+}
 pub const CREATE_CREDIT: u32 = 1;
 pub const USAGE_EVENT_CREDIT: u32 = 32;
 

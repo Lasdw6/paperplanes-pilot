@@ -185,3 +185,22 @@ with `typ=pp-revocation-watermark+jwt` and
 session epoch, hello nonce and committed sequence. Both proofs use the locally
 pinned ingress authorizer keys and include the pinned issuer, `iat` and
 `exp` with a maximum lifetime of 30 seconds.
+### Host health and operations
+
+Pilot advertises `hosted.health.v1` and includes the optional `telemetry`
+object in inventory snapshots when the console selects it. Runtime liveness
+comes from the local health endpoint, VM count comes from runtime inventory,
+and Linux reports available and total memory and filesystem bytes. Missing
+measurements are null. The runtime install reports the release tag and sandbox
+filesystem through its local install records. Certificate validity comes from
+the active renewal configuration when available. Pilot version comes from hello.
+
+Hosted Pilots with a local executor inbox may also negotiate
+`hosted.operations.v1`. After reconciliation, the console sends
+`host.operation.request` on the same mTLS link, with the account, host, and
+session epoch from the authenticated enrollment. Its `command.kind` identifies
+the operation. An upgrade command contains a UUID, a release tag, and a SHA-256
+pin per component. Acceptance and progress are reported as `operation` in
+successive inventory snapshots. The UUID survives reconnects and repeats are
+idempotent. The host executor independently checks customer-installed release
+pins before accessing a release.

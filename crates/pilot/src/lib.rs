@@ -478,17 +478,55 @@ impl<R: Runtime> Handler for Pilot<R> {
                 .is_some_and(|hosted| hosted.clean_request_id(id))
     }
 
-    async fn hosted_report(&self, epoch: u64, sequence: u64) -> Result<Value, HandlerError> {
+    fn host_operation(&self, text: &str, epoch: u64) -> bool {
+        !self.runtime.contains_credential(text.as_bytes())
+            && self.hosted.as_ref().is_some_and(|hosted| {
+                hosted.clean_request_id(text)
+                    && hosted::operations::enqueue(
+                        text,
+                        epoch,
+                        &self.identity,
+                        hosted.hello().host_id,
+                    )
+            })
+    }
+
+    async fn hosted_report(
+        &self,
+        epoch: u64,
+        sequence: u64,
+        health: Option<pilot_link::HealthReport>,
+    ) -> Result<Value, HandlerError> {
         let hosted = self.hosted.as_ref().ok_or(HandlerError)?;
-        let (_, active) = tokio::join!(hosted.prepare_data(), self.runtime.list_sandboxes());
-        let healthy = active.is_ok();
-        let active = active.map_or(0, |items| {
+        let (_, active, runtime_health) = tokio::join!(
+            hosted.prepare_data(),
+            self.runtime.list_sandboxes(),
+            self.runtime.health(),
+        );
+        let active = active.ok().map(|items| {
             items
                 .iter()
                 .filter(|sandbox| sandbox.summary.state != SandboxState::Dead)
                 .count() as u64
         });
-        Ok(hosted.report(epoch, sequence, healthy, active))
+        let mut report = hosted.report(
+            epoch,
+            sequence,
+            runtime_health.is_ok() && active.is_some(),
+            active.unwrap_or_default(),
+        );
+        if let Some(health) = health {
+            report["telemetry"] = hosted::health::report(health, runtime_health.is_ok(), active);
+            if health.operations
+                && let Some((operation, draining)) = hosted::operations::status()
+            {
+                report["operation"] = operation;
+                if draining {
+                    report["draining"] = json!(true);
+                }
+            }
+        }
+        Ok(report)
     }
 
     async fn handle_hosted(

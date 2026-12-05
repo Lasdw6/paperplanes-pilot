@@ -22,6 +22,7 @@ CapabilityBoundingSet=
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectSystem=strict
+ReadWritePaths=-/var/lib/paperplanes-host-ops/inbox
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

@@ -1,12 +1,15 @@
 mod authority;
 mod enrollment;
+pub(crate) mod health;
+pub(crate) mod operations;
 mod schema;
 mod state;
 
 pub use enrollment::EnrollmentError;
 use enrollment::{Enrollment, verified_claims};
 use pilot_link::{
-    Cancellation, HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
+    Cancellation, HEALTH_CAPABILITY, HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome,
+    HostedRequest, OPERATIONS_CAPABILITY,
 };
 use pilot_proto::{ErrorCode, Identity, MAX_SAFE_JSON_INTEGER, Op, Params, unix_ms};
 use reqwest::{Method, StatusCode};
@@ -33,6 +36,8 @@ const CAPABILITIES: &[&str] = &[
     authority::CAPABILITY,
     "hosted.customer_delete.v1",
     "hosted.signers.v1",
+    HEALTH_CAPABILITY,
+    OPERATIONS_CAPABILITY,
 ];
 
 fn authorization_fresh(issued: u64, expires: u64, now: u64) -> bool {
@@ -177,7 +182,11 @@ impl Hosted {
             host_id: &self.enrollment.host_id,
             runtime_revision: &REVISION,
             revocation_sequence: self.revocation_sequence().unwrap_or(0),
-            capabilities: CAPABILITIES,
+            capabilities: if operations::enabled() {
+                CAPABILITIES
+            } else {
+                &CAPABILITIES[..CAPABILITIES.len() - 1]
+            },
         }
     }
 

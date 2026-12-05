@@ -34,7 +34,7 @@ pub struct Renewal {
 #[derive(Clone, Copy)]
 pub(super) struct Validity {
     renew_at: u64,
-    expires_at: u64,
+    pub(super) expires_at: u64,
 }
 
 impl Validity {
