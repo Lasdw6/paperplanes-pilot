@@ -38,6 +38,7 @@ class BootstrapTests(unittest.TestCase):
         self.assertTrue(volume["Encrypted"] and volume["DeleteOnTermination"])
         script = launch["UserData"]["Fn::Base64"]["Fn::Sub"]
         self.assertIn(ORIGIN, script)
+        self.assertIn("sshd.service amazon-ssm-agent.service", script)
         self.assertIn('allowed_ops = ["pilot.info"]', script)
         self.assertFalse(any(item.get("DeletionPolicy") == "Retain" for item in resources.values()))
 

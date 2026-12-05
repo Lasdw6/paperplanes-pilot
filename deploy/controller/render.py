@@ -32,6 +32,11 @@ def user_data(origin):
     return f"""#!/bin/bash
 set -eu
 umask 077
+for unit in sshd.service amazon-ssm-agent.service dnf-makecache.timer; do
+  if systemctl cat "$unit" >/dev/null 2>&1; then
+    systemctl mask --now "$unit"
+  fi
+done
 install -d -m 0700 /opt/pilot-controller
 cat >/opt/pilot-controller/config.json <<'PILOT_CONFIG'
 {config}

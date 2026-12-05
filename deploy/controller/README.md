@@ -4,7 +4,8 @@ The controller enrolls with Paperplanes from a dedicated management VPC in
 `us-east-1` or `us-east-2`. The stack creates one on-demand `t3.nano`, an 8 GiB
 encrypted gp3 root disk, and a public IPv4 address. AWS bills for all three and
 for applicable data transfer. There are no ingress rules, SSH keys, NAT gateways,
-or workload hosts. The security group allows outbound TCP 443. The bootstrap
+or workload hosts. Bootstrap masks the AMI's SSH and Systems Manager services.
+The security group allows outbound TCP 443. The bootstrap
 and Pilot client use the pinned `pilot.paperplanes.sh` origin. The AWS VPC
 resolver and link-local IMDSv2 are needed to start up.
 
