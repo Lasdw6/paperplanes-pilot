@@ -12,14 +12,15 @@ resolver and link-local IMDSv2 are needed to start up.
 ## Install
 
 Use the account owner's CloudFormation quick-create link. Select **Preserve
-successfully provisioned resources** on failure, enable termination protection,
-and acknowledge the named IAM roles. For CLI deployments, pass
+successfully provisioned resources** on failure and acknowledge the named IAM
+roles. After creation, select the stack and choose **Stack actions → Edit
+termination protection → Enable → Save**. For CLI deployments, pass
 `--disable-rollback --enable-termination-protection` to `create-stack`. Install
 the [stack policy](stack-policy.json) to protect controller resources during
 updates. The Terraform entry point in [terraform](terraform/) applies that
 policy and manages the same CloudFormation stack, so the console verifies the
-same ARN and instance. Enable AWS stack termination protection after Terraform
-creates the stack. Use the Terraform entry point for new attempts, or import
+same ARN and instance. Follow the same termination protection steps after
+Terraform creates the stack. Use the Terraform entry point for new attempts, or import
 an existing stack before managing it with Terraform.
 
 The instance profile has no AWS action grants. The separate status role trusts
@@ -30,7 +31,9 @@ the setup attempt, instance ID, External ID, and CSR digest. The console
 relays the proof to STS and checks the resulting role and instance against the
 completed stack. It issues a two-minute token bound to the same fields. The
 second signed request also covers that token, which the console consumes
-atomically with certificate issuance.
+atomically with certificate issuance. The local bootstrap configuration carries
+the External ID so both proof requests can bind to the reviewed attempt. If the
+mint response is lost, the timer retries when the outstanding token expires.
 
 The controller creates the private key and stable CSR locally. It checks the
 returned client certificate against the key, enrollment identity, and signing
