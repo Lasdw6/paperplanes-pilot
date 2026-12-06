@@ -227,7 +227,7 @@ class Host:
                 raise ValueError('no matching host installation to verify')
             key = previous['host_key']
         else:
-            output = self.retry(lambda: self.ssm(instance_id, 'cloud-init status --wait >/dev/null\n' + PUBLIC_KEYS, 240))
+            output = self.retry(lambda: self.ssm(instance_id, 'cloud-init status --wait >/dev/null\n' + PUBLIC_KEYS, 480), seconds=510)
             csr, footer, keys = output.partition('-----END CERTIFICATE REQUEST-----\n')
             authority, ssh_key = keys.splitlines()
             key = ' '.join(ssh_key.split()[:2])
