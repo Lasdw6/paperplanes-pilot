@@ -57,6 +57,8 @@ Create a root-owned `/etc/pilot/fleet-host.json` with mode `0600`. Set
 `gateway_url` (an HTTPS origin), the controller's `controller_cert` and
 `controller_key`, and `gateway_ca` for a private gateway CA. Set `trust_file`
 and `trust_sha256` from the independently verified hosted enrollment document.
+Use `sha256-<digest>` for the hosted profile revision. It carries the same
+digest as Terraform's `sha256:<digest>` pin in the runtime's identifier format.
 For private mode set the `private_tls` paths `certificate`, `key` and `trust_ca`.
 Set `spot_ceiling_hourly_usd` to the separately authorized hourly Spot price.
 
@@ -93,6 +95,11 @@ sudo python3 /usr/local/lib/pilot/fleet_gate.py --confirm-teardown "$operation_i
 
 A dispatch interrupted after recording its fence goes to recovery. Use
 read-only reconciliation to check the receipt, then get a fresh approval for
-any additional cloud mutations. The backend and controller are outside the
+any additional cloud mutations. If Terraform completed and only host setup
+was interrupted, the customer operator can retry `fleet_host.py
+enroll-and-verify` with that operation's private `handoff.json`. The existing
+receipt, certificate authority pin, and canary idempotency key remain bound
+to the original approval. Reconcile from the console after host setup succeeds.
+The backend and controller are outside the
 fleet destroy plan. Their removal needs a separate customer action after
 fleet teardown and enrollment revocation.

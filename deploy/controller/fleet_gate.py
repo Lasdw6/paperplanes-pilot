@@ -150,7 +150,9 @@ class Gate:
 
     def environment(self, phase):
         role = self.config["authority"][phase]
-        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": self.config["aws_home"], "AWS_PROFILE": role["profile"],
+        aws_files = Path(self.config["aws_home"]) / ".aws"
+        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "AWS_CONFIG_FILE": str(aws_files / "config"),
+               "AWS_SHARED_CREDENTIALS_FILE": str(aws_files / "credentials"), "AWS_PROFILE": role["profile"],
                "AWS_PAGER": "", "TF_IN_AUTOMATION": "1"}
         identity = json.loads(run("aws", "--profile", role["profile"], "--region", self.config["deployment"]["region"],
                                   "sts", "get-caller-identity", env=env, timeout=30))
@@ -222,7 +224,8 @@ class Gate:
         saved = operation / "plan.tfplan"
         receipt = operation / "receipt.json"
         write(raw, deployment)
-        self.hook("preflight", raw)
+        if action == "apply":
+            self.hook("preflight", raw)
         write(tfvars, json.loads(self.runtime(env, "compile-manifest", raw)))
         backend = operation / "backend.hcl"
         backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner"))
@@ -295,7 +298,8 @@ class Gate:
                 raise ValueError("local destructive approval does not match this manifest")
             self.hook("drain-check", receipt)
         env = self.environment(action)
-        self.hook("preflight", operation / "deployment.json")
+        if action == "apply":
+            self.hook("preflight", operation / "deployment.json")
         if self.state_version(env) != (manifest["state_lineage"], manifest["state_serial"]):
             raise ValueError("state changed after the saved plan was prepared")
         if manifest["expires_at_ms"] <= time.time() * 1000:

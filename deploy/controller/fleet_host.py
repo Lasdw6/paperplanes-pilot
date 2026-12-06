@@ -69,7 +69,9 @@ class Host:
         self.region = self.deployment['region']
         self.name = self.deployment['name']
         self.aws_args = ['aws', '--profile', config['profile'], '--region', self.region]
-        self.env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'HOME': gate['aws_home'], 'AWS_PAGER': ''}
+        aws_files = Path(gate['aws_home']) / '.aws'
+        self.env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'AWS_CONFIG_FILE': str(aws_files / 'config'),
+                    'AWS_SHARED_CREDENTIALS_FILE': str(aws_files / 'credentials'), 'AWS_PAGER': ''}
         self.cache = STATE / 'private/host-enrollment.json'
         identity = self.aws('sts', 'get-caller-identity')
         if identity['Account'] != self.account or not identity['Arn'].startswith(config['session_arn_prefix'] + '/'):
@@ -127,11 +129,13 @@ class Host:
             raise ValueError('host trust document changed')
         trust = json.loads(raw)
         endpoint = self.deployment['endpoint']
+        # Terraform pins a digest. The hosted runtime requires its revision identifier without a colon.
+        profile_revision = self.deployment['profile_revision'].replace('sha256:', 'sha256-', 1)
         if (trust['account_id'] != self.gate['account_id'] or trust['host_id'] != self.gate['host_id']
                 or trust['data_origin'] != 'https://' + endpoint['hostname']
                 or trust['max_sandboxes'] != self.deployment['max_sandboxes']
                 or trust['placement']['region'] != self.region
-                or trust['profiles'][0]['profile_revision'] != self.deployment['profile_revision']):
+                or trust['profiles'][0]['profile_revision'] != profile_revision):
             raise ValueError('host trust is outside the installation scope')
         if endpoint['mode'] == 'private':
             tls = self.config['private_tls']
@@ -234,8 +238,8 @@ class Host:
             enrollment = self.retry(lambda: self.api('enroll', context, authority_key=authority, csr_pem=csr + footer))
             write(self.cache, {key_name: context[key_name] for key_name in ('operation_id', 'manifest_sha256', 'instance_id')} | {'host_key': key})
             options = self.install_options(enrollment)
-            self.remote(instance_id, 'enroll', key, {**probe, **options, 'enrollment': enrollment,
-                                                     'trust': trust, 'trust_sha256': digest(trust), 'tls': tls})
+            bundle = {**probe, **options, 'enrollment': enrollment, 'trust': trust, 'trust_sha256': digest(trust), 'tls': tls}
+            self.retry(lambda: self.remote(instance_id, 'enroll', key, bundle), seconds=45)
         self.retry(lambda: self.api('status', context)['verified'])
         result = self.remote(instance_id, 'verify' if verify_only else 'probe', key, probe)
         if result.get('verified') is not True:

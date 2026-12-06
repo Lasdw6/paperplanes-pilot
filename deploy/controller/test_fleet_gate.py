@@ -74,7 +74,7 @@ class GateTests(unittest.TestCase):
             self.assertEqual([call.args[1] for call in gate.runtime.call_args_list], ["destroy", "verify-empty"])
             self.assertEqual([call.args[1] for call in gate.emit.call_args_list], ["destroying", "empty"])
             self.assertEqual([call.args[0] for call in gate.hook.call_args_list],
-                             ["drain-check", "preflight", "teardown-complete"])
+                             ["drain-check", "teardown-complete"])
 
     def test_drain_refusal_prevents_terraform_dispatch_with_both_approvals(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -116,6 +116,26 @@ class GateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'protected or retained'):
                 host.drain({'account_id': host.account, 'region': host.region, 'name': host.name, 'instance_id': instance_id})
             host.remote.assert_not_called()
+
+    def test_hosted_profile_uses_the_same_digest_as_the_terraform_contract(self):
+        host = Host.__new__(Host)
+        host.region = 'us-east-2'
+        host.gate = {'account_id': 'tenant', 'host_id': 'fleet-host'}
+        revision = 'a' * 64
+        host.deployment = {'endpoint': {'mode': 'public', 'hostname': 'sandbox.example'},
+                           'max_sandboxes': 2, 'profile_revision': 'sha256:' + revision}
+        trust = {'account_id': 'tenant', 'host_id': 'fleet-host', 'data_origin': 'https://sandbox.example',
+                 'max_sandboxes': 2, 'placement': {'region': host.region},
+                 'profiles': [{'profile_revision': 'sha256-' + revision}]}
+        expected = encoded(trust)
+        host.config = {'trust_file': '/fixture/hosted.json', 'trust_sha256': digest(expected)}
+        with patch('fleet_host.protected', return_value=expected):
+            self.assertEqual(host.trust(), (expected, None))
+        trust['profiles'][0]['profile_revision'] = 'sha256-' + 'b' * 64
+        wrong = encoded(trust)
+        host.config['trust_sha256'] = digest(wrong)
+        with patch('fleet_host.protected', return_value=wrong), self.assertRaises(ValueError):
+            host.trust()
 
     def test_recovery_reconstructs_handoff_without_replaying_apply(self):
         with tempfile.TemporaryDirectory() as scratch:

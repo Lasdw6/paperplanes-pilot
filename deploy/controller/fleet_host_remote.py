@@ -49,7 +49,8 @@ def enroll(document):
             if document.get('console_ca'):
                 bundle.writestr('console-ca.pem', document['console_ca'])
         write(stage / 'trust.json', document['trust'])
-        args = ['/usr/local/sbin/paperplanes-enroll', str(stage / 'pilot.zip'), str(stage / 'trust.json'), document['trust_sha256']]
+        args = ['/usr/bin/timeout', '--kill-after=5s', '120s', '/usr/local/sbin/paperplanes-enroll',
+                str(stage / 'pilot.zip'), str(stage / 'trust.json'), document['trust_sha256']]
         console_ca = stage / 'console-ca.pem'
         if document.get('console_ca'):
             write(console_ca, document['console_ca'])
