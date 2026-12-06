@@ -9,6 +9,16 @@ permissions:
   contents: read
 
 jobs:
+  controller:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m unittest discover -s deploy/controller
+      - run: pip install cfn-lint==1.61.0
+      - run: cfn-lint -r us-east-1 us-east-2 -t deploy/controller/controller.json
   rust:
     runs-on: ubuntu-latest
     steps:

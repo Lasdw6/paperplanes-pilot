@@ -1,0 +1,65 @@
+# Pilot controller on AWS
+
+The controller enrolls with Paperplanes from a dedicated management VPC in
+`us-east-1` or `us-east-2`. The stack creates one on-demand `t3.nano`, an 8 GiB
+encrypted gp3 root disk, and a public IPv4 address. AWS bills for all three and
+for applicable data transfer. There are no ingress rules, SSH keys, NAT gateways,
+or workload hosts. Bootstrap masks the AMI's SSH and Systems Manager services.
+The security group allows outbound TCP 443. The bootstrap
+and Pilot client use the pinned `pilot.paperplanes.sh` origin. The AWS VPC
+resolver and link-local IMDSv2 are needed to start up.
+
+## Install
+
+Use the account owner's CloudFormation quick-create link. Select **Preserve
+successfully provisioned resources** on failure and acknowledge the named IAM
+roles. After creation, select the stack and choose **Stack actions → Edit
+termination protection → Enable → Save**. For CLI deployments, pass
+`--disable-rollback --enable-termination-protection` to `create-stack`. Install
+the [stack policy](stack-policy.json) to protect controller resources during
+updates. The Terraform entry point in [terraform](terraform/) applies that
+policy and manages the same CloudFormation stack, so the console verifies the
+same ARN and instance. Follow the same termination protection steps after
+Terraform creates the stack. Use the Terraform entry point for new attempts, or import
+an existing stack before managing it with Terraform.
+
+The instance profile has no AWS action grants. The separate status role trusts
+the designated Paperplanes verifier using the attempt's External ID and can
+describe only its own stack. The instance reads its temporary profile
+credentials with IMDSv2 and signs a regional AWS STS identity request covering
+the setup attempt, instance ID, External ID, and CSR digest. The console
+relays the proof to STS and checks the resulting role and instance against the
+completed stack. It issues a two-minute token bound to the same fields. The
+second signed request also covers that token, which the console consumes
+atomically with certificate issuance. The local bootstrap configuration carries
+the External ID so both proof requests can bind to the reviewed attempt. If the
+mint response is lost, the timer retries when the outstanding token expires.
+
+The controller creates the private key and stable CSR locally. It checks the
+returned client certificate against the key, enrollment identity, and signing
+CA. Bootstrap retries can recover the original leaf with the same key and
+instance. The controller preserves its identity on the encrypted disk and
+starts the pinned Pilot release using the existing outbound mTLS protocol and
+a local policy granting only `pilot.info`. A replacement instance needs a new
+setup attempt and certificate. Use the console to revoke the old enrollment.
+
+## Release and teardown
+
+Publish the rendered [controller template](controller.json) as an immutable
+versioned object. The renderer pins the regional AMI, gateway origin, release
+archive digest, and local policy. Run `python deploy/controller/render.py` after
+reviewing changes to the renderer or bootstrap. `--test-origin` is for disposable
+local-console fixtures.
+
+After the AWS admin approves teardown, disable termination protection and delete
+the stack. CloudFormation removes the instance, root disk, network, and both
+stack roles. Verify the recorded physical resource IDs are gone and revoke the
+controller enrollment in the console. CloudFormation retains its own deleted
+stack history. This stack stores its bootstrap state on the controller disk.
+Fleet provisioning, its approval gate, and its Terraform state backend are
+additional onboarding work.
+
+```sh
+python -B -m unittest discover -s deploy/controller
+cfn-lint -r us-east-1 us-east-2 -t deploy/controller/controller.json
+```
