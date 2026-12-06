@@ -69,6 +69,9 @@
         },
         "cert_renewal": {
           "type": "boolean"
+        },
+        "fleet_operations": {
+          "type": "boolean"
         }
       }
     },

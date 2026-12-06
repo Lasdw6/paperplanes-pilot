@@ -87,6 +87,11 @@ enum Command {
         #[arg(long, default_value = ADMIN_SOCKET)]
         admin_socket: PathBuf,
     },
+    /// Verify an exact fleet manifest against keys installed by the customer gate
+    VerifyFleetApproval {
+        #[arg(long)]
+        trust: PathBuf,
+    },
     /// Request early certificate renewal from the running service
     #[cfg(unix)]
     Renew {
@@ -137,6 +142,8 @@ enum Error {
     Admin(#[from] std::io::Error),
     #[error("Pilot status reported a problem")]
     Status,
+    #[error("fleet approval or local trust was invalid")]
+    FleetApproval,
     #[error(transparent)]
     Handler(#[from] pilot_link::HandlerError),
 }
@@ -181,6 +188,40 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         }
         Command::Version => {
             println!("pilot {}", env!("CARGO_PKG_VERSION"));
+        }
+        Command::VerifyFleetApproval { trust } => {
+            use std::io::Read;
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Proof {
+                manifest: String,
+                assertion: pilot_guard::FleetAssertion,
+            }
+            let load = || -> Option<(Vec<pilot_guard::FleetPasskey>, Proof)> {
+                let mut trusted = Vec::new();
+                std::fs::File::open(trust)
+                    .ok()?
+                    .take(64 * 1024)
+                    .read_to_end(&mut trusted)
+                    .ok()?;
+                let mut proof = Vec::new();
+                std::io::stdin()
+                    .lock()
+                    .take(256 * 1024)
+                    .read_to_end(&mut proof)
+                    .ok()?;
+                Some((
+                    serde_json::from_slice(&trusted).ok()?,
+                    serde_json::from_slice(&proof).ok()?,
+                ))
+            };
+            let (keys, proof) = load().ok_or(Error::FleetApproval)?;
+            if !keys
+                .iter()
+                .any(|key| key.verifies(&proof.assertion, proof.manifest.as_bytes()))
+            {
+                return Err(Error::FleetApproval);
+            }
         }
         Command::InitState { config } => {
             let config = Config::load(&config)?;

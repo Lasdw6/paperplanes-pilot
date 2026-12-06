@@ -296,6 +296,18 @@ pub trait Handler: Sync {
         false
     }
 
+    fn fleet_operations(&self) -> bool {
+        false
+    }
+
+    fn fleet_operation(&self, _message: &str) -> bool {
+        false
+    }
+
+    fn fleet_progress(&self) -> Option<Value> {
+        None
+    }
+
     async fn hosted_report(
         &self,
         _epoch: u64,
@@ -500,6 +512,7 @@ impl Link {
         &self,
         tls: Arc<ClientConfig>,
         hosted: Option<HostedHello<'_>>,
+        fleet_operations: bool,
     ) -> Result<(Socket, bool, Option<HostedSession>), ConnectionError> {
         if self.url.scheme() != "wss" {
             return Err(ConnectionError::Connect);
@@ -564,19 +577,23 @@ impl Link {
                 Some(hello)
             }
             (Some(SUBPROTOCOL), _) => {
-                send(
-                    &mut socket,
-                    FromPilot::Hello {
-                        identity: self.identity.clone(),
-                        versions: vec![VERSION.into()],
-                        capabilities: self.capabilities.clone(),
-                        allowed_ops: Some(self.capabilities.clone()),
-                        allowed_profiles: Some(self.allowed_profiles.clone()),
-                        pilot_version: self.pilot_version.into(),
-                        cert_renewal: self.renewal.is_some(),
-                    },
-                )
-                .await?;
+                let hello = FromPilot::Hello {
+                    identity: self.identity.clone(),
+                    versions: vec![VERSION.into()],
+                    capabilities: self.capabilities.clone(),
+                    allowed_ops: Some(self.capabilities.clone()),
+                    allowed_profiles: Some(self.allowed_profiles.clone()),
+                    pilot_version: self.pilot_version.into(),
+                    cert_renewal: self.renewal.is_some(),
+                };
+                if fleet_operations {
+                    let mut hello =
+                        serde_json::to_value(hello).map_err(|_| ConnectionError::Message)?;
+                    hello["fleet_operations"] = json!(true);
+                    send_value(&mut socket, &hello).await?;
+                } else {
+                    send(&mut socket, hello).await?;
+                }
                 None
             }
             _ => return Err(ConnectionError::Negotiation),
@@ -651,7 +668,7 @@ impl Link {
             let attempt_tls = candidate.as_ref().map_or(&tls, |(pair, _)| &pair.tls);
             let connected = tokio::select! {
                 _ = shutdown.changed() => return Ok(()),
-                result = timeout(CONNECT_TIMEOUT, self.connect(attempt_tls.clone(), handler.hosted_hello())) => {
+                result = timeout(CONNECT_TIMEOUT, self.connect(attempt_tls.clone(), handler.hosted_hello(), handler.fleet_operations())) => {
                     result.unwrap_or(Err(ConnectionError::Connect))
                 }
             };
@@ -956,6 +973,9 @@ async fn session<'a>(
                     }
                 } else {
                     send(socket, FromPilot::Heartbeat { seq: next_seq }).await?;
+                    if hosted.is_none() && let Some(progress) = handler.fleet_progress() {
+                        send_value(socket, &progress).await?;
+                    }
                     heartbeat = Some((next_seq, Instant::now()));
                     next_seq = next_seq.wrapping_add(1);
                 }
@@ -995,6 +1015,21 @@ async fn session<'a>(
                             && session.receive(socket, &text, handler, &mut pending.hosted, cancellation).await?
                         {
                             continue;
+                        }
+                        if hosted.is_none() && handler.fleet_operations() {
+                            #[derive(Deserialize)]
+                            struct MessageType {
+                                #[serde(rename = "type")]
+                                kind: String,
+                            }
+                            if serde_json::from_str::<MessageType>(&text)
+                                .is_ok_and(|message| message.kind == "fleet.operation.request")
+                            {
+                                if !handler.fleet_operation(&text) {
+                                    return Err(ConnectionError::Message);
+                                }
+                                continue;
+                            }
                         }
                         match serde_json::from_str(&text).map_err(|_| ConnectionError::Message)? {
                         FromConsole::Request { request } => {
