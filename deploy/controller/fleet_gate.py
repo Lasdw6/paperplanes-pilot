@@ -170,6 +170,8 @@ class Gate:
         if not raw:
             return None, 0
         state = json.loads(raw)
+        if state["lineage"] == "" and state["serial"] == 0 and not state["resources"]:
+            return None, 0
         return state["lineage"], state["serial"]
 
     def pin_module(self):

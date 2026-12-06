@@ -11,6 +11,11 @@ from fleet_host import Host
 
 
 class GateTests(unittest.TestCase):
+    def test_seeded_empty_terraform_state_has_no_lineage(self):
+        gate = Gate.__new__(Gate)
+        gate.terraform = Mock(return_value='{"lineage":"","serial":0,"resources":[]}')
+        self.assertEqual(gate.state_version({}), (None, 0))
+
     def test_local_deployment_has_to_match_the_reviewed_revision(self):
         local = {
             "account_id": "123456789012", "region": "us-east-2", "instance_type": "c8i.4xlarge",
