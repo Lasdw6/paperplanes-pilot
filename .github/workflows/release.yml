@@ -3,12 +3,19 @@ name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version of the draft release with an accepted reliability report on main
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 jobs:
   release:
+    if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -27,7 +34,7 @@ jobs:
           subject-path: |
             dist/pilot-linux-x86_64.tar.gz
             dist/SHA256SUMS
-      - name: Publish GitHub Release
+      - name: Stage GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -35,5 +42,32 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             flags+=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes "${flags[@]}" \
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes --draft "${flags[@]}" \
             dist/pilot-linux-x86_64.tar.gz dist/SHA256SUMS
+  publish:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Attach accepted reliability report and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          test "$(gh release view "$RELEASE_VERSION" --json isDraft --jq .isDraft)" = true
+          report="docs/reliability/$RELEASE_VERSION.md"
+          grep -Fx "<!-- paperplanes-reliability pilot $RELEASE_VERSION accepted -->" "$report"
+          sha=$(git rev-parse --verify "refs/tags/$RELEASE_VERSION^{commit}")
+          gh release download "$RELEASE_VERSION" -p SHA256SUMS -D "$RUNNER_TEMP"
+          digest=$(awk '$2 == "pilot-linux-x86_64.tar.gz" { print $1 }' "$RUNNER_TEMP/SHA256SUMS")
+          [[ "$digest" =~ ^[0-9a-f]{64}$ ]]
+          grep -Fx "<!-- tested-artifact $sha $digest -->" "$report"
+          gh release upload "$RELEASE_VERSION" "$report" --clobber
+          gh release edit "$RELEASE_VERSION" --draft=false

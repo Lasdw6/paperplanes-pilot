@@ -2,6 +2,8 @@
 
 Use an x86-64 Ubuntu 24.04 host with systemd and outbound access to the console gateway. Install the compatible [Paperplanes runtime](https://github.com/Lasdw6/Paperplanes/releases) and issue distinct `operate` and `admin` tokens. Keep the runtime on loopback when both services share a host.
 
+Pilot release operators can follow the [release reliability checklist](reliability/README.md) to validate a staged candidate.
+
 If this host will serve the hosted sandbox API, prepare the independently verified trust bundle and enable the runtime's data listener before running setup. [Hosted runtime enrollment](hosted-enrollment.md)
 
 ## 1. Verify and install the Pilot binary
