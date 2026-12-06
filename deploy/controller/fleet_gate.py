@@ -307,8 +307,12 @@ class Gate:
         write(fence, digest(exact))
         self.emit(frame, "destroying" if action == "teardown" else "applying")
         if action == "teardown":
-            self.runtime(env, "destroy", saved, "--sha256", manifest["plan_sha256"],
-                         "--receipt", receipt, "--receipt-sha256", manifest["receipt_sha256"])
+            try:
+                self.runtime(env, "destroy", saved, "--sha256", manifest["plan_sha256"],
+                             "--receipt", receipt, "--receipt-sha256", manifest["receipt_sha256"])
+            except subprocess.CalledProcessError:
+                if not self.finish_detached_address(env, receipt, manifest):
+                    raise
             self.runtime(env, "verify-empty", receipt)
             self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
             self.emit(frame, "empty")
@@ -318,6 +322,56 @@ class Gate:
             self.hook("enroll-and-verify", handoff)
             self.emit(frame, "verified")
         return True
+
+    def finish_detached_address(self, env, receipt, manifest):
+        """Recover an approved NAT address after the rest of Terraform destroy completed."""
+        if digest(receipt.read_bytes()) != manifest["receipt_sha256"]:
+            return False
+        state = json.loads(self.terraform(env, "state", "pull"))
+        version = (state["lineage"], state["serial"])
+        if state["lineage"] != manifest["state_lineage"] or state["serial"] <= manifest["state_serial"]:
+            return False
+        resources = [item for item in state["resources"] if item["mode"] == "managed"]
+        if not resources:
+            return True
+        if len(resources) != 1 or resources[0]["type"] != "aws_eip" or len(resources[0]["instances"]) != 1:
+            return False
+        allocation = resources[0]["instances"][0]["attributes"]["id"]
+        addresses = self.terraform(env, "state", "list").splitlines()
+        if (not re.fullmatch(r"eipalloc-[a-f0-9]{8,17}", allocation) or len(addresses) != 1
+                or {"address": addresses[0], "id": allocation} not in manifest["delete_targets"]
+                or allocation not in read(receipt)["ids"].get("aws_eip", [])):
+            return False
+        deployment = self.config["deployment"]
+        expected = {"Name": deployment["name"], "PaperplanesDeployment": deployment["name"], "ppr.owner": deployment["owner"]}
+        for _ in range(6):
+            address = self.describe_address(env, allocation)
+            if address is None:
+                break
+            tags = {entry["Key"]: entry["Value"] for entry in address["Tags"]}
+            if any(tags.get(key) != value for key, value in expected.items()):
+                return False
+            if not address.get("AssociationId"):
+                run("aws", "--profile", env["AWS_PROFILE"], "--region", manifest["region"], "ec2", "release-address",
+                    "--allocation-id", allocation, env=env, timeout=30)
+                break
+            time.sleep(5)
+        if self.describe_address(env, allocation) is not None or self.state_version(env) != version:
+            return False
+        self.terraform(env, "state", "rm", "-lock-timeout=2m", addresses[0])
+        return True
+
+    def describe_address(self, env, allocation):
+        response = subprocess.run(["aws", "--profile", env["AWS_PROFILE"], "--region", self.config["deployment"]["region"],
+                                   "ec2", "describe-addresses", "--allocation-ids", allocation, "--output", "json"],
+                                  env=env, capture_output=True, text=True, timeout=30)
+        if response.returncode != 0 and "(InvalidAllocationID.NotFound)" in response.stderr:
+            return None
+        response.check_returncode()
+        address, = json.loads(response.stdout)["Addresses"]
+        if address["AllocationId"] != allocation:
+            raise ValueError("address inventory did not match the approved allocation")
+        return address
 
     def capture_handoff(self, env, operation, tfvars):
         receipt = operation / "receipt.json"

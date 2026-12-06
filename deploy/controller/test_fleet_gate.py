@@ -11,6 +11,35 @@ from fleet_host import Host
 
 
 class GateTests(unittest.TestCase):
+    def test_teardown_recovers_only_the_approved_detached_nat_allocation(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            receipt = Path(scratch) / 'receipt.json'
+            allocation = 'eipalloc-0123456789abcdef0'
+            address = 'module.host.aws_eip.nat[0]'
+            write(receipt, {'ids': {'aws_eip': [allocation]}})
+            manifest = {'receipt_sha256': digest(receipt.read_bytes()), 'state_lineage': 'fleet-lineage', 'state_serial': 1,
+                        'delete_targets': [{'address': address, 'id': allocation}], 'region': 'us-east-2'}
+            state = {'lineage': 'fleet-lineage', 'serial': 2, 'resources': [
+                {'mode': 'managed', 'type': 'aws_eip', 'instances': [{'attributes': {'id': allocation}}]}]}
+            gate = Gate.__new__(Gate)
+            gate.config = {'deployment': {'name': 'fleet', 'owner': 'operator'}}
+            gate.terraform = Mock(side_effect=[encoded(state), address, ''])
+            gate.state_version = Mock(return_value=('fleet-lineage', 2))
+            env = {'AWS_PROFILE': 'teardown'}
+            gate.describe_address = Mock(return_value={'Tags': [{'Key': 'Name', 'Value': 'foreign'}]})
+            with patch('fleet_gate.run') as run:
+                self.assertFalse(gate.finish_detached_address(env, receipt, manifest))
+                run.assert_not_called()
+                self.assertEqual(gate.terraform.call_count, 2)
+                gate.terraform.side_effect = [encoded(state), address, '']
+                gate.describe_address.side_effect = [
+                    {'Tags': [{'Key': key, 'Value': value} for key, value in
+                              {'Name': 'fleet', 'PaperplanesDeployment': 'fleet', 'ppr.owner': 'operator'}.items()]}, None]
+                self.assertTrue(gate.finish_detached_address(env, receipt, manifest))
+                run.assert_called_once_with('aws', '--profile', 'teardown', '--region', 'us-east-2', 'ec2', 'release-address',
+                                            '--allocation-id', allocation, env=env, timeout=30)
+                gate.terraform.assert_called_with(env, 'state', 'rm', '-lock-timeout=2m', address)
+
     def test_seeded_empty_terraform_state_has_no_lineage(self):
         gate = Gate.__new__(Gate)
         gate.terraform = Mock(return_value='{"lineage":"","serial":0,"resources":[]}')
