@@ -589,7 +589,10 @@ impl Link {
                 if fleet_operations {
                     let mut hello =
                         serde_json::to_value(hello).map_err(|_| ConnectionError::Message)?;
-                    hello["fleet_operations"] = json!(true);
+                    hello["capabilities"]
+                        .as_array_mut()
+                        .ok_or(ConnectionError::Message)?
+                        .push(json!("fleet.operations.v1"));
                     send_value(&mut socket, &hello).await?;
                 } else {
                     send(&mut socket, hello).await?;
