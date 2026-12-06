@@ -1,11 +1,13 @@
 import hashlib
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 import uuid
 
 from fleet_gate import Gate, deployment_for, digest, encoded, write
+from fleet_host import Host
 
 
 class GateTests(unittest.TestCase):
@@ -35,6 +37,7 @@ class GateTests(unittest.TestCase):
             operation = Path(scratch)
             gate = Gate.__new__(Gate)
             gate.config = {"passkeys": "/fake/trust"}
+            gate.current = {"phase": "prepared"}
             gate.hook = Mock()
             gate.emit = Mock()
             gate.runtime = Mock()
@@ -45,12 +48,18 @@ class GateTests(unittest.TestCase):
                         "state_lineage": "fixture-state", "state_serial": 1}
             exact = encoded(manifest)
             write(operation / "prepared.json", exact)
+            write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
             frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": manifest["revision_sha256"],
                      "command": {"manifest": exact, "assertion": {}}}
-            with patch("fleet_gate.run"):
-                gate.execute(frame, operation)
+            with patch("fleet_gate.run") as run:
+                self.assertFalse(gate.execute(frame, operation))
                 gate.runtime.assert_not_called()
-                gate.emit.assert_not_called()
+                gate.emit.assert_called_once_with(frame, "waiting_for_confirmation")
+                gate.emit.reset_mock()
+                run.reset_mock()
+                with self.assertRaises(ValueError):
+                    gate.execute({**frame, "command": {**frame["command"], "manifest": exact + " "}}, operation)
+                run.assert_not_called()
                 write(operation / "teardown-confirmation.json", hashlib.sha256((exact + " ").encode()).hexdigest())
                 with self.assertRaises(ValueError):
                     gate.execute(frame, operation)
@@ -61,6 +70,47 @@ class GateTests(unittest.TestCase):
             self.assertEqual([call.args[1] for call in gate.emit.call_args_list], ["destroying", "empty"])
             self.assertEqual([call.args[0] for call in gate.hook.call_args_list],
                              ["drain-check", "preflight", "teardown-complete"])
+
+    def test_drain_refusal_prevents_terraform_dispatch_with_both_approvals(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            gate = Gate.__new__(Gate)
+            gate.config = {"passkeys": "/fake/trust"}
+            gate.runtime = Mock()
+            gate.emit = Mock()
+            gate.hook = Mock(side_effect=subprocess.CalledProcessError(1, 'drain-check'))
+            exact = encoded({"action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999})
+            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": "a" * 64,
+                     "command": {"manifest": exact, "assertion": {}}}
+            write(operation / "prepared.json", exact)
+            write(operation / "teardown-confirmation.json", digest(exact))
+            with patch("fleet_gate.run"), self.assertRaises(subprocess.CalledProcessError):
+                gate.execute(frame, operation)
+            gate.hook.assert_called_once_with('drain-check', operation / 'receipt.json')
+            gate.runtime.assert_not_called()
+            gate.emit.assert_not_called()
+            self.assertFalse((operation / 'dispatch.json').exists())
+
+    def test_tampered_revision_is_rejected_before_planning(self):
+        gate = Gate.__new__(Gate)
+        gate.pin_module = Mock()
+        with self.assertRaisesRegex(ValueError, 'reviewed revision did not match'):
+            gate.prepare({'revision_sha256': digest('{}'), 'command': {'revision': 1, 'revision_json': '{"changed":true}'}}, None)
+        gate.pin_module.assert_not_called()
+
+    def test_host_drain_refuses_retained_console_inventory_before_ssh(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            host = Host.__new__(Host)
+            host.cache = Path(scratch) / 'enrollment.json'
+            host.account, host.region, host.name = '123456789012', 'us-east-2', 'fleet'
+            host.instance = Mock()
+            host.api = Mock(return_value={'verified': False})
+            host.remote = Mock()
+            instance_id = 'i-0123456789abcdef0'
+            write(host.cache, {'instance_id': instance_id, 'host_key': 'test-only'})
+            with self.assertRaisesRegex(ValueError, 'protected or retained'):
+                host.drain({'account_id': host.account, 'region': host.region, 'name': host.name, 'instance_id': instance_id})
+            host.remote.assert_not_called()
 
     def test_recovery_reconstructs_handoff_without_replaying_apply(self):
         with tempfile.TemporaryDirectory() as scratch:

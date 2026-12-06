@@ -19,7 +19,7 @@ CONFIG = Path("/etc/pilot/fleet-gate.json")
 PILOT = "/usr/local/bin/pilot"
 LIMIT = 256 * 1024
 FORMAT = "paperplanes.fleet.execution.v1"
-ACTIVE = {"preparing", "prepared", "applying", "destroying"}
+ACTIVE = {"preparing", "prepared", "waiting_for_confirmation", "applying", "destroying"}
 
 
 def encoded(value):
@@ -146,6 +146,7 @@ class Gate:
             progress["manifest"] = manifest
         write(self.progress, progress, mode=0o640, group=self.group)
         self.current = progress
+        print(encoded({"operation_id": progress["operation_id"], "phase": phase, "time_ms": int(time.time() * 1000)}), flush=True)
 
     def environment(self, phase):
         role = self.config["authority"][phase]
@@ -163,6 +164,13 @@ class Gate:
 
     def terraform(self, env, *args):
         return run("terraform", *args, cwd=self.root, env=env)
+
+    def state_version(self, env):
+        raw = self.terraform(env, "state", "pull").strip()
+        if not raw:
+            return None, 0
+        state = json.loads(raw)
+        return state["lineage"], state["serial"]
 
     def pin_module(self):
         pin = self.private / "release.json"
@@ -186,8 +194,14 @@ class Gate:
     def hook(self, action, path):
         """The independently installed helper owns private host access and protection checks."""
         result = json.loads(run(self.config["host_helper"], action, str(path), timeout=900))
-        if result != {"verified": True}:
+        if result.get("verified") is not True:
             raise ValueError("host verification did not succeed")
+        if action == "enroll-and-verify":
+            timings = result.get("timings", {})
+            names = {"handoff_seconds", "first_sandbox_seconds"}
+            if timings.keys() != names or any(type(value) not in {int, float} or not 0 <= value <= 900 for value in timings.values()):
+                raise ValueError("host verification timings were missing or invalid")
+            print(encoded({"operation_id": self.current["operation_id"], **timings}), flush=True)
 
     def prepare(self, frame, operation):
         command = frame["command"]
@@ -211,7 +225,7 @@ class Gate:
         backend = operation / "backend.hcl"
         backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner"))
         self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
-        state = json.loads(self.terraform(env, "state", "pull"))
+        lineage, serial = self.state_version(env)
 
         plan_args = ["plan", "-input=false", "-lock-timeout=5m",
                      "-var-file=" + str(tfvars),
@@ -242,7 +256,8 @@ class Gate:
             "revision": command["revision"], "revision_sha256": frame["revision_sha256"], "module_commit": self.module_commit,
             "plan_sha256": summary["plan_sha256"], "deployment_sha256": summary["deployment_sha256"],
             "receipt_sha256": digest(receipt.read_bytes()) if action == "teardown" else None,
-            "delete_targets": targets, "changes": changes, "state_lineage": state["lineage"], "state_serial": state["serial"],
+            "delete_targets": targets, "changes": changes, "state_lineage": lineage, "state_serial": serial,
+            "canary": "create-exec-cleanup-one" if action == "apply" else None,
             "monthly_limit_cents": cents,
             "estimated_monthly_cents": round(estimate * 100) if estimate is not None else None,
             "data_origin": summary["data_origin"], "nonce": uuid.uuid4().hex,
@@ -258,7 +273,7 @@ class Gate:
         fence = operation / "dispatch.json"
         if fence.exists():
             self.emit(frame, "recovery_required")
-            return
+            return True
         if (command["manifest"] != exact or manifest["revision_sha256"] != frame["revision_sha256"]
                 or manifest["expires_at_ms"] <= time.time() * 1000):
             raise ValueError("approval did not match prepared bytes or expired")
@@ -271,14 +286,15 @@ class Gate:
         if action == "teardown":
             independently_approved = operation / "teardown-confirmation.json"
             if not independently_approved.exists():
-                return
+                if self.current["phase"] != "waiting_for_confirmation":
+                    self.emit(frame, "waiting_for_confirmation")
+                return False
             if read(independently_approved) != digest(exact):
                 raise ValueError("local destructive approval does not match this manifest")
             self.hook("drain-check", receipt)
         env = self.environment(action)
         self.hook("preflight", operation / "deployment.json")
-        state = json.loads(self.terraform(env, "state", "pull"))
-        if (state["lineage"], state["serial"]) != (manifest["state_lineage"], manifest["state_serial"]):
+        if self.state_version(env) != (manifest["state_lineage"], manifest["state_serial"]):
             raise ValueError("state changed after the saved plan was prepared")
         if manifest["expires_at_ms"] <= time.time() * 1000:
             raise ValueError("approval expired during verification")
@@ -288,13 +304,14 @@ class Gate:
             self.runtime(env, "destroy", saved, "--sha256", manifest["plan_sha256"],
                          "--receipt", receipt, "--receipt-sha256", manifest["receipt_sha256"])
             self.runtime(env, "verify-empty", receipt)
-            self.hook("teardown-complete", receipt)
+            self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
             self.emit(frame, "empty")
         else:
             self.runtime(env, "apply-approved", saved, "--sha256", manifest["plan_sha256"])
             handoff = self.capture_handoff(env, operation, tfvars)
             self.hook("enroll-and-verify", handoff)
             self.emit(frame, "verified")
+        return True
 
     def capture_handoff(self, env, operation, tfvars):
         receipt = operation / "receipt.json"
@@ -303,7 +320,14 @@ class Gate:
         handoff = operation / "handoff.json"
         if not handoff.exists():
             write(handoff, {**json.loads(self.terraform(env, "output", "-json", "handoff")),
-                            "pilot_host_id": self.config["host_id"]})
+                            "pilot_host_id": self.config["host_id"], "operation_id": operation.name,
+                            "manifest_sha256": digest(read(operation / "prepared.json"))})
+        return handoff
+
+    def teardown_handoff(self, operation, receipt, manifest):
+        handoff = operation / "teardown-handoff.json"
+        write(handoff, {"instance_id": read(receipt)["instance_id"], "operation_id": operation.name,
+                        "manifest_sha256": digest(manifest)})
         return handoff
 
     def reconcile(self, frame, operation):
@@ -316,7 +340,7 @@ class Gate:
             if digest(receipt.read_bytes()) != manifest["receipt_sha256"]:
                 return
             self.runtime(self.environment("teardown"), "verify-empty", receipt)
-            self.hook("verify-revoked", receipt)
+            self.hook("verify-revoked", self.teardown_handoff(operation, receipt, exact))
             self.emit(frame, "empty")
         else:
             handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
@@ -330,39 +354,47 @@ class Gate:
         prior = self.current
         if kind == "prepare":
             if (prior and prior["phase"] in ACTIVE) or operation.exists():
-                return
+                return True
             self.emit(frame, "preparing")
             operation.mkdir(mode=0o700)
         elif not prior or prior["operation_id"] != frame["operation_id"] or prior["revision_sha256"] != frame["revision_sha256"]:
-            return
+            return True
         try:
             if kind == "prepare":
                 self.prepare(frame, operation)
-            elif kind == "execute" and prior["phase"] == "prepared":
-                self.execute(frame, operation)
+            elif kind == "execute" and prior["phase"] in {"prepared", "waiting_for_confirmation"}:
+                if prior["phase"] == "waiting_for_confirmation" and not (operation / "teardown-confirmation.json").exists():
+                    return False
+                return self.execute(frame, operation)
             elif kind == "reconcile" and prior["phase"] in {"quarantined", "recovery_required"}:
                 done = operation / ("checked-" + str(uuid.UUID(frame["command"]["check_id"])))
                 if done.exists():
-                    return
+                    return True
                 write(done, True)
                 self.reconcile(frame, operation)
                 if self.current is prior:
                     self.emit(frame, prior["phase"])
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            tool = Path(error.cmd[0]).name if isinstance(error, subprocess.CalledProcessError) else None
+            print(encoded({"operation_id": frame["operation_id"], "command": kind,
+                           "failure": type(error).__name__, "tool": tool}), flush=True)
             self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required")
+        return True
 
     def serve(self):
         if self.current and self.current["phase"] in {"preparing", "applying", "destroying"}:
             self.emit(self.current, "recovery_required")
         while True:
-            if self.current and self.current["phase"] == "prepared":
-                if json.loads(self.current["manifest"])["expires_at_ms"] <= time.time() * 1000:
+            if self.current and self.current["phase"] in {"prepared", "waiting_for_confirmation"}:
+                operation = self.private / self.current["operation_id"]
+                if json.loads(read(operation / "prepared.json"))["expires_at_ms"] <= time.time() * 1000:
                     self.emit(self.current, "recovery_required")
             for path in sorted(self.inbox.glob("*.json")):
                 try:
-                    self.step(path)
+                    if self.step(path):
+                        path.unlink(missing_ok=True)
                 except (OSError, ValueError, KeyError, TypeError):
-                    continue
+                    path.unlink(missing_ok=True)
             time.sleep(2)
 
 

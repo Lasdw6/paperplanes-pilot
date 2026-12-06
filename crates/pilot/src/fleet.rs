@@ -56,6 +56,7 @@ enum Action {
 enum Phase {
     Preparing,
     Prepared,
+    WaitingForConfirmation,
     Applying,
     Destroying,
     Quarantined,
