@@ -255,6 +255,10 @@ class Gate:
         command = frame["command"]
         exact = read(operation / "prepared.json")
         manifest = json.loads(exact)
+        fence = operation / "dispatch.json"
+        if fence.exists():
+            self.emit(frame, "recovery_required")
+            return
         if (command["manifest"] != exact or manifest["revision_sha256"] != frame["revision_sha256"]
                 or manifest["expires_at_ms"] <= time.time() * 1000):
             raise ValueError("approval did not match prepared bytes or expired")
@@ -278,7 +282,7 @@ class Gate:
             raise ValueError("state changed after the saved plan was prepared")
         if manifest["expires_at_ms"] <= time.time() * 1000:
             raise ValueError("approval expired during verification")
-        # Commit the dispatch fence before starting the isolated Terraform process.
+        write(fence, digest(exact))
         self.emit(frame, "destroying" if action == "teardown" else "applying")
         if action == "teardown":
             self.runtime(env, "destroy", saved, "--sha256", manifest["plan_sha256"],
@@ -288,15 +292,25 @@ class Gate:
             self.emit(frame, "empty")
         else:
             self.runtime(env, "apply-approved", saved, "--sha256", manifest["plan_sha256"])
-            write(receipt, json.loads(self.runtime(env, "receipt", tfvars)))
-            handoff = operation / "handoff.json"
-            write(handoff, {**json.loads(self.terraform(env, "output", "-json", "handoff")),
-                            "pilot_host_id": self.config["host_id"]})
+            handoff = self.capture_handoff(env, operation, tfvars)
             self.hook("enroll-and-verify", handoff)
             self.emit(frame, "verified")
 
+    def capture_handoff(self, env, operation, tfvars):
+        receipt = operation / "receipt.json"
+        if not receipt.exists():
+            write(receipt, json.loads(self.runtime(env, "receipt", tfvars)))
+        handoff = operation / "handoff.json"
+        if not handoff.exists():
+            write(handoff, {**json.loads(self.terraform(env, "output", "-json", "handoff")),
+                            "pilot_host_id": self.config["host_id"]})
+        return handoff
+
     def reconcile(self, frame, operation):
-        manifest = json.loads(read(operation / "prepared.json"))
+        exact = read(operation / "prepared.json")
+        if read(operation / "dispatch.json") != digest(exact):
+            return
+        manifest = json.loads(exact)
         if manifest["action"] == "teardown":
             receipt = operation / "receipt.json"
             if digest(receipt.read_bytes()) != manifest["receipt_sha256"]:
@@ -304,8 +318,9 @@ class Gate:
             self.runtime(self.environment("teardown"), "verify-empty", receipt)
             self.hook("verify-revoked", receipt)
             self.emit(frame, "empty")
-        elif (operation / "handoff.json").exists() and (operation / "receipt.json").exists():
-            self.hook("verify-enrollment", operation / "handoff.json")
+        else:
+            handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
+            self.hook("verify-enrollment", handoff)
             self.emit(frame, "verified")
 
     def step(self, path):

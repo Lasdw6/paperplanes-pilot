@@ -5,7 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 import uuid
 
-from fleet_gate import Gate, deployment_for, encoded, write
+from fleet_gate import Gate, deployment_for, digest, encoded, write
 
 
 class GateTests(unittest.TestCase):
@@ -61,6 +61,28 @@ class GateTests(unittest.TestCase):
             self.assertEqual([call.args[1] for call in gate.emit.call_args_list], ["destroying", "empty"])
             self.assertEqual([call.args[0] for call in gate.hook.call_args_list],
                              ["drain-check", "preflight", "teardown-complete"])
+
+    def test_recovery_reconstructs_handoff_without_replaying_apply(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            gate = Gate.__new__(Gate)
+            gate.config = {"host_id": "fixture-host"}
+            gate.hook = Mock()
+            gate.emit = Mock()
+            gate.runtime = Mock(return_value='{"installation":"fixture"}')
+            gate.environment = Mock(return_value={})
+            gate.terraform = Mock(return_value='{"host":{"instance_id":"fixture-instance"}}')
+            exact = encoded({"action": "apply"})
+            write(operation / "prepared.json", exact)
+            write(operation / "dispatch.json", digest(exact + " "))
+            gate.reconcile({}, operation)
+            gate.runtime.assert_not_called()
+            write(operation / "dispatch.json", digest(exact))
+            gate.reconcile({}, operation)
+            gate.runtime.assert_called_once_with({}, "receipt", operation / "deployment.tfvars.json")
+            gate.terraform.assert_called_once_with({}, "output", "-json", "handoff")
+            gate.hook.assert_called_once_with("verify-enrollment", operation / "handoff.json")
+            gate.emit.assert_called_once_with({}, "verified")
 
 
 if __name__ == "__main__":
