@@ -80,15 +80,23 @@ impl WebAuthnKey {
     }
 
     pub(super) fn verify(&self, approval: &WebAuthnApproval, canonical_payload: &[u8]) -> bool {
-        self.verify_assertion(approval, canonical_payload).is_some()
+        self.verify_assertion(
+            &approval.authenticator_data,
+            &approval.client_data_json,
+            &approval.signature,
+            canonical_payload,
+        )
+        .is_some()
     }
 
     fn verify_assertion(
         &self,
-        approval: &WebAuthnApproval,
+        authenticator_data: &str,
+        client_data_json: &str,
+        signature: &str,
         canonical_payload: &[u8],
     ) -> Option<()> {
-        let client_bytes = decode(&approval.client_data_json, MAX_CLIENT_DATA_BYTES)?;
+        let client_bytes = decode(client_data_json, MAX_CLIENT_DATA_BYTES)?;
         let client: ClientData = serde_json::from_slice(&client_bytes).ok()?;
         let expected_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(canonical_payload));
         if client.kind != "webauthn.get"
@@ -98,7 +106,7 @@ impl WebAuthnKey {
             return None;
         }
 
-        let mut signed = decode(&approval.authenticator_data, MAX_AUTHENTICATOR_DATA_BYTES)?;
+        let mut signed = decode(authenticator_data, MAX_AUTHENTICATOR_DATA_BYTES)?;
         if signed.len() < AUTHENTICATOR_HEADER_BYTES || signed[..32] != self.rp_id_hash {
             return None;
         }
@@ -111,7 +119,7 @@ impl WebAuthnKey {
         }
 
         signed.extend_from_slice(&Sha256::digest(&client_bytes));
-        let signature = decode(&approval.signature, MAX_SIGNATURE_BYTES)?;
+        let signature = decode(signature, MAX_SIGNATURE_BYTES)?;
         match &self.key {
             PublicKey::Es256(bytes) => UnparsedPublicKey::new(&ECDSA_P256_SHA256_ASN1, bytes)
                 .verify(&signed, &signature)
@@ -120,6 +128,45 @@ impl WebAuthnKey {
                 .verify(&signed, &signature)
                 .ok(),
         }
+    }
+}
+
+#[derive(Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetAssertion {
+    pub credential_id: String,
+    pub authenticator_data: String,
+    pub client_data_json: String,
+    pub signature: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetPasskey {
+    credential_id: String,
+    public_key_cose: String,
+    rp_id: String,
+    origins: Vec<String>,
+}
+
+impl FleetPasskey {
+    pub fn verifies(&self, assertion: &FleetAssertion, manifest: &[u8]) -> bool {
+        self.credential_id == assertion.credential_id
+            && WebAuthnKey::new(
+                &self.credential_id,
+                &self.public_key_cose,
+                &self.rp_id,
+                &self.origins,
+            )
+            .is_some_and(|key| {
+                key.verify_assertion(
+                    &assertion.authenticator_data,
+                    &assertion.client_data_json,
+                    &assertion.signature,
+                    manifest,
+                )
+                .is_some()
+            })
     }
 }
 

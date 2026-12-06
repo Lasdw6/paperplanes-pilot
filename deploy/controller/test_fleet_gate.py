@@ -1,0 +1,314 @@
+import hashlib
+import json
+from pathlib import Path
+import os
+import shutil
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+import uuid
+
+from fleet_gate import Gate, deployment_for, digest, encoded, write
+from fleet_host import Host
+import fleet_host_remote
+
+
+class GateTests(unittest.TestCase):
+    def test_invalid_frames_are_retained_in_private_quarantine(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            gate = Gate.__new__(Gate)
+            gate.config = {'account_id': 'tenant', 'pilot_id': str(uuid.uuid4())}
+            gate.private = root / 'private'
+            gate.private.mkdir(mode=0o700)
+            gate.step = Mock()
+            malformed = root / 'malformed.json'
+            malformed.write_text('{"broken":')
+            foreign = root / 'foreign.json'
+            foreign.write_text(encoded({'type': 'fleet.operation.request', 'operation_id': str(uuid.uuid4()),
+                                        'command': {'kind': 'prepare'}, 'account_id': 'foreign'}))
+            expected = {malformed.read_bytes(), foreign.read_bytes()}
+            for path in (malformed, foreign):
+                gate.process_inbox(path)
+                self.assertFalse(path.exists())
+            rejected = gate.private / 'rejected'
+            self.assertEqual({path.read_bytes() for path in rejected.glob('*.json')}, expected)
+            if os.name != 'nt':
+                self.assertEqual(rejected.stat().st_mode & 0o777, 0o700)
+            gate.step.assert_not_called()
+
+    def test_approved_different_manifest_bytes_never_reach_dispatch(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            gate = Gate.__new__(Gate)
+            gate.config = {'passkeys': '/test/passkeys'}
+            gate.environment = Mock()
+            revision = 'a' * 64
+            exact = encoded({'action': 'teardown', 'revision_sha256': revision, 'expires_at_ms': 9999999999999})
+            replacement = exact + '\n'  # Still the same JSON fields, with a distinct passkey challenge.
+            assertion = {'signed_challenge': digest(replacement)}
+            write(operation / 'prepared.json', exact)
+            frame = {'revision_sha256': revision, 'command': {'manifest': replacement, 'assertion': assertion}}
+
+            def verify(*_, data, **__):
+                challenge = json.loads(data)
+                self.assertEqual(challenge['assertion']['signed_challenge'], digest(challenge['manifest']))
+
+            verify(data=encoded(frame['command']))
+            with patch('fleet_gate.run', side_effect=verify) as run, self.assertRaisesRegex(ValueError, 'match prepared bytes'):
+                gate.execute(frame, operation)
+            run.assert_not_called()
+            gate.environment.assert_not_called()
+            self.assertFalse((operation / 'dispatch.json').exists())
+
+    @unittest.skipUnless(os.name == 'posix' and shutil.which('flock'), 'Linux bootstrap entrypoint')
+    def test_failed_cloud_init_repairs_only_official_ubuntu_mirror_and_retries(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            source = root / 'ubuntu.sources'
+            bootstrap = root / 'paperplanes-bootstrap'
+            ready = root / 'ready'
+            source.write_text('URIs: https://archive.ubuntu.com/ubuntu/\n'
+                              'URIs: https://security.ubuntu.com/ubuntu/\n'
+                              'URIs: https://custom.example/ubuntu/\nSigned-By: /usr/share/keyrings/ubuntu.gpg\n')
+            (root / 'cloud-init').write_text('#!/bin/sh\nprintf "status: %s\\n" "$CLOUD_STATE"\nexit 1\n')
+            (root / 'systemctl').write_text('#!/bin/sh\nprintf "%s\\n" "$FINAL_STATE"\n')
+            bootstrap.write_text(f'#!/bin/sh\nset -eu\ngrep -q "https://us-east-2.ec2.archive.ubuntu.com/" "{source}"\ntouch "{ready}"\n')
+            for path in (bootstrap, root / 'cloud-init', root / 'systemctl'):
+                path.chmod(0o700)
+            script = Path(__file__).with_name('fleet_host_bootstrap.sh').read_text()
+            for original, fixture in (('/etc/apt/sources.list.d/ubuntu.sources', source),
+                                      ('/usr/local/sbin/paperplanes-bootstrap', bootstrap),
+                                      ('/var/lib/paperplanes-bootstrap/ready', ready),
+                                      ('/run/paperplanes-fleet-bootstrap.lock', root / 'bootstrap.lock')):
+                script = script.replace(original, str(fixture))
+
+            def run_bootstrap(cloud, final):
+                env = {**os.environ, 'PATH': f'{root}:' + os.environ['PATH'], 'CLOUD_STATE': cloud, 'FINAL_STATE': final}
+                return subprocess.run(['sh', '-c', script, 'bootstrap', 'us-east-2'], env=env).returncode
+
+            self.assertEqual(run_bootstrap('running', 'activating'), 75)
+            self.assertFalse(ready.exists())
+            self.assertEqual(run_bootstrap('error', 'failed'), 0)
+            self.assertTrue(ready.exists())
+            self.assertEqual(source.read_text(), 'URIs: https://us-east-2.ec2.archive.ubuntu.com/ubuntu/\n'
+                             'URIs: https://security.ubuntu.com/ubuntu/\n'
+                             'URIs: https://custom.example/ubuntu/\nSigned-By: /usr/share/keyrings/ubuntu.gpg\n')
+            bootstrap.unlink()
+            self.assertEqual(run_bootstrap('error', 'failed'), 0)
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux enrollment entrypoint')
+    def test_enrollment_validates_local_service_and_leaves_connection_to_the_gateway_check(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / 'client.key').write_text('test key')
+            pilot = root / 'pilot'
+            pilot.write_text('#!/bin/sh\n[ "$1" = check-config ]\n')
+            systemctl = root / 'systemctl'
+            systemctl.write_text('#!/bin/sh\n[ "$*" = "is-active --quiet pilot.service" ]\n')
+            for executable in (pilot, systemctl):
+                executable.chmod(0o700)
+            document = {'operation_id': str(uuid.uuid4()), 'pilot_toml': 'config', 'trust': 'trust',
+                        'trust_sha256': 'digest', 'gateway': 'wss://fixture/pilot',
+                        'console_ca': 'ca', 'enrollment': {'certificate': 'cert', 'client_ca': 'ca'}}
+
+            def installer(*args, env):
+                self.assertEqual(args[:4], ('/usr/bin/timeout', '--kill-after=5s', '120s',
+                                           '/usr/local/sbin/paperplanes-enroll'))
+                shim = Path(env['PATH'].split(':')[0]) / 'pilot'
+                fixture = shim.read_text().replace('/usr/local/bin/pilot', str(pilot)).replace('systemctl ', f'{systemctl} ')
+                subprocess.run(['sh', '-c', fixture, 'pilot', 'status'], check=True, env=env)
+                self.assertEqual(Path(env['PPR_FLEET_GATEWAY_CA']).read_text(), 'ca')
+
+            failure = subprocess.CalledProcessError(124, ['/usr/bin/timeout'])
+            with patch.object(fleet_host_remote, 'ROOT', root), patch.object(fleet_host_remote, 'command', side_effect=[failure]) as launch:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    fleet_host_remote.enroll(document)
+                self.assertFalse((root / 'installed').exists())
+                launch.side_effect = installer
+                fleet_host_remote.enroll(document)
+                fleet_host_remote.enroll(document)
+                self.assertEqual(launch.call_count, 2)
+                self.assertEqual((root / 'client.key').read_text(), 'test key')
+
+    def test_teardown_recovers_only_the_approved_detached_nat_allocation(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            receipt = Path(scratch) / 'receipt.json'
+            allocation = 'eipalloc-0123456789abcdef0'
+            address = 'module.host.aws_eip.nat[0]'
+            write(receipt, {'ids': {'aws_eip': [allocation]}})
+            manifest = {'receipt_sha256': digest(receipt.read_bytes()), 'state_lineage': 'fleet-lineage', 'state_serial': 1,
+                        'delete_targets': [{'address': address, 'id': allocation}], 'region': 'us-east-2'}
+            state = {'lineage': 'fleet-lineage', 'serial': 2, 'resources': [
+                {'mode': 'managed', 'type': 'aws_eip', 'instances': [{'attributes': {'id': allocation}}]}]}
+            gate = Gate.__new__(Gate)
+            gate.config = {'deployment': {'name': 'fleet', 'owner': 'operator'}}
+            gate.terraform = Mock(side_effect=[encoded(state), address, ''])
+            gate.state_version = Mock(return_value=('fleet-lineage', 2))
+            env = {'AWS_PROFILE': 'teardown'}
+            gate.describe_address = Mock(return_value={'Tags': [{'Key': 'Name', 'Value': 'foreign'}]})
+            with patch('fleet_gate.run') as run:
+                self.assertFalse(gate.finish_detached_address(env, receipt, manifest))
+                run.assert_not_called()
+                self.assertEqual(gate.terraform.call_count, 2)
+                gate.terraform.side_effect = [encoded(state), address, '']
+                gate.describe_address.side_effect = [
+                    {'Tags': [{'Key': key, 'Value': value} for key, value in
+                              {'Name': 'fleet', 'PaperplanesDeployment': 'fleet', 'ppr.owner': 'operator'}.items()]}, None]
+                self.assertTrue(gate.finish_detached_address(env, receipt, manifest))
+                run.assert_called_once_with('aws', '--profile', 'teardown', '--region', 'us-east-2', 'ec2', 'release-address',
+                                            '--allocation-id', allocation, env=env, timeout=30)
+                gate.terraform.assert_called_with(env, 'state', 'rm', '-lock-timeout=2m', address)
+
+    def test_seeded_empty_terraform_state_has_no_lineage(self):
+        gate = Gate.__new__(Gate)
+        gate.terraform = Mock(return_value='{"lineage":"","serial":0,"resources":[]}')
+        self.assertEqual(gate.state_version({}), (None, 0))
+
+    def test_local_deployment_has_to_match_the_reviewed_revision(self):
+        local = {
+            "account_id": "123456789012", "region": "us-east-2", "instance_type": "c8i.4xlarge",
+            "purchase": "spot", "host_count": 1, "availability_zones": ["us-east-2a"],
+            "virtualization": "nested", "vpc_cidr": "10.50.0.0/16", "max_sandboxes": 4,
+            "build_digest": "sha256:" + "a" * 64, "endpoint": {"mode": "private"},
+        }
+        config = {"deployment": local, "stack_arn": "stack-fixture", "profile_ref": "agent@1"}
+        revision = {
+            "aws": {"aws_account_id": local["account_id"], "stack_arn": config["stack_arn"]},
+            "host": {"region": local["region"], "instance": local["instance_type"], "market": "spot", "type": "nested",
+                     "count": 1, "zones": local["availability_zones"]},
+            "network": {"mode": "new-vpc", "egress": "nat", "vpcCidr": local["vpc_cidr"]},
+            "endpoint": {"mode": "private", "clientReachable": True}, "blockers": [], "awsChecksConfirmed": True,
+            "mappings": [{"imageDigest": local["build_digest"], "profile": "agent@1", "peak": 1}],
+        }
+        self.assertEqual(deployment_for(revision, config), {"deployment": local})
+        revision["host"]["market"] = "on-demand"
+        with self.assertRaises(ValueError):
+            deployment_for(revision, config)
+
+    def test_teardown_requires_the_exact_local_confirmation_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            gate = Gate.__new__(Gate)
+            gate.config = {"passkeys": "/fake/trust"}
+            gate.current = {"phase": "prepared"}
+            gate.hook = Mock()
+            gate.emit = Mock()
+            gate.runtime = Mock()
+            gate.environment = Mock(return_value={})
+            gate.terraform = Mock(return_value='{"lineage":"fixture-state","serial":1}')
+            manifest = {"action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999,
+                        "plan_sha256": "b" * 64, "receipt_sha256": "c" * 64,
+                        "state_lineage": "fixture-state", "state_serial": 1}
+            exact = encoded(manifest)
+            write(operation / "prepared.json", exact)
+            write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
+            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": manifest["revision_sha256"],
+                     "command": {"manifest": exact, "assertion": {}}}
+            with patch("fleet_gate.run") as run:
+                self.assertFalse(gate.execute(frame, operation))
+                gate.runtime.assert_not_called()
+                gate.emit.assert_called_once_with(frame, "waiting_for_confirmation")
+                gate.emit.reset_mock()
+                run.reset_mock()
+                with self.assertRaises(ValueError):
+                    gate.execute({**frame, "command": {**frame["command"], "manifest": exact + " "}}, operation)
+                run.assert_not_called()
+                write(operation / "teardown-confirmation.json", hashlib.sha256((exact + " ").encode()).hexdigest())
+                with self.assertRaises(ValueError):
+                    gate.execute(frame, operation)
+                gate.runtime.assert_not_called()
+                write(operation / "teardown-confirmation.json", hashlib.sha256(exact.encode()).hexdigest())
+                gate.execute(frame, operation)
+            self.assertEqual([call.args[1] for call in gate.runtime.call_args_list], ["destroy", "verify-empty"])
+            self.assertEqual([call.args[1] for call in gate.emit.call_args_list], ["destroying", "empty"])
+            self.assertEqual([call.args[0] for call in gate.hook.call_args_list],
+                             ["drain-check", "teardown-complete"])
+
+    def test_drain_refusal_prevents_terraform_dispatch_with_both_approvals(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            gate = Gate.__new__(Gate)
+            gate.config = {"passkeys": "/fake/trust"}
+            gate.runtime = Mock()
+            gate.emit = Mock()
+            gate.hook = Mock(side_effect=subprocess.CalledProcessError(1, 'drain-check'))
+            exact = encoded({"action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999})
+            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": "a" * 64,
+                     "command": {"manifest": exact, "assertion": {}}}
+            write(operation / "prepared.json", exact)
+            write(operation / "teardown-confirmation.json", digest(exact))
+            with patch("fleet_gate.run"), self.assertRaises(subprocess.CalledProcessError):
+                gate.execute(frame, operation)
+            gate.hook.assert_called_once_with('drain-check', operation / 'receipt.json')
+            gate.runtime.assert_not_called()
+            gate.emit.assert_not_called()
+            self.assertFalse((operation / 'dispatch.json').exists())
+
+    def test_tampered_revision_is_rejected_before_planning(self):
+        gate = Gate.__new__(Gate)
+        gate.pin_module = Mock()
+        with self.assertRaisesRegex(ValueError, 'reviewed revision did not match'):
+            gate.prepare({'revision_sha256': digest('{}'), 'command': {'revision': 1, 'revision_json': '{"changed":true}'}}, None)
+        gate.pin_module.assert_not_called()
+
+    def test_host_drain_refuses_retained_console_inventory_before_ssh(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            host = Host.__new__(Host)
+            host.cache = Path(scratch) / 'enrollment.json'
+            host.account, host.region, host.name = '123456789012', 'us-east-2', 'fleet'
+            host.instance = Mock()
+            host.api = Mock(return_value={'verified': False})
+            host.remote = Mock()
+            instance_id = 'i-0123456789abcdef0'
+            write(host.cache, {'instance_id': instance_id, 'host_key': 'test-only'})
+            with self.assertRaisesRegex(ValueError, 'protected or retained'):
+                host.drain({'account_id': host.account, 'region': host.region, 'name': host.name, 'instance_id': instance_id})
+            host.remote.assert_not_called()
+
+    def test_hosted_profile_uses_the_same_digest_as_the_terraform_contract(self):
+        host = Host.__new__(Host)
+        host.region = 'us-east-2'
+        host.gate = {'account_id': 'tenant', 'host_id': 'fleet-host'}
+        revision = 'a' * 64
+        host.deployment = {'endpoint': {'mode': 'public', 'hostname': 'sandbox.example'},
+                           'max_sandboxes': 2, 'profile_revision': 'sha256:' + revision}
+        trust = {'account_id': 'tenant', 'host_id': 'fleet-host', 'data_origin': 'https://sandbox.example',
+                 'max_sandboxes': 2, 'placement': {'region': host.region},
+                 'profiles': [{'profile_revision': 'sha256-' + revision}]}
+        expected = encoded(trust)
+        host.config = {'trust_file': '/fixture/hosted.json', 'trust_sha256': digest(expected)}
+        with patch('fleet_host.protected', return_value=expected):
+            self.assertEqual(host.trust(), (expected, None))
+        trust['profiles'][0]['profile_revision'] = 'sha256-' + 'b' * 64
+        wrong = encoded(trust)
+        host.config['trust_sha256'] = digest(wrong)
+        with patch('fleet_host.protected', return_value=wrong), self.assertRaises(ValueError):
+            host.trust()
+
+    def test_recovery_reconstructs_handoff_without_replaying_apply(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            gate = Gate.__new__(Gate)
+            gate.config = {"host_id": "fixture-host"}
+            gate.hook = Mock()
+            gate.emit = Mock()
+            gate.runtime = Mock(return_value='{"installation":"fixture"}')
+            gate.environment = Mock(return_value={})
+            gate.terraform = Mock(return_value='{"host":{"instance_id":"fixture-instance"}}')
+            exact = encoded({"action": "apply"})
+            write(operation / "prepared.json", exact)
+            write(operation / "dispatch.json", digest(exact + " "))
+            gate.reconcile({}, operation)
+            gate.runtime.assert_not_called()
+            write(operation / "dispatch.json", digest(exact))
+            gate.reconcile({}, operation)
+            gate.runtime.assert_called_once_with({}, "receipt", operation / "deployment.tfvars.json")
+            gate.terraform.assert_called_once_with({}, "output", "-json", "handoff")
+            gate.hook.assert_called_once_with("verify-enrollment", operation / "handoff.json")
+            gate.emit.assert_called_once_with({}, "verified")
+
+
+if __name__ == "__main__":
+    unittest.main()

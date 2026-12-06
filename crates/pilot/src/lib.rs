@@ -19,6 +19,7 @@ use sha2::{Digest, Sha256};
 use std::{sync::Mutex, time::Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
+mod fleet;
 mod hosted;
 pub use hosted::{EnrollmentError as HostedEnrollmentError, Hosted};
 
@@ -489,6 +490,22 @@ impl<R: Runtime> Handler for Pilot<R> {
                         hosted.hello().host_id,
                     )
             })
+    }
+
+    fn fleet_operations(&self) -> bool {
+        self.hosted.is_none() && fleet::enabled()
+    }
+
+    fn fleet_operation(&self, text: &str) -> bool {
+        self.fleet_operations()
+            && !self.runtime.contains_credential(text.as_bytes())
+            && fleet::enqueue(text, &self.identity)
+    }
+
+    fn fleet_progress(&self) -> Vec<Value> {
+        self.fleet_operations()
+            .then(fleet::progress)
+            .unwrap_or_default()
     }
 
     async fn hosted_report(

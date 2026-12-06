@@ -1,0 +1,22 @@
+[Unit]
+Description=Paperplanes customer fleet approval gate
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/pilot/fleet-gate.json
+
+[Service]
+Type=simple
+User=root
+ExecStart=/usr/bin/python3 /usr/local/lib/pilot/fleet_gate.py
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/paperplanes-fleet-ops
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

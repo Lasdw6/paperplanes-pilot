@@ -1,0 +1,249 @@
+//! Controller transport for the separately owned fleet approval gate.
+use pilot_guard::FleetAssertion;
+use pilot_proto::Identity;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs,
+    io::{Read, Write},
+    path::Path,
+};
+use uuid::Uuid;
+
+const STATE: &str = "/var/lib/paperplanes-fleet-ops";
+const ENABLED: &str = "/etc/pilot/fleet-enabled";
+const DOCUMENT_LIMIT: usize = 120 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    #[serde(rename = "type")]
+    message_type: String,
+    account_id: String,
+    pilot_id: String,
+    operation_id: Uuid,
+    revision_sha256: String,
+    command: Command,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Command {
+    Prepare {
+        action: Action,
+        revision: u32,
+        revision_json: String,
+    },
+    Execute {
+        manifest: String,
+        assertion: FleetAssertion,
+    },
+    Reconcile {
+        check_id: Uuid,
+    },
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Action {
+    Apply,
+    Teardown,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Preparing,
+    Prepared,
+    WaitingForConfirmation,
+    Applying,
+    Destroying,
+    Quarantined,
+    Verified,
+    Empty,
+    RecoveryRequired,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Progress {
+    operation_id: Uuid,
+    revision_sha256: String,
+    sequence: u32,
+    phase: Phase,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest: Option<String>,
+}
+
+fn sha256(value: &str) -> String {
+    hex::encode(Sha256::digest(value.as_bytes()))
+}
+
+fn digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub fn enabled() -> bool {
+    cfg!(target_os = "linux")
+        && Path::new(ENABLED).is_file()
+        && Path::new(STATE).join("inbox").is_dir()
+}
+
+pub fn enqueue(text: &str, identity: &Identity) -> bool {
+    enabled() && enqueue_in(&Path::new(STATE).join("inbox"), text, identity).unwrap_or(false)
+}
+
+fn enqueue_in(inbox: &Path, text: &str, identity: &Identity) -> std::io::Result<bool> {
+    let Ok(request) = serde_json::from_str::<Request>(text) else {
+        return Ok(false);
+    };
+    if request.message_type != "fleet.operation.request"
+        || request.account_id != identity.account_id
+        || request.pilot_id != identity.pilot_id
+        || !digest(&request.revision_sha256)
+    {
+        return Ok(false);
+    }
+    let kind = match &request.command {
+        Command::Prepare {
+            revision,
+            revision_json,
+            ..
+        } if *revision > 0
+            && revision_json.len() <= DOCUMENT_LIMIT
+            && sha256(revision_json) == request.revision_sha256 =>
+        {
+            "prepare".to_owned()
+        }
+        Command::Execute {
+            manifest,
+            assertion,
+        } if manifest.len() <= DOCUMENT_LIMIT
+            && assertion.credential_id.len() <= 1400
+            && assertion.authenticator_data.len() <= 1400
+            && assertion.client_data_json.len() <= 5462
+            && assertion.signature.len() <= 172 =>
+        {
+            "execute".to_owned()
+        }
+        Command::Reconcile { check_id } => format!("reconcile-{check_id}"),
+        _ => return Ok(false),
+    };
+    let path = inbox.join(format!("{}.{kind}.json", request.operation_id));
+    let contents = serde_json::to_vec(&request)?;
+    let mut file = tempfile::NamedTempFile::new_in(inbox)?;
+    file.write_all(&contents)?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(&path) {
+        Ok(_) => {
+            #[cfg(unix)]
+            fs::File::open(inbox)?.sync_all()?;
+            Ok(true)
+        }
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            let mut existing = Vec::new();
+            fs::File::open(path)?
+                .take(contents.len() as u64 + 1)
+                .read_to_end(&mut existing)?;
+            Ok(existing == contents)
+        }
+        Err(error) => Err(error.error),
+    }
+}
+
+fn read_progress(path: &Path) -> Option<Progress> {
+    let mut contents = Vec::new();
+    fs::File::open(path)
+        .ok()?
+        .take((DOCUMENT_LIMIT * 2) as u64)
+        .read_to_end(&mut contents)
+        .ok()?;
+    let progress: Progress = serde_json::from_slice(&contents).ok()?;
+    if progress.sequence == 0
+        || !digest(&progress.revision_sha256)
+        || match &progress.manifest {
+            Some(manifest) => {
+                !matches!(progress.phase, Phase::Prepared) || manifest.len() > DOCUMENT_LIMIT
+            }
+            None => matches!(progress.phase, Phase::Prepared),
+        }
+    {
+        return None;
+    }
+    Some(progress)
+}
+
+pub fn progress() -> Vec<Value> {
+    if !enabled() {
+        return Vec::new();
+    }
+    progress_in(Path::new(STATE))
+}
+
+fn progress_in(state: &Path) -> Vec<Value> {
+    let Some(current) = read_progress(&state.join("progress.json")) else {
+        return Vec::new();
+    };
+    let mut frames = Vec::new();
+    if matches!(current.phase, Phase::Empty)
+        && let Some(prior) = read_progress(&state.join("destroying.json"))
+        && matches!(prior.phase, Phase::Destroying)
+        && prior.operation_id == current.operation_id
+        && prior.revision_sha256 == current.revision_sha256
+        && prior.sequence < current.sequence
+    {
+        frames.push(json!({"type": "fleet.operation.progress", "progress": prior}));
+    }
+    frames.push(json!({"type": "fleet.operation.progress", "progress": current}));
+    frames
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publishes_destroying_before_empty_even_on_the_same_heartbeat() {
+        let state = tempfile::tempdir().unwrap();
+        let mut event = json!({ "operation_id": Uuid::new_v4(), "revision_sha256": "a".repeat(64),
+            "phase": "destroying", "sequence": 4 });
+        fs::write(state.path().join("destroying.json"), event.to_string()).unwrap();
+        event["phase"] = json!("empty");
+        event["sequence"] = json!(5);
+        let snapshot = state.path().join("progress.json");
+        fs::write(&snapshot, event.to_string()).unwrap();
+        let frames = progress_in(state.path());
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["progress"]["phase"], "destroying");
+        assert_eq!(frames[1]["progress"]["phase"], "empty");
+        event["operation_id"] = json!(Uuid::new_v4());
+        fs::write(snapshot, event.to_string()).unwrap();
+        assert_eq!(progress_in(state.path()).len(), 1);
+    }
+
+    #[test]
+    fn identical_retries_preserve_the_immutable_request() {
+        let inbox = tempfile::tempdir().unwrap();
+        let identity = Identity {
+            account_id: "tenant".into(),
+            pilot_id: Uuid::new_v4().to_string(),
+        };
+        let revision = r#"{"host":{"count":1}}"#;
+        let mut frame = json!({
+            "type": "fleet.operation.request", "account_id": identity.account_id, "pilot_id": identity.pilot_id,
+            "operation_id": Uuid::new_v4(), "revision_sha256": sha256(revision),
+            "command": {"kind": "prepare", "action": "apply", "revision": 1, "revision_json": revision}
+        });
+        assert!(enqueue_in(inbox.path(), &frame.to_string(), &identity).unwrap());
+        assert!(enqueue_in(inbox.path(), &frame.to_string(), &identity).unwrap());
+        frame["command"]["action"] = json!("teardown");
+        assert!(!enqueue_in(inbox.path(), &frame.to_string(), &identity).unwrap());
+        frame["operation_id"] = json!(Uuid::new_v4());
+        frame["command"]["revision_json"] = json!("{}");
+        assert!(!enqueue_in(inbox.path(), &frame.to_string(), &identity).unwrap());
+    }
+}
