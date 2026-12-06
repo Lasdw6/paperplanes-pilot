@@ -155,12 +155,9 @@ fn enqueue_in(inbox: &Path, text: &str, identity: &Identity) -> std::io::Result<
     }
 }
 
-pub fn progress() -> Option<Value> {
-    if !enabled() {
-        return None;
-    }
+fn read_progress(path: &Path) -> Option<Progress> {
     let mut contents = Vec::new();
-    fs::File::open(Path::new(STATE).join("progress.json"))
+    fs::File::open(path)
         .ok()?
         .take((DOCUMENT_LIMIT * 2) as u64)
         .read_to_end(&mut contents)
@@ -177,12 +174,56 @@ pub fn progress() -> Option<Value> {
     {
         return None;
     }
-    Some(json!({"type": "fleet.operation.progress", "progress": progress}))
+    Some(progress)
+}
+
+pub fn progress() -> Vec<Value> {
+    if !enabled() {
+        return Vec::new();
+    }
+    progress_in(Path::new(STATE))
+}
+
+fn progress_in(state: &Path) -> Vec<Value> {
+    let Some(current) = read_progress(&state.join("progress.json")) else {
+        return Vec::new();
+    };
+    let mut frames = Vec::new();
+    if matches!(current.phase, Phase::Empty)
+        && let Some(prior) = read_progress(&state.join("destroying.json"))
+        && matches!(prior.phase, Phase::Destroying)
+        && prior.operation_id == current.operation_id
+        && prior.revision_sha256 == current.revision_sha256
+        && prior.sequence < current.sequence
+    {
+        frames.push(json!({"type": "fleet.operation.progress", "progress": prior}));
+    }
+    frames.push(json!({"type": "fleet.operation.progress", "progress": current}));
+    frames
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publishes_destroying_before_empty_even_on_the_same_heartbeat() {
+        let state = tempfile::tempdir().unwrap();
+        let mut event = json!({ "operation_id": Uuid::new_v4(), "revision_sha256": "a".repeat(64),
+            "phase": "destroying", "sequence": 4 });
+        fs::write(state.path().join("destroying.json"), event.to_string()).unwrap();
+        event["phase"] = json!("empty");
+        event["sequence"] = json!(5);
+        let snapshot = state.path().join("progress.json");
+        fs::write(&snapshot, event.to_string()).unwrap();
+        let frames = progress_in(state.path());
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["progress"]["phase"], "destroying");
+        assert_eq!(frames[1]["progress"]["phase"], "empty");
+        event["operation_id"] = json!(Uuid::new_v4());
+        fs::write(snapshot, event.to_string()).unwrap();
+        assert_eq!(progress_in(state.path()).len(), 1);
+    }
 
     #[test]
     fn identical_retries_preserve_the_immutable_request() {

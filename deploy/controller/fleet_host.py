@@ -20,6 +20,7 @@ from fleet_gate import CONFIG, STATE, digest, read, run, write
 
 HOST_CONFIG = Path('/etc/pilot/fleet-host.json')
 REMOTE = Path(__file__).with_name('fleet_host_remote.py')
+BOOTSTRAP = Path(__file__).with_name('fleet_host_bootstrap.sh')
 INSTANCE_ID = re.compile(r'i-[a-f0-9]{8,17}\Z')
 HOST_KEYS = '/var/lib/paperplanes-bootstrap/fleet-handoff'
 PUBLIC_KEYS = f'''set -eu
@@ -172,6 +173,8 @@ class Host:
                 continue
             if result['Status'] == 'Success':
                 return result['StandardOutputContent']
+            if result['Status'] == 'Failed' and result.get('ResponseCode') == 75:
+                return False
             if result['Status'] not in {'Pending', 'InProgress', 'Delayed'}:
                 raise ValueError('host SSM setup did not succeed')
             time.sleep(2)
@@ -231,7 +234,10 @@ class Host:
                 raise ValueError('no matching host installation to verify')
             key = previous['host_key']
         else:
-            output = self.retry(lambda: self.ssm(instance_id, 'cloud-init status --wait >/dev/null\n' + PUBLIC_KEYS, 480), seconds=510)
+            if not re.fullmatch(r'[a-z]{2}-[a-z]+-[0-9]+', self.region):
+                raise ValueError('invalid commercial AWS region')
+            bootstrap = shlex.join(['sh', '-c', protected(str(BOOTSTRAP)), 'fleet-bootstrap', self.region])
+            output = self.retry(lambda: self.ssm(instance_id, 'set -e\n' + bootstrap + '\n' + PUBLIC_KEYS, 400), seconds=600)
             csr, footer, keys = output.partition('-----END CERTIFICATE REQUEST-----\n')
             authority, ssh_key = keys.splitlines()
             key = ' '.join(ssh_key.split()[:2])
@@ -239,7 +245,7 @@ class Host:
             write(self.cache, {key_name: context[key_name] for key_name in ('operation_id', 'manifest_sha256', 'instance_id')} | {'host_key': key})
             options = self.install_options(enrollment)
             bundle = {**probe, **options, 'enrollment': enrollment, 'trust': trust, 'trust_sha256': digest(trust), 'tls': tls}
-            self.retry(lambda: self.remote(instance_id, 'enroll', key, bundle), seconds=45)
+            self.retry(lambda: self.remote(instance_id, 'enroll', key, bundle), seconds=300)
         self.retry(lambda: self.api('status', context)['verified'])
         result = self.remote(instance_id, 'verify' if verify_only else 'probe', key, probe)
         if result.get('verified') is not True:

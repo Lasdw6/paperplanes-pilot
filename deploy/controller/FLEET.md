@@ -7,7 +7,8 @@ profile grants no AWS API access. The AWS admin provisions the separate backend
 stack and seeds its exact state key using the runtime contract before enabling
 the gate. Pin a reviewed runtime commit and stage its Git objects locally.
 
-Install `fleet_gate.py`, `fleet_host.py`, and `fleet_host_remote.py` under
+Install `fleet_gate.py`, `fleet_host.py`, `fleet_host_remote.py`, and
+`fleet_host_bootstrap.sh` under
 `/usr/local/lib/pilot`. Set `fleet_host.py` mode `0755` and install the gate's
 service in the systemd unit directory. Create `/var/lib/paperplanes-fleet-ops` with
 root ownership, group `pilot`, mode `0750`. Create the `inbox` subdirectory
@@ -30,8 +31,11 @@ It returns `{"verified":true}` only when the requested checks succeed.
 
 - For `preflight`, check live offerings, quotas, price assumptions and
   endpoint prerequisites against the local deployment document.
-- For `enroll-and-verify`, generate the CSR and authority key on the recorded
-  instance. Pin its SSH key using Systems Manager, send the CSR through the
+- For `enroll-and-verify`, wait for the recorded instance to bootstrap and
+  generate its CSR and authority key there. The helper selects the signed
+  regional Ubuntu HTTPS mirror when the instance uses Ubuntu's default archive.
+  If cloud-init has stopped and bootstrap is incomplete, it retries the fixed
+  runtime bootstrap under a lock. Pin the host's SSH key through Systems Manager, send the CSR through the
   controller's mTLS identity, and run the fixed runtime `paperplanes-enroll`
   entry point over SSH through Session Manager. Stage trust and private TLS
   over SSH. The helper makes an HTTPS readiness request from the host's VPC
@@ -87,6 +91,9 @@ pinned credential. Teardown waits after the console passkey approval until
 the customer operator reviews the same manifest on the controller and runs
 `confirm-teardown` with its SHA-256. The gate removes processed inbox frames
 and retains the manifest, dispatch fence, and receipt in its private state.
+Malformed or misaddressed inbox frames go into the root-only `private/rejected`
+directory. The controller retains the `destroying` event so it can deliver it
+before `empty` even when teardown finishes between heartbeats.
 
 ```sh
 sudo python3 /usr/local/lib/pilot/fleet_gate.py --review-teardown "$operation_id"
@@ -103,3 +110,24 @@ to the original approval. Reconcile from the console after host setup succeeds.
 The backend and controller are outside the
 fleet destroy plan. Their removal needs a separate customer action after
 fleet teardown and enrollment revocation.
+
+## Recovered acceptance run
+
+The first private `c8i.4xlarge` Spot run needed these interventions. The fresh
+acceptance run must fail if any of them is required again.
+
+| Manual recovery | Cause | Automated handling and regression coverage |
+| --- | --- | --- |
+| Retired the unapproved operation, regenerated the plan, and approved it again. | Seeded Terraform state represented an absent lineage as an empty string. | The gate emits `null` only for empty state at serial zero. Gate and console fixtures cover the initial state. |
+| Switched the instance from the global Ubuntu archive to the Ohio Ubuntu HTTPS archive. Waited for software installation to complete. | The global archive timed out over TLS from the private subnet. A short SSM wait expired during cloud-init. | The receipt-bound helper changes only the official Ubuntu archive, waits for cloud-init, and retries the pinned bootstrap under a lock after a failed run. The shell regression exercises a running boot, a failed boot, and a second call after readiness. |
+| Regenerated and repinned the local gateway certificate, then restarted the fixture. | Python's strict chain validation required the gateway authority identifier and the CA subject identifier. | The console certificate generator sets both and its TLS fixture checks that they match. |
+| Converted the profile revision to the hosted identifier format, repinned trust, and archived the incomplete runtime config after checking the host had no installed Pilot. | Terraform uses `sha256:<digest>` and the hosted identifier uses `sha256-<digest>`. | The host helper validates both representations against the reviewed digest before setup. Its regression rejects a mismatched digest. |
+| Stopped the stalled enrollment process and its curl child, retried the same receipt and CSR, then reconciled through the console. | Enrollment could hold its lock during a stalled HTTPS request. The installer also expected a live mTLS connection before Pilot had connected. | A bounded launcher stops the installer and its children. Retries reuse the host key and CSR. The installer checks the local service, and the helper waits for verified console inventory separately. The regression simulates a timed-out installer and a successful retry without a live connection at installer exit. |
+| Verified the exact remaining EIP was detached and scoped to the approval, released it, then removed its stale Terraform state entry. Verified empty and revoked the host. | NAT deletion and EIP detachment completed at different times, leaving one EIP in state after destroy exited. | The gate checks the receipt, approved targets, tags, state serial and detachment before retrying the release. Its regression rejects a foreign allocation and asserts the exact release and state address. |
+
+The local acceptance fixture also needed certificate modules initialized before
+WebAuthn helpers, setup writes through the application database role, paired
+Pilot renewal settings, and the exact plan route without a trailing slash. The
+AWS fixture uses an isolated principal for scoped role assumption, uses the
+`servicequotas` IAM namespace, pins the SSH key before opening the reverse
+tunnel, and checks S3 delete responses without relying on a quiet response body.

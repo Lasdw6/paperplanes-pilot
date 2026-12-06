@@ -1,5 +1,6 @@
 """Customer-side gate for the pinned Paperplanes Terraform contract."""
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -144,6 +145,8 @@ class Gate:
                     "sequence": seq, "phase": phase}
         if manifest is not None:
             progress["manifest"] = manifest
+        if phase == "destroying":
+            write(self.base / "destroying.json", progress, mode=0o640, group=self.group)
         write(self.progress, progress, mode=0o640, group=self.group)
         self.current = progress
         print(encoded({"operation_id": progress["operation_id"], "phase": phase, "time_ms": int(time.time() * 1000)}), flush=True)
@@ -407,8 +410,7 @@ class Gate:
             self.hook("verify-enrollment", handoff)
             self.emit(frame, "verified")
 
-    def step(self, path):
-        frame = read_request(path, self.config)
+    def step(self, frame):
         operation = self.private / frame["operation_id"]
         kind = frame["command"]["kind"]
         prior = self.current
@@ -441,6 +443,24 @@ class Gate:
             self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required")
         return True
 
+    def process_inbox(self, path):
+        try:
+            frame = read_request(path, self.config)
+        except FileNotFoundError:
+            return
+        except OSError as error:
+            if error.errno != errno.ELOOP:
+                raise
+        except (ValueError, KeyError, TypeError):
+            pass
+        else:
+            if self.step(frame):
+                path.unlink(missing_ok=True)
+            return
+        rejected = self.private / "rejected"
+        rejected.mkdir(mode=0o700, exist_ok=True)
+        os.replace(path, rejected / f"{uuid.uuid4()}.json")
+
     def serve(self):
         if self.current and self.current["phase"] in {"preparing", "applying", "destroying"}:
             self.emit(self.current, "recovery_required")
@@ -450,11 +470,7 @@ class Gate:
                 if json.loads(read(operation / "prepared.json"))["expires_at_ms"] <= time.time() * 1000:
                     self.emit(self.current, "recovery_required")
             for path in sorted(self.inbox.glob("*.json")):
-                try:
-                    if self.step(path):
-                        path.unlink(missing_ok=True)
-                except (OSError, ValueError, KeyError, TypeError):
-                    path.unlink(missing_ok=True)
+                self.process_inbox(path)
             time.sleep(2)
 
 

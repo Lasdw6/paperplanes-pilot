@@ -304,8 +304,8 @@ pub trait Handler: Sync {
         false
     }
 
-    fn fleet_progress(&self) -> Option<Value> {
-        None
+    fn fleet_progress(&self) -> Vec<Value> {
+        Vec::new()
     }
 
     async fn hosted_report(
@@ -976,8 +976,10 @@ async fn session<'a>(
                     }
                 } else {
                     send(socket, FromPilot::Heartbeat { seq: next_seq }).await?;
-                    if hosted.is_none() && let Some(progress) = handler.fleet_progress() {
-                        send_value(socket, &progress).await?;
+                    if hosted.is_none() {
+                        for progress in handler.fleet_progress() {
+                            send_value(socket, &progress).await?;
+                        }
                     }
                     heartbeat = Some((next_seq, Instant::now()));
                     next_seq = next_seq.wrapping_add(1);

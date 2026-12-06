@@ -1,5 +1,8 @@
 import hashlib
+import json
 from pathlib import Path
+import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -8,9 +11,127 @@ import uuid
 
 from fleet_gate import Gate, deployment_for, digest, encoded, write
 from fleet_host import Host
+import fleet_host_remote
 
 
 class GateTests(unittest.TestCase):
+    def test_invalid_frames_are_retained_in_private_quarantine(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            gate = Gate.__new__(Gate)
+            gate.config = {'account_id': 'tenant', 'pilot_id': str(uuid.uuid4())}
+            gate.private = root / 'private'
+            gate.private.mkdir(mode=0o700)
+            gate.step = Mock()
+            malformed = root / 'malformed.json'
+            malformed.write_text('{"broken":')
+            foreign = root / 'foreign.json'
+            foreign.write_text(encoded({'type': 'fleet.operation.request', 'operation_id': str(uuid.uuid4()),
+                                        'command': {'kind': 'prepare'}, 'account_id': 'foreign'}))
+            expected = {malformed.read_bytes(), foreign.read_bytes()}
+            for path in (malformed, foreign):
+                gate.process_inbox(path)
+                self.assertFalse(path.exists())
+            rejected = gate.private / 'rejected'
+            self.assertEqual({path.read_bytes() for path in rejected.glob('*.json')}, expected)
+            if os.name != 'nt':
+                self.assertEqual(rejected.stat().st_mode & 0o777, 0o700)
+            gate.step.assert_not_called()
+
+    def test_approved_different_manifest_bytes_never_reach_dispatch(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            gate = Gate.__new__(Gate)
+            gate.config = {'passkeys': '/test/passkeys'}
+            gate.environment = Mock()
+            revision = 'a' * 64
+            exact = encoded({'action': 'teardown', 'revision_sha256': revision, 'expires_at_ms': 9999999999999})
+            replacement = exact + '\n'  # Still the same JSON fields, with a distinct passkey challenge.
+            assertion = {'signed_challenge': digest(replacement)}
+            write(operation / 'prepared.json', exact)
+            frame = {'revision_sha256': revision, 'command': {'manifest': replacement, 'assertion': assertion}}
+
+            def verify(*_, data, **__):
+                challenge = json.loads(data)
+                self.assertEqual(challenge['assertion']['signed_challenge'], digest(challenge['manifest']))
+
+            verify(data=encoded(frame['command']))
+            with patch('fleet_gate.run', side_effect=verify) as run, self.assertRaisesRegex(ValueError, 'match prepared bytes'):
+                gate.execute(frame, operation)
+            run.assert_not_called()
+            gate.environment.assert_not_called()
+            self.assertFalse((operation / 'dispatch.json').exists())
+
+    @unittest.skipUnless(os.name == 'posix' and shutil.which('flock'), 'Linux bootstrap entrypoint')
+    def test_failed_cloud_init_repairs_only_official_ubuntu_mirror_and_retries(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            source = root / 'ubuntu.sources'
+            bootstrap = root / 'paperplanes-bootstrap'
+            ready = root / 'ready'
+            source.write_text('URIs: https://archive.ubuntu.com/ubuntu/\n'
+                              'URIs: https://security.ubuntu.com/ubuntu/\n'
+                              'URIs: https://custom.example/ubuntu/\nSigned-By: /usr/share/keyrings/ubuntu.gpg\n')
+            (root / 'cloud-init').write_text('#!/bin/sh\nprintf "status: %s\\n" "$CLOUD_STATE"\nexit 1\n')
+            (root / 'systemctl').write_text('#!/bin/sh\nprintf "%s\\n" "$FINAL_STATE"\n')
+            bootstrap.write_text(f'#!/bin/sh\nset -eu\ngrep -q "https://us-east-2.ec2.archive.ubuntu.com/" "{source}"\ntouch "{ready}"\n')
+            for path in (bootstrap, root / 'cloud-init', root / 'systemctl'):
+                path.chmod(0o700)
+            script = Path(__file__).with_name('fleet_host_bootstrap.sh').read_text()
+            for original, fixture in (('/etc/apt/sources.list.d/ubuntu.sources', source),
+                                      ('/usr/local/sbin/paperplanes-bootstrap', bootstrap),
+                                      ('/var/lib/paperplanes-bootstrap/ready', ready),
+                                      ('/run/paperplanes-fleet-bootstrap.lock', root / 'bootstrap.lock')):
+                script = script.replace(original, str(fixture))
+
+            def run_bootstrap(cloud, final):
+                env = {**os.environ, 'PATH': f'{root}:' + os.environ['PATH'], 'CLOUD_STATE': cloud, 'FINAL_STATE': final}
+                return subprocess.run(['sh', '-c', script, 'bootstrap', 'us-east-2'], env=env).returncode
+
+            self.assertEqual(run_bootstrap('running', 'activating'), 75)
+            self.assertFalse(ready.exists())
+            self.assertEqual(run_bootstrap('error', 'failed'), 0)
+            self.assertTrue(ready.exists())
+            self.assertEqual(source.read_text(), 'URIs: https://us-east-2.ec2.archive.ubuntu.com/ubuntu/\n'
+                             'URIs: https://security.ubuntu.com/ubuntu/\n'
+                             'URIs: https://custom.example/ubuntu/\nSigned-By: /usr/share/keyrings/ubuntu.gpg\n')
+            bootstrap.unlink()
+            self.assertEqual(run_bootstrap('error', 'failed'), 0)
+
+    @unittest.skipUnless(os.name == 'posix', 'Linux enrollment entrypoint')
+    def test_enrollment_validates_local_service_and_leaves_connection_to_the_gateway_check(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            (root / 'client.key').write_text('test key')
+            pilot = root / 'pilot'
+            pilot.write_text('#!/bin/sh\n[ "$1" = check-config ]\n')
+            systemctl = root / 'systemctl'
+            systemctl.write_text('#!/bin/sh\n[ "$*" = "is-active --quiet pilot.service" ]\n')
+            for executable in (pilot, systemctl):
+                executable.chmod(0o700)
+            document = {'operation_id': str(uuid.uuid4()), 'pilot_toml': 'config', 'trust': 'trust',
+                        'trust_sha256': 'digest', 'gateway': 'wss://fixture/pilot',
+                        'console_ca': 'ca', 'enrollment': {'certificate': 'cert', 'client_ca': 'ca'}}
+
+            def installer(*args, env):
+                self.assertEqual(args[:4], ('/usr/bin/timeout', '--kill-after=5s', '120s',
+                                           '/usr/local/sbin/paperplanes-enroll'))
+                shim = Path(env['PATH'].split(':')[0]) / 'pilot'
+                fixture = shim.read_text().replace('/usr/local/bin/pilot', str(pilot)).replace('systemctl ', f'{systemctl} ')
+                subprocess.run(['sh', '-c', fixture, 'pilot', 'status'], check=True, env=env)
+                self.assertEqual(Path(env['PPR_FLEET_GATEWAY_CA']).read_text(), 'ca')
+
+            failure = subprocess.CalledProcessError(124, ['/usr/bin/timeout'])
+            with patch.object(fleet_host_remote, 'ROOT', root), patch.object(fleet_host_remote, 'command', side_effect=[failure]) as launch:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    fleet_host_remote.enroll(document)
+                self.assertFalse((root / 'installed').exists())
+                launch.side_effect = installer
+                fleet_host_remote.enroll(document)
+                fleet_host_remote.enroll(document)
+                self.assertEqual(launch.call_count, 2)
+                self.assertEqual((root / 'client.key').read_text(), 'test key')
+
     def test_teardown_recovers_only_the_approved_detached_nat_allocation(self):
         with tempfile.TemporaryDirectory() as scratch:
             receipt = Path(scratch) / 'receipt.json'

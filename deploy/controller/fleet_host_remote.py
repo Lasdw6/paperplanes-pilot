@@ -63,6 +63,9 @@ def enroll(document):
         script.write_text('#!/bin/sh\nif [ "$1" = setup ]; then\n'
                           '  set -- "$@" --hosted-authority-key "$PPR_FLEET_HOST_KEY" --console-url "$PPR_FLEET_GATEWAY"\n'
                           '  if [ -f "$PPR_FLEET_GATEWAY_CA" ]; then set -- "$@" --console-ca "$PPR_FLEET_GATEWAY_CA"; fi\n'
+                          'elif [ "$1" = status ]; then\n'
+                          '  /usr/local/bin/pilot check-config && systemctl is-active --quiet pilot.service\n'
+                          '  exit $?\n'
                           'fi\nexec /usr/local/bin/pilot "$@"\n')
         script.chmod(0o700)
         command(*args, env={**os.environ, 'PATH': f'{stage}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',

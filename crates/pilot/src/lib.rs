@@ -502,8 +502,10 @@ impl<R: Runtime> Handler for Pilot<R> {
             && fleet::enqueue(text, &self.identity)
     }
 
-    fn fleet_progress(&self) -> Option<Value> {
-        self.fleet_operations().then(fleet::progress).flatten()
+    fn fleet_progress(&self) -> Vec<Value> {
+        self.fleet_operations()
+            .then(fleet::progress)
+            .unwrap_or_default()
     }
 
     async fn hosted_report(
