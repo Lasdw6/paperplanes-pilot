@@ -54,13 +54,16 @@ enum Command {
         #[arg(long, default_value = CONFIG)]
         config: PathBuf,
     },
-    /// Provision a pinned first enrollment or record the identity of an intact journal
+    /// Provision an authorized hosted enrollment or record the identity of an intact journal
     InitHostedState {
         #[arg(long, default_value = CONFIG)]
         config: PathBuf,
-        /// Independently verified SHA-256 of the enrollment, required at first enrollment
+        /// Independently verified SHA-256 of the enrollment, required for a new journal
         #[arg(long)]
         enrollment_sha256: Option<String>,
+        /// Use console-approved replacement credentials after losing the host
+        #[arg(long, requires = "enrollment_sha256")]
+        re_enroll: bool,
     },
     /// Recover a stopped Pilot from a verified journal and fence old delete proofs
     RecoverHostedState {
@@ -232,6 +235,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         Command::InitHostedState {
             config,
             enrollment_sha256,
+            re_enroll,
         } => {
             let config = Config::load(&config)?;
             let path = config
@@ -240,7 +244,14 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 .ok_or(ConfigError::Invalid(
                     "configure hosted_enrollment before initializing hosted state",
                 ))?;
-            Hosted::init_state(path, &config.identity, enrollment_sha256.as_deref())?;
+            Hosted::init_state(
+                path,
+                &config,
+                enrollment_sha256.as_deref(),
+                re_enroll,
+                || credentials(&config).map(|(tls, _)| (*tls).clone()),
+            )
+            .await?;
             println!("hosted state journal provisioned");
         }
         Command::RecoverHostedState {

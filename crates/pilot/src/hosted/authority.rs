@@ -106,7 +106,11 @@ impl Authority {
             "paperplanes.host-authority.v1\nPOST\n{}\n{}\n{}\n{}",
             request.path, digest, request.request_id, issued_at
         );
-        URL_SAFE_NO_PAD.encode(self.0.sign(input.as_bytes()).as_ref())
+        self.sign_bytes(input.as_bytes())
+    }
+
+    pub(super) fn sign_bytes(&self, input: &[u8]) -> String {
+        URL_SAFE_NO_PAD.encode(self.0.sign(input).as_ref())
     }
 }
 

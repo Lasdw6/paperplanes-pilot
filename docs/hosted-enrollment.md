@@ -128,6 +128,13 @@ Obtain the trust bundle or its signing-root fingerprint independently of the
 console enrollment archive. After checking the pins and local settings, pass
 the file and its verified SHA-256 digest to initial setup.
 
+Before creating a new journal, have the enrollment operator approve the
+account, Pilot, host, trust digest, and authority public key in the console.
+Pilot redeems the approval over its configured mTLS gateway by proving
+possession of the pinned authority key. Guided provisioning obtains initial
+approval through its approved fleet operation. See the
+[console operator guide](https://github.com/Lasdw6/pprplanes/blob/main/docs/hosted-state-recovery.md).
+
 ```sh
 sudo pilot setup --bundle pilot.zip \
   --hosted-enrollment hosted-enrollment.json \
@@ -164,7 +171,7 @@ verifies the existing pair before recording its identity. Run
 `check-config` and restart Pilot.
 
 Back up the journal and runtime database while Pilot and the runtime are
-quiesced. For recovery, stop Pilot, verify the backup belongs to this host and
+quiesced. If local enrollment continuity survives, stop Pilot, verify the backup belongs to this host and
 enrollment, and reconcile its revocation high-water mark and signer state with
 the console and runtime. Give the Pilot service user read access to the
 protected backup and run:
@@ -187,9 +194,44 @@ current journal as `--backup` and supply the same cutoff.
 Wait at least six seconds beyond the greater of the recovery time and the
 supplied issuer cutoff before requesting fresh proofs. If the host or issuer
 clock stepped backward, also wait until both clocks have passed the
-reconciled high-water mark. If the backup or issuance cutoff cannot be
-established, keep Pilot stopped and coordinate re-enrollment with a new
-Pilot identity and authorization pin.
+reconciled high-water mark.
+
+## Replace a host after total state loss
+
+If the host lost its local enrollment identity, journal, and marker, obtain
+explicit recovery approval from the enrollment operator. The original trust
+digest and enrollment archive cannot initialize another journal. Generate a
+fresh Ed25519 authority key on the replacement host. Verify the current
+signer set and trust configuration independently and prepare the runtime and
+its local bearer files. When restoring an existing runtime database, review
+its signer version and revocations with the operator before starting Pilot.
+
+The operator approves the replacement key and trust digest, revokes the old
+certificate and authority key, and provides a new mTLS archive for the same
+account, Pilot and host. Use a fresh installation:
+
+```sh
+sudo pilot setup --bundle replacement-pilot.zip --re-enroll \
+  --hosted-enrollment hosted-enrollment.json \
+  --hosted-authority-key /root/pilot-host-authority.der \
+  --hosted-enrollment-sha256 "$VERIFIED_ENROLLMENT_SHA256"
+```
+
+For a manual installation, install the replacement mTLS credentials and
+authority key under the protected Pilot configuration first, then run
+`init-hosted-state --re-enroll --enrollment-sha256 "$VERIFIED_ENROLLMENT_SHA256"`
+as the Pilot service user. Preserve any surviving state before replacing
+credentials. Keep Pilot stopped until `check-config` passes. If a response
+was lost after approval was consumed, get a new replacement approval and use
+the new archive. Keep the account and host identifiers stable.
+
+The gateway sends the durable revocation history to the replacement Pilot
+starting at sequence zero. Wait for the signed reconciliation watermark
+before reopening hosted writes and wait at least six seconds past the
+greater of gateway redemption time and the issuer cutoff before requesting
+fresh customer-delete proofs.
+
+## Reconcile on connection
 
 Pilot installs the signed initial set on its first v1 connection and reports
 endpoint readiness after the runtime acknowledges it. Subsequent

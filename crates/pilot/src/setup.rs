@@ -64,6 +64,9 @@ pub struct Options {
     /// Provision a local PKCS#8 DER Ed25519 key for hosted reconciliation
     #[arg(long, requires = "hosted_enrollment")]
     hosted_authority_key: Option<PathBuf>,
+    /// Use console-approved replacement credentials after losing the host
+    #[arg(long, requires = "hosted_enrollment")]
+    re_enroll: bool,
     #[arg(long)]
     runtime_url: Option<Url>,
     /// Override the passkey browser origin. Repeat for multiple origins.
@@ -265,14 +268,14 @@ pub fn install(options: Options) -> Result<()> {
         }
         ensure_dir(&Hosted::state_identity_directory(path), uid, gid, 0o700)?;
         if pending.exists() {
-            let args = options
-                .hosted_enrollment_sha256
-                .as_deref()
-                .map(|pin| ["--enrollment-sha256", pin]);
-            service_cli(
-                "init-hosted-state",
-                args.as_ref().map_or(&[], |args| args.as_slice()),
-            )?;
+            let mut args = Vec::new();
+            if let Some(pin) = options.hosted_enrollment_sha256.as_deref() {
+                args.extend(["--enrollment-sha256", pin]);
+            }
+            if options.re_enroll {
+                args.push("--re-enroll");
+            }
+            service_cli("init-hosted-state", &args)?;
         }
     }
     service_cli("check-config", &[])?;

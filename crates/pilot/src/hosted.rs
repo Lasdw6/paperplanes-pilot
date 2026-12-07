@@ -4,6 +4,7 @@ pub(crate) mod health;
 pub(crate) mod operations;
 mod schema;
 mod state;
+mod state_authorization;
 
 pub use enrollment::EnrollmentError;
 use enrollment::{Enrollment, verified_claims};
@@ -99,12 +100,15 @@ impl Hosted {
         Ok(())
     }
 
-    pub fn init_state(
+    pub async fn init_state(
         path: &Path,
-        identity: &Identity,
+        config: &pilot_guard::Config,
         pin: Option<&str>,
+        re_enroll: bool,
+        tls: impl FnOnce() -> Result<rustls::ClientConfig, pilot_link::TlsError>,
     ) -> Result<(), EnrollmentError> {
-        authority::Authority::load(path)?;
+        let authority = authority::Authority::load(path)?;
+        let identity = &config.identity;
         let (enrollment, _) = Enrollment::read(path, identity, pin)?;
         enrollment.http(None)?;
         StateFile::initialize(
@@ -112,8 +116,24 @@ impl Hosted {
             identity,
             &Self::state_identity_path(path),
             pin.is_some(),
+            re_enroll,
             unix_ms() / 1000,
+            async || {
+                let pin = pin.ok_or(EnrollmentError::InitialPinRequired)?;
+                let tls = tls().map_err(EnrollmentError::AuthorizationCredentials)?;
+                state_authorization::authorize(
+                    &config.console.url,
+                    tls,
+                    identity,
+                    &enrollment,
+                    &authority,
+                    pin,
+                    re_enroll,
+                )
+                .await
+            },
         )
+        .await
     }
 
     pub fn recover_state(

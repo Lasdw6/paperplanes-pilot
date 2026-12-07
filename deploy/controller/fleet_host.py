@@ -241,7 +241,8 @@ class Host:
             csr, footer, keys = output.partition('-----END CERTIFICATE REQUEST-----\n')
             authority, ssh_key = keys.splitlines()
             key = ' '.join(ssh_key.split()[:2])
-            enrollment = self.retry(lambda: self.api('enroll', context, authority_key=authority, csr_pem=csr + footer))
+            enrollment = self.retry(lambda: self.api('enroll', context, authority_key=authority, csr_pem=csr + footer,
+                                                     enrollment_sha256=digest(trust)))
             write(self.cache, {key_name: context[key_name] for key_name in ('operation_id', 'manifest_sha256', 'instance_id')} | {'host_key': key})
             options = self.install_options(enrollment)
             bundle = {**probe, **options, 'enrollment': enrollment, 'trust': trust, 'trust_sha256': digest(trust), 'tls': tls}
