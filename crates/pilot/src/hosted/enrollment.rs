@@ -35,6 +35,18 @@ pub enum EnrollmentError {
     #[error("new hosted state requires an independently verified enrollment SHA-256 pin")]
     InitialPinRequired,
     #[error(
+        "the Pilot gateway denied hosted state initialization; obtain one-time approval for this enrollment"
+    )]
+    AuthorizationDenied,
+    #[error("could not obtain hosted state authorization from the Pilot gateway")]
+    AuthorizationUnavailable,
+    #[error("could not load Pilot credentials for hosted state authorization")]
+    AuthorizationCredentials(#[source] pilot_link::TlsError),
+    #[error(
+        "no local hosted identity or journal survives; obtain recovery approval and initialize with --re-enroll"
+    )]
+    FullHostLoss,
+    #[error(
         "create the protected identity directory beside the hosted enrollment file before initializing"
     )]
     MissingIdentityDirectory,
