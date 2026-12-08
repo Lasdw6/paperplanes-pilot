@@ -1,0 +1,51 @@
+{
+  "runtime": {
+    "version": "v0.1.0-alpha.14",
+    "commit": "1063e97ac0a13d4f325e1df96d50682719d9a441",
+    "artifact_sha256": "bc118a9e91f8dfa39f398988ecc9d4459fb80da7de67ca3ffe460a50f562f635",
+    "binary_sha256": "bc118a9e91f8dfa39f398988ecc9d4459fb80da7de67ca3ffe460a50f562f635",
+    "guest_image_sha256": "cb7034d3e87a190d98046dcf930edc2008c5f0bc7800d3ab8845b28ef95af969"
+  },
+  "pilot": {
+    "version": "v0.1.0-alpha.4",
+    "commit": "983d9923a31ef672ca8214198d6375c89ff1847b",
+    "artifact_sha256": "7b41111b2fef1c8f9387db1453eb8d53f643d36c76358eac75d63e861390ec5f",
+    "binary_sha256": "9e99a80a7db25e0758ca186718614b0737a6f33a9967f7da2bfad6907489c34f"
+  },
+  "host": "EC2 c8i.4xlarge Spot, us-east-2c, nested KVM, Ubuntu 24.04, 128 GiB gp3 XFS sandbox volume and 4 GiB gp3 ext4 SQLite volume",
+  "runner": "Separate EC2 c7i.large On-Demand, Ubuntu 24.04, Node 24.23.0, private SSH API tunnel and separate SSH telemetry",
+  "firecracker": "v1.14.1",
+  "evidence": {
+    "soak": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/soak/report.json",
+    "Soak summary": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/soak/summary.md",
+    "Soak events": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/soak/events.jsonl.gz",
+    "Host samples": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/soak/host.jsonl.gz",
+    "Density calibration": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/density/report.json",
+    "AWS teardown": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/aws-cleanup-audit.json",
+    "Release metadata": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/release-metadata.json",
+    "Installed hashes": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/evidence/installed-provenance.txt",
+    "Guest image and Firecracker": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/evidence/installed-guest-image.txt",
+    "Fault plan": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/evidence/fault-plan.json",
+    "Clock check": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/evidence/clock-check.json",
+    "lease": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/lease.json",
+    "Hosted approval and recovery": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/hosted-evidence/hosted-final.json",
+    "Signed authority requests": "https://github.com/Lasdw6/paperplanes-pilot/blob/main/docs/reliability/v0.1.0-alpha.4-evidence/hosted-evidence/authority-proof-audit.json",
+    "Runtime draft build": "https://github.com/Lasdw6/Paperplanes/actions/runs/48059804088",
+    "Pilot draft build": "https://github.com/Lasdw6/paperplanes-pilot/actions/runs/47889952277"
+  },
+  "notes": [
+    "The runtime installer consumed the checksums and artifacts staged by the tag build. Both release attestations and the installed binary digests verified. The installed binaries report paperplanes 0.0.0 and pilot 0.1.0-alpha.3.",
+    "The same ten-trial lease result applies to both reports. It ran on a dedicated nested-KVM hosted fixture using the same verified runtime alpha.14 binary.",
+    "The independent runtime API tunnel and SSH telemetry remained on the separate Linux runner. The soak Pilot used its installed service against a dedicated mutual TLS protocol peer.",
+    "The prescribed six-hour validation revisits the same nine faults on the fixed harness. The published runtime checklist also requires the full release-mode gate for a publishable pass.",
+    "Hosted approval and recovery used the current console at 9f0b10371648ddf1f77d22b57c9dbb7734ca035e with dedicated PostgreSQL and migration 027. The isolated authorizer signed with a fixture-local ES256 key and the gateway ran the unmodified console source."
+  ],
+  "issues": {
+    "near-full-sandboxes": "https://github.com/Lasdw6/Paperplanes/issues/91"
+  },
+  "follow_ups": {
+    "Missing publishable release evidence": "https://github.com/Lasdw6/paperplanes-pilot/issues/20",
+    "Recovery-probe fix in the measured harness": "https://github.com/Lasdw6/Paperplanes/pull/143",
+    "Steady-state host sample failure": "https://github.com/Lasdw6/Paperplanes/issues/147"
+  }
+}

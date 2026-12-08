@@ -1,0 +1,28 @@
+{
+  "gate": "pilot",
+  "region": "us-east-2",
+  "started_utc": "2026-12-08T19:42:59.5304071+00:00",
+  "verified_utc": "2026-12-08T19:44:42.9893713+00:00",
+  "instances": [
+    {
+      "type": "c7i.large",
+      "state": "terminated"
+    },
+    {
+      "type": "c8i.4xlarge",
+      "state": "terminated"
+    }
+  ],
+  "force_termination_requested": false,
+  "remaining": {
+    "live_instances": 0,
+    "volumes": 0,
+    "network_interfaces": 0,
+    "security_groups": 0,
+    "security_group_rules": 0,
+    "key_pairs": 0,
+    "elastic_ips": 0,
+    "snapshots": 0,
+    "open_spot_requests": 0
+  }
+}

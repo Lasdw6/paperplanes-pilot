@@ -1,0 +1,15 @@
+hosted-enrollment.json: OK
+Effective console URL wss://[Pilot runner private address]:18795/v0
+Effective console server trust local CA file "console-ca.pem"
+Effective WebAuthn RP ID "localhost"
+Effective WebAuthn origins ["http://localhost:18791"]
+Bundle suggestion only, operations ["runtime.health", "runtime.sandboxes.list", "runtime.sandboxes.get", "runtime.profiles.list", "pilot.info"]
+Bundle suggestion only, create profiles ["agent"]
+Bundle suggestion only, maximum concurrent sandboxes 0
+Bundle suggestion only, requests per minute 60
+Effective policy operations pilot.info, runtime.health, runtime.profiles.list, runtime.sandboxes.get, runtime.sandboxes.list
+Effective policy create profiles none
+Effective policy maximum concurrent sandboxes 0
+Effective policy requests per minute 60
+pilot: the Pilot gateway denied hosted state initialization; obtain one-time approval for this enrollment
+pilot: Pilot could not validate its config or provision its approval journal

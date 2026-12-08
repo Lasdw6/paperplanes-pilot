@@ -1,0 +1,1 @@
+Dec 08 13:29:33 ip-172-31-44-30 node[11141]: POST /authorize/watermark 200

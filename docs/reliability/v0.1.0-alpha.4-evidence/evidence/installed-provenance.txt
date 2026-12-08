@@ -1,0 +1,8 @@
+paperplanes 0.0.0
+pilot 0.1.0-alpha.3
+bc118a9e91f8dfa39f398988ecc9d4459fb80da7de67ca3ffe460a50f562f635  /usr/local/bin/paperplanes
+9e99a80a7db25e0758ca186718614b0737a6f33a9967f7da2bfad6907489c34f  /usr/local/bin/pilot
+/var/lib/paperplanes-sandboxes/base-images/agent-rootfs-cb7034d3e87a190d98046dcf930edc2008c5f0bc7800d3ab8845b28ef95af969.ext4
+/var/lib/paperplanes-sandboxes/warm-snapshots/2c7e0b81-b0c6-43fa-b239-bed0fefac718/agent-rootfs-cb7034d3e87a190d98046dcf930edc2008c5f0bc7800d3ab8845b28ef95af969.ext4
+/var/lib/paperplanes-sandboxes/warm-snapshots/2c7e0b81-b0c6-43fa-b239-bed0fefac718/rootfs-upper.ext4
+Success, no errors or warnings detected

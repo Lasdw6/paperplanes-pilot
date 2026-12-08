@@ -1,0 +1,2 @@
+cb7034d3e87a190d98046dcf930edc2008c5f0bc7800d3ab8845b28ef95af969  /var/lib/paperplanes/assets/agent-rootfs.ext4
+Firecracker v1.14.1
