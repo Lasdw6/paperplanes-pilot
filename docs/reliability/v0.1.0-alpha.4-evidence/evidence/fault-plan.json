@@ -1,0 +1,54 @@
+[
+  {
+    "name": "kill-server",
+    "at": 900
+  },
+  {
+    "name": "restart-server",
+    "at": 2700
+  },
+  {
+    "name": "restart-pilot",
+    "at": 4500,
+    "hold": 75
+  },
+  {
+    "name": "pilot-loss",
+    "at": 6300,
+    "hold": 75,
+    "hook": [
+      "/usr/bin/python3",
+      "/home/ubuntu/pp-test/fault-adapter.py",
+      "pilot-loss"
+    ]
+  },
+  {
+    "name": "near-full-sandboxes",
+    "at": 8100,
+    "hold": 75
+  },
+  {
+    "name": "host-memory-pressure",
+    "at": 9900,
+    "hold": 75
+  },
+  {
+    "name": "guest-oom",
+    "at": 11700
+  },
+  {
+    "name": "clock-skew",
+    "at": 13500,
+    "hold": 75
+  },
+  {
+    "name": "crash-host",
+    "at": 15300,
+    "hook": [
+      "/usr/bin/python3",
+      "/home/ubuntu/pp-test/source/bench/reliability/hooks.py",
+      "crash",
+      "/home/ubuntu/pp-test/crash-config.json"
+    ]
+  }
+]

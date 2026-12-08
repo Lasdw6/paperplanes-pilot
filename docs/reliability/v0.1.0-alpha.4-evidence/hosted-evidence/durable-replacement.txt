@@ -1,0 +1,9 @@
+Configuration valid
+Certificate expiry Thu, 07 Jan 2027 13:23:51 +0000
+Console connected
+Runtime reachable
+Passkey policy hardware
+Passkey RP localhost
+Passkey origins http://localhost:18791
+Approval keys none
+Approval journal healthy

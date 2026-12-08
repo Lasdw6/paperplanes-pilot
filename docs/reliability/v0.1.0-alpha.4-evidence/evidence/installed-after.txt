@@ -1,0 +1,8 @@
+7.0.0-1021-aws
+BOOT_IMAGE=/vmlinuz-7.0.0-1021-aws root=PARTUUID=b7e3e52b-54c9-4e27-99a4-a8d504f6d891 ro console=tty1 console=ttyS0 nvme_core.io_timeout=4294967295 panic=-1
+9709a4d1-947d-4fb4-82c4-d7f407628c15
+xfs    f8b64025-3471-4825-876d-ef89e201145f rw,relatime,inode64,logbufs=8,logbsize=32k,noquota
+ext4   89615601-0131-43e6-bccf-d6f0d7883a45 rw,relatime,errors=remount-ro
+active
+active
+active

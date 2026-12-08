@@ -1,0 +1,14 @@
+7.0.0-1021-aws
+BOOT_IMAGE=/vmlinuz-7.0.0-1021-aws root=PARTUUID=b7e3e52b-54c9-4e27-99a4-a8d504f6d891 ro console=tty1 console=ttyS0 nvme_core.io_timeout=4294967295 panic=-1
+135962bc-a34a-43c6-a1f6-a4469ab7ac38
+xfs    f8b64025-3471-4825-876d-ef89e201145f
+ext4   89615601-0131-43e6-bccf-d6f0d7883a45
+Configuration valid
+Certificate expiry Fri, 11 Dec 2026 12:39:13 +0000
+Console connected
+Runtime reachable
+Passkey policy hardware
+Passkey RP localhost
+Passkey origins https://localhost:3000
+Approval keys none
+Approval journal healthy

@@ -1,0 +1,6 @@
+hosted-enrollment.json: OK
+hosted state journal provisioned
+configuration is valid
+approval journal provisioned
+Pilot service enabled and started. Verify with sudo pilot status.
+Next, begin passkey enrollment with sudo -u pilot pilot approval-key challenge.
