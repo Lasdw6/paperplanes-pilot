@@ -4,6 +4,7 @@ use serde_json::{Value, json, value::RawValue};
 
 pub(crate) const SUBPROTOCOL: &str = "paperplanes.pilot.v1";
 pub(crate) const AUTHORITY_CAPABILITY: &str = "hosted.authority_proof.v1";
+pub const BACKUP_CAPABILITY: &str = "hosted.backup.v1";
 pub const HEALTH_CAPABILITY: &str = "hosted.health.v1";
 pub const OPERATIONS_CAPABILITY: &str = "hosted.operations.v1";
 
@@ -11,6 +12,7 @@ pub const OPERATIONS_CAPABILITY: &str = "hosted.operations.v1";
 pub struct HealthReport {
     pub certificate_expires_at_unix: Option<u64>,
     pub operations: bool,
+    pub recovery: bool,
 }
 pub const CREATE_CREDIT: u32 = 1;
 pub const USAGE_EVENT_CREDIT: u32 = 32;
@@ -60,6 +62,12 @@ impl HelloAck {
 pub enum HostedOp {
     #[serde(rename = "runtime.hosted.create")]
     Create,
+    #[serde(rename = "runtime.hosted.snapshot_list")]
+    SnapshotList,
+    #[serde(rename = "runtime.hosted.snapshot_get")]
+    SnapshotGet,
+    #[serde(rename = "runtime.hosted.snapshot_restore")]
+    SnapshotRestore,
     #[serde(rename = "runtime.hosted.create_status")]
     CreateStatus,
     #[serde(rename = "runtime.hosted.get")]
@@ -83,6 +91,9 @@ impl HostedOp {
         match self {
             Self::Create => "runtime.hosted.create",
             Self::CreateStatus => "runtime.hosted.create_status",
+            Self::SnapshotList => "runtime.hosted.snapshot_list",
+            Self::SnapshotGet => "runtime.hosted.snapshot_get",
+            Self::SnapshotRestore => "runtime.hosted.snapshot_restore",
             Self::Get => "runtime.hosted.get",
             Self::List => "runtime.hosted.list",
             Self::Patch => "runtime.hosted.patch",
@@ -96,6 +107,7 @@ impl HostedOp {
     pub fn capability(self) -> &'static str {
         match self {
             Self::List => "hosted.inventory.v1",
+            Self::SnapshotList | Self::SnapshotGet | Self::SnapshotRestore => BACKUP_CAPABILITY,
             Self::RevokeAccess => "hosted.revocation.v1",
             Self::Delete => "hosted.customer_delete.v1",
             Self::InstallSigners => "hosted.signers.v1",
@@ -105,7 +117,12 @@ impl HostedOp {
 
     pub(crate) fn lane(self) -> usize {
         match self {
-            Self::Get | Self::List | Self::CreateStatus => 0,
+            Self::Get
+            | Self::List
+            | Self::CreateStatus
+            | Self::SnapshotList
+            | Self::SnapshotGet => 0,
+            Self::SnapshotRestore => 3,
             Self::RevokeAccess | Self::InstallSigners => 1,
             _ => 2,
         }

@@ -59,6 +59,7 @@ impl HttpRuntime {
         let wire: HealthWire = decode(response, MAX_RUNTIME_BODY).await?;
         Ok(Health {
             status: wire.status,
+            recovery: wire.recovery,
         })
     }
 
@@ -241,6 +242,7 @@ struct ProfileList {
 #[derive(Deserialize)]
 struct HealthWire {
     status: HealthStatus,
+    recovery: Option<serde_json::Value>,
 }
 
 #[derive(Serialize)]

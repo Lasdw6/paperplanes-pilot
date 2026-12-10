@@ -9,13 +9,18 @@ mod state_authorization;
 pub use enrollment::EnrollmentError;
 use enrollment::{Enrollment, verified_claims};
 use pilot_link::{
-    Cancellation, HEALTH_CAPABILITY, HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome,
-    HostedRequest, OPERATIONS_CAPABILITY,
+    BACKUP_CAPABILITY, Cancellation, HEALTH_CAPABILITY, HostAuthorityChallenge, HostedHello,
+    HostedOp, HostedOutcome, HostedRequest, OPERATIONS_CAPABILITY,
 };
 use pilot_proto::{ErrorCode, Identity, MAX_SAFE_JSON_INTEGER, Op, Params, unix_ms};
 use reqwest::{Method, StatusCode};
 use runtime_client::{HostedCredential, HostedHttp, HostedHttpError, Runtime};
-use schema::{strict_json, valid};
+use schema::strict_json;
+use schema::valid;
+
+pub(crate) fn valid_recovery(value: &Value) -> bool {
+    valid("RuntimeRecovery", value)
+}
 use serde_json::{Value, json};
 use state::StateFile;
 use std::{
@@ -30,6 +35,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 const AUTHORIZATION_CLOCK_SKEW: u64 = 5;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const RESTORE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CAPABILITIES: &[&str] = &[
     "hosted.lifecycle.v1",
     "hosted.inventory.v1",
@@ -38,6 +44,7 @@ const CAPABILITIES: &[&str] = &[
     "hosted.customer_delete.v1",
     "hosted.signers.v1",
     HEALTH_CAPABILITY,
+    BACKUP_CAPABILITY,
     OPERATIONS_CAPABILITY,
 ];
 
@@ -469,14 +476,16 @@ impl Hosted {
         };
         let identity = match op {
             HostedOp::Create | HostedOp::CreateStatus => &body["attempt"],
+            HostedOp::SnapshotRestore => &body["create"]["attempt"],
             HostedOp::Get | HostedOp::Patch | HostedOp::Delete => &body["target"],
             _ => &body,
         };
         if !self.bound(identity) {
             return Err((ErrorCode::Forbidden, false));
         }
-        if op == HostedOp::Create {
-            self.check_profile(&body)?;
+        let is_restore = op == HostedOp::SnapshotRestore;
+        if op == HostedOp::Create || is_restore {
+            self.check_profile(if is_restore { &body["create"] } else { &body })?;
             if !self.data_ready.load(Ordering::Acquire) {
                 return Err((ErrorCode::RuntimeUnavailable, false));
             }
@@ -530,7 +539,21 @@ impl Hosted {
             .as_ref()
             .map(|proof| proof.key_id.clone())
             .or_else(|| body["originating_key_id"].as_str().map(str::to_owned));
-        let budget = Budget::new(&body["budget"], received_ms, received_at);
+        let budget_wire = if is_restore {
+            &body["create"]["budget"]
+        } else {
+            &body["budget"]
+        };
+        let budget = Budget::new(
+            budget_wire,
+            received_ms,
+            received_at,
+            if is_restore {
+                RESTORE_TIMEOUT
+            } else {
+                RPC_TIMEOUT
+            },
+        );
         budget.remaining()?;
         audit_dispatch(key_id).map_err(|code| (code, false))?;
         tokio::task::yield_now().await;
@@ -550,8 +573,13 @@ impl Hosted {
         }
         let remaining = budget.remaining()?;
         if let Some(deadline) = budget.deadline_ms {
-            body["budget"] =
+            let wire =
                 json!({"deadline_ms": deadline, "remaining_ms": remaining.as_millis() as u64});
+            if is_restore {
+                body["create"]["budget"] = wire;
+            } else {
+                body["budget"] = wire;
+            }
         }
         if op == HostedOp::InstallSigners {
             return self.install_signers(&body, remaining).await;
@@ -633,6 +661,14 @@ impl Hosted {
                                     && result["sandbox"]["profile_revision"]
                                         == request["profile_revision"]))))
             }
+            HostedOp::SnapshotRestore => {
+                self.matches_result(HostedOp::Create, &request["create"], result)
+            }
+            HostedOp::SnapshotGet => {
+                result["source"]["id"] == request["sandbox_id"]
+                    && result["id"] == request["snapshot_id"]
+            }
+            HostedOp::SnapshotList => true,
             HostedOp::Get => self.sandbox(result) && result["target"] == request["target"],
             HostedOp::List => result["items"]
                 .as_array()
@@ -726,44 +762,57 @@ impl Hosted {
     }
 
     async fn forward(&self, op: HostedOp, body: &Value, timeout: Duration) -> HostedOutcome {
-        use HostedCredential::{CustomerDelete, Lifecycle, TrustAdmin};
-        let (method, path, credential) = match op {
-            HostedOp::Create => (Method::POST, "/hosted/v1/sandboxes", Lifecycle),
-            HostedOp::CreateStatus => (Method::POST, "/hosted/v1/create-status", Lifecycle),
-            HostedOp::Get => (Method::POST, "/hosted/v1/sandboxes/get", Lifecycle),
-            HostedOp::List => (Method::POST, "/hosted/v1/sandboxes/list", Lifecycle),
-            HostedOp::Patch => (Method::PATCH, "/hosted/v1/sandboxes", Lifecycle),
-            HostedOp::SetDrain => (Method::PUT, "/hosted/v1/drain", Lifecycle),
-            HostedOp::RevokeAccess => (Method::POST, "/hosted/v1/revocations", Lifecycle),
-            HostedOp::Delete => (Method::POST, "/hosted/v1/sandboxes/delete", CustomerDelete),
-            HostedOp::InstallSigners => (Method::PUT, "/hosted/v1/signer-set", TrustAdmin),
-        };
-        let result = self
-            .runtime
-            .send(method, path, credential, body, timeout)
-            .await
-            .map_err(|error| match error {
-                HostedHttpError::Status(StatusCode::NOT_FOUND) if op == HostedOp::Get => {
-                    (ErrorCode::NotFound, false)
-                }
-                HostedHttpError::Status(
-                    StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY,
-                ) => (ErrorCode::InvalidParams, false),
-                HostedHttpError::Status(StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => {
-                    (ErrorCode::Forbidden, false)
-                }
-                HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
-                _ => (ErrorCode::RuntimeUnavailable, true),
-            })?;
-        let reply = json!({
-            "type": "hosted.response", "session_epoch": 1, "id": "reply",
-            "op": op.as_str(), "status": "ok", "result": result,
-        });
-        if !valid(&format!("{}.response", op.as_str()), &reply) {
-            return Err((ErrorCode::ResultUnavailable, true));
-        }
-        Ok(result)
+        forward(&self.runtime, op, body, timeout).await
     }
+}
+
+async fn forward(
+    runtime: &HostedHttp,
+    op: HostedOp,
+    body: &Value,
+    timeout: Duration,
+) -> HostedOutcome {
+    use HostedCredential::{CustomerDelete, Lifecycle, TrustAdmin};
+    let (method, path, credential) = match op {
+        HostedOp::Create => (Method::POST, "/hosted/v1/sandboxes", Lifecycle),
+        HostedOp::CreateStatus => (Method::POST, "/hosted/v1/create-status", Lifecycle),
+        HostedOp::SnapshotList => (Method::POST, "/hosted/v1/snapshots/list", Lifecycle),
+        HostedOp::SnapshotGet => (Method::POST, "/hosted/v1/snapshots/get", Lifecycle),
+        HostedOp::SnapshotRestore => (Method::POST, "/hosted/v1/snapshots/restore", Lifecycle),
+        HostedOp::Get => (Method::POST, "/hosted/v1/sandboxes/get", Lifecycle),
+        HostedOp::List => (Method::POST, "/hosted/v1/sandboxes/list", Lifecycle),
+        HostedOp::Patch => (Method::PATCH, "/hosted/v1/sandboxes", Lifecycle),
+        HostedOp::SetDrain => (Method::PUT, "/hosted/v1/drain", Lifecycle),
+        HostedOp::RevokeAccess => (Method::POST, "/hosted/v1/revocations", Lifecycle),
+        HostedOp::Delete => (Method::POST, "/hosted/v1/sandboxes/delete", CustomerDelete),
+        HostedOp::InstallSigners => (Method::PUT, "/hosted/v1/signer-set", TrustAdmin),
+    };
+    let result = runtime
+        .send(method, path, credential, body, timeout)
+        .await
+        .map_err(|error| match error {
+            HostedHttpError::Status(StatusCode::NOT_FOUND)
+                if matches!(op, HostedOp::Get | HostedOp::SnapshotGet) =>
+            {
+                (ErrorCode::NotFound, false)
+            }
+            HostedHttpError::Status(StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY) => {
+                (ErrorCode::InvalidParams, false)
+            }
+            HostedHttpError::Status(StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => {
+                (ErrorCode::Forbidden, false)
+            }
+            HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
+            _ => (ErrorCode::RuntimeUnavailable, true),
+        })?;
+    let reply = json!({
+        "type": "hosted.response", "session_epoch": 1, "id": "reply",
+        "op": op.as_str(), "status": "ok", "result": result,
+    });
+    if !valid(&format!("{}.response", op.as_str()), &reply) {
+        return Err((ErrorCode::ResultUnavailable, true));
+    }
+    Ok(result)
 }
 
 struct Budget {
@@ -772,15 +821,15 @@ struct Budget {
 }
 
 impl Budget {
-    fn new(wire: &Value, received_ms: u64, received_at: Instant) -> Self {
+    fn new(wire: &Value, received_ms: u64, received_at: Instant, maximum: Duration) -> Self {
         let deadline_ms = wire["deadline_ms"].as_u64();
         let remaining_ms = wire["remaining_ms"]
             .as_u64()
-            .unwrap_or(RPC_TIMEOUT.as_millis() as u64);
+            .unwrap_or(maximum.as_millis() as u64);
         let wall_budget = deadline_ms.map_or(remaining_ms, |deadline| {
             deadline.saturating_sub(received_ms)
         });
-        let available = Duration::from_millis(remaining_ms.min(wall_budget)).min(RPC_TIMEOUT);
+        let available = Duration::from_millis(remaining_ms.min(wall_budget)).min(maximum);
         Self {
             deadline_ms,
             expires: received_at + available,
@@ -805,6 +854,115 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accepts_the_backup_coordination_report_without_storage_credentials() {
+        let recovery = json!({
+            "degraded": true,
+            "reconciliation": {"status": "ok", "degraded": false, "consecutive_failures": 0},
+            "backup": {
+                "status": "failed", "degraded": true, "consecutive_failures": 2,
+                "coordination": {"gc_blocks_transfers": true,
+                    "oldest_registration": {"holder": uuid::Uuid::new_v4(), "age_seconds": 21601}},
+                "hosted": true,
+                "settings": {"interval_seconds": 300, "on_pause": true, "on_stop": true, "retention_days": 7}
+            }
+        });
+        assert!(valid_recovery(&recovery));
+        let mut unexpected = recovery;
+        unexpected["backup"]["credentials"] = json!("unexpected");
+        assert!(!valid_recovery(&unexpected));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires two local runtime hosts and an isolated MinIO fixture"]
+    async fn hosted_backup_minio_relay() {
+        let variable = |name| std::env::var(name).expect(name);
+        let snapshot = variable("PP_TEST_SNAPSHOT");
+        let source = variable("PP_TEST_SOURCE");
+        let account = variable("PP_TEST_ACCOUNT");
+        let target = variable("PP_TEST_REPLACEMENT");
+        let legacy_origin = variable("PP_TEST_REPLACEMENT_HEALTH").parse().unwrap();
+        let management = variable("PP_TEST_REPLACEMENT_MANAGEMENT").parse().unwrap();
+        let health = runtime_client::HttpRuntime::probe_health(&legacy_origin)
+            .await
+            .unwrap();
+        assert!(valid_recovery(&health.recovery.expect("recovery health")));
+        let runtime = HostedHttp::new(
+            management,
+            &variable("PP_TEST_LIFECYCLE_TOKEN"),
+            "isolated-unused-delete-token",
+            "isolated-unused-trust-token",
+        )
+        .unwrap();
+        let mut query = json!({"account_id": account, "host_id": target, "sandbox_id": source});
+        let list = forward(&runtime, HostedOp::SnapshotList, &query, RPC_TIMEOUT)
+            .await
+            .unwrap();
+        assert!(
+            list["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|id| id == &snapshot)
+        );
+        query["snapshot_id"] = json!(snapshot);
+        let metadata = forward(&runtime, HostedOp::SnapshotGet, &query, RPC_TIMEOUT)
+            .await
+            .unwrap();
+        assert_eq!(metadata["source"]["id"], source);
+        assert_eq!(metadata["status"], "complete");
+
+        let mut request = json!({
+            "create": {
+                "attempt": {"account_id": account, "host_id": target,
+                    "operation_id": uuid::Uuid::new_v4(), "attempt_key": uuid::Uuid::new_v4()},
+                "budget": {"deadline_ms": unix_ms() + 120_000, "remaining_ms": 120_000},
+                "profile_id": "agent", "profile_revision": "r1", "metadata": {}
+            },
+            "source": {"sandbox_id": source, "snapshot_id": snapshot}
+        });
+        let restored = forward(
+            &runtime,
+            HostedOp::SnapshotRestore,
+            &request,
+            RESTORE_TIMEOUT,
+        )
+        .await
+        .unwrap();
+        assert_eq!(restored["state"], "ready", "{restored}");
+        assert_eq!(restored["sandbox"]["target"]["host_id"], target);
+        assert_ne!(restored["sandbox"]["target"]["sandbox_id"], source);
+        println!(
+            "RESTORED_SANDBOX={}",
+            restored["sandbox"]["target"]["sandbox_id"]
+                .as_str()
+                .unwrap()
+        );
+
+        query["account_id"] = json!("other-account");
+        let mut list_query = query.clone();
+        list_query.as_object_mut().unwrap().remove("snapshot_id");
+        assert_eq!(
+            forward(&runtime, HostedOp::SnapshotList, &list_query, RPC_TIMEOUT).await,
+            Err((ErrorCode::Forbidden, false))
+        );
+        assert_eq!(
+            forward(&runtime, HostedOp::SnapshotGet, &query, RPC_TIMEOUT).await,
+            Err((ErrorCode::Forbidden, false))
+        );
+        request["create"]["attempt"]["account_id"] = json!("other-account");
+        assert_eq!(
+            forward(
+                &runtime,
+                HostedOp::SnapshotRestore,
+                &request,
+                RESTORE_TIMEOUT
+            )
+            .await,
+            Err((ErrorCode::Forbidden, false))
+        );
+    }
+
+    #[test]
     fn reports_signed_issuer_time_relative_to_the_host_clock() {
         assert_eq!(issuer_clock_skew_ms(105, 103_250), 1_750);
         assert_eq!(issuer_clock_skew_ms(105, 107_500), -2_500);
@@ -820,12 +978,12 @@ mod tests {
         let wire = json!({"deadline_ms": now + 10000, "remaining_ms": 100});
         let queued = Instant::now() - Duration::from_millis(101);
         assert_eq!(
-            Budget::new(&wire, now, queued).remaining(),
+            Budget::new(&wire, now, queued, RPC_TIMEOUT).remaining(),
             Err((ErrorCode::DeadlineExceeded, false))
         );
         let wire = json!({"deadline_ms": now - 1, "remaining_ms": 10000});
         assert_eq!(
-            Budget::new(&wire, now, Instant::now()).remaining(),
+            Budget::new(&wire, now, Instant::now(), RPC_TIMEOUT).remaining(),
             Err((ErrorCode::DeadlineExceeded, false))
         );
     }

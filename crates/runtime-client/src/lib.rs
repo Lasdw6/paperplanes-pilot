@@ -32,6 +32,8 @@ pub enum HealthStatus {
 #[derive(Clone, Debug, Serialize)]
 pub struct Health {
     pub status: HealthStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]

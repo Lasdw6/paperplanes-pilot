@@ -38,6 +38,7 @@ impl Runtime for MockRuntime {
     async fn health(&self) -> Result<Health, RuntimeError> {
         Ok(Health {
             status: HealthStatus::Ok,
+            recovery: None,
         })
     }
 
