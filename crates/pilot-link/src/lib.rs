@@ -37,8 +37,8 @@ use x509_parser::{extensions::GeneralName, prelude::*};
 mod hosted;
 mod renewal;
 pub use hosted::{
-    HEALTH_CAPABILITY, HealthReport, HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome,
-    HostedRequest, OPERATIONS_CAPABILITY,
+    BACKUP_CAPABILITY, HEALTH_CAPABILITY, HealthReport, HostAuthorityChallenge, HostedHello,
+    HostedOp, HostedOutcome, HostedRequest, OPERATIONS_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -623,7 +623,7 @@ impl Link {
                             reconciliation_nonce,
                             reconciled: false,
                             signed_watermark: false,
-                            busy: [false; 3],
+                            busy: [false; 4],
                         }),
                     ));
                 }
@@ -817,7 +817,7 @@ struct HostedSession {
     reconciliation_nonce: String,
     reconciled: bool,
     signed_watermark: bool,
-    busy: [bool; 3],
+    busy: [bool; 4],
 }
 
 impl HostedSession {
@@ -885,7 +885,7 @@ impl HostedSession {
                 let lane = request.op.lane();
                 let denial = if !self.supports(request.op) {
                     Some(ErrorCode::UnsupportedOp)
-                } else if self.busy[lane] || (lane == 2 && (!self.reconciled || self.busy[1])) {
+                } else if self.busy[lane] || (lane >= 2 && (!self.reconciled || self.busy[1])) {
                     Some(ErrorCode::Busy)
                 } else {
                     None
@@ -955,6 +955,7 @@ async fn session<'a>(
         .map(|session| HealthReport {
             certificate_expires_at_unix,
             operations: session.has_capability(OPERATIONS_CAPABILITY),
+            recovery: session.has_capability(BACKUP_CAPABILITY),
         });
     let mut report = hosted
         .as_ref()
@@ -1105,7 +1106,7 @@ mod tests {
             reconciliation_nonce: "test-session".into(),
             reconciled: false,
             signed_watermark: false,
-            busy: [false; 3],
+            busy: [false; 4],
         };
         let mut ack: super::hosted::ReconcileAck = serde_json::from_value(serde_json::json!({
             "type": "host.reconcile.ack", "host_id": "host", "session_epoch": 3,

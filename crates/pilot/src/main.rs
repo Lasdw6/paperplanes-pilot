@@ -36,6 +36,9 @@ enum Command {
     /// Install an enrollment bundle and start the system service
     #[cfg(unix)]
     Setup(Box<setup::Options>),
+    /// Configure S3 state backup on this hosted runtime
+    #[cfg(target_os = "linux")]
+    ConfigureBackup(Box<setup::BackupOptions>),
     /// Start the outbound Pilot link
     Run {
         #[arg(long, default_value = CONFIG)]
@@ -169,6 +172,8 @@ async fn execute(cli: Cli) -> Result<(), Error> {
     match cli.command {
         #[cfg(unix)]
         Command::Setup(options) => setup::install(*options)?,
+        #[cfg(target_os = "linux")]
+        Command::ConfigureBackup(options) => setup::configure_backup(*options)?,
         #[cfg(unix)]
         Command::Renew {
             now: _,

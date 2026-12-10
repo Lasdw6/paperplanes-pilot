@@ -534,6 +534,12 @@ impl<R: Runtime> Handler for Pilot<R> {
         );
         if let Some(health) = health {
             report["telemetry"] = hosted::health::report(health, runtime_health.is_ok(), active);
+            if health.recovery
+                && let Some(recovery) = runtime_health.ok().and_then(|health| health.recovery)
+                && hosted::valid_recovery(&recovery)
+            {
+                report["telemetry"]["recovery"] = recovery;
+            }
             if health.operations
                 && let Some((operation, draining)) = hosted::operations::status()
             {

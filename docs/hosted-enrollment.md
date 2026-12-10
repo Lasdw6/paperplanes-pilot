@@ -256,3 +256,32 @@ Customer deletes require a short-lived signed authorization for the exact
 account, host, sandbox generation, operation, and customer key. The runtime
 returns a durable absence receipt through Pilot. Delegated deletes keep the
 existing signed human approval and nonce journal.
+
+## Optional S3 state backup
+
+On each hosted runtime that should export or restore state, run the following
+command with the storage details approved for this host.
+
+~~~sh
+sudo pilot configure-backup --bucket sandbox-state --prefix paperplanes --region us-east-2
+sudo systemctl restart paperplanes-node.service
+~~~
+
+Use a maintenance window for the node restart. Pilot writes the settings for
+the runtime node and sets its namespace from the locally enrolled account.
+Grant the node's instance role access to that account's bucket prefix. The
+node uses the AWS credential chain. The Pilot command and Console take no
+bucket credentials.
+
+Exports run every 300 seconds and on stop and supported pauses by default.
+Use `--interval-seconds`, `--retention-days`, `--skip-stop`, or
+`--skip-pause` to change the policy. Retention defaults to seven days and is
+applied by the runtime's backup garbage-collection command. For S3-compatible
+storage, set `--endpoint` and use `--bucket-encryption` when the storage
+provider handles encryption without an SSE-S3 request. To turn backups off on
+a host, apply `sudo pilot configure-backup --disable` and restart the node.
+
+A replacement host needs compatible runtime assets and the original
+account's backup storage settings. Pilot negotiates `hosted.backup.v1` to
+provide snapshot inventory and restore over its outbound link and include
+the runtime's recovery object in host telemetry.

@@ -92,6 +92,158 @@ pub struct Options {
     allow_unattested_passkeys: bool,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Args)]
+pub struct BackupOptions {
+    #[arg(long, required_unless_present = "disable", conflicts_with = "disable")]
+    bucket: Option<String>,
+    /// Disable state backup on this host
+    #[arg(long)]
+    disable: bool,
+    #[arg(long, default_value = "paperplanes")]
+    prefix: String,
+    #[arg(long)]
+    region: Option<String>,
+    /// Optional S3-compatible origin (no credentials, query, or path)
+    #[arg(long)]
+    endpoint: Option<Url>,
+    /// Rely on the bucket's encryption instead of requesting SSE-S3
+    #[arg(long)]
+    bucket_encryption: bool,
+    /// Set zero to disable periodic exports
+    #[arg(long, default_value_t = 300)]
+    interval_seconds: u32,
+    #[arg(long, default_value_t = 7, value_parser = clap::value_parser!(u16).range(1..))]
+    retention_days: u16,
+    #[arg(long)]
+    skip_pause: bool,
+    #[arg(long)]
+    skip_stop: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl BackupOptions {
+    fn environment(&self, account: &str) -> Result<String> {
+        let bucket = self
+            .bucket
+            .as_deref()
+            .ok_or(SetupError::Invalid("a backup bucket is required"))?;
+        let valid_region = |region: &str| {
+            !region.is_empty()
+                && region.len() <= 64
+                && region
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        if !(3..=63).contains(&bucket.len())
+            || !bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.".contains(&b))
+            || self.prefix.len() > 512
+            || self.prefix.split('/').any(|part| {
+                part.is_empty()
+                    || matches!(part, "." | "..")
+                    || !part
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            || self
+                .region
+                .as_deref()
+                .is_some_and(|region| !valid_region(region))
+            || self.endpoint.as_ref().is_some_and(|url| {
+                !matches!(url.scheme(), "http" | "https")
+                    || url.host().is_none()
+                    || !url.username().is_empty()
+                    || url.password().is_some()
+                    || url.path() != "/"
+                    || url.query().is_some()
+                    || url.fragment().is_some()
+            })
+            || account.is_empty()
+            || account.len() > 128
+            || !account.as_bytes()[0].is_ascii_alphanumeric()
+            || !account
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        {
+            return Err(SetupError::Invalid(
+                "invalid backup bucket, prefix, region, endpoint, or account",
+            ));
+        }
+        let mut lines = vec![
+            format!("PP_BACKUP_HOSTED_ACCOUNT={account}"),
+            format!("PP_BACKUP_BUCKET={bucket}"),
+            format!("PP_BACKUP_PREFIX={}", self.prefix),
+            format!("PP_BACKUP_INTERVAL_SECONDS={}", self.interval_seconds),
+            format!("PP_BACKUP_RETENTION_DAYS={}", self.retention_days),
+            format!("PP_BACKUP_ON_PAUSE={}", !self.skip_pause),
+            format!("PP_BACKUP_ON_STOP={}", !self.skip_stop),
+            format!(
+                "PP_BACKUP_SSE={}",
+                if self.bucket_encryption {
+                    "bucket"
+                } else {
+                    "aes256"
+                }
+            ),
+        ];
+        if let Some(region) = &self.region {
+            lines.push(format!("PP_BACKUP_REGION={region}"));
+        }
+        if let Some(endpoint) = &self.endpoint {
+            lines.push(format!("PP_BACKUP_ENDPOINT={endpoint}"));
+        }
+        Ok(lines.join("\n") + "\n")
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn configure_backup(options: BackupOptions) -> Result<()> {
+    if !rustix::process::geteuid().is_root() {
+        return Err(SetupError::Invalid(
+            "run configure-backup as root on the hosted runtime",
+        ));
+    }
+    let config = Config::load(Path::new(CONFIG))?;
+    if config.hosted_enrollment.is_none() {
+        return Err(SetupError::Invalid(
+            "configure-backup requires a hosted Pilot enrollment",
+        ));
+    }
+    let directory = Path::new("/etc/systemd/system/paperplanes-node.service.d");
+    ensure_dir(directory, 0, 0, 0o755)?;
+    let drop_in = directory.join("90-pilot-backup.conf");
+    let environment_file = Path::new("/etc/paperplanes/pilot-backup.env");
+    let write = |path: &Path, content: &[u8]| -> Result<()> {
+        let parent = path.parent().expect("systemd configuration directory");
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(content)?;
+        temp.as_file().sync_all()?;
+        temp.persist(path).map_err(|error| error.error)?;
+        File::open(parent)?.sync_all()?;
+        Ok(())
+    };
+    let unit = if options.disable {
+        "[Service]\nUnsetEnvironment=PP_BACKUP_BUCKET\n".to_owned()
+    } else {
+        write(
+            environment_file,
+            options.environment(&config.identity.account_id)?.as_bytes(),
+        )?;
+        format!(
+            "[Service]\nEnvironmentFile={}\n",
+            environment_file.display()
+        )
+    };
+    write(&drop_in, unit.as_bytes())?;
+    systemctl(&["daemon-reload"])?;
+    println!(
+        "Backup settings saved. Restart paperplanes-node.service during a maintenance window to apply them."
+    );
+    Ok(())
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum SetupError {
     #[error("{0}")]
