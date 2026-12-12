@@ -80,7 +80,7 @@ pub struct Hosted {
 }
 
 impl Hosted {
-    pub fn check_enrollment(
+    pub fn check_pinned_enrollment(
         path: &Path,
         account_id: String,
         sha256: &str,

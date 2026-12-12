@@ -235,7 +235,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             account_id,
             sha256,
         } => {
-            Hosted::check_enrollment(&trust, account_id, &sha256)?;
+            Hosted::check_pinned_enrollment(&trust, account_id, &sha256)?;
         }
         Command::VerifyFleetApproval { trust } => {
             use std::io::Read;
