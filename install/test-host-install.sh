@@ -24,7 +24,6 @@ sudo() {
 export staging archive
 export -f curl sudo
 
-snippet=${snippet//REPLACE_WITH_RELEASE_TAG/v0.0.0}
 (
   cd "$staging/bad"
   if bash -c "${snippet//REPLACE_WITH_VERIFIED_SHA256/$(printf '%064d' 0)}"; then

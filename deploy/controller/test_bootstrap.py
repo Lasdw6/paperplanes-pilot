@@ -2,12 +2,20 @@ import datetime
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
-from bootstrap import aws_proof
+from bootstrap import ARTIFACT, ARTIFACT_BYTES, aws_proof, download_release
 from render import ORIGIN, render
 
 
 class BootstrapTests(unittest.TestCase):
+    def test_gateway_preflight_uses_the_controller_pin(self):
+        self.assertEqual(ARTIFACT, "/v0/bootstrap/artifacts/v0.1.0-alpha.5/pilot-linux-x86_64.tar.gz")
+        with patch("bootstrap.request", return_value=bytes(ARTIFACT_BYTES)) as request:
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                download_release(ORIGIN)
+            request.assert_called_once_with(ORIGIN + ARTIFACT, 7871082)
+
     def test_signed_request_depends_on_csr_attempt_instance_and_token(self):
         credentials = {"AccessKeyId": "ASIAEXAMPLE", "SecretAccessKey": "test-only", "Token": "fixture"}
         payload = {
