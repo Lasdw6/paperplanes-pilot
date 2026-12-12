@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -12,6 +13,7 @@ import tempfile
 import zipfile
 
 from bootstrap import CONF, atomic_write, digest, install_identity, request, run
+from provisioner_artifact import ARCHIVE, PILOT_VERSION, pin_from, verify
 
 STATE = Path("/var/lib/paperplanes-fleet-ops")
 LIB = Path("/usr/local/lib/pilot")
@@ -19,11 +21,13 @@ UNITS = Path("/etc/systemd/system")
 ROOT = STATE / "private/release/deploy/terraform/aws/root"
 TF_URL = "https://releases.hashicorp.com/terraform/1.14.3/terraform_1.14.3_linux_amd64.zip"
 TF_SHA256 = "178b2a602251bb68b94732aceca2cc1023d87597cb83dba92cab31b6689edb4d"
-PILOT_VERSION = "0.1.0-alpha.5"
 OPERATIONS = ("pilot.info", "fleet.capabilities.v1", "fleet.preflight.v1")
 
 
 def install_release(bundle):
+    pins = json.loads((bundle / "release.json").read_bytes())
+    with (bundle / ARCHIVE).open("rb") as archive:
+        pilot = verify(archive, pin_from(pins))
     binary = Path("/usr/local/bin/terraform")
     if not binary.is_file():
         archive = request(TF_URL, 64 * 1024 * 1024)
@@ -31,7 +35,7 @@ def install_release(bundle):
             raise ValueError("Terraform checksum mismatch")
         with zipfile.ZipFile(io.BytesIO(archive)) as package:
             atomic_write(binary, package.read("terraform"), 0o755)
-    with tarfile.open(bundle / "pilot-linux-x86_64.tar.gz") as package:
+    with tarfile.open(fileobj=io.BytesIO(pilot)) as package:
         for name, path, mode in (
             ("pilot", Path("/usr/local/bin/pilot"), 0o755),
             ("pilot.service", UNITS / "pilot.service", 0o644),
@@ -56,8 +60,10 @@ def configure(config, bundle, user):
     private_directory(STATE, 0o750, gid=user.pw_gid)
     private_directory(STATE / "inbox", 0o700, user.pw_uid, user.pw_gid)
     private_directory(STATE / "private", 0o700)
+    shutil.copytree(bundle / "python", STATE / "private/python", dirs_exist_ok=True)
     private_directory(LIB, 0o755)
-    for name in ("fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh"):
+    for name in ("fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh",
+                 "managed_dns.py"):
         atomic_write(LIB / name, (bundle / name).read_bytes(), 0o755 if name == "fleet_host.py" else 0o644)
     for name in ("pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot-controller-imds.service"):
         atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
@@ -112,6 +118,9 @@ def configure(config, bundle, user):
         "state": {"bucket": config["state_bucket"], "key": f"installations/{name}/terraform.tfstate",
                   "region": region, "use_lockfile": True},
     }
+    managed_dns = config["endpoint_mode"] == "managed"
+    if managed_dns:
+        deployment["endpoint"]["managed_public_zone"] = True
     document = {
         "account_id": config["console_account"], "pilot_id": config["attempt"], "stack_arn": config["stack_arn"],
         "host_id": name, "profile_ref": pins["profile_ref"], "starter_profile": pins["starter_profile"],

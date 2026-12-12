@@ -12,10 +12,14 @@ public key directly from the authenticator. Paste the downloaded pin into
 `ApprovalPasskey` in CloudFormation. Keep the passkey itself with the account
 owner.
 
-Supply two distinct availability zones in the selected region, a fresh public
-hostname in your Route 53 hosted zone, and the zone ID. The runtime publishes
-only that hostname and its ACM DNS validation record. The stack does not
-need a pre-created certificate, state bucket, IAM role, SSH key or runner.
+Supply two distinct availability zones in the selected region. In the default
+managed endpoint mode, guided setup supplies a hostname under
+`run.paperplanes.sh` and the stack creates its public Route 53 hosted zone in
+your AWS account. After your Pilot enrolls, the console verifies and delegates
+the four nameservers. ACM and runtime records stay in the customer zone.
+Choose `byo` in CloudFormation to enter your own hostname and public zone ID.
+For private endpoints, use the runtime's existing private setup.
+The stack creates the certificate, state bucket, IAM roles, SSH key and runner.
 The AWS identity launching the stack needs permission to create its resources
 and acknowledge named IAM roles. The initial template supports one runtime
 in a new VPC with NAT and public HTTPS through an ALB.
@@ -50,6 +54,8 @@ An EC2 dry run confirms tag-scoped VPC authorization. EC2 offering and Service
 Quotas checks confirm the configured type and available regional vCPU quota.
 Offerings confirm that a type is sold in an AZ. They cannot guarantee available
 capacity at launch.
+The `dns_delegation` check compares public DNS with the exact Route 53
+nameservers before the gate prepares or applies a managed endpoint.
 
 Preparation still compiles the locally pinned inputs and saves an exact
 Terraform plan. The customer approves the saved manifest with the enrolled
@@ -69,8 +75,12 @@ Empty the runtime and prepare a Fleet teardown in the console. Review the
 exact manifest and approve it with the owner passkey. Write the SHA-256 of the
 exact reviewed manifest to the stack's `TeardownApprovalParameter` using your
 AWS identity. The controller can read that parameter. Only the customer's
-AWS identity can write it. After the gate confirms the runtime is empty and
-revokes its enrollment, use the reviewed stack ARN with:
+AWS identity can write it. After the gate confirms the runtime is empty,
+revoke the controller enrollment in the console. For a managed endpoint,
+use Cloudflare's DNS records API to verify the delegation is gone and allow
+its 60-second parent TTL to elapse before deleting the hosted zone. The
+console also removes managed records when it detects a deleted account,
+controller or hosted zone. Use the reviewed stack ARN with:
 
 ```sh
 python3 deploy/controller/delete_provisioner.py --profile customer --stack-arn "$stack_arn"
@@ -83,11 +93,15 @@ the stack and rechecks its tracked resources and the runtime tags. It writes
 
 ## Build a release
 
-Use a static Linux Pilot archive built from this commit and a Git checkout
-containing the reviewed runtime module commit. Stage the approved x86-64 AWS
-Session Manager plugin RPM. Supply a release pins JSON document with these
-fields:
+Pilot `v0.1.0-alpha.5` must pass the release reliability gate and be publicly
+released before the template can go live. The renderer downloads the published
+archive anonymously from GitHub and verifies its exact size and SHA-256
+before rendering. Use a Git checkout containing the reviewed runtime module
+commit and stage the approved x86-64 AWS Session Manager plugin RPM. Supply
+a release pins JSON document with these fields:
 
+- `pilot_artifact` with `version` set to `v0.1.0-alpha.5`, exact `bytes` and
+  lowercase `sha256` from the reviewed release artifact.
 - `runtime_amis` mapping supported regions to reviewed Canonical Ubuntu AMI IDs.
 - `deployment` with the fixed runtime contract fields. Include contract version
   1, host count 1, instance type, virtualization, purchase, sandbox volume and
@@ -100,21 +114,26 @@ fields:
 ```sh
 python3 deploy/controller/render_provisioner.py \
   --runtime-tree "$runtime_tree" --runtime-commit "$runtime_commit" \
-  --release-pins "$verified_pins" --pilot-archive "$pilot_archive" \
+  --release-pins "$verified_pins" \
   --session-plugin-rpm "$verified_session_plugin_rpm" \
   --bundle-url "$release_https_url" --output-dir dist/aws-provisioner
 ```
 
-Publish the exact bundle from that command at the pinned HTTPS URL and the
-generated `controller.json` as a versioned S3 object. The template includes
-the bundle size and SHA-256. The installer separately checks Terraform's
-pinned upstream checksum. Artifact publication accompanies the Pilot release.
+Upload the exact bundle to the HTTPS URL. Run the same command again with
+`--publish-template s3://BUCKET/KEY` to publish the template. The publish step
+requires versioning and verifies the public Pilot archive and public bundle
+before uploading. The installer verifies the bundle, the inner Pilot
+archive and Terraform against their respective pins. The bundle includes
+the hash-pinned Linux Python wheels' contents for manifest validation.
 
 For a disposable acceptance run, render with `--test-origin` pointing to an
-isolated console's Pilot gateway with end-to-end mTLS. Use a dedicated account
-installation tag and runtime hostname. Exercise readiness, preflight, passkey approval, SDK create and
-direct exec, then the approved teardown above. Record the time from stack
-launch to the first SDK command and retain the generated cleanup audit.
+isolated console's Pilot gateway with end-to-end mTLS. Use AWS profile
+`baselayer` in `us-east-2`, a dedicated installation tag and a separate
+`test.run.paperplanes.sh` or `run-test.paperplanes.sh` DNS namespace.
+Exercise readiness, preflight, passkey approval, hosted API create with the
+customer key and direct runtime exec. Record the time from stack launch to the
+first command. Verify Cloudflare has zero test delegation records and add
+that evidence to the generated AWS cleanup audit after the approved teardown.
 
 See [FLEET.md](FLEET.md) for the manual controller and recovery procedures.
 

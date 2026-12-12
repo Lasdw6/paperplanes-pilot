@@ -23,7 +23,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^(iam_permissions|state_backend|terraform|approval_gate|trust|az_availability|candidate|quota:[a-z0-9.-]{1,32})$"
+          "pattern": "^(iam_permissions|state_backend|terraform|approval_gate|trust|dns_delegation|az_availability|candidate|quota:[a-z0-9.-]{1,32})$"
         },
         "ok": {
           "type": "boolean"
@@ -152,6 +152,22 @@
           "maxItems": 32,
           "items": {
             "$ref": "#/$defs/check"
+          }
+        },
+        "dns_delegation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hostname", "zone_id", "name_servers"],
+          "properties": {
+            "hostname": { "type": "string", "maxLength": 64, "format": "hostname" },
+            "zone_id": { "type": "string", "pattern": "^Z[A-Z0-9]{1,31}$" },
+            "name_servers": {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^ns-[0-9]+\\.awsdns-[0-9]+\\.(com|net|org|co\\.uk)$" }
+            }
           }
         },
         "supported": {

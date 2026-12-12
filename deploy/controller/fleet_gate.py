@@ -158,6 +158,8 @@ class Gate:
         env = {"HOME": str(aws_files.parent), "AWS_MAX_ATTEMPTS": "2", "PATH": "/usr/local/bin:/usr/bin:/bin", "AWS_CONFIG_FILE": str(aws_files / "config"),
                "AWS_SHARED_CREDENTIALS_FILE": str(aws_files / "credentials"), "AWS_PROFILE": role["profile"],
                "AWS_PAGER": "", "TF_IN_AUTOMATION": "1"}
+        if self.config.get("bundled_module"):
+            env["PYTHONPATH"] = str(aws_files.parent / "python")
         identity = json.loads(run("aws", "--profile", role["profile"], "--region", self.config["deployment"]["region"],
                                   "sts", "get-caller-identity", env=env, timeout=8))
         if identity["Account"] != self.config["deployment"]["account_id"] or not identity["Arn"].startswith(role["session_arn_prefix"] + "/"):

@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from fleet_gate import CONFIG, PILOT, STATE, digest, read, run, write
+from managed_dns import check_delegation, zone_report
 
 HOST_CONFIG = Path('/etc/pilot/fleet-host.json')
 REMOTE = Path(__file__).with_name('fleet_host_remote.py')
@@ -96,6 +97,8 @@ class Host:
     def preflight(self, document):
         if document['deployment'] != self.deployment:
             raise ValueError('preflight does not match independently pinned deployment')
+        if self.deployment["endpoint"].get("managed_public_zone"):
+            check_delegation(zone_report(self), run)
         self.check_offerings()
         self.check_quota()
         self.trust()

@@ -1,10 +1,14 @@
 """Offline checks for the rendered v2 controller and its diagnostics."""
+from hashlib import sha256
+import io
 import json
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fleet_diagnostics import candidate_for, checks, supported
-from render_provisioner import REVISION, template
+from managed_dns import check_delegation, zone_report
+from provisioner_artifact import PILOT_VERSION, pin_from, verify
+from render_provisioner import AMI, REGION, REVISION, template
 
 
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
@@ -14,8 +18,12 @@ PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami
 def policy_fixture(deployment):
     assert deployment["state"]["use_lockfile"] and "dynamodb_table" not in deployment["state"]
     assert deployment["endpoint"]["certificate_mode"] == "acm-dns"
-    return {key: {"Version": "2012-10-17", "Statement": []}
-            for key in ("provisioner", "public_endpoint", "runtime_boundary", "backend")}
+    policies = {key: {"Version": "2012-10-17", "Statement": []}
+                for key in ("provisioner", "public_endpoint", "runtime_boundary", "backend")}
+    policies["provisioner"]["Statement"] = [{
+        "Effect": "Allow", "Action": ["ec2:RunInstances"], "Resource": [f"arn:aws:ec2:{REGION}::image/{AMI}"],
+    }]
+    return policies
 
 
 class ProvisionerTests(unittest.TestCase):
@@ -39,6 +47,40 @@ class ProvisionerTests(unittest.TestCase):
         self.assertNotIn("ssm:PutParameter", json.dumps(document))
         self.assertIn("ssm:GetParameter", json.dumps(result["PlanPolicy0"]))
         self.assertIn("TeardownApprovalParameter", document["Outputs"])
+        self.assertEqual(document["Parameters"]["RuntimeEndpointMode"]["Default"], "managed")
+        zone = result["ManagedRuntimeZone"]
+        self.assertEqual(zone["Condition"], "ManagedDns")
+        self.assertEqual(zone["Properties"]["Name"], {"Ref": "RuntimeHostname"})
+        self.assertIn("route53:GetHostedZone", json.dumps(result["StatusRole"]))
+        self.assertNotIn("pip install", script)
+
+    def test_pilot_release_is_verified_by_bytes_and_digest(self):
+        payload = b"reviewed Pilot archive"
+        artifact = {"version": f"v{PILOT_VERSION}", "bytes": len(payload), "sha256": sha256(payload).hexdigest()}
+        pin = pin_from({"pilot_artifact": artifact})
+        self.assertEqual(verify(io.BytesIO(payload), pin), payload)
+        for wrong in (b"X" + payload[1:], payload[1:], payload + b"X"):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                verify(io.BytesIO(wrong), pin)
+
+    def test_report_checks_zone_identity_and_readiness_compares_the_full_dns_set(self):
+        hostname = "p-123.run.paperplanes.sh"
+        zone = "ZCUSTOMER"
+        servers = ["ns-1.awsdns-1.com", "ns-2.awsdns-2.net", "ns-3.awsdns-3.org", "ns-4.awsdns-4.co.uk"]
+        host = Mock()
+        host.deployment = {"endpoint": {"hostname": hostname, "public_zone_id": zone}}
+        hosted_zone = {"Id": f"/hostedzone/{zone}", "Name": hostname + ".", "Config": {"PrivateZone": False}}
+        host.aws.return_value = {"HostedZone": hosted_zone, "DelegationSet": {"NameServers": servers[::-1]}}
+        report = zone_report(host)
+        self.assertEqual(servers, report["name_servers"])
+        resolver = Mock(return_value="\n".join(server + "." for server in servers[::-1]))
+        self.assertIn("four", check_delegation(report, resolver))
+        resolver.return_value = servers[0]
+        with self.assertRaisesRegex(ValueError, "exact nameservers"):
+            check_delegation(report, resolver)
+        hosted_zone["Name"] = "other.run.paperplanes.sh"
+        with self.assertRaisesRegex(ValueError, "did not match"):
+            zone_report(host)
 
     def test_mismatched_preflight_candidate_has_no_aws_side_effects(self):
         config = {"deployment": {"instance_type": "c8i.4xlarge", "purchase": "on-demand",

@@ -7,6 +7,7 @@ import subprocess
 
 from fleet_gate import CONFIG, NETWORK_MODE, PILOT, STATE, Gate, encoded, read, run, strict_object
 from fleet_host import HOST_CONFIG, Host, protected
+from managed_dns import check_delegation, zone_report
 
 
 TERRAFORM_VERSION = "1.14.3"
@@ -97,6 +98,23 @@ def checks(config, host_config, candidate=None):
         ("trust", lambda: trust(gate, make_host()), "Customer trust", "Verify the owner passkey and hosted data trust enrolled in this stack."),
         ("quota:" + kind, lambda: make_host().check_quota(), "EC2 regional vCPU quota", "Request the required EC2 quota or free capacity."),
     ]
+    report = None
+    endpoint = config["deployment"].get("endpoint", {})
+    if endpoint.get("managed_public_zone"):
+        try:
+            report = zone_report(make_host())
+        except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+            pass
+
+        def delegation():
+            if report is None:
+                raise ValueError("The AWS zone is unavailable.")
+            return check_delegation(report, run)
+
+        pending.append(("dns_delegation", delegation, "Managed runtime DNS",
+                        "Wait for the console to verify and delegate the customer Route 53 zone."))
+    else:
+        pending.append(("dns_delegation", lambda: None, "This endpoint uses customer-managed DNS", ""))
     if candidate is not None:
         pending.append(("az_availability", lambda: make_host().check_offerings(), "EC2 availability zone offering",
                         "Use a supported zone or retry once the offering is available."))
@@ -104,7 +122,10 @@ def checks(config, host_config, candidate=None):
         readiness = list(pool.map(lambda args: check(*args), pending))
     if candidate is not None:
         return {"ready": all(entry["ok"] for entry in readiness), "readiness": readiness}
-    return {"readiness": readiness, "supported": supported(config)}
+    result = {"readiness": readiness, "supported": supported(config)}
+    if report is not None:
+        result["dns_delegation"] = report
+    return result
 
 
 class Handler(socketserver.StreamRequestHandler):
