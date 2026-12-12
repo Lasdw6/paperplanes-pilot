@@ -312,11 +312,14 @@ max_concurrent_sandboxes = {self.deployment["max_sandboxes"]}
 requests_per_minute = 60
 '''
 
-    def drain(self, receipt):
+    def drain(self, receipt_path):
+        receipt = read(Path(receipt_path))
+        operation = Path(receipt_path).parent
         if (receipt['account_id'], receipt['region'], receipt['name']) != (self.account, self.region, self.name):
             raise ValueError('receipt is for a different installation')
         instance_id = receipt['instance_id']
         self.instance(instance_id)
+        document = {**receipt, 'operation_id': operation.name}
         if self.cache.exists():
             context = read(self.cache)
             if context['instance_id'] != instance_id or not self.api('drain', context)['verified']:
@@ -324,8 +327,26 @@ requests_per_minute = 60
             key = context['host_key']
         else:
             key = ' '.join(self.ssm(instance_id, 'cat /etc/ssh/ssh_host_ed25519_key.pub').split()[:2])
-        if self.remote(instance_id, 'drain', key) != {'verified': True}:
+        result = self.remote(instance_id, 'drain', key, document)
+        if result.get('verified') is not True or 'fence' not in result:
             raise ValueError('host runtime inventory is not empty')
+        write(operation / 'teardown-fence.json', result['fence'])
+
+    def teardown_fence(self, action, fence_path):
+        fence = read(Path(fence_path))
+        receipt = read(Path(fence_path).parent / 'receipt.json')
+        instance_id = receipt['instance_id']
+        self.instance(instance_id)
+        document = {**fence, 'operation_id': Path(fence_path).parent.name}
+        if self.cache.exists():
+            key = read(self.cache)['host_key']
+        else:
+            key = ' '.join(self.ssm(instance_id, 'cat /etc/ssh/ssh_host_ed25519_key.pub').split()[:2])
+        result = self.remote(instance_id, action, key, document)
+        if action == 'teardown-fence-renew':
+            write(fence_path, result['fence'])
+        elif result.get('verified') is not True:
+            raise ValueError('teardown fence operation failed')
 
 
 def main():
@@ -339,7 +360,9 @@ def main():
     elif action in {'enroll-and-verify', 'verify-enrollment'}:
         timings = host.enroll(document, verify_only=action == 'verify-enrollment')
     elif action == 'drain-check':
-        host.drain(document)
+        host.drain(path)
+    elif action in {'teardown-fence-renew', 'teardown-fence-release', 'teardown-fence-begin'}:
+        host.teardown_fence(action, path)
     elif action in {'teardown-complete', 'verify-revoked'}:
         revoke = 'revoke' if action == 'teardown-complete' else 'revoked'
         if not host.retry(lambda: host.api(revoke, document)['verified']):

@@ -45,9 +45,16 @@ It returns `{"verified":true}` only when the requested checks succeed.
   and verifies one sandbox command against the runtime's local authenticated
   API. The apply approval covers this one labeled sandbox, its fixed command,
   and its cleanup. New placements stay quarantined during verification.
-- For `drain-check`, check the exact receipt's host and dependencies, and
-  confirm there are no protected `ppr.ignore` sandboxes or active placements.
-  The gate calls this check before preparing and before dispatching teardown.
+- For `drain-check`, check the exact receipt's host and dependencies, acquire a
+  bounded runtime teardown admission fence over SSH, and re-read inventory under
+  that fence. The helper stores the returned fence token beside the receipt.
+  Confirm there are no protected `ppr.ignore` sandboxes or active placements.
+  The gate calls this check before preparing and again before dispatching
+  teardown. During Terraform destroy it marks the fence committed, renews the
+  lease about every 45 seconds, and releases the fence if destroy aborts before
+  commitment. If the lease expires before destroy starts, admission reopens
+  automatically; after destroy starts, expiry leaves the node fenced until the
+  host is gone.
 - For `teardown-complete`, revoke the managed host enrollment after the
   Terraform helper verifies empty AWS inventory. The read-only
   `verify-revoked` and `verify-enrollment` commands reconcile uncertain

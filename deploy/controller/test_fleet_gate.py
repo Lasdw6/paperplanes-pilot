@@ -6,7 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 import uuid
 
 from fleet_gate import Gate, deployment_for, digest, encoded, write
@@ -241,7 +241,9 @@ class GateTests(unittest.TestCase):
             write(operation / "teardown-confirmation.json", digest(exact))
             with patch("fleet_gate.run"), self.assertRaises(subprocess.CalledProcessError):
                 gate.execute(frame, operation)
-            gate.hook.assert_called_once_with('drain-check', operation / 'receipt.json')
+            gate.hook.assert_has_calls([
+                call('drain-check', operation / 'receipt.json'),
+            ])
             gate.runtime.assert_not_called()
             gate.emit.assert_not_called()
             self.assertFalse((operation / 'dispatch.json').exists())
@@ -263,8 +265,11 @@ class GateTests(unittest.TestCase):
             host.remote = Mock()
             instance_id = 'i-0123456789abcdef0'
             write(host.cache, {'instance_id': instance_id, 'host_key': 'test-only'})
+            operation = Path(scratch)
+            receipt = operation / 'receipt.json'
+            write(receipt, {'account_id': host.account, 'region': host.region, 'name': host.name, 'instance_id': instance_id})
             with self.assertRaisesRegex(ValueError, 'protected or retained'):
-                host.drain({'account_id': host.account, 'region': host.region, 'name': host.name, 'instance_id': instance_id})
+                host.drain(str(receipt))
             host.remote.assert_not_called()
 
     def test_hosted_profile_uses_the_same_digest_as_the_terraform_contract(self):

@@ -75,7 +75,8 @@ Empty the runtime and prepare a Fleet teardown in the console. Review the
 exact manifest and approve it with the owner passkey. Write the SHA-256 of the
 exact reviewed manifest to the stack's `TeardownApprovalParameter` using your
 AWS identity. The controller can read that parameter. Only the customer's
-AWS identity can write it. After the gate confirms the runtime is empty,
+AWS identity can write it. After the gate acquires the runtime teardown admission fence, confirms the
+fenced inventory is empty,
 revoke the controller enrollment in the console. For a managed endpoint,
 use Cloudflare's DNS records API to verify the delegation is gone and allow
 its 60-second parent TTL to elapse before deleting the hosted zone. The

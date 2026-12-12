@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 
@@ -219,6 +220,30 @@ class Gate:
             os.rename(target, self.private / "release")
         write(pin, self.module_commit)
 
+    def release_teardown_fence(self, operation):
+        fence = operation / "teardown-fence.json"
+        if fence.exists() and json.loads(read(fence)).get("destroy_started") is not True:
+            run(self.config["host_helper"], "teardown-fence-release", str(fence), timeout=120)
+
+    def runtime_with_fence_renew(self, operation, *args, **kwargs):
+        stop = threading.Event()
+        fence = operation / "teardown-fence.json"
+
+        def renew():
+            while not stop.wait(45):
+                try:
+                    run(self.config["host_helper"], "teardown-fence-renew", str(fence), timeout=120)
+                except subprocess.SubprocessError:
+                    pass
+
+        worker = threading.Thread(target=renew, daemon=True)
+        worker.start()
+        try:
+            return self.runtime(*args, **kwargs)
+        finally:
+            stop.set()
+            worker.join(timeout=5)
+
     def hook(self, action, path):
         """The independently installed helper owns private host access and protection checks."""
         result = json.loads(run(self.config["host_helper"], action, str(path), timeout=900))
@@ -347,12 +372,21 @@ class Gate:
         write(fence, digest(exact))
         self.emit(frame, "destroying" if action == "teardown" else "applying")
         if action == "teardown":
+            fence_state = operation / "teardown-fence.json"
             try:
-                self.runtime(env, "destroy", saved, "--sha256", manifest["plan_sha256"],
-                             "--receipt", receipt, "--receipt-sha256", manifest["receipt_sha256"])
+                self.hook("teardown-fence-begin", fence_state)
+                self.runtime_with_fence_renew(
+                    operation,
+                    env, "destroy", saved, "--sha256", manifest["plan_sha256"],
+                    "--receipt", receipt, "--receipt-sha256", manifest["receipt_sha256"],
+                )
             except subprocess.CalledProcessError:
                 if not self.finish_detached_address(env, receipt, manifest):
+                    self.release_teardown_fence(operation)
                     raise
+            except Exception:
+                self.release_teardown_fence(operation)
+                raise
             self.runtime(env, "verify-empty", receipt)
             self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
             self.emit(frame, "empty")
