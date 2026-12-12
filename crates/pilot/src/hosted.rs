@@ -80,6 +80,18 @@ pub struct Hosted {
 }
 
 impl Hosted {
+    pub fn check_enrollment(
+        path: &Path,
+        account_id: String,
+        sha256: &str,
+    ) -> Result<(), EnrollmentError> {
+        let identity = Identity {
+            account_id,
+            pilot_id: String::new(),
+        };
+        Enrollment::read(path, &identity, Some(sha256)).map(|_| ())
+    }
+
     pub fn state_identity_directory(path: &Path) -> PathBuf {
         path.with_added_extension("state")
     }

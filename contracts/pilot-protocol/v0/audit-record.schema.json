@@ -56,7 +56,9 @@
             "runtime.sandboxes.files.read",
             "runtime.sandboxes.files.write",
             "runtime.profiles.list",
-            "pilot.info"
+            "pilot.info",
+            "fleet.capabilities.v1",
+            "fleet.preflight.v1"
           ]
         },
         {

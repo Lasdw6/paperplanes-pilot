@@ -155,6 +155,55 @@ fn enqueue_in(inbox: &Path, text: &str, identity: &Identity) -> std::io::Result<
     }
 }
 
+pub async fn diagnostics(
+    op: pilot_proto::Op,
+    params: &pilot_proto::Params,
+    deadline_ms: u64,
+) -> Result<Value, pilot_proto::ErrorCode> {
+    use pilot_proto::ErrorCode;
+    #[cfg(unix)]
+    {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixStream;
+
+        let timeout = Duration::from_millis(
+            deadline_ms
+                .saturating_sub(pilot_proto::unix_ms())
+                .min(30_000),
+        );
+        tokio::time::timeout(timeout, async {
+            let mut socket = UnixStream::connect(Path::new(STATE).join("diagnostics.sock"))
+                .await
+                .map_err(|_| ErrorCode::RuntimeUnavailable)?;
+            let mut request = serde_json::to_vec(&json!({"op": op, "params": params}))
+                .map_err(|_| ErrorCode::Internal)?;
+            request.push(b'\n');
+            socket
+                .write_all(&request)
+                .await
+                .map_err(|_| ErrorCode::RuntimeUnavailable)?;
+            let mut result = Vec::new();
+            socket
+                .take(32 * 1024)
+                .read_to_end(&mut result)
+                .await
+                .map_err(|_| ErrorCode::RuntimeUnavailable)?;
+            serde_json::from_slice::<Value>(&result)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or(ErrorCode::ResultUnavailable)
+        })
+        .await
+        .map_err(|_| ErrorCode::DeadlineExceeded)?
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (op, params, deadline_ms);
+        Err(ErrorCode::RuntimeUnavailable)
+    }
+}
+
 fn read_progress(path: &Path) -> Option<Progress> {
     let mut contents = Vec::new();
     fs::File::open(path)

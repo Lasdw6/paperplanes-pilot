@@ -79,10 +79,14 @@ pub enum Op {
     ProfilesList,
     #[serde(rename = "pilot.info")]
     PilotInfo,
+    #[serde(rename = "fleet.capabilities.v1")]
+    FleetCapabilities,
+    #[serde(rename = "fleet.preflight.v1")]
+    FleetPreflight,
 }
 
 impl Op {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Health,
         Self::SandboxesList,
         Self::SandboxesGet,
@@ -95,6 +99,8 @@ impl Op {
         Self::SandboxesFilesWrite,
         Self::ProfilesList,
         Self::PilotInfo,
+        Self::FleetCapabilities,
+        Self::FleetPreflight,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -111,6 +117,8 @@ impl Op {
             Self::SandboxesFilesWrite => "runtime.sandboxes.files.write",
             Self::ProfilesList => "runtime.profiles.list",
             Self::PilotInfo => "pilot.info",
+            Self::FleetCapabilities => "fleet.capabilities.v1",
+            Self::FleetPreflight => "fleet.preflight.v1",
         }
     }
 
@@ -209,6 +217,14 @@ impl FileWrite {
     }
 }
 
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetCandidate {
+    pub instance_type: String,
+    pub purchase: String,
+    pub availability_zones: Vec<String>,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(untagged)]
 pub enum Params {
@@ -218,6 +234,7 @@ pub enum Params {
     Exec(Exec),
     FileRead(FileRead),
     FileWrite(FileWrite),
+    FleetCandidate(FleetCandidate),
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &RawValue) -> Result<T, ErrorCode> {
@@ -276,6 +293,21 @@ impl Params {
                 }
                 params.bytes()?;
                 Ok(Self::FileWrite(params))
+            }
+            Op::FleetPreflight => {
+                let candidate: FleetCandidate = decode(value)?;
+                if candidate.instance_type.len() > 32
+                    || !valid_identifier(&candidate.instance_type)
+                    || !matches!(candidate.purchase.as_str(), "on-demand" | "spot")
+                    || !(1..=3).contains(&candidate.availability_zones.len())
+                    || candidate
+                        .availability_zones
+                        .iter()
+                        .any(|zone| !valid_identifier(zone))
+                {
+                    return Err(ErrorCode::InvalidParams);
+                }
+                Ok(Self::FleetCandidate(candidate))
             }
             _ => Ok(Self::Empty(decode(value)?)),
         }

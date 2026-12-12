@@ -16,7 +16,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
-from fleet_gate import CONFIG, STATE, digest, read, run, write
+from fleet_gate import CONFIG, PILOT, STATE, digest, read, run, write
 
 HOST_CONFIG = Path('/etc/pilot/fleet-host.json')
 REMOTE = Path(__file__).with_name('fleet_host_remote.py')
@@ -71,7 +71,7 @@ class Host:
         self.name = self.deployment['name']
         self.aws_args = ['aws', '--profile', config['profile'], '--region', self.region]
         aws_files = Path(gate['aws_home']) / '.aws'
-        self.env = {'PATH': '/usr/local/bin:/usr/bin:/bin', 'AWS_CONFIG_FILE': str(aws_files / 'config'),
+        self.env = {'HOME': str(aws_files.parent), 'AWS_MAX_ATTEMPTS': '2', 'PATH': '/usr/local/bin:/usr/bin:/bin', 'AWS_CONFIG_FILE': str(aws_files / 'config'),
                     'AWS_SHARED_CREDENTIALS_FILE': str(aws_files / 'credentials'), 'AWS_PAGER': ''}
         self.cache = STATE / 'private/host-enrollment.json'
         identity = self.aws('sts', 'get-caller-identity')
@@ -79,7 +79,7 @@ class Host:
             raise ValueError('incorrect customer host runner')
 
     def aws(self, *args):
-        return json.loads(run(*self.aws_args, *args, '--output', 'json', env=self.env, timeout=35))
+        return json.loads(run(*self.aws_args, *args, '--output', 'json', env=self.env, timeout=8))
 
     def instance(self, instance_id):
         if not instance_id or not INSTANCE_ID.fullmatch(instance_id):
@@ -96,24 +96,22 @@ class Host:
     def preflight(self, document):
         if document['deployment'] != self.deployment:
             raise ValueError('preflight does not match independently pinned deployment')
+        self.check_offerings()
+        self.check_quota()
+        self.trust()
+
+    def check_offerings(self):
         kind = self.deployment['instance_type']
         zones = self.deployment['availability_zones']
+        available = self.aws('ec2', 'describe-availability-zones', '--zone-names', *zones,
+                             '--filters', 'Name=state,Values=available')['AvailabilityZones']
+        if len(set(zones)) != len(zones) or set(zones) != {row['ZoneName'] for row in available}:
+            raise ValueError('the reviewed zones are not distinct and available')
         offering = self.aws('ec2', 'describe-instance-type-offerings', '--location-type', 'availability-zone',
                             '--filters', 'Name=instance-type,Values=' + kind)['InstanceTypeOfferings']
         if not set(zones).issubset(row['Location'] for row in offering):
             raise ValueError('reviewed instance type unavailable in a selected zone')
-        selected, = self.aws('ec2', 'describe-instance-types', '--instance-types', kind)['InstanceTypes']
         market = self.deployment['purchase']
-        if market not in selected['SupportedUsageClasses']:
-            raise ValueError('instance does not support the approved purchase option')
-        quota_code = 'L-34B43A08' if market == 'spot' else 'L-1216C47A'
-        quota = self.aws('service-quotas', 'get-service-quota', '--service-code', 'ec2', '--quota-code', quota_code)['Quota']['Value']
-        inventory = self.aws('ec2', 'describe-instances', '--filters', 'Name=instance-state-name,Values=pending,running')['Reservations']
-        used = sum(item['CpuOptions']['CoreCount'] * item['CpuOptions']['ThreadsPerCore']
-                   for reservation in inventory for item in reservation['Instances']
-                   if (item.get('InstanceLifecycle') == 'spot') == (market == 'spot'))
-        if used + selected['VCpuInfo']['DefaultVCpus'] > quota:
-            raise ValueError('insufficient EC2 vCPU quota')
         if market == 'spot':
             now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             for zone in zones:
@@ -122,12 +120,34 @@ class Host:
                                   '--start-time', now, '--end-time', now)['SpotPriceHistory']
                 if not prices or float(prices[0]['SpotPrice']) > self.config['spot_ceiling_hourly_usd']:
                     raise ValueError('Spot exceeds the independently approved hourly ceiling')
-        self.trust()
+
+    def check_quota(self):
+        kind = self.deployment['instance_type']
+        selected, = self.aws('ec2', 'describe-instance-types', '--instance-types', kind)['InstanceTypes']
+        market = self.deployment['purchase']
+        if market not in selected['SupportedUsageClasses']:
+            raise ValueError('instance does not support the approved purchase option')
+        standard = re.compile(r'^[acdhimrtz][0-9][a-z0-9-]*\.')
+        if not standard.match(kind):
+            raise ValueError('instance type is not in the standard EC2 quota group')
+        quota_code = 'L-34B43A08' if market == 'spot' else 'L-1216C47A'
+        quota = self.aws('service-quotas', 'get-service-quota', '--service-code', 'ec2', '--quota-code', quota_code)['Quota']['Value']
+        inventory = self.aws('ec2', 'describe-instances', '--filters', 'Name=instance-state-name,Values=pending,running')['Reservations']
+        used = sum(item['CpuOptions']['CoreCount'] * item['CpuOptions']['ThreadsPerCore']
+                   for reservation in inventory for item in reservation['Instances']
+                   if standard.match(item['InstanceType']) and (item.get('InstanceLifecycle') == 'spot') == (market == 'spot'))
+        needed = selected['VCpuInfo']['DefaultVCpus']
+        if used + needed > quota:
+            raise ValueError('insufficient EC2 vCPU quota')
+        return f"{needed} vCPUs required, {quota - used:g} available"
 
     def trust(self):
         raw = protected(self.config['trust_file'])
         if hashlib.sha256(raw.encode()).hexdigest() != self.config['trust_sha256']:
             raise ValueError('host trust document changed')
+        if self.gate.get('bundled_module'):
+            run(PILOT, 'check-hosted-enrollment', '--trust', self.config['trust_file'], '--account-id',
+                self.gate['account_id'], '--sha256', self.config['trust_sha256'], timeout=5)
         trust = json.loads(raw)
         endpoint = self.deployment['endpoint']
         # Terraform pins a digest. The hosted runtime requires its revision identifier without a colon.
@@ -136,8 +156,14 @@ class Host:
                 or trust['data_origin'] != 'https://' + endpoint['hostname']
                 or trust['max_sandboxes'] != self.deployment['max_sandboxes']
                 or trust['placement']['region'] != self.region
+                or (self.gate.get('bundled_module') and trust['placement']['zone'] != self.deployment['availability_zones'][0])
                 or trust['profiles'][0]['profile_revision'] != profile_revision):
             raise ValueError('host trust is outside the installation scope')
+        starter = self.gate.get('starter_profile')
+        if starter and (len(trust['profiles']) != 1
+                        or trust['profiles'][0]['profile_id'] != starter['profile_id']
+                        or trust['profiles'][0]['resources'] != starter['resources']):
+            raise ValueError('host trust profile differs from the release profile')
         if endpoint['mode'] == 'private':
             tls = self.config['private_tls']
             run('openssl', 'x509', '-in', tls['certificate'], '-noout', '-checkhost', endpoint['hostname'], env=self.env, timeout=5)
@@ -277,8 +303,9 @@ url = "http://127.0.0.1:8080"
 operate_token_env = "PILOT_RUNTIME_OPERATE_TOKEN"
 admin_token_env = "PILOT_RUNTIME_ADMIN_TOKEN"
 [policy]
-allowed_ops = ["runtime.health", "runtime.sandboxes.list", "runtime.sandboxes.get", "runtime.profiles.list", "pilot.info"]
-allowed_profiles = ["agent"]
+allowed_ops = ["runtime.health", "runtime.sandboxes.list", "runtime.sandboxes.get", "runtime.sandboxes.create", "runtime.profiles.list", "pilot.info"]
+allowed_profiles = [{json.dumps(self.gate.get("profile_ref", "agent@1").split("@")[0])}]
+max_concurrent_sandboxes = {self.deployment["max_sandboxes"]}
 requests_per_minute = 60
 '''
 

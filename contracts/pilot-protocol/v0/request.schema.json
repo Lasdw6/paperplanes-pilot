@@ -36,7 +36,9 @@
             "runtime.sandboxes.files.read",
             "runtime.sandboxes.files.write",
             "runtime.profiles.list",
-            "pilot.info"
+            "pilot.info",
+            "fleet.capabilities.v1",
+            "fleet.preflight.v1"
           ]
         },
         "params": {
@@ -60,6 +62,10 @@
       },
       "allOf": [
         {
+          "if": { "properties": { "op": { "const": "fleet.preflight.v1" } } },
+          "then": { "properties": { "params": { "$ref": "../v1/fleet-capabilities.json#/$defs/candidate" } } }
+        },
+        {
           "if": {
             "properties": {
               "op": {
@@ -67,7 +73,8 @@
                   "runtime.health",
                   "runtime.sandboxes.list",
                   "runtime.profiles.list",
-                  "pilot.info"
+                  "pilot.info",
+                  "fleet.capabilities.v1"
                 ]
               }
             }

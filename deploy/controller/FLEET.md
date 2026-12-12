@@ -1,5 +1,8 @@
 # Customer-side fleet approval gate
 
+For a new AWS connection, use the [v2 provisioner stack](PROVISIONER.md).
+The steps below apply to a manually managed controller.
+
 The fleet gate is optional on a controller. It requires Python 3.12, the
 runtime contract's Python dependencies and Terraform version, AWS CLI, Git,
 and a Pilot build with fleet support. The controller's default instance

@@ -172,6 +172,22 @@ impl<R: Runtime> Pilot<R> {
             .inspect_err(|_| call.guard = GuardDecision::Denied)?;
         call.guard = GuardDecision::Allowed;
 
+        if matches!(op, Op::FleetCapabilities | Op::FleetPreflight) {
+            if !self.fleet_operations() {
+                return Err(ErrorCode::Forbidden);
+            }
+            let mut granted: Vec<&str> =
+                guard.capabilities().iter().map(|op| op.as_str()).collect();
+            granted.push("fleet.operations.v1");
+            drop(guard);
+            let mut result = fleet::diagnostics(op, &params, request.deadline_ms).await?;
+            if op == Op::FleetCapabilities {
+                result["pilot_version"] = json!(env!("CARGO_PKG_VERSION"));
+                result["granted_operations"] = json!(granted);
+            }
+            return Ok(result);
+        }
+
         let _mutation = match &self.hosted {
             Some(hosted) if op.mutates() => {
                 Some(hosted.mutation.try_lock().map_err(|_| ErrorCode::Busy)?)

@@ -150,15 +150,22 @@ pub struct FleetPasskey {
 }
 
 impl FleetPasskey {
+    fn key(&self) -> Option<WebAuthnKey> {
+        WebAuthnKey::new(
+            &self.credential_id,
+            &self.public_key_cose,
+            &self.rp_id,
+            &self.origins,
+        )
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.key().is_some()
+    }
+
     pub fn verifies(&self, assertion: &FleetAssertion, manifest: &[u8]) -> bool {
         self.credential_id == assertion.credential_id
-            && WebAuthnKey::new(
-                &self.credential_id,
-                &self.public_key_cose,
-                &self.rp_id,
-                &self.origins,
-            )
-            .is_some_and(|key| {
+            && self.key().is_some_and(|key| {
                 key.verify_assertion(
                     &assertion.authenticator_data,
                     &assertion.client_data_json,

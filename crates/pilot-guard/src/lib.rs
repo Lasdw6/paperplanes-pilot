@@ -647,6 +647,10 @@ impl Guard {
         Ok(())
     }
 
+    pub fn capabilities(&self) -> Vec<Op> {
+        self.policy.capabilities()
+    }
+
     pub fn authorize_op(&self, op: Op, params: &Params) -> Result<(), ErrorCode> {
         if !self.policy.allowed_ops.contains(&op) {
             return Err(ErrorCode::Forbidden);

@@ -130,7 +130,7 @@ def enroll(config, csr):
     return response
 
 
-def install_identity(config):
+def install_identity(config, *, release_installer=install_release, operations=("pilot.info",)):
     import grp
     import pwd
 
@@ -164,7 +164,7 @@ def install_identity(config):
     if len(san) != 2 or san[1].strip() != f"URI:{uri}":
         raise ValueError("certificate does not match the reviewed Pilot identity")
 
-    install_release(config["origin"])
+    release_installer(config["origin"])
     for path, source in (("pilot-client.key", key), ("pilot-client.pem", cert), ("pilot-client-ca.pem", ca)):
         atomic_write(CONF / path, source.read_bytes(), 0o640, gid)
     # The stock service expects two scoped runtime credentials. This controller
@@ -187,7 +187,7 @@ url = "http://127.0.0.1:8080"
 operate_token_env = "PILOT_RUNTIME_OPERATE_TOKEN"
 admin_token_env = "PILOT_RUNTIME_ADMIN_TOKEN"
 [policy]
-allowed_ops = ["pilot.info"]
+allowed_ops = {json.dumps(operations)}
 requests_per_minute = 60
 """.encode(), 0o640, gid)
     key.unlink()

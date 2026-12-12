@@ -20,6 +20,7 @@ CONFIG = Path("/etc/pilot/fleet-gate.json")
 PILOT = "/usr/local/bin/pilot"
 LIMIT = 256 * 1024
 FORMAT = "paperplanes.fleet.execution.v1"
+NETWORK_MODE = "new-vpc"
 ACTIVE = {"preparing", "prepared", "waiting_for_confirmation", "applying", "destroying"}
 
 
@@ -108,17 +109,17 @@ def deployment_for(revision, config):
         raise ValueError("reviewed revision and locally pinned deployment differ")
     if host["type"] != {"bare-metal": "metal", "nested": "nested"}.get(local["virtualization"]):
         raise ValueError("virtualization mode differs")
-    if (network["mode"] != "new-vpc" or network["egress"] != "nat"
+    if (network["mode"] != NETWORK_MODE or network["egress"] != "nat"
             or network["vpcCidr"] != local.get("vpc_cidr") or local.get("existing_network")):
         raise ValueError("this gate supports a new VPC with NAT")
     if endpoint["mode"] == "public" and (endpoint["domain"] != local["endpoint"]["hostname"]
-            or endpoint["certificateArn"] != local["endpoint"].get("public_certificate_arn")):
+            or endpoint.get("certificateArn") != local["endpoint"].get("public_certificate_arn")):
         raise ValueError("public endpoint differs")
     return {"deployment": local}
 
 
 class Gate:
-    def __init__(self, config, base=STATE):
+    def __init__(self, config, base=STATE, *, verify_paths=True):
         self.config = config
         self.base = base
         self.private = base / "private"
@@ -132,7 +133,7 @@ class Gate:
             raise ValueError("a full runtime commit pin is required")
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", config["host_id"]):
             raise ValueError("a pinned host identity is required")
-        for field in ("passkeys", "host_helper"):
+        for field in ("passkeys", "host_helper") if verify_paths else ():
             path = Path(config[field])
             mode = path.stat()
             if not path.is_absolute() or mode.st_uid != 0 or mode.st_mode & 0o022:
@@ -154,17 +155,31 @@ class Gate:
     def environment(self, phase):
         role = self.config["authority"][phase]
         aws_files = Path(self.config["aws_home"]) / ".aws"
-        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "AWS_CONFIG_FILE": str(aws_files / "config"),
+        env = {"HOME": str(aws_files.parent), "AWS_MAX_ATTEMPTS": "2", "PATH": "/usr/local/bin:/usr/bin:/bin", "AWS_CONFIG_FILE": str(aws_files / "config"),
                "AWS_SHARED_CREDENTIALS_FILE": str(aws_files / "credentials"), "AWS_PROFILE": role["profile"],
                "AWS_PAGER": "", "TF_IN_AUTOMATION": "1"}
         identity = json.loads(run("aws", "--profile", role["profile"], "--region", self.config["deployment"]["region"],
-                                  "sts", "get-caller-identity", env=env, timeout=30))
+                                  "sts", "get-caller-identity", env=env, timeout=8))
         if identity["Account"] != self.config["deployment"]["account_id"] or not identity["Arn"].startswith(role["session_arn_prefix"] + "/"):
             raise ValueError("incorrect customer runner role")
         return env
 
+    def check_iam(self):
+        self.environment("plan")
+        env = self.environment("apply")
+        deployment = self.config["deployment"]
+        tags = [{"ResourceType": "vpc", "Tags": [{"Key": "PaperplanesDeployment", "Value": deployment["name"]}]}]
+        answer = subprocess.run(
+            ["aws", "--profile", env["AWS_PROFILE"], "--region", deployment["region"], "ec2", "create-vpc",
+             "--cidr-block", deployment["vpc_cidr"], "--tag-specifications", json.dumps(tags), "--dry-run"],
+            env=env, capture_output=True, text=True, timeout=8, check=False,
+        )
+        if answer.returncode == 0 or "(DryRunOperation)" not in answer.stderr:
+            raise ValueError("IAM did not authorize the deployment-tagged EC2 dry run")
+        return "Scoped runner roles and EC2 VPC creation authorization verified"
+
     def runtime(self, env, *args):
-        return run("python3", "../deployment.py", "--profile", env["AWS_PROFILE"], *map(str, args),
+        return run(self.config.get("python", "python3"), "../deployment.py", "--profile", env["AWS_PROFILE"], *map(str, args),
                    cwd=self.root, env=env)
 
     def terraform(self, env, *args):
@@ -180,6 +195,10 @@ class Gate:
         return state["lineage"], state["serial"]
 
     def pin_module(self):
+        if self.config.get("bundled_module"):
+            if read(self.private / "release.json") != self.module_commit or not self.root.is_dir():
+                raise ValueError("bundled module does not match the release pin")
+            return
         pin = self.private / "release.json"
         if pin.exists():
             if read(pin) != self.module_commit:
@@ -228,6 +247,8 @@ class Gate:
         receipt = operation / "receipt.json"
         write(raw, deployment)
         if action == "apply":
+            if self.config.get("bundled_module"):
+                self.check_iam()
             self.hook("preflight", raw)
         write(tfvars, json.loads(self.runtime(env, "compile-manifest", raw)))
         backend = operation / "backend.hcl"
@@ -274,6 +295,19 @@ class Gate:
         write(operation / "prepared.json", manifest)
         self.emit(frame, "prepared", manifest)
 
+    def teardown_approval(self, operation):
+        local = operation / "teardown-confirmation.json"
+        parameter = self.config.get("teardown_parameter")
+        if not parameter:
+            return read(local) if local.exists() else None
+        try:
+            env = self.environment("plan")
+            result = run("aws", "--profile", env["AWS_PROFILE"], "--region", self.config["deployment"]["region"],
+                         "ssm", "get-parameter", "--name", parameter, "--output", "json", env=env, timeout=10)
+            return json.loads(result)["Parameter"]["Value"]
+        except subprocess.SubprocessError:
+            return None
+
     def execute(self, frame, operation):
         command = frame["command"]
         exact = read(operation / "prepared.json")
@@ -292,12 +326,13 @@ class Gate:
         tfvars = operation / "deployment.tfvars.json"
         action = manifest["action"]
         if action == "teardown":
-            independently_approved = operation / "teardown-confirmation.json"
-            if not independently_approved.exists():
+            independently_approved = self.teardown_approval(operation)
+            if (not independently_approved or independently_approved == "unapproved"
+                    or (self.config.get("teardown_parameter") and independently_approved != digest(exact))):
                 if self.current["phase"] != "waiting_for_confirmation":
                     self.emit(frame, "waiting_for_confirmation")
                 return False
-            if read(independently_approved) != digest(exact):
+            if independently_approved != digest(exact):
                 raise ValueError("local destructive approval does not match this manifest")
             self.hook("drain-check", receipt)
         env = self.environment(action)
@@ -425,8 +460,9 @@ class Gate:
             if kind == "prepare":
                 self.prepare(frame, operation)
             elif kind == "execute" and prior["phase"] in {"prepared", "waiting_for_confirmation"}:
-                if prior["phase"] == "waiting_for_confirmation" and not (operation / "teardown-confirmation.json").exists():
-                    return False
+                if prior["phase"] == "waiting_for_confirmation" and not self.config.get("teardown_parameter"):
+                    if not (operation / "teardown-confirmation.json").exists():
+                        return False
                 return self.execute(frame, operation)
             elif kind == "reconcile" and prior["phase"] in {"quarantined", "recovery_required"}:
                 done = operation / ("checked-" + str(uuid.UUID(frame["command"]["check_id"])))
