@@ -519,9 +519,11 @@ impl<R: Runtime> Handler for Pilot<R> {
     }
 
     fn fleet_progress(&self, durable_results: bool) -> Vec<Value> {
-        self.fleet_operations()
-            .then(|| fleet::progress(durable_results))
-            .unwrap_or_default()
+        if self.fleet_operations() {
+            fleet::progress(durable_results)
+        } else {
+            Vec::new()
+        }
     }
 
     fn fleet_reconcile_results(&self) -> bool {
