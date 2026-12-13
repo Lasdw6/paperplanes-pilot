@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from fleet_diagnostics import candidate_for, checks, supported
-from managed_dns import check_delegation, zone_report
+from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
 from render_provisioner import AMI, REGION, REVISION, template
 
@@ -81,6 +81,15 @@ class ProvisionerTests(unittest.TestCase):
         hosted_zone["Name"] = "other.run.paperplanes.sh"
         with self.assertRaisesRegex(ValueError, "did not match"):
             zone_report(host)
+
+    def test_managed_teardown_requires_public_delegation_removal(self):
+        hostname = "p-deadbeef.run.paperplanes.sh"
+        servers = ["ns-1.awsdns-1.com", "ns-2.awsdns-2.net", "ns-3.awsdns-3.org", "ns-4.awsdns-4.co.uk"]
+        resolver = Mock(return_value="\n".join(server + "." for server in servers))
+        with self.assertRaisesRegex(ValueError, "Parent delegation still"):
+            assert_parent_delegation_removed(hostname, servers, resolver)
+        resolver.return_value = ""
+        assert_parent_delegation_removed(hostname, servers, resolver)
 
     def test_mismatched_preflight_candidate_has_no_aws_side_effects(self):
         config = {"deployment": {"instance_type": "c8i.4xlarge", "purchase": "on-demand",

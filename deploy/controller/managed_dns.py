@@ -23,3 +23,12 @@ def check_delegation(report, run):
     if {item.lower().rstrip(".") for item in records.splitlines()} != set(report["name_servers"]):
         raise ValueError("Public DNS does not delegate to the exact nameservers assigned by Route 53.")
     return "Public DNS delegates to the four customer Route 53 nameservers"
+
+
+def assert_parent_delegation_removed(hostname, expected, run):
+    """Require parent NS removal before deleting a managed public hosted zone."""
+    records = run("dig", "+short", "+time=2", "+tries=1", hostname + ".", "NS", timeout=4)
+    live = {item.lower().rstrip(".") for item in records.splitlines() if item.strip()}
+    remaining = live.intersection({item.lower().rstrip(".") for item in expected})
+    if remaining:
+        raise ValueError("Parent delegation still publishes Route 53 nameservers in public DNS.")

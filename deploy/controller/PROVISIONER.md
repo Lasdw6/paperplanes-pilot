@@ -78,10 +78,12 @@ AWS identity. The controller can read that parameter. Only the customer's
 AWS identity can write it. After the gate acquires the runtime teardown admission fence, confirms the
 fenced inventory is empty,
 revoke the controller enrollment in the console. For a managed endpoint,
-use Cloudflare's DNS records API to verify the delegation is gone and allow
-its 60-second parent TTL to elapse before deleting the hosted zone. The
-console also removes managed records when it detects a deleted account,
-controller or hosted zone. Use the reviewed stack ARN with:
+verify public DNS no longer delegates to the Route 53 nameserver set (the
+cleanup tool rechecks this) and allow the 60-second parent TTL to elapse
+before deleting the hosted zone. The console marks teardown in its
+delegation inventory, removes parent NS records, and exposes
+`/api/setup/self-hosted/aws/managed-dns/teardown` when public delegation is
+gone. Use the reviewed stack ARN with:
 
 ```sh
 python3 deploy/controller/delete_provisioner.py --profile customer --stack-arn "$stack_arn"

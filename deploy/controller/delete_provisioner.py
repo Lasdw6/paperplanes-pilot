@@ -8,6 +8,8 @@ import re
 import subprocess
 import tempfile
 
+from managed_dns import assert_parent_delegation_removed
+
 
 def aws(profile, region, *command):
     result = subprocess.run(["aws", "--profile", profile, "--region", region, "--no-cli-pager",
@@ -67,6 +69,15 @@ def cleanup(profile, stack_arn, output):
     bucket, name, controller = (outputs[key] for key in ("StateBucket", "Installation", "ControllerInstanceId"))
     if not re.fullmatch(r"ppr-[a-f0-9]{16}", name):
         raise ValueError("Invalid installation name.")
+    parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack.get("Parameters", [])}
+    if parameters.get("RuntimeEndpointMode") == "managed":
+        hostname = parameters.get("RuntimeHostname") or outputs.get("RuntimeHostname")
+        zone_id = outputs.get("ManagedRuntimeZoneId")
+        if not hostname or not zone_id:
+            raise ValueError("Managed connection is missing its runtime hostname or hosted zone.")
+        zone = call("route53", "get-hosted-zone", "--id", zone_id)["DelegationSet"]["NameServers"]
+        assert_parent_delegation_removed(hostname, zone, lambda *cmd, timeout=4: subprocess.check_output(
+            [*cmd], text=True, timeout=timeout))
     assert_empty(call, name, region, bucket, account)
     if input("Enter the full reviewed stack ARN to stop and delete the controller and its state: ").strip() != stack_arn:
         raise ValueError("Stack ARN confirmation did not match.")
