@@ -7,6 +7,8 @@ pub(crate) const AUTHORITY_CAPABILITY: &str = "hosted.authority_proof.v1";
 pub const BACKUP_CAPABILITY: &str = "hosted.backup.v1";
 pub const HEALTH_CAPABILITY: &str = "hosted.health.v1";
 pub const OPERATIONS_CAPABILITY: &str = "hosted.operations.v1";
+pub const SIGNER_FENCE_CAPABILITY: &str = "hosted.signer-fence.v1";
+pub const SIGNER_REPORT_CAPABILITY: &str = "hosted.signer-report.v1";
 
 #[derive(Clone, Copy)]
 pub struct HealthReport {
@@ -138,6 +140,7 @@ pub struct HostedRequest {
     pub id: String,
     pub op: HostedOp,
     pub params: Box<RawValue>,
+    pub signer_set_version: Option<u64>,
 }
 
 impl HostedRequest {

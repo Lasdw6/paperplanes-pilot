@@ -188,6 +188,10 @@ impl Enrollment {
     }
 
     pub fn signer_version(&self, signed_set: &str) -> Option<u64> {
+        self.signer_claims(signed_set)?["version"].as_u64()
+    }
+
+    pub(super) fn signer_claims(&self, signed_set: &str) -> Option<Value> {
         let claims = verified_claims(signed_set, "pp-signers+jwt", |kid| {
             (kid == self.trust_root_id).then_some(&self.root_public_jwk)
         })?;
@@ -195,7 +199,7 @@ impl Enrollment {
             && claims["account_id"] == self.account_id
             && claims["root_id"] == self.trust_root_id
         {
-            claims["version"].as_u64()
+            Some(claims)
         } else {
             None
         }

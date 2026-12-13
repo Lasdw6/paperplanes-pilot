@@ -1,5 +1,6 @@
 """Customer-side gate for the pinned Paperplanes Terraform contract."""
 import argparse
+import configparser
 import errno
 import fcntl
 import hashlib
@@ -155,7 +156,7 @@ class Gate:
         write(self.progress, progress, mode=0o640, group=self.group)
         self.current = progress
 
-    def emit(self, frame, phase, manifest=None, *, reason=None):
+    def emit(self, frame, phase, manifest=None, *, reason=None, reconcile_manifest=None):
         prior = self.current
         seq = prior["sequence"] + 1 if prior and prior["operation_id"] == frame["operation_id"] else 1
         progress = {"operation_id": frame["operation_id"], "revision_sha256": frame["revision_sha256"],
@@ -164,12 +165,15 @@ class Gate:
             progress["manifest"] = manifest
         if reason is not None:
             progress["reason"] = reason
+        if reconcile_manifest is not None:
+            progress["reconcile_id"] = frame["command"]["check_id"]
+            progress["manifest_sha256"] = digest(reconcile_manifest)
         command = frame.get("command", {})
-        if command.get("kind") == "reconcile" and command.get("durable_result") is True:
+        if command.get("kind") == "reconcile" and command.get("durable_result") is True and phase != "verifying":
             check = str(uuid.UUID(command["check_id"]))
             write(self.results / f"{check}.json", {**progress, "check_id": check}, mode=0o640, group=self.group)
-        if phase == "destroying":
-            write(self.base / "destroying.json", progress, mode=0o640, group=self.group)
+        if phase in {"applying", "destroying", "verifying"}:
+            write(self.base / f"{phase}.json", progress, mode=0o640, group=self.group)
         self.save_progress(progress)
         print(encoded({"operation_id": progress["operation_id"], "phase": phase, "time_ms": int(time.time() * 1000)}), flush=True)
 
@@ -186,6 +190,26 @@ class Gate:
         if identity["Account"] != self.config["deployment"]["account_id"] or not identity["Arn"].startswith(role["session_arn_prefix"] + "/"):
             raise ValueError("incorrect customer runner role")
         return env
+
+    def approved_apply_environment(self, env, operation, exact):
+        # Terraform and its AWS CLI helpers must use the same manifest-named STS session.
+        profile = env["AWS_PROFILE"]
+        settings = configparser.ConfigParser(interpolation=None)
+        with open(env["AWS_CONFIG_FILE"], encoding="utf-8") as source:
+            settings.read_file(source)
+        session = digest(exact)
+        settings[f"profile {profile}"]["role_session_name"] = session
+        config = operation / "apply-aws-config"
+        with config.open("w", encoding="utf-8") as destination:
+            settings.write(destination)
+        bound = {**env, "AWS_CONFIG_FILE": str(config)}
+        region = self.config["deployment"]["region"]
+        identity = json.loads(run("aws", "--profile", profile, "--region", region,
+                                  "sts", "get-caller-identity", env=bound, timeout=8))
+        prefix = self.config["authority"]["apply"]["session_arn_prefix"]
+        if identity["Arn"] != f"{prefix}/{session}":
+            raise ValueError("apply credentials did not use the approved manifest session")
+        return bound
 
     def check_iam(self):
         self.environment("plan")
@@ -269,13 +293,14 @@ class Gate:
 
     def hook(self, action, path):
         """The independently installed helper owns private host access and protection checks."""
-        result = json.loads(run(self.config["host_helper"], action, str(path), timeout=900))
+        result = json.loads(run(self.config["host_helper"], action, str(path),
+                                timeout=1800 if action in {"enroll-and-verify", "verify-enrollment"} else 900))
         if result.get("verified") is not True:
             raise ValueError("host verification did not succeed")
         if action == "enroll-and-verify":
             timings = result.get("timings", {})
             names = {"handoff_seconds", "first_sandbox_seconds"}
-            if timings.keys() != names or any(type(value) not in {int, float} or not 0 <= value <= 900 for value in timings.values()):
+            if timings.keys() != names or any(type(value) not in {int, float} or not 0 <= value <= 1800 for value in timings.values()):
                 raise ValueError("host verification timings were missing or invalid")
             print(encoded({"operation_id": self.current["operation_id"], **timings}), flush=True)
 
@@ -342,6 +367,10 @@ class Gate:
         revision_json = command["revision_json"]
         if command["revision"] <= 0 or digest(revision_json) != frame["revision_sha256"]:
             raise ValueError("reviewed revision did not match")
+        if (operation / "dispatch.json").exists():
+            dispatched = json.loads(read(operation / "prepared.json"))
+            if dispatched["action"] == "apply":
+                return True  # Only read-only reconciliation can resolve a dispatched apply.
         revision = json.loads(revision_json)
         deployment = deployment_for(revision, self.config)
         action = command["action"]
@@ -510,6 +539,9 @@ class Gate:
         exact = read(operation / "prepared.json")
         manifest = json.loads(exact)
         fence = operation / "dispatch.json"
+        cancelled = operation / "execute-cancelled.json"
+        if cancelled.exists() and read(cancelled) == digest(command["manifest"]):
+            return True
         if not self.verify_execute_approvals(frame, operation, exact, manifest, command):
             return False
         receipt = operation / "receipt.json"
@@ -536,6 +568,8 @@ class Gate:
                 self.hook("preflight", operation / "deployment.json")
             if self.state_version(env) != (manifest["state_lineage"], manifest["state_serial"]):
                 raise ValueError("state changed after the saved plan was prepared")
+            if action == "apply" and self.config.get("bundled_module"):
+                env = self.approved_apply_environment(env, operation, exact)
             if manifest["expires_at_ms"] <= time.time() * 1000:
                 raise ValueError("approval expired during verification")
             if action == "teardown" and not original:
@@ -549,7 +583,9 @@ class Gate:
                 return self.finish_teardown(frame, operation, manifest, env, host_gone)
             else:
                 self.runtime(env, "apply-approved", operation / "plan.tfplan", "--sha256", manifest["plan_sha256"])
+                write(operation / "apply-complete.json", digest(exact))
                 handoff = self.capture_handoff(env, operation, tfvars)
+                self.emit(frame, "verifying")
                 self.hook("enroll-and-verify", handoff)
                 self.emit(frame, "verified")
             return True
@@ -614,9 +650,12 @@ class Gate:
             write(receipt, json.loads(self.runtime(env, "receipt", tfvars)))
         handoff = operation / "handoff.json"
         if not handoff.exists():
+            exact = read(operation / "prepared.json")
+            prepared = json.loads(exact)
             write(handoff, {**json.loads(self.terraform(env, "output", "-json", "handoff")),
                             "pilot_host_id": self.config["host_id"], "operation_id": operation.name,
-                            "manifest_sha256": digest(read(operation / "prepared.json"))})
+                            "manifest_sha256": digest(exact),
+                            "revision": prepared.get("revision")})
         return handoff
 
     def teardown_handoff(self, operation, receipt, manifest):
@@ -705,9 +744,15 @@ class Gate:
         manifest = json.loads(exact)
         if manifest["action"] == "teardown":
             return self.complete_approved_teardown(frame, operation)
-        if read(operation / "dispatch.json") != digest(exact):
-            return
+        dispatch = operation / "dispatch.json"
+        if not dispatch.exists():
+            write(operation / "execute-cancelled.json", digest(exact))
+            self.emit(frame, "execution_not_started", reconcile_manifest=exact)
+            return True
+        if read(dispatch) != digest(exact):
+            raise ValueError("dispatch receipt did not match the prepared apply")
         handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
+        self.emit(frame, "verifying", reconcile_manifest=exact)
         self.hook("verify-enrollment", handoff)
         self.emit(frame, "verified")
 
@@ -741,14 +786,14 @@ class Gate:
                     if not (operation / "teardown-confirmation.json").exists():
                         return False
                 return self.execute(frame, operation)
-            elif kind == "reconcile" and (durable_result or prior["phase"] in {"quarantined", "recovery_required"}):
+            elif kind == "reconcile" and (durable_result or prior["phase"] in ACTIVE | {"prepared", "quarantined", "recovery_required"}):
                 check = str(uuid.UUID(command["check_id"]))
                 done = operation / f"checked-{check}"
                 if durable_result and ((self.results / f"{check}.json").exists() or (operation / f"ack-{check}").exists()):
                     return True
                 if not durable_result and done.exists():
                     return True
-                if prior["phase"] in {"quarantined", "recovery_required"} and self.reconcile(frame, operation) is False:
+                if prior["phase"] in {"prepared", "applying", "verifying", "quarantined", "recovery_required"} and self.reconcile(frame, operation) is False:
                     return False
                 if self.current is prior:
                     self.emit(frame, prior["phase"], prior.get("manifest"))
@@ -802,9 +847,47 @@ class Gate:
         rejected.mkdir(mode=0o700, exist_ok=True)
         os.replace(path, rejected / f"{uuid.uuid4()}.json")
 
-    def serve(self):
-        if self.current and self.current["phase"] in {"preparing", "applying", "destroying"}:
+    def resume_verifying(self):
+        if not self.current or self.current["phase"] != "verifying":
+            return
+        operation = self.private / self.current["operation_id"]
+        handoff = operation / "handoff.json"
+        if not handoff.exists():
             self.emit(self.current, "recovery_required")
+            return
+        try:
+            prepared = operation / "prepared.json"
+            if prepared.exists():
+                exact = read(prepared)
+                saved = read(handoff)
+                if saved.get("manifest_sha256") == digest(prepared.read_bytes()):
+                    if read(operation / "dispatch.json") != digest(exact):
+                        raise ValueError("saved handoff did not match the approved apply")
+                    write(handoff, {**saved, "manifest_sha256": digest(exact), "revision": json.loads(exact)["revision"]})
+            self.hook("verify-enrollment", handoff)
+            self.emit(self.current, "verified")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            self.emit(self.current, "recovery_required")
+
+    def resume_applying(self):
+        operation = self.private / self.current["operation_id"]
+        try:
+            if not (operation / "handoff.json").exists():
+                completed = operation / "apply-complete.json"
+                exact = read(operation / "prepared.json")
+                if not completed.exists() or read(completed) != digest(exact):
+                    raise ValueError("saved apply completion is unavailable")
+                self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
+            self.emit(self.current, "verifying")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            self.emit(self.current, "recovery_required")
+
+    def serve(self):
+        if self.current and self.current["phase"] == "applying":
+            self.resume_applying()
+        elif self.current and self.current["phase"] in {"preparing", "destroying"}:
+            self.emit(self.current, "recovery_required")
+        self.resume_verifying()
         while True:
             if self.current and self.current["phase"] in {"prepared", "waiting_for_confirmation"}:
                 operation = self.private / self.current["operation_id"]

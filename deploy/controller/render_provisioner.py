@@ -268,9 +268,11 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "PublicZoneId": "(Z[A-Z0-9]+)?", "RuntimeZones": "us-east-[12][a-z],us-east-[12][a-z]",
     }
     result["Parameters"].update({name: {"Type": "String", "AllowedPattern": rule} for name, rule in params.items()})
-    result["Parameters"]["PublicZoneId"]["Default"] = ""
+    result["Parameters"]["PublicZoneId"].update(
+        Default="", Description="Leave empty for a managed endpoint. For BYO, enter the public Route 53 zone ID.")
     result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "managed",
-                                                    "AllowedValues": ["managed", "byo"]}
+                                                    "AllowedValues": ["managed", "byo"],
+                                                    "Description": "Managed creates the runtime zone. BYO uses your existing public zone."}
     result["Conditions"] = {"ManagedDns": {"Fn::Equals": [ref("RuntimeEndpointMode"), "managed"]}}
     result["Rules"]["Endpoint"] = {"Assertions": [{
         "Assert": {"Fn::Or": [
@@ -288,9 +290,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     status_policy[0]["Action"] = ["cloudformation:DescribeStacks", "cloudformation:DescribeStackResource"]
     # The verifier also checks the previously saved zone ID after a BYO update or replacement.
     status_policy.append(allow("route53:GetHostedZone", sub("arn:${AWS::Partition}:route53:::hostedzone/*")))
-    status_policy.append({"Fn::If": ["ManagedDns",
-        allow("ec2:DescribeInstanceStatus", "*", {"StringEquals": {"aws:RequestedRegion": ref("AWS::Region")}}),
-        ref("AWS::NoValue")]})
+    regional = {"StringEquals": {"aws:RequestedRegion": ref("AWS::Region")}}
+    status_policy.append(allow(["ec2:DescribeInstanceStatus", "ec2:DescribeInstances", "ec2:DescribeSubnets", "ec2:DescribeVpcs", "cloudtrail:LookupEvents"], "*", regional))
     policies = role_policies(runtime_policies, pins)
     installation = installation_name()
     resources["RuntimeBoundary"] = resource("IAM::ManagedPolicy", ManagedPolicyName={"Fn::Join": ["", [installation, "-runtime-boundary"]]},
@@ -344,6 +345,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "ControllerBootstrapRevision": {"Value": REVISION}, "StateBucket": {"Value": ref("StateBucket")},
         "Installation": {"Value": installation}, "TeardownApprovalParameter": {"Value": ref("TeardownApproval")},
         "RuntimeHostname": {"Value": ref("RuntimeHostname")},
+        "RuntimeAmiId": {"Value": {"Fn::FindInMap": ["RuntimeImages", ref("AWS::Region"), "ImageId"]}},
         "ManagedRuntimeZoneId": {"Condition": "ManagedDns", "Value": ref("ManagedRuntimeZone")},
     })
     return result

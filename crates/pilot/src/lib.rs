@@ -530,6 +530,16 @@ impl<R: Runtime> Handler for Pilot<R> {
         self.fleet_operations() && fleet::durable_results_enabled()
     }
 
+    fn hosted_signer_ack(&self, digest: &str, kid: &str) {
+        if let Some(hosted) = &self.hosted {
+            hosted.ack_signer_report(digest, kid);
+        }
+    }
+
+    fn hosted_signer_set(&self) -> Option<String> {
+        self.hosted.as_ref()?.active_signer_set()
+    }
+
     async fn hosted_report(
         &self,
         epoch: u64,

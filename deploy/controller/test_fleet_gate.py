@@ -164,10 +164,15 @@ class GateTests(unittest.TestCase):
                     if instance:
                         live.remove(instance)
                     if state == 'failed-recovery':
-                        prepare('apply', recovery=True)
-                        execute()
+                        operation = gate.private / frame['operation_id']
+                        prepared = read(operation / 'prepared.json')
+                        dispatch = read(operation / 'dispatch.json')
+                        gate.step({**frame, 'command': {'kind': 'prepare', 'action': 'apply', 'revision': 1,
+                                                        'revision_json': revision, 'recovery': True}})
                         self.assertEqual(gate.current['phase'], 'quarantined')
-                    self.assertEqual(len(launches), 2 if state == 'failed-recovery' else 1)
+                        self.assertEqual(read(operation / 'prepared.json'), prepared)
+                        self.assertEqual(read(operation / 'dispatch.json'), dispatch)
+                    self.assertEqual(len(launches), 1)
                     frame['operation_id'] = str(uuid.uuid4())
                     prepare('teardown')
                     approved = json.loads(gate.current['manifest'])
@@ -1043,17 +1048,231 @@ class GateTests(unittest.TestCase):
             gate.runtime = Mock(return_value='{"installation":"fixture"}')
             gate.environment = Mock(return_value={})
             gate.terraform = Mock(return_value='{"host":{"instance_id":"fixture-instance"}}')
-            exact = encoded({"action": "apply"})
+            manifest = {"action": "apply"}
+            exact = encoded(manifest)
             write(operation / "prepared.json", exact)
             write(operation / "dispatch.json", digest(exact + " "))
-            gate.reconcile({}, operation)
+            with self.assertRaisesRegex(ValueError, "dispatch receipt"):
+                gate.reconcile({}, operation)
             gate.runtime.assert_not_called()
             write(operation / "dispatch.json", digest(exact))
             gate.reconcile({}, operation)
             gate.runtime.assert_called_once_with({}, "receipt", operation / "deployment.tfvars.json")
             gate.terraform.assert_called_once_with({}, "output", "-json", "handoff")
+            self.assertEqual(read(operation / "handoff.json")["manifest_sha256"], digest(exact))
             gate.hook.assert_called_once_with("verify-enrollment", operation / "handoff.json")
-            gate.emit.assert_called_once_with({}, "verified")
+            gate.emit.assert_has_calls([call({}, "verifying", reconcile_manifest=exact), call({}, "verified")])
+
+    def test_dispatched_apply_ignores_recovery_prepare_and_reconciles_original_receipt(self):
+        fixture = Path(__file__).resolve().parents[2] / "contracts" / "fleet-operation-requests.ndjson"
+        requests = [json.loads(line) for line in fixture.read_text().splitlines()]
+        prepare = next(frame for frame in requests if frame["command"] == {
+            "kind": "prepare", "action": "apply", "revision": 1,
+            "revision_json": '{"host":{"count":1}}', "recovery": True})
+        reconcile = next(frame for frame in requests if frame["command"]["kind"] == "reconcile")
+        reconcile = {**prepare, "command": reconcile["command"]}
+        with tempfile.TemporaryDirectory() as scratch:
+            gate = Gate.__new__(Gate)
+            gate.private = gate.base = Path(scratch)
+            gate.progress = gate.base / "progress.json"
+            gate.group = None
+            gate.config = {"host_id": "fixture-host"}
+            gate.current = {"operation_id": prepare["operation_id"], "revision_sha256": prepare["revision_sha256"],
+                            "sequence": 1, "phase": "quarantined"}
+            operation = gate.private / prepare["operation_id"]
+            operation.mkdir()
+            exact = encoded({"action": "apply", "revision": 1})
+            write(operation / "prepared.json", exact)
+            write(operation / "dispatch.json", digest(exact))
+            gate.pin_module = Mock(side_effect=AssertionError("recovery must not replan"))
+            gate.hook = Mock()
+            gate.capture_handoff = Mock(return_value=operation / "handoff.json")
+            gate.environment = Mock(return_value={})
+            with patch("fleet_gate.deployment_for"):
+                self.assertTrue(gate.step(prepare))
+            with patch("fleet_gate.deployment_for"):
+                self.assertTrue(gate.step({**prepare, "command": {**prepare["command"], "action": "teardown"}}))
+            gate.pin_module.assert_not_called()
+            self.assertEqual(read(operation / "prepared.json"), exact)
+            self.assertEqual(read(operation / "dispatch.json"), digest(exact))
+            self.assertTrue(gate.step(reconcile))
+            gate.hook.assert_called_once_with("verify-enrollment", operation / "handoff.json")
+            self.assertEqual(read(gate.progress)["phase"], "verified")
+
+    def test_sts_timeout_consumes_inbox_with_durable_failure_for_this_check(self):
+        contracts = Path(__file__).resolve().parents[2] / "contracts"
+        frame = next(json.loads(line) for line in (contracts / "fleet-operation-requests.ndjson").read_text().splitlines()
+                     if json.loads(line)["command"].get("durable_result"))
+        check = frame["command"]["check_id"]
+        with tempfile.TemporaryDirectory() as scratch:
+            gate = Gate.__new__(Gate)
+            gate.private = gate.base = Path(scratch)
+            gate.progress = gate.base / "progress.json"
+            gate.results = gate.base / "reconcile-results"
+            gate.results.mkdir()
+            gate.group = None
+            gate.config = {key: frame[key] for key in ("account_id", "pilot_id")}
+            gate.current = {"operation_id": frame["operation_id"], "revision_sha256": frame["revision_sha256"],
+                            "sequence": 3, "phase": "quarantined"}
+            operation = gate.private / frame["operation_id"]
+            operation.mkdir()
+            exact = encoded({"action": "apply"})
+            write(operation / "prepared.json", exact)
+            write(operation / "dispatch.json", digest(exact))
+            gate.environment = Mock(side_effect=subprocess.TimeoutExpired(["aws", "sts"], 8))
+            request = gate.base / f"{operation.name}.reconcile-{check}.json"
+            write(request, frame)
+            gate.process_inbox(request)
+            self.assertFalse(request.exists())
+            self.assertEqual(read(gate.results / f"{check}.json"), {
+                "operation_id": frame["operation_id"], "revision_sha256": frame["revision_sha256"],
+                "sequence": 4, "phase": "recovery_required", "check_id": check,
+            })
+            self.assertEqual(read(operation / "dispatch.json"), digest(exact))
+
+    def test_no_dispatch_receipt_closes_the_gate_to_a_delayed_execute(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            gate = Gate.__new__(Gate)
+            exact = encoded({"action": "apply"})
+            write(operation / "prepared.json", exact)
+            gate.emit = Mock()
+            gate.verify_execute_approvals = Mock(side_effect=AssertionError("cancelled execute was accepted"))
+            frame = {"command": {"check_id": str(uuid.uuid4())}}
+            self.assertTrue(gate.reconcile(frame, operation))
+            gate.emit.assert_called_once_with(frame, "execution_not_started", reconcile_manifest=exact)
+            # The old execute may arrive after a new saved plan was written.
+            write(operation / "prepared.json", exact + " ")
+            self.assertTrue(gate.execute({"command": {"kind": "execute", "manifest": exact}}, operation))
+            self.assertEqual(read(operation / "execute-cancelled.json"), digest(exact))
+
+    def test_cloudtrail_wait_uses_retry_time_and_stops_on_terminal_outcome(self):
+        host = Host.__new__(Host)
+        response = {"recorded": False, "launch_evidence": {"status": "waiting_for_launch_evidence",
+                    "reason": "throttled", "next_check_at": "2030-01-01T00:00:00+00:00"}}
+        host.api = Mock(side_effect=[response, {"recorded": True}])
+        with patch("fleet_host.time.sleep") as sleep:
+            host.wait_for_launch_evidence({})
+        sleep.assert_called_once_with(60)
+        for status in ("access_denied", "ambiguous", "mismatch", "expired"):
+            host.api = Mock(return_value={"recorded": False, "launch_evidence": {"status": status}})
+            with self.assertRaisesRegex(ValueError, status):
+                host.wait_for_launch_evidence({})
+            host.api.assert_called_once()
+
+    def test_apply_session_is_bound_to_the_approved_manifest(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            config = operation / "config"
+            config.write_text("[profile apply]\ncredential_source=Ec2InstanceMetadata\n")
+            exact = encoded({"action": "apply"})
+            prefix = "arn:aws:sts::123456789012:assumed-role/apply"
+            gate = Gate.__new__(Gate)
+            gate.config = {"deployment": {"region": "us-east-2"}, "authority": {"apply": {"session_arn_prefix": prefix}}}
+            env = {"AWS_CONFIG_FILE": str(config), "AWS_PROFILE": "apply"}
+            with patch("fleet_gate.run", return_value=encoded({"Arn": f"{prefix}/{digest(exact)}"})):
+                bound = gate.approved_apply_environment(env, operation, exact)
+            self.assertIn(f"role_session_name = {digest(exact)}", Path(bound["AWS_CONFIG_FILE"]).read_text())
+            self.assertNotIn("role_session_name", config.read_text())
+
+    def test_restart_at_each_verify_step_calls_host_helper(self):
+        for progress in (
+            {},
+            {'enrollment': True},
+            {'enrollment': True, 'install': True},
+            {'enrollment': True, 'install': True, 'activation': True},
+        ):
+            with self.subTest(progress=progress):
+                with tempfile.TemporaryDirectory() as scratch:
+                    operation_id = str(uuid.uuid4())
+                    operation = Path(scratch) / operation_id
+                    operation.mkdir()
+                    handoff = operation / 'handoff.json'
+                    write(handoff, {"operation_id": operation_id})
+                    write(operation / 'verify-progress.json', progress)
+                    gate = Gate.__new__(Gate)
+                    gate.private = operation.parent
+                    gate.config = {"host_helper": "/fixture/host-helper"}
+                    gate.current = {"phase": "verifying", "operation_id": operation_id}
+                    gate.hook = Mock()
+                    gate.emit = Mock()
+                    gate.resume_verifying()
+                    gate.hook.assert_called_once_with("verify-enrollment", handoff)
+
+    def test_restart_after_completed_apply_captures_missing_handoff(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation_id = str(uuid.uuid4())
+            operation = Path(scratch) / operation_id
+            operation.mkdir()
+            prepared = operation / 'prepared.json'
+            exact = encoded({"action": "apply"})
+            write(prepared, exact)
+            write(operation / 'apply-complete.json', digest(exact))
+            gate = Gate.__new__(Gate)
+            gate.private = operation.parent
+            gate.current = {"phase": "applying", "operation_id": operation_id}
+            gate.environment = Mock(return_value={"AWS_PROFILE": "fixture"})
+            gate.capture_handoff = Mock()
+            gate.emit = Mock()
+            gate.resume_applying()
+            gate.capture_handoff.assert_called_once_with({"AWS_PROFILE": "fixture"}, operation, operation / "deployment.tfvars.json")
+            gate.emit.assert_called_once_with(gate.current, "verifying")
+
+    def test_resume_verifying_retries_host_setup_after_restart(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation_id = str(uuid.uuid4())
+            operation = Path(scratch) / operation_id
+            operation.mkdir()
+            handoff = operation / "handoff.json"
+            write(handoff, {"operation_id": operation_id})
+            gate = Gate.__new__(Gate)
+            gate.private = operation.parent
+            gate.config = {"host_helper": "/fixture/host-helper"}
+            gate.current = {"phase": "verifying", "operation_id": operation_id}
+            gate.hook = Mock()
+            gate.emit = Mock()
+            gate.resume_verifying()
+            gate.hook.assert_called_once_with("verify-enrollment", handoff)
+            gate.emit.assert_called_once_with(gate.current, "verified")
+
+    def test_teardown_reconcile_uses_original_approved_manifest(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            gate = Gate.__new__(Gate)
+            gate.config = {"host_id": "fixture-host", "host_helper": "/fixture/host-helper", "deployment": {"region": "us-east-2"}}
+            gate.hook = Mock()
+            gate.emit = Mock()
+            gate.runtime = Mock()
+            gate.environment = Mock(return_value={})
+            receipt = {"instance_id": "i-0123456789abcdef0"}
+            write(operation / "receipt.json", receipt)
+            receipt_sha256 = digest((operation / "receipt.json").read_bytes())
+            frame = {"operation_id": operation.name, "revision_sha256": "a" * 64, "command": {"check_id": str(uuid.uuid4())}}
+            manifest = {"action": "teardown", "receipt_sha256": receipt_sha256,
+                        **{key: frame[key] for key in ("operation_id", "revision_sha256")}}
+            prepared_path = operation / "prepared.json"
+            exact = encoded(manifest)
+            write(prepared_path, exact)
+            write(operation / "original-teardown.json", exact)
+            write(operation / "dispatch.json", digest(exact))
+            gate.reconcile(frame, operation)
+            gate.hook.assert_called_once_with("teardown-complete", operation / "teardown-handoff.json")
+            handoff = read(operation / "teardown-handoff.json")
+            self.assertEqual(handoff["manifest_sha256"], digest(exact))
+            self.assertEqual(handoff["instance_id"], receipt["instance_id"])
+            gate.emit.assert_called_once()
+            self.assertEqual(gate.emit.call_args.args[1], "empty")
+
+    def test_resume_verifying_without_handoff_enters_recovery(self):
+        gate = Gate.__new__(Gate)
+        gate.private = Path(tempfile.mkdtemp())
+        gate.config = {"host_helper": "/fixture/host-helper"}
+        gate.current = {"phase": "verifying", "operation_id": str(uuid.uuid4())}
+        gate.hook = Mock()
+        gate.emit = Mock()
+        gate.resume_verifying()
+        gate.hook.assert_not_called()
+        gate.emit.assert_called_once_with(gate.current, "recovery_required")
 
 
 if __name__ == "__main__":

@@ -38,7 +38,8 @@ mod hosted;
 mod renewal;
 pub use hosted::{
     BACKUP_CAPABILITY, HEALTH_CAPABILITY, HealthReport, HostAuthorityChallenge, HostedHello,
-    HostedOp, HostedOutcome, HostedRequest, OPERATIONS_CAPABILITY,
+    HostedOp, HostedOutcome, HostedRequest, OPERATIONS_CAPABILITY, SIGNER_FENCE_CAPABILITY,
+    SIGNER_REPORT_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -310,6 +311,12 @@ pub trait Handler: Sync {
 
     fn fleet_reconcile_results(&self) -> bool {
         false
+    }
+
+    fn hosted_signer_ack(&self, _digest: &str, _kid: &str) {}
+
+    fn hosted_signer_set(&self) -> Option<String> {
+        None
     }
 
     async fn hosted_report(
@@ -892,10 +899,29 @@ impl HostedSession {
                     return Err(ConnectionError::Message);
                 }
             }
+            "host.signers.ack" => {
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Ack {
+                    #[serde(rename = "type")]
+                    _kind: String,
+                    session_epoch: u64,
+                    signer_set_sha256: String,
+                    kid: String,
+                }
+                let ack: Ack = serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
+                if !self.has_capability(SIGNER_FENCE_CAPABILITY) || ack.session_epoch != self.epoch
+                {
+                    return Err(ConnectionError::Message);
+                }
+                handler.hosted_signer_ack(&ack.signer_set_sha256, &ack.kid);
+            }
             "hosted.request" => {
                 let request: HostedRequest =
                     serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
                 if request.session_epoch != self.epoch
+                    || (request.signer_set_version.is_some()
+                        && !self.has_capability(SIGNER_FENCE_CAPABILITY))
                     || !valid_identifier(&request.id)
                     || !handler.hosted_request_id_valid(&request.id)
                 {
@@ -1108,8 +1134,15 @@ async fn session<'a>(
             }
             message = async { report.as_mut().expect("pending report").await }, if report.is_some() => {
                 report = None;
-                send_value(socket, &message?).await?;
-                hosted.as_mut().expect("hosted report").inventory_sequence += 1;
+                let mut snapshot = message?;
+                let session = hosted.as_mut().expect("hosted report");
+                if session.has_capability(SIGNER_REPORT_CAPABILITY)
+                    && let Some(active) = handler.hosted_signer_set()
+                {
+                    snapshot["active_signer_set"] = json!(active);
+                }
+                send_value(socket, &snapshot).await?;
+                session.inventory_sequence += 1;
             }
         }
     }

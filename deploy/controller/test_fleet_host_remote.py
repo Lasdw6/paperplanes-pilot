@@ -1,11 +1,16 @@
+import base64
 import io
 import json
+import subprocess
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-import fleet_host_remote
+from contextlib import redirect_stdout
 
+import fleet_host_remote
 
 class FleetHostRemoteTests(unittest.TestCase):
     def test_reacquires_only_for_teardown_draining_conflicts(self):
@@ -22,6 +27,72 @@ class FleetHostRemoteTests(unittest.TestCase):
                             fleet_host_remote.begin_teardown_fence({'fence_token': 'old'})
                         self.assertIs(result.exception, conflict)
                     runtime.assert_called_once()
+
+    def test_activation_sign_returns_urlsafe_signature(self):
+        with patch.object(fleet_host_remote.subprocess, 'check_output', return_value=b'\x11' * 64):
+            result = fleet_host_remote.activation_sign({'message': 'paperplanes.fleet.activation.v2\nacct'})
+        self.assertRegex(result['signature'], r'^[A-Za-z0-9_-]+$')
+
+    def test_activation_sign_produces_verifiable_ed25519_signature(self):
+        message = 'paperplanes.fleet.activation.v2\nalice\noperation'
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            key = root / 'authority.der'
+            subprocess.check_call(['openssl', 'genpkey', '-algorithm', 'Ed25519', '-outform', 'DER', '-out', str(key)])
+            pub = root / 'authority.pub.der'
+            subprocess.check_call(['openssl', 'pkey', '-in', str(key), '-pubout', '-outform', 'DER', '-out', str(pub)])
+            with patch.object(fleet_host_remote, 'ROOT', root):
+                signed = fleet_host_remote.activation_sign({'message': message})
+            pad = '=' * (-len(signed['signature']) % 4)
+            signature = base64.urlsafe_b64decode(signed['signature'] + pad)
+            raw = root / 'message.txt'
+            raw.write_bytes(message.encode())
+            sig = root / 'signature.bin'
+            sig.write_bytes(signature)
+            verify = subprocess.run(['openssl', 'pkeyutl', '-verify', '-pubin', '-inkey', str(pub), '-keyform', 'DER',
+                                     '-rawin', '-in', str(raw), '-sigfile', str(sig)], capture_output=True)
+            self.assertEqual(verify.returncode, 0, verify.stderr.decode())
+
+    def test_enrollment_attestation_packages_imds_material(self):
+        document = '{"instanceId":"i-abc","accountId":"123","region":"us-east-2"}'
+        with patch.object(fleet_host_remote, 'imds_token', return_value='token'), patch.object(
+            fleet_host_remote, 'imds_get', side_effect=[document, 'c2lnbmF0dXJl']):
+            with patch.object(fleet_host_remote.subprocess, 'check_output', side_effect=[b'0' * 31 + b'k', b'auth-sig']):
+                payload = fleet_host_remote.enrollment_attestation({
+                    'account_id': 'alice', 'attempt_id': '00000000-0000-4000-8000-000000000001',
+                    'operation_id': '00000000-0000-4000-8000-000000000099',
+                    'manifest_sha256': 'a' * 64, 'nonce': 'b' * 64,
+                })
+        self.assertEqual(payload['format'], 'paperplanes.fleet.host-enrollment.v1')
+        self.assertEqual(payload['identity_document'], document)
+        self.assertTrue(payload['authority_public_key'])
+
+    def test_enrollment_attestation_command_reads_binding_once(self):
+        binding = {'account_id': 'alice', 'nonce': 'b' * 64}
+        output = io.StringIO()
+        with patch.object(fleet_host_remote.sys, 'argv', ['fleet-host', 'enrollment-attestation']), patch.object(
+            fleet_host_remote.sys, 'stdin', io.StringIO(json.dumps(binding))
+        ), patch.object(fleet_host_remote, 'enrollment_attestation', return_value={'signed': True}) as attest, redirect_stdout(output):
+            fleet_host_remote.main()
+        attest.assert_called_once_with(binding)
+        self.assertEqual(json.loads(output.getvalue()), {'signed': True})
+
+    def test_smoke_reuses_create_key_after_crash_before_marker(self):
+        operation = '00000000-0000-4000-8000-000000000001'
+        sandbox = '00000000-0000-4000-8000-000000000002'
+        with tempfile.TemporaryDirectory() as scratch, patch.object(fleet_host_remote, 'ROOT', Path(scratch)), patch.object(
+            fleet_host_remote, 'check_endpoint'
+        ), patch.object(fleet_host_remote, 'runtime', side_effect=[
+            {'id': sandbox}, KeyboardInterrupt(), {'id': sandbox},
+            {'exit_code': 0, 'stdout': 'paperplanes-fleet-ready'}, {'labels': {'ppr.fleet-canary': operation}}, None,
+        ]) as runtime:
+            with self.assertRaises(KeyboardInterrupt):
+                fleet_host_remote.smoke({'operation_id': operation})
+            fleet_host_remote.smoke({'operation_id': operation})
+            fleet_host_remote.smoke({'operation_id': operation})
+            creates = [call.kwargs['Idempotency-Key'] for call in runtime.call_args_list if call.args[:2] == ('POST', 'sandboxes')]
+            self.assertEqual(creates, ['fleet-canary-' + operation] * 2)
+            self.assertTrue(json.loads((Path(scratch) / 'probe.json').read_text())['cleaned'])
 
     def test_inventory_refusal_releases_acquired_fence(self):
         with patch.object(fleet_host_remote, 'runtime', side_effect=[
