@@ -88,6 +88,7 @@ struct Progress {
 #[serde(rename_all = "snake_case")]
 enum RecoveryReason {
     VerifyEmptyInconclusive,
+    HostRevocationUnconfirmed,
 }
 
 #[derive(Deserialize, Serialize)]

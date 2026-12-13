@@ -73,20 +73,23 @@ class GateTests(unittest.TestCase):
             self.assertFalse((gate.results / f'{check}.json').exists())
             self.assertEqual(gate.current['sequence'], 1)
 
-    def test_hostless_failed_launch_can_destroy_tracked_resources(self):
-        for retry in (False, True):
-            with self.subTest(retry=retry), tempfile.TemporaryDirectory() as scratch:
+    def test_teardown_after_failed_launch_or_terminated_enrolled_instance(self):
+        for state in ('failed', 'failed-recovery', 'terminated'):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as scratch:
                 base = Path(scratch)
                 for directory in ('private', 'inbox'):
                     (base / directory).mkdir()
                 config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40,
-                          "host_id": "fixture-host", "stack_arn": "fixture-stack", "passkeys": "fixture-trust"}
+                          "host_id": "fixture-host", "stack_arn": "fixture-stack", "passkeys": "fixture-trust",
+                          "deployment": {"region": "us-east-1"}}
                 gate = Gate(config, base, verify_paths=False)
                 target = {"address": "module.vpc.aws_vpc.this[0]", "id": "vpc-12345678"}
                 live = set()
                 launches = []
                 planning = {"destroy": False}
-                receipt = {"instance_id": None, "ids": {"vpc": target["id"]}}
+                instance = 'i-0123456789abcdef0' if state == 'terminated' else None
+                receipt = {"instance_id": instance, "ids": {"vpc": target["id"]}}
+                revocations = []
                 revision = encoded({"estimates": {"selected": {"high": 100}}})
 
                 def terraform(_env, command, *args):
@@ -98,9 +101,11 @@ class GateTests(unittest.TestCase):
                     if command == 'apply-approved':
                         live.add(target['id'])
                         launches.append('RunInstances')
-                        raise subprocess.CalledProcessError(1, ['aws', 'ec2', 'run-instances'])
+                        if instance is None:
+                            raise subprocess.CalledProcessError(1, ['aws', 'ec2', 'run-instances'])
+                        live.add(instance)
                     if command == 'receipt':
-                        self.assertEqual(live, {target['id']})
+                        self.assertIn(target['id'], live)
                         return encoded(receipt)
                     if command == 'destroy':
                         self.assertEqual(read(args[args.index('--receipt') + 1]), receipt)
@@ -117,12 +122,15 @@ class GateTests(unittest.TestCase):
 
                 def hook(action, path):
                     if action == 'teardown-complete':
-                        self.assertEqual(read(path)['instance_id'], None)
-                    elif action != 'preflight':
+                        self.assertEqual(read(path)['instance_id'], instance)
+                        revocations.append(instance)
+                        if instance and len(revocations) == 1:
+                            raise subprocess.CalledProcessError(1, ['host-helper'])
+                    elif action != 'preflight' and not (instance and action == 'enroll-and-verify'):
                         raise ValueError(f'{action} requires a runtime instance')
 
                 gate.pin_module = Mock()
-                gate.environment = Mock(return_value={})
+                gate.environment = Mock(return_value={'AWS_PROFILE': 'fixture'})
                 gate.state_version = Mock(side_effect=lambda _: (str(uuid.NAMESPACE_URL) if live else None, len(live)))
                 gate.terraform = Mock(side_effect=terraform)
                 gate.runtime = Mock(side_effect=runtime)
@@ -139,24 +147,43 @@ class GateTests(unittest.TestCase):
                     exact = gate.current['manifest']
                     if teardown:
                         write(gate.private / frame['operation_id'] / 'teardown-confirmation.json', digest(exact))
-                    gate.step({**frame, 'command': {'kind': 'execute', 'manifest': exact, 'assertion': {}}})
+                    return gate.step({**frame, 'command': {'kind': 'execute', 'manifest': exact, 'assertion': {}}})
+
+                def ec2(argv, **_options):
+                    self.assertEqual(argv[5:9], ['ec2', 'describe-instances', '--instance-ids', instance])
+                    self.assertNotIn(instance, live)
+                    return subprocess.CompletedProcess(argv, 0, encoded({'Reservations': [{'Instances': [
+                        {'InstanceId': instance, 'State': {'Name': 'terminated'}}]}]}), '')
 
                 with patch('fleet_gate.deployment_for', return_value={'deployment': {'purchase': 'on-demand'}}), \
-                        patch('fleet_gate.run'):
+                        patch('fleet_gate.run'), patch('fleet_gate.subprocess.run', side_effect=ec2) as describe, \
+                        patch('fleet_gate.time.time', return_value=100) as clock:
                     prepare('apply')
                     execute()
-                    self.assertEqual(gate.current['phase'], 'quarantined')
-                    if retry:
+                    self.assertEqual(gate.current['phase'], 'verified' if instance else 'quarantined')
+                    if instance:
+                        live.remove(instance)
+                    if state == 'failed-recovery':
                         prepare('apply', recovery=True)
                         execute()
                         self.assertEqual(gate.current['phase'], 'quarantined')
-                    self.assertEqual(len(launches), 1 + retry)
+                    self.assertEqual(len(launches), 2 if state == 'failed-recovery' else 1)
                     frame['operation_id'] = str(uuid.uuid4())
                     prepare('teardown')
-                    self.assertEqual(json.loads(gate.current['manifest'])['delete_targets'], [target])
-                    execute(teardown=True)
+                    approved = json.loads(gate.current['manifest'])
+                    self.assertEqual(approved['delete_targets'], [target])
+                    self.assertEqual(approved['host_instance_id'], instance)
+                    self.assertTrue(execute(teardown=True))
+                    if instance:
+                        self.assertEqual(gate.current['phase'], 'recovery_required')
+                        clock.return_value = 115
+                        gate.step({**frame, 'command': {'kind': 'prepare', 'action': 'teardown', 'revision': 1,
+                                                        'revision_json': revision, 'recovery': True}})
+                        self.assertEqual(revocations, [instance, instance])
                     self.assertEqual(gate.current['phase'], 'empty')
                     self.assertFalse(live)
+                    self.assertEqual(describe.call_count, 2 if instance else 0)
+                    self.assertEqual([entry.args[1] for entry in gate.runtime.call_args_list].count('destroy'), 1)
 
     def test_reconcile_result_survives_crash_after_marking_request_complete(self):
         class Crash(BaseException):
@@ -574,7 +601,7 @@ class GateTests(unittest.TestCase):
             write(operation / 'prepared.json', exact)
             frame = {'operation_id': operation.name, 'revision_sha256': 'b' * 64, 'command': {'manifest': exact}}
 
-            def dispatch(_frame, directory, _exact, _manifest, _env, host_gone):
+            def dispatch(_frame, directory, _manifest, _env, host_gone):
                 self.assertTrue(host_gone)
                 self.assertEqual(read(directory / 'original-teardown.json'), exact)
                 return True
@@ -817,7 +844,7 @@ class GateTests(unittest.TestCase):
                                 "aws_account_id": summary["account_id"], "region": "us-east-2", "stack_arn": "stack",
                                 "installation": "fleet", "host_id": "fixture-host", "module_commit": gate.module_commit,
                                 "deployment_sha256": summary["deployment_sha256"], "state_lineage": "fixture-state",
-                                "state_serial": 1, "receipt_sha256": digest(original_receipt),
+                                "state_serial": 1, "receipt_sha256": digest(original_receipt), "host_instance_id": instance,
                                 "delete_targets": [{"address": "aws_instance.host", "id": instance}, residual]})
             write(operation / "prepared.json", original)
             write(operation / "dispatch.json", digest(original))
@@ -848,6 +875,8 @@ class GateTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "original approved teardown"):
                     gate.assert_residual_teardown(json.loads(original), {**plan, "delete_targets": [
                         {"address": residual["address"], "id": "vpc-other"}]})
+                with self.assertRaisesRegex(ValueError, "original approved teardown"):
+                    gate.assert_residual_teardown(json.loads(original), {**plan, "host_instance_id": "i-00000000000000000"})
                 self.assertEqual(receipt.read_bytes(), original_receipt)
                 self.assertEqual(read(operation / "original-teardown.json"), original)
                 gate.hook.assert_not_called()
@@ -868,7 +897,7 @@ class GateTests(unittest.TestCase):
             ])
             gate.hook.assert_called_once_with("teardown-complete", operation / "teardown-handoff.json")
             self.assertEqual(read(operation / "teardown-handoff.json"), {
-                "instance_id": instance, "operation_id": operation_id, "manifest_sha256": digest(exact),
+                "instance_id": instance, "operation_id": operation_id, "manifest_sha256": digest(original),
             })
             self.assertEqual(receipt.read_bytes(), original_receipt)
 
@@ -894,16 +923,30 @@ class GateTests(unittest.TestCase):
             path.write_text(wire)
             gate.prepare, gate.emit, gate.runtime = Mock(), Mock(), Mock()
             gate.environment = Mock(return_value={})
-            gate.hook = Mock(side_effect=[subprocess.CalledProcessError(1, ["host-helper"]), None])
+            unavailable = subprocess.CalledProcessError(1, ["host-helper"])
+            gate.hook = Mock(side_effect=[unavailable, unavailable, unavailable, None])
 
-            gate.process_inbox(path)
-            self.assertTrue(path.exists())
-            gate.process_inbox(path)
+            with patch('fleet_gate.time.time', return_value=100) as clock, patch('builtins.print') as log:
+                gate.process_inbox(path)
+                self.assertTrue(path.exists())
+                gate.process_inbox(path)
+                self.assertEqual(gate.hook.call_count, 1)
+                self.assertEqual(gate.runtime.call_count, 1)
+                clock.return_value = 115
+                gate.process_inbox(path)
+                clock.return_value = 145
+                gate.process_inbox(path)
+                self.assertTrue(path.exists())
+                diagnostic = {key: frame[key] for key in ('operation_id', 'revision_sha256')}
+                gate.emit.assert_called_once_with(diagnostic, 'recovery_required', reason='host_revocation_unconfirmed')
+                self.assertEqual([json.loads(event.args[0])['retry_seconds'] for event in log.call_args_list], [15, 30, 60])
+                clock.return_value = 205
+                gate.process_inbox(path)
             self.assertFalse(path.exists())
             gate.prepare.assert_not_called()
-            self.assertEqual(gate.runtime.call_args_list, [call({}, "verify-empty", receipt)] * 2)
-            self.assertEqual(gate.hook.call_args_list, [call("teardown-complete", operation / "teardown-handoff.json")] * 2)
-            self.assertEqual([event.args[1] for event in gate.emit.call_args_list], ["empty"])
+            self.assertEqual(gate.runtime.call_args_list, [call({}, "verify-empty", receipt)] * 4)
+            self.assertEqual(gate.hook.call_args_list, [call("teardown-complete", operation / "teardown-handoff.json")] * 4)
+            self.assertEqual([event.args[1] for event in gate.emit.call_args_list], ["recovery_required", "empty"])
             self.assertEqual(read(operation / "teardown-handoff.json"), {
                 "instance_id": instance, "operation_id": operation.name, "manifest_sha256": digest(original),
             })

@@ -129,6 +129,9 @@ class ProvisionerTests(unittest.TestCase):
 
         def aws(_profile, _region, service, action, *args):
             events.append(action)
+            if action in {'get-role', 'get-instance-profile'}:
+                operation = 'GetRole' if action == 'get-role' else 'GetInstanceProfile'
+                raise subprocess.CalledProcessError(254, ['aws'], stderr=f'(NoSuchEntity) when calling the {operation} operation: gone')
             if action == "list-object-versions":
                 return next(inventories)
             if action == "list-stack-resources":
@@ -174,6 +177,8 @@ class ProvisionerTests(unittest.TestCase):
 
         with (tempfile.TemporaryDirectory() as scratch, patch("builtins.input", return_value=arn),
               patch("delete_provisioner.aws", side_effect=aws), patch("delete_provisioner.console_teardown", side_effect=console),
+              patch("delete_provisioner.console_teardown_status", return_value={
+                  "abandoned": True, "abandonment_approved": True, "stack_arn": arn}),
               patch("delete_provisioner.assert_parent_delegation_removed", side_effect=authoritative)):
             output = Path(scratch) / "abandoned.json"
             stale_state = True
@@ -193,6 +198,98 @@ class ProvisionerTests(unittest.TestCase):
             self.assertNotIn('get-object', events)
             self.assertEqual(events.count('get-resources'), 3)
             self.assertTrue(json.loads(output.read_text())['abandoned_fleet'])
+
+    def test_abandoned_byo_checks_console_and_reports_exact_iam_and_route53_resources(self):
+        account = '123456789012'
+        attempt = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
+        arn = f'arn:aws:cloudformation:us-east-2:{account}:stack/ppr-onboard-{attempt}/{attempt}'
+        name = 'ppr-' + attempt.replace('-', '')[:16]
+        runtime = name + '-runtime'
+        instance = 'i-0123456789abcdef0'
+        hostname = 'runtime.example'
+        zone = 'ZPRIVATE1'
+        bucket = 'fixture-bucket'
+        outputs = {'ControllerBootstrapRevision': 'pilot-controller-v2', 'StateBucket': bucket,
+                   'Installation': name, 'ControllerInstanceId': instance}
+        params = {'RuntimeEndpointMode': 'byo', 'RuntimeHostname': hostname, 'PrivateZoneId': zone}
+        stack = {'StackId': arn, 'StackStatus': 'CREATE_COMPLETE',
+                 'Outputs': [{'OutputKey': key, 'OutputValue': value} for key, value in outputs.items()],
+                 'Parameters': [{'ParameterKey': key, 'ParameterValue': value} for key, value in params.items()]}
+        authorization = {'stack_arn': arn, 'abandoned': True, 'abandonment_approved': True}
+        changes = []
+        live = set()
+        outage = None
+        late = None
+
+        def aws(_profile, _region, service, action, *args):
+            if action in {'get-role', 'get-instance-profile'}:
+                field, kind = ('Role', 'role') if action == 'get-role' else ('InstanceProfile', 'instance-profile')
+                self.assertEqual(args, ('--' + kind + '-name', runtime))
+                if kind in live:
+                    return {field: {'Arn': f'arn:aws:iam::{account}:{kind}/{runtime}'}}
+                operation = 'GetRole' if kind == 'role' else 'GetInstanceProfile'
+                code = 'AccessDenied' if outage == kind else 'NoSuchEntity'
+                raise subprocess.CalledProcessError(254, ['aws'], stderr=f'({code}) when calling the {operation} operation: fixture')
+            if action == 'list-resource-record-sets':
+                self.assertEqual(args, ('--hosted-zone-id', zone))
+                records = [{'Name': 'unrelated.example.', 'Type': 'A'}]
+                if 'record' in live:
+                    records.append({'Name': hostname + '.', 'Type': 'A'})
+                if 'validation' in live:
+                    records.append({'Name': f'_{"b" * 32}.{hostname}.', 'Type': 'CNAME'})
+                return {'ResourceRecordSets': records}
+            if action == 'list-stack-resources':
+                phase = 'DELETE_COMPLETE' if 'delete-stack' in changes else 'CREATE_COMPLETE'
+                return {'StackResourceSummaries': [{'LogicalResourceId': key, 'ResourceType': kind,
+                    'PhysicalResourceId': physical, 'ResourceStatus': phase} for key, kind, physical in (
+                        ('Controller', 'AWS::EC2::Instance', instance), ('StateBucket', 'AWS::S3::Bucket', bucket))]}
+            if action in {'stop-instances', 'delete-stack'}:
+                changes.append(action)
+                if late and action == late[0]:
+                    live.add(late[1])
+            return {'get-caller-identity': {'Account': account}, 'describe-stacks': {'Stacks': [stack]},
+                    'get-resources': {'ResourceTagMappingList': []}, 'list-object-versions': {},
+                    'describe-instances': {'Reservations': [{'Instances': [{'InstanceId': instance, 'State': {'Name': 'running'}}]}]},
+                    'wait': {}, 'stop-instances': {}, 'delete-stack': {}}[action]
+
+        with (tempfile.TemporaryDirectory() as scratch, patch('builtins.input', return_value=arn),
+              patch('delete_provisioner.aws', side_effect=aws),
+              patch('delete_provisioner.console_teardown_status', side_effect=lambda *_: authorization) as status):
+            output = Path(scratch) / 'audit.json'
+
+            def run():
+                cleanup('fixture', arn, output, 'https://console.example', 'fixture', abandoned_fleet=True)
+
+            for field, wrong in [('abandoned', False), ('abandonment_approved', False), ('stack_arn', 'wrong')]:
+                old = authorization[field]
+                authorization[field] = wrong
+                with self.assertRaisesRegex(ValueError, 'Approve fleet abandonment'):
+                    run()
+                authorization[field] = old
+            status.assert_called_with('https://console.example', 'fixture', attempt, name)
+            for resource, expected in [('role', 'iam::123456789012:role/'),
+                                       ('instance-profile', 'iam::123456789012:instance-profile/'),
+                                       ('record', f'Route 53 {zone} A {hostname}'), ('validation', f'Route 53 {zone} CNAME')]:
+                with self.subTest(resource=resource):
+                    live.add(resource)
+                    with self.assertRaisesRegex(ValueError, expected):
+                        run()
+                    live.clear()
+            outage = 'role'
+            with self.assertRaises(subprocess.CalledProcessError):
+                run()
+            self.assertEqual(changes, [])
+            outage = None
+            late = ('stop-instances', 'record')
+            with self.assertRaisesRegex(ValueError, f'Route 53 {zone} A {hostname}'):
+                run()
+            self.assertEqual(changes, ['stop-instances'])
+            live.clear()
+            changes.clear()
+            late = None
+            run()
+            self.assertEqual(changes, ['stop-instances', 'delete-stack'])
+            self.assertTrue(output.exists())
 
     def test_resumes_partial_stack_deletion_with_missing_zone_instance_and_bucket(self):
         account = "123456789012"

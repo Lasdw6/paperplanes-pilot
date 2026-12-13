@@ -114,17 +114,21 @@ immediately. The console requires a typed confirmation, a reason, and a
 passkey approval. This cuts off controller-driven teardown and can remove the
 managed DNS delegation while AWS resources remain. The console marks the fleet
 as abandoned and records the revocation. Open account setup to review the
-recorded resources, stack ARN, and `PaperplanesDeployment` inventory tag. If AWS
-confirms deletion of the exact stack, you can replace the saved connection.
-When the status role is unavailable, use **Abandon fleet and take over cleanup**
-in account setup and give a separate passkey approval to replace the connection.
+recorded resources, stack ARN, and `PaperplanesDeployment` inventory tag. Use
+**Abandon fleet and take over cleanup** and give a separate passkey approval
+before replacing the connection. Stack deletion also removes the status role
+the console uses to check that stack.
 
 Review and clean up the runtime resources in the customer account before
 removing the provisioner stack. Once the tagged inventory is empty, use the
 same reviewed stack ARN and append `--abandoned-fleet` to the cleanup command.
-This mode checks the tagged inventory before and after stopping the controller
-and after stack deletion. It allows stale Terraform state and keeps the stack
-identity, DNS clearance, and ARN confirmation checks.
+Pass `--console-origin` and an account access key via `--access-key`, or set
+`PPR_CONSOLE_ORIGIN` and `PPR_ACCESS_KEY`. The console must confirm approved
+abandonment for the exact stack. The tool checks tagged inventory, the exact
+runtime IAM role and instance profile, and the runtime records in configured
+BYO Route 53 zones. It reports remaining resources for manual removal and
+allows stale Terraform state after those checks pass. The existing managed
+DNS clearance and stack ARN confirmation still apply.
 
 ## Build a release
 

@@ -330,6 +330,8 @@ class Gate:
                   "host_id", "module_commit", "deployment_sha256", "state_lineage")
         allowed = {(target["address"], target["id"]) for target in original["delete_targets"]}
         if (any(original[key] != candidate[key] for key in fields)
+                or ("host_instance_id" in original and ("host_instance_id" not in candidate or
+                                                        original["host_instance_id"] != candidate["host_instance_id"]))
                 or candidate["state_serial"] < original["state_serial"]
                 or any((target["address"], target["id"]) not in allowed for target in candidate["delete_targets"])):
             raise ValueError("residual plan did not match the original approved teardown")
@@ -372,6 +374,7 @@ class Gate:
                 original = self.approved_teardown(operation) if recovery else None
                 plan_receipt = operation / "plan-receipt.json" if recovery and receipt.exists() else receipt
                 write(plan_receipt, json.loads(self.runtime(env, "receipt", tfvars)))
+                host_instance_id = read(receipt)["instance_id"]
                 fence_state = operation / "teardown-fence.json"
                 started = fence_state.exists() and read(fence_state).get("destroy_started") is True
                 host_gone = self.controller_instance_gone(receipt)
@@ -407,6 +410,7 @@ class Gate:
                 "revision": command["revision"], "revision_sha256": frame["revision_sha256"], "module_commit": self.module_commit,
                 "plan_sha256": summary["plan_sha256"], "deployment_sha256": summary["deployment_sha256"],
                 "receipt_sha256": digest(plan_receipt.read_bytes()) if action == "teardown" else None,
+                **({"host_instance_id": host_instance_id} if action == "teardown" else {}),
                 "delete_targets": targets, "changes": changes, "state_lineage": lineage, "state_serial": serial,
                 "canary": "create-exec-cleanup-one" if action == "apply" else None,
                 "monthly_limit_cents": cents,
@@ -441,7 +445,7 @@ class Gate:
         except subprocess.SubprocessError:
             return None
 
-    def finish_teardown(self, frame, operation, exact, manifest, env, host_gone):
+    def finish_teardown(self, frame, operation, manifest, env, host_gone):
         saved = operation / "plan.tfplan"
         receipt = operation / "receipt.json"
         plan_receipt = receipt if digest(receipt.read_bytes()) == manifest["receipt_sha256"] else operation / "plan-receipt.json"
@@ -455,8 +459,9 @@ class Gate:
             if not self.finish_detached_address(env, plan_receipt, manifest):
                 raise
         self.runtime(env, "verify-empty", receipt)
-        self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
-        self.emit(frame, "empty")
+        if not self.revoke_completed_host(frame, operation, receipt):
+            # The destroy plan already ran. Only the completion path may retry.
+            self.emit(frame, "recovery_required")
         return True
 
     def sync_teardown_fence(self, operation):
@@ -541,7 +546,7 @@ class Gate:
             if action == "teardown":
                 if not started and not host_gone:
                     self.hook("teardown-fence-begin", fence_state)
-                return self.finish_teardown(frame, operation, exact, manifest, env, host_gone)
+                return self.finish_teardown(frame, operation, manifest, env, host_gone)
             else:
                 self.runtime(env, "apply-approved", operation / "plan.tfplan", "--sha256", manifest["plan_sha256"])
                 handoff = self.capture_handoff(env, operation, tfvars)
@@ -620,6 +625,31 @@ class Gate:
                         "manifest_sha256": digest(manifest)})
         return handoff
 
+    def completion_retry(self, operation, command):
+        path = operation / f"{command}-retry.json"
+        return read(path) if path.exists() else {"attempts": 0, "after": 0}
+
+    def defer_completion(self, frame, operation, command, error, reason):
+        attempts = self.completion_retry(operation, command)["attempts"] + 1
+        delay = min(15 * (2 ** min(attempts - 1, 4)), 240)
+        write(operation / f"{command}-retry.json", {"attempts": attempts, "after": time.time() + delay})
+        print(encoded({"operation_id": operation.name, "command": command, "failure": type(error).__name__,
+                       "attempt": attempts, "retry_seconds": delay}), flush=True)
+        if attempts >= 3 and (getattr(self, "current", None) or {}).get("reason") != reason:
+            # Report the obstacle without completing the pending reconcile request.
+            self.emit({key: frame[key] for key in ("operation_id", "revision_sha256")}, "recovery_required", reason=reason)
+        return False
+
+    def revoke_completed_host(self, frame, operation, receipt):
+        exact = read(operation / "original-teardown.json")
+        try:
+            self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            return self.defer_completion(frame, operation, "teardown-complete", error, "host_revocation_unconfirmed")
+        (operation / "teardown-complete-retry.json").unlink(missing_ok=True)
+        self.emit(frame, "empty")
+        return True
+
     def complete_approved_teardown(self, frame, operation):
         original = self.approved_teardown(operation)
         if not original:
@@ -627,21 +657,11 @@ class Gate:
         if (original["operation_id"], original["revision_sha256"]) != (frame["operation_id"], frame["revision_sha256"]):
             raise ValueError("teardown completion did not match the original approval")
         retry_path = operation / "verify-empty-retry.json"
-        retry = read(retry_path) if retry_path.exists() else {"attempts": 0, "after": 0}
-        if time.time() < retry["after"]:
+        if any(time.time() < self.completion_retry(operation, command)["after"] for command in ("verify-empty", "teardown-complete")):
             return False
 
         def inconclusive(error):
-            attempts = retry["attempts"] + 1
-            delay = min(15 * (2 ** min(attempts - 1, 4)), 240)
-            write(retry_path, {"attempts": attempts, "after": time.time() + delay})
-            print(encoded({"operation_id": operation.name, "command": "verify-empty", "failure": type(error).__name__,
-                           "attempt": attempts, "retry_seconds": delay}), flush=True)
-            if attempts >= 3 and not (getattr(self, "current", None) or {}).get("reason"):
-                # The request remains pending. Send a status snapshot without completing its reconcile check.
-                self.emit({key: frame[key] for key in ("operation_id", "revision_sha256")}, "recovery_required",
-                          reason="verify_empty_inconclusive")
-            return False
+            return self.defer_completion(frame, operation, "verify-empty", error, "verify_empty_inconclusive")
 
         receipt = operation / "receipt.json"
         try:
@@ -678,16 +698,7 @@ class Gate:
         except (OSError, subprocess.SubprocessError) as error:
             return inconclusive(error)
         retry_path.unlink(missing_ok=True)
-        exact = read(operation / "original-teardown.json")
-        try:
-            self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-            # The gateway deduplicates command frames. Keep this inbox entry for a local retry.
-            print(encoded({"operation_id": operation.name, "command": "teardown-complete",
-                           "failure": type(error).__name__}), flush=True)
-            return False
-        self.emit(frame, "empty")
-        return True
+        return self.revoke_completed_host(frame, operation, receipt)
 
     def reconcile(self, frame, operation):
         exact = read(operation / "prepared.json")

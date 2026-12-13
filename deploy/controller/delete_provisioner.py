@@ -43,7 +43,7 @@ def assert_no_runtime_tags(call, name, region):
         raise ValueError(f"Runtime resources still carry the installation tag in {region}.")
 
 
-def console_teardown(origin, access_key, attempt_id, installation):
+def console_teardown_status(origin, access_key, attempt_id, installation):
     origin = origin.rstrip("/")
     query = urlencode({"attempt_id": attempt_id, "installation": installation})
     request = Request(f"{origin}/api/setup/self-hosted/aws/managed-dns/teardown?{query}",
@@ -58,6 +58,11 @@ def console_teardown(origin, access_key, attempt_id, installation):
         raise ValueError("Console teardown status returned an invalid payload")
     if body.get("attempt_id") != attempt_id or body.get("installation") != installation:
         raise ValueError("Console teardown status did not match this installation")
+    return body
+
+
+def console_teardown(origin, access_key, attempt_id, installation):
+    body = console_teardown_status(origin, access_key, attempt_id, installation)
     deadline = body.get("parent_delegation_clear_deadline")
     if not isinstance(deadline, str) or not deadline:
         raise ValueError("Console has not set a parent delegation clear deadline for this installation")
@@ -93,6 +98,51 @@ def empty_backend(call, bucket, account, name):
 
 def missing(error, code, operation):
     return f"({code}) when calling the {operation} operation:" in (error.stderr or "")
+
+
+def byo_dns_evidence(parameters):
+    mode = parameters.get("RuntimeEndpointMode")
+    if mode == "managed":
+        return None
+    hostname = parameters.get("RuntimeHostname", "").lower().rstrip(".")
+    zones = sorted({parameters[key] for key in ("PublicZoneId", "PrivateZoneId") if parameters.get(key)})
+    if mode != "byo" or not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,251}", hostname) or not zones or any(
+            not re.fullmatch(r"Z[A-Z0-9]{1,31}", zone) for zone in zones):
+        raise ValueError("Cannot verify the stack's BYO Route 53 endpoint. Review its zone and hostname before cleanup.")
+    return {"hostname": hostname, "zones": zones}
+
+
+def assert_no_abandoned_resources(call, name, region, byo_dns):
+    assert_no_runtime_tags(call, name, region)
+    remaining = []
+    runtime = name + "-runtime"
+    for command, operation, flag, field in (
+            ("get-role", "GetRole", "--role-name", "Role"),
+            ("get-instance-profile", "GetInstanceProfile", "--instance-profile-name", "InstanceProfile")):
+        try:
+            answer = call("iam", command, flag, runtime)
+        except subprocess.CalledProcessError as error:
+            if not missing(error, "NoSuchEntity", operation):
+                raise
+        else:
+            remaining.append(answer[field]["Arn"])
+    if byo_dns:
+        hostname = byo_dns["hostname"]
+        for zone in byo_dns["zones"]:
+            try:
+                records = call("route53", "list-resource-record-sets", "--hosted-zone-id", zone)["ResourceRecordSets"]
+            except subprocess.CalledProcessError as error:
+                if not missing(error, "NoSuchHostedZone", "ListResourceRecordSets"):
+                    raise
+                continue
+            for record in records:
+                fqdn, kind = record["Name"].lower().rstrip("."), record["Type"]
+                label, _, parent = fqdn.partition(".")
+                if ((fqdn == hostname and kind in {"A", "AAAA"}) or
+                        (parent == hostname and kind == "CNAME" and re.fullmatch(r"_[a-f0-9]{32}", label))):
+                    remaining.append(f"Route 53 {zone} {kind} {fqdn}")
+    if remaining:
+        raise ValueError("Review and remove these remaining runtime resources before cleanup:\n" + "\n".join(remaining))
 
 
 def stack_resources(call, arn):
@@ -141,7 +191,8 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     match = re.fullmatch(pattern, stack_arn)
     if not match:
         raise ValueError("Select the exact ARN of a v2 connection stack.")
-    region, account, _ = match.groups()
+    region, account, stack_name = match.groups()
+    attempt_id = stack_name.removeprefix("ppr-onboard-")
 
     def call(*args):
         return aws(profile, region, *args)
@@ -165,6 +216,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             raise
     if stack:
         outputs = {row["OutputKey"]: row["OutputValue"] for row in stack.get("Outputs", [])}
+        parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack.get("Parameters", [])}
         if stack["StackId"] != stack_arn or (not resume and outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2"):
             raise ValueError("Select an exact v2 connection stack ARN.")
     status = stack.get("StackStatus") if stack else None
@@ -172,7 +224,6 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         name, bucket, controller, dns = (reviewed[key] for key in ("installation", "bucket", "controller", "dns"))
     else:
         bucket, name, controller = (outputs[key] for key in ("StateBucket", "Installation", "ControllerInstanceId"))
-        parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack.get("Parameters", [])}
         dns = None
         if parameters.get("RuntimeEndpointMode") == "managed":
             dns = {"attempt_id": parameters.get("SetupAttemptId") or outputs.get("SetupAttemptId"),
@@ -185,19 +236,33 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     if not re.fullmatch(r"ppr-[a-f0-9]{16}", name) or not re.fullmatch(r"i-[a-f0-9]{8,17}", controller):
         raise ValueError("Invalid installation or controller identity.")
 
+    origin = console_origin or os.environ.get("PPR_CONSOLE_ORIGIN")
+    key = access_key or os.environ.get("PPR_ACCESS_KEY")
+    if (abandoned_fleet or dns) and (not origin or not key):
+        raise ValueError("Set PPR_CONSOLE_ORIGIN and PPR_ACCESS_KEY to read teardown status from the console.")
+    byo_dns = None
+    if abandoned_fleet:
+        authorization = console_teardown_status(origin, key, attempt_id, name)
+        if (authorization.get("abandoned") is not True or authorization.get("abandonment_approved") is not True
+                or authorization.get("stack_arn") != stack_arn):
+            raise ValueError("Approve fleet abandonment for this exact stack in the console before cleanup.")
+        if "byo_dns" not in reviewed:
+            if not stack and not dns:
+                raise ValueError("The cleanup review is missing BYO DNS evidence for this stack.")
+            reviewed["byo_dns"] = byo_dns_evidence(parameters) if stack else None
+        byo_dns = reviewed["byo_dns"]
+        if stack and status not in {"DELETE_COMPLETE", "DELETE_IN_PROGRESS"} and byo_dns != byo_dns_evidence(parameters):
+            raise ValueError("The stack's BYO DNS endpoint differs from the cleanup review.")
+
     def assert_fleet_empty():
         if abandoned_fleet:
-            assert_no_runtime_tags(call, name, region)
+            assert_no_abandoned_resources(call, name, region, byo_dns)
         else:
             assert_empty(call, name, region, bucket, account)
 
     def assert_managed_clearance():
         if not dns:
             return
-        origin = console_origin or os.environ.get("PPR_CONSOLE_ORIGIN")
-        key = access_key or os.environ.get("PPR_ACCESS_KEY")
-        if not origin or not key:
-            raise ValueError("Set PPR_CONSOLE_ORIGIN and PPR_ACCESS_KEY to read teardown status from the console.")
         hostname, deadline = console_teardown(origin, key, dns["attempt_id"], name)
         if dns["hostname"] != hostname:
             raise ValueError("Console teardown hostname does not match this stack.")
@@ -245,7 +310,10 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             except subprocess.CalledProcessError as error:
                 if not resume or not any(missing(error, "NoSuchBucket", op) for op in ("ListObjectsV2", "ListObjectVersions")):
                     raise
-                assert_no_runtime_tags(call, name, region)
+                if abandoned_fleet:
+                    assert_no_abandoned_resources(call, name, region, byo_dns)
+                else:
+                    assert_no_runtime_tags(call, name, region)
             if stack.get("EnableTerminationProtection"):
                 call("cloudformation", "update-termination-protection", "--no-enable-termination-protection", "--stack-name", stack_arn)
             assert_managed_clearance()
@@ -257,9 +325,10 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         raise ValueError("A reviewed cleanup record is required to verify a deleted stack.")
     if resource_ids(resources) != reviewed["resources"] or any(row["ResourceStatus"] != "DELETE_COMPLETE" for row in resources):
         raise ValueError("CloudFormation did not verify deletion of every tracked stack resource.")
-    tags = call("resourcegroupstaggingapi", "get-resources", "--tag-filters", f"Key=PaperplanesDeployment,Values={name}")
-    if tags["ResourceTagMappingList"]:
-        raise ValueError("The installation still has tagged runtime resources.")
+    if abandoned_fleet:
+        assert_no_abandoned_resources(call, name, region, byo_dns)
+    else:
+        assert_no_runtime_tags(call, name, region)
     audit = {"account_id": account, "region": region, "stack_arn": stack_arn, "installation": name,
              "abandoned_fleet": abandoned_fleet,
              "verified_at": datetime.now(timezone.utc).isoformat(), "remaining_resources": 0,
