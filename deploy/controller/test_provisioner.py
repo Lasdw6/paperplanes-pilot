@@ -232,6 +232,10 @@ class ProvisionerTests(unittest.TestCase):
                 raise subprocess.CalledProcessError(254, ['aws'], stderr=f'({code}) when calling the {operation} operation: fixture')
             if action == 'list-resource-record-sets':
                 self.assertEqual(args, ('--hosted-zone-id', zone))
+                if outage in {'route53', 'zone-missing'}:
+                    code = 'AccessDenied' if outage == 'route53' else 'NoSuchHostedZone'
+                    raise subprocess.CalledProcessError(254, ['aws'],
+                        stderr=f'({code}) when calling the ListResourceRecordSets operation: fixture')
                 records = [{'Name': 'unrelated.example.', 'Type': 'A'}]
                 if 'record' in live:
                     records.append({'Name': hostname + '.', 'Type': 'A'})
@@ -275,9 +279,9 @@ class ProvisionerTests(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, expected):
                         run()
                     live.clear()
-            outage = 'role'
-            with self.assertRaises(subprocess.CalledProcessError):
-                run()
+            for outage in ('role', 'route53'):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    run()
             self.assertEqual(changes, [])
             outage = None
             late = ('stop-instances', 'record')
@@ -286,7 +290,17 @@ class ProvisionerTests(unittest.TestCase):
             self.assertEqual(changes, ['stop-instances'])
             live.clear()
             changes.clear()
+            late = ('delete-stack', 'instance-profile')
+            with self.assertRaisesRegex(ValueError, 'iam::123456789012:instance-profile/'):
+                run()
+            self.assertEqual(changes, ['stop-instances', 'delete-stack'])
+            self.assertFalse(output.exists())
+            with patch.dict(authorization, {'abandoned': False}), self.assertRaisesRegex(ValueError, 'Approve fleet abandonment'):
+                run()
+            live.clear()
+            changes.clear()
             late = None
+            outage = 'zone-missing'
             run()
             self.assertEqual(changes, ['stop-instances', 'delete-stack'])
             self.assertTrue(output.exists())
