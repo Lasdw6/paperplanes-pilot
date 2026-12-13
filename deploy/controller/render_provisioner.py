@@ -1,0 +1,392 @@
+"""Build the versioned v2 AWS provisioner template and its checksum-pinned bundle."""
+import argparse
+import gzip
+from hashlib import sha256
+import importlib.util
+import io
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tarfile
+import tempfile
+from urllib.parse import urlsplit
+from zipfile import ZipFile
+
+from bootstrap import request
+from provisioner_artifact import ARCHIVE, download, pin_from
+from render import HERE, ORIGIN, getatt, ref, render, resource, sub
+
+REVISION = "pilot-controller-v2"
+NAME = "ppr-runtime-marker"
+ACCOUNT = "111122223333"
+REGION = "us-west-9"
+BUCKET = "provisioner-state-bucket-marker"
+ZONE = "ZPUBLICZONEMARKER"
+HOST = "endpoint-name.invalid"
+OWNER = "local-owner-marker"
+AMI = "ami-aabcdef"
+FILES = (
+    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_artifact.py", "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
+    "fleet_host_remote.py", "fleet_host_bootstrap.sh", "managed_dns.py", "pilot-controller-imds.service",
+    "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
+)
+
+LOADER = """#!/bin/bash
+set -eu
+umask 077
+install -d -m 0700 /opt/pilot-provisioner
+cd /opt/pilot-provisioner
+cat >config.json <<'PILOT_CONFIG'
+@CONFIG@
+PILOT_CONFIG
+cat >bootstrap.service <<'PILOT_SERVICE'
+[Unit]
+Description=Install the Paperplanes fleet provisioner
+Wants=network-online.target
+After=network-online.target
+[Service]
+Type=oneshot
+TimeoutStartSec=900
+WorkingDirectory=/opt/pilot-provisioner
+ExecStart=/bin/bash /opt/pilot-provisioner/install.sh
+PILOT_SERVICE
+cat >install.sh <<'PILOT_INSTALL'
+#!/bin/bash
+set -eu
+if [[ ! -f release/verified ]]; then
+  dnf install -y awscli-2 python3.12 bind-utils openssh-clients iptables-nft
+  curl --fail --silent --show-error --proto '=https' --max-time 120 --max-filesize @SIZE@ '@URL@' -o release.tar.gz
+  test "$(wc -c <release.tar.gz)" -eq @SIZE@
+  echo '@SHA@  release.tar.gz' | sha256sum --check --status
+  mkdir -p release
+  tar -xzf release.tar.gz -C release --no-same-owner
+  dnf install -y ./release/session-manager-plugin.rpm
+  touch release/verified
+fi
+python3.12 release/provisioner_bootstrap.py config.json
+systemctl disable --now pilot-controller-bootstrap.timer
+PILOT_INSTALL
+cat >bootstrap.timer <<'PILOT_TIMER'
+[Unit]
+Description=Retry provisioner bootstrap
+[Timer]
+OnBootSec=15s
+OnUnitInactiveSec=30s
+[Install]
+WantedBy=timers.target
+PILOT_TIMER
+install -m 0644 bootstrap.service /etc/systemd/system/pilot-controller-bootstrap.service
+install -m 0644 bootstrap.timer /etc/systemd/system/pilot-controller-bootstrap.timer
+for unit in sshd.service amazon-ssm-agent.service; do
+  if systemctl cat "$unit" >/dev/null 2>&1; then systemctl mask --now "$unit"; fi
+done
+systemctl daemon-reload
+systemctl enable --now pilot-controller-bootstrap.timer
+"""
+
+
+def allow(actions, resources, condition=None):
+    return {"Effect": "Allow", "Action": actions, "Resource": resources,
+            **({"Condition": condition} if condition else {})}
+
+
+def policy(statements):
+    return {"Version": "2012-10-17", "Statement": statements}
+
+
+def external_module(root, commit):
+    if not re.fullmatch(r"[a-f0-9]{40}", commit):
+        raise ValueError("use a full runtime module commit")
+    return subprocess.check_output(["git", "-C", str(root), "archive", commit, "deploy/terraform/aws"])
+
+
+def load_policy(module_tar):
+    with tarfile.open(fileobj=io.BytesIO(module_tar)) as module:
+        source = module.extractfile("deploy/terraform/aws/provisioning_policy.py").read()
+    spec = importlib.util.spec_from_loader("runtime_policy", loader=None)
+    runtime = importlib.util.module_from_spec(spec)
+    exec(compile(source, spec.name, "exec"), runtime.__dict__)
+    return runtime.policies
+
+
+def vendor_python(target):
+    subprocess.run([
+        sys.executable, "-m", "pip", "--isolated", "download", "--disable-pip-version-check",
+        "--index-url", "https://pypi.org/simple", "--only-binary=:all:", "--no-deps",
+        "--require-hashes", "--platform", "manylinux2014_x86_64",
+        "--python-version", "3.12", "--dest", str(target),
+        "-r", str(HERE / "provisioner-python.txt"),
+    ], check=True)
+    files = {}
+    for wheel in sorted(target.glob("*.whl")):
+        with ZipFile(wheel) as package:
+            for member in package.infolist():
+                if member.is_dir():
+                    continue
+                if (not re.fullmatch(r"[A-Za-z0-9_.+/-]+", member.filename)
+                        or any(part in ("", ".", "..") or part.endswith(".data") for part in member.filename.split("/"))
+                        or f"python/{member.filename}" in files):
+                    raise ValueError(f"Unexpected wheel member in {wheel.name}: {member.filename}")
+                files[f"python/{member.filename}"] = package.read(member)
+    return files
+
+
+def bundle(output, module_tar, pins, pilot, plugin):
+    files = {name: (HERE / name).read_bytes() for name in FILES}
+    files["pilot-fleet-gate.service"] = files["pilot-fleet-gate.service"].replace(
+        b"/usr/bin/python3 ", b"/usr/bin/python3.12 ").replace(
+            b"[Unit]\n", b"[Unit]\nRequires=pilot-controller-imds.service\nAfter=pilot-controller-imds.service\n", 1)
+    files.update({"runtime-module.tar": module_tar, "release.json": json.dumps(pins, sort_keys=True).encode(),
+                  ARCHIVE: pilot, "session-manager-plugin.rpm": plugin.read_bytes()})
+    with tempfile.TemporaryDirectory() as scratch:
+        files.update(vendor_python(Path(scratch)))
+    with output.open("wb") as destination, gzip.GzipFile(fileobj=destination, filename="", mtime=0) as archive:
+        with tarfile.open(fileobj=archive, mode="w") as package:
+            for name, data in sorted(files.items()):
+                item = tarfile.TarInfo(name)
+                item.size = len(data)
+                item.mode = 0o600
+                package.addfile(item, io.BytesIO(data))
+    return output.read_bytes()
+
+
+def installation_name():
+    parts = {"Fn::Split": ["-", ref("SetupAttemptId")]}
+    return {"Fn::Join": ["", ["ppr-", *({"Fn::Select": [index, parts]} for index in range(3))]]}
+
+
+def role_policies(runtime_policies, pins):
+    deployment = pins["deployment"] | {
+        "name": NAME, "owner": OWNER, "account_id": ACCOUNT, "region": REGION, "ami_id": AMI,
+        "runtime_permissions_boundary_arn": f"arn:aws:iam::{ACCOUNT}:policy/{NAME}-runtime-boundary",
+        "endpoint": {"mode": "public", "hostname": HOST, "certificate_mode": "acm-dns", "public_zone_id": ZONE},
+        "state": {"bucket": BUCKET, "key": f"installations/{NAME}/terraform.tfstate", "region": REGION, "use_lockfile": True},
+    }
+
+    def substitute(value):
+        if isinstance(value, list):
+            return [substitute(item) for item in value]
+        if isinstance(value, dict):
+            return {key: substitute(item) for key, item in value.items()}
+        if not isinstance(value, str):
+            return value
+        replacements = {
+            NAME: "${Installation}", ACCOUNT: "${AWS::AccountId}", REGION: "${AWS::Region}",
+            BUCKET: "${StateBucket}", ZONE: "${RuntimePublicZoneId}", HOST: "${RuntimeHostname}",
+            OWNER: "${ConsoleAccountId}", AMI: "${RuntimeAmi}",
+        }
+        rendered = value.replace("${aws:userid}", "${!aws:userid}")
+        for sample, variable in replacements.items():
+            rendered = rendered.replace(sample, variable)
+        if not any("${" + name + "}" in rendered for name in ("Installation", "RuntimeAmi", "RuntimePublicZoneId")):
+            return sub(rendered) if rendered != value else rendered
+        names = {
+            "Installation": installation_name(),
+            "RuntimeAmi": {"Fn::FindInMap": ["RuntimeImages", ref("AWS::Region"), "ImageId"]},
+            "RuntimePublicZoneId": {"Fn::If": ["ManagedDns", ref("ManagedRuntimeZone"), ref("PublicZoneId")]},
+        }
+        return {"Fn::Sub": [rendered, {name: ref_value for name, ref_value in names.items() if "${" + name + "}" in rendered}]}
+
+    def actions(statement):
+        value = statement["Action"]
+        return [value] if isinstance(value, str) else value
+
+    def subset(statements, predicate):
+        return [dict(statement, Action=selected) for statement in statements
+                if (selected := [action for action in actions(statement) if predicate(action)])]
+
+    def compact(statements, max_chars=5300):
+        # Account/region substitution expands some identifiers. Leave headroom
+        # below AWS's 6,144-character managed policy limit.
+        part = []
+        for statement in statements:
+            if part and len(json.dumps(policy(part + [statement]), separators=(",", ":"))) > max_chars:
+                yield substitute(policy(part))
+                part = []
+            part.append(statement)
+        if part:
+            yield substitute(policy(part))
+
+    def reads(action):
+        return re.fullmatch(r"[^:]+:(Get.*|List.*|Describe.*)", action) is not None
+
+    rendered = runtime_policies(deployment)
+    runner = rendered["provisioner"]["Statement"]
+    endpoint = rendered["public_endpoint"]["Statement"]
+    backend = rendered["backend"]["Statement"]
+    host_access = [allow("servicequotas:GetServiceQuota", "*", {"StringEquals": {"aws:RequestedRegion": REGION}}),
+                   allow(["s3:GetBucketVersioning", "s3:GetEncryptionConfiguration", "s3:GetBucketPublicAccessBlock",
+                          "s3:GetBucketPolicy"], f"arn:aws:s3:::{BUCKET}"),
+                   allow("s3:GetObject", f"arn:aws:s3:::{BUCKET}/{deployment['state']['key']}"),
+                   allow("ssm:SendCommand", f"arn:aws:ec2:{REGION}:{ACCOUNT}:instance/*",
+                         {"StringEquals": {"ssm:resourceTag/PaperplanesDeployment": NAME}}),
+                   allow("ssm:SendCommand", f"arn:aws:ssm:{REGION}::document/AWS-RunShellScript"),
+                   allow("ssm:GetCommandInvocation", "*", {"StringEquals": {"aws:RequestedRegion": REGION}})]
+    host_access += subset(runner, lambda action: action == "ec2:Describe*" or action.startswith(("ssm:", "ssmmessages:")))
+    host_access.append(allow("route53:GetHostedZone", f"arn:aws:route53:::hostedzone/{ZONE}"))
+    teardown_parameter = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter/paperplanes/{NAME}/teardown"
+    plan = backend + subset(runner + endpoint, reads) + [allow("ssm:GetParameter", teardown_parameter)]
+    apply = backend + subset(runner + endpoint, lambda action: not action.startswith(("ssm:", "ssmmessages:")))
+    apply.append(allow("acm:DeleteCertificate", f"arn:aws:acm:{REGION}:{ACCOUNT}:certificate/*",
+                       {"StringEquals": {"aws:ResourceTag/PaperplanesDeployment": NAME}}))
+    linked_roles = [("elasticloadbalancing.amazonaws.com", "AWSServiceRoleForElasticLoadBalancing")]
+    if deployment["purchase"] == "spot":
+        linked_roles.append(("spot.amazonaws.com", "AWSServiceRoleForEC2Spot"))
+    for service, role_name in linked_roles:
+        apply.append(allow("iam:CreateServiceLinkedRole", f"arn:aws:iam::{ACCOUNT}:role/aws-service-role/{service}/{role_name}",
+                           {"StringEquals": {"iam:AWSServiceName": service}}))
+    # The EC2 permission is pinned to the only instance type this release accepts.
+    for statement in apply:
+        if statement["Action"] != ["ec2:RunInstances"]:
+            continue
+        if f"arn:aws:ec2:{REGION}:{ACCOUNT}:instance/*" in statement["Resource"]:
+            # Separate instance-type condition from the volume resource.
+            instance_arn, volume_arn = statement["Resource"]
+            statement["Resource"] = [volume_arn]
+            tags = statement["Condition"]["StringEquals"]
+            apply.append(allow("ec2:RunInstances", instance_arn, {"StringEquals": {**tags, "ec2:InstanceType": deployment["instance_type"]}}))
+    return {"Plan": list(compact(plan)), "Apply": list(compact(apply)), "Host": list(compact(host_access)),
+            "Boundary": substitute(rendered["runtime_boundary"])}
+
+
+def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN):
+    url = urlsplit(bundle_url)
+    if (url.scheme != "https" or not url.hostname or url.username or url.fragment
+            or not re.fullmatch(r"[A-Za-z0-9._~/%?=+&:-]+", bundle_url)
+            or not re.fullmatch(r"[0-9a-f]{64}", bundle_sha)
+            or not 0 < bundle_size <= 100_000_000):
+        raise ValueError("provide the exact HTTPS release bundle URL, SHA-256 and size")
+    if not re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?", origin):
+        raise ValueError("use an HTTPS gateway origin with no path or user info")
+    result = render()
+    result["Description"] = "Paperplanes Pilot controller v2 with a customer-owned fleet provisioner"
+    params = {
+        "ApprovalPasskey": "[A-Za-z0-9+/=]{32,4096}", "HostedTrust": "[A-Za-z0-9+/=]{32,4096}",
+        "HostedTrustSha256": "[0-9a-f]{64}", "RuntimeHostname": "[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?",
+        "PublicZoneId": "(Z[A-Z0-9]+)?", "RuntimeZones": "us-east-[12][a-z],us-east-[12][a-z]",
+    }
+    result["Parameters"].update({name: {"Type": "String", "AllowedPattern": rule} for name, rule in params.items()})
+    result["Parameters"]["PublicZoneId"]["Default"] = ""
+    result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "managed",
+                                                    "AllowedValues": ["managed", "byo"]}
+    result["Conditions"] = {"ManagedDns": {"Fn::Equals": [ref("RuntimeEndpointMode"), "managed"]}}
+    result["Rules"]["Endpoint"] = {"Assertions": [{
+        "Assert": {"Fn::Or": [
+            {"Fn::And": [{"Fn::Equals": [ref("RuntimeEndpointMode"), "managed"]}, {"Fn::Equals": [ref("PublicZoneId"), ""]}]},
+            {"Fn::And": [{"Fn::Equals": [ref("RuntimeEndpointMode"), "byo"]}, {"Fn::Not": [{"Fn::Equals": [ref("PublicZoneId"), ""]}]}]},
+        ]},
+        "AssertDescription": "Supply a Route 53 public zone ID only for the BYO endpoint.",
+    }]}
+    result["Mappings"]["RuntimeImages"] = {region: {"ImageId": ami} for region, ami in pins["runtime_amis"].items()}
+    resources = result["Resources"]
+    resources["ManagedRuntimeZone"] = dict(resource("Route53::HostedZone",
+        Name=ref("RuntimeHostname"), HostedZoneTags=[{"Key": "PaperplanesSetup", "Value": ref("SetupAttemptId")}]),
+        Condition="ManagedDns")
+    status_policy = resources["StatusRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+    status_policy[0]["Action"] = ["cloudformation:DescribeStacks", "cloudformation:DescribeStackResource"]
+    # The verifier also checks the previously saved zone ID after a BYO update or replacement.
+    status_policy.append(allow("route53:GetHostedZone", sub("arn:${AWS::Partition}:route53:::hostedzone/*")))
+    status_policy.append({"Fn::If": ["ManagedDns",
+        allow("ec2:DescribeInstanceStatus", "*", {"StringEquals": {"aws:RequestedRegion": ref("AWS::Region")}}),
+        ref("AWS::NoValue")]})
+    policies = role_policies(runtime_policies, pins)
+    installation = installation_name()
+    resources["RuntimeBoundary"] = resource("IAM::ManagedPolicy", ManagedPolicyName={"Fn::Join": ["", [installation, "-runtime-boundary"]]},
+                                           PolicyDocument=policies.pop("Boundary"))
+    role_arns = []
+    for phase, documents in policies.items():
+        role = phase + "Role"
+        role_arns.append(getatt(role, "Arn"))
+        managed = []
+        for index, document in enumerate(documents):
+            logical = phase + "Policy" + str(index)
+            resources[logical] = resource("IAM::ManagedPolicy", PolicyDocument=document)
+            managed.append(ref(logical))
+        resources[role] = resource("IAM::Role", ManagedPolicyArns=managed,
+                                   AssumeRolePolicyDocument=policy([allow_trust(getatt("ControllerRole", "Arn"))]))
+    # Attach after role creation to avoid a cycle in the trust dependency graph.
+    resources["ControllerAssume"] = resource("IAM::Policy", PolicyName="AssumeFleetRoles", Roles=[ref("ControllerRole")],
+                                            PolicyDocument=policy([allow("sts:AssumeRole", role_arns)]))
+    resources["StateBucket"] = resource("S3::Bucket", BucketEncryption={
+        "ServerSideEncryptionConfiguration": [{"ServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}],
+    }, PublicAccessBlockConfiguration={
+        name: True for name in ("BlockPublicAcls", "BlockPublicPolicy", "IgnorePublicAcls", "RestrictPublicBuckets")
+    }, VersioningConfiguration={"Status": "Enabled"},
+        OwnershipControls={"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]})
+    resources["TeardownApproval"] = resource("SSM::Parameter",
+        Name={"Fn::Join": ["", ["/paperplanes/", installation, "/teardown"]]},
+        Type="String", Value="unapproved", Description="Customer approval for the exact fleet teardown manifest SHA-256")
+    deny_http = allow("s3:*", [getatt("StateBucket", "Arn"), sub("${StateBucket.Arn}/*")],
+                     {"Bool": {"aws:SecureTransport": "false"}}) | {"Effect": "Deny", "Principal": "*"}
+    resources["StateBucketPolicy"] = resource("S3::BucketPolicy", Bucket=ref("StateBucket"), PolicyDocument=policy([deny_http]))
+    config = {
+        "origin": origin, "aws_account": "${AWS::AccountId}", "region": "${AWS::Region}",
+        "console_account": "${ConsoleAccountId}", "attempt": "${SetupAttemptId}", "external_id": "${ExternalId}",
+        "stack_arn": "${AWS::StackId}", "state_bucket": "${StateBucket}", "name": "${Installation}",
+        "plan_role": "${PlanRole.Arn}", "apply_role": "${ApplyRole.Arn}", "host_role": "${HostRole.Arn}",
+        "runtime_boundary": "${RuntimeBoundary}", "teardown_parameter": "${TeardownApproval}", "approval_passkey": "${ApprovalPasskey}",
+        "host_trust": "${HostedTrust}", "host_trust_sha256": "${HostedTrustSha256}", "hostname": "${RuntimeHostname}",
+        "zone_id": "${RuntimePublicZoneId}", "zones": "${RuntimeZones}", "endpoint_mode": "${RuntimeEndpointMode}",
+    }
+    script = LOADER.replace("@CONFIG@", json.dumps(config)).replace("@URL@", bundle_url)
+    script = script.replace("@SHA@", bundle_sha).replace("@SIZE@", str(bundle_size))
+    launch = resources["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
+    launch["InstanceType"] = "t3.small"
+    launch["BlockDeviceMappings"][0]["Ebs"]["VolumeSize"] = 16
+    launch["UserData"] = {"Fn::Base64": {"Fn::Sub": [script, {
+        "Installation": installation,
+        "RuntimePublicZoneId": {"Fn::If": ["ManagedDns", ref("ManagedRuntimeZone"), ref("PublicZoneId")]},
+    }]}}
+    resources["Controller"]["DependsOn"] += ["ControllerAssume", "StateBucketPolicy", "RuntimeBoundary", "TeardownApproval"]
+    result["Outputs"].update({
+        "ControllerBootstrapRevision": {"Value": REVISION}, "StateBucket": {"Value": ref("StateBucket")},
+        "Installation": {"Value": installation}, "TeardownApprovalParameter": {"Value": ref("TeardownApproval")},
+        "RuntimeHostname": {"Value": ref("RuntimeHostname")},
+        "ManagedRuntimeZoneId": {"Condition": "ManagedDns", "Value": ref("ManagedRuntimeZone")},
+    })
+    return result
+
+
+def allow_trust(principal):
+    return {"Effect": "Allow", "Principal": {"AWS": principal}, "Action": "sts:AssumeRole"}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--runtime-tree", type=Path, required=True)
+    parser.add_argument("--runtime-commit", required=True)
+    parser.add_argument("--release-pins", type=Path, required=True)
+    parser.add_argument("--session-plugin-rpm", type=Path, required=True)
+    parser.add_argument("--bundle-url", required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--test-origin", default=ORIGIN)
+    parser.add_argument("--publish-template", metavar="s3://BUCKET/KEY")
+    args = parser.parse_args()
+    pins = json.loads(args.release_pins.read_bytes()) | {"module_commit": args.runtime_commit}
+    # A build cannot substitute authenticated draft assets or locally built binaries.
+    pilot = download(pin_from(pins))
+    module = external_module(args.runtime_tree, args.runtime_commit)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm)
+    manifest = template(load_policy(module), pins, args.bundle_url, sha256(payload).hexdigest(), len(payload), args.test_origin)
+    output = args.output_dir / "controller.json"
+    output.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
+    if args.publish_template:
+        target = urlsplit(args.publish_template)
+        if target.scheme != "s3" or not target.netloc or not target.path.strip("/") or target.query or target.fragment:
+            parser.error("--publish-template must be an S3 bucket and object key")
+        if request(args.bundle_url, len(payload)) != payload:
+            parser.error("the public controller bundle does not match the generated template")
+        versioning = subprocess.check_output(["aws", "s3api", "get-bucket-versioning", "--bucket", target.netloc,
+                                              "--output", "json"]).strip()
+        if not versioning or json.loads(versioning).get("Status") != "Enabled":
+            parser.error("enable versioning on the template bucket before publishing")
+        subprocess.run(["aws", "s3api", "put-object", "--bucket", target.netloc, "--key", target.path[1:],
+                        "--body", str(output), "--content-type", "application/json"], check=True)
+
+
+if __name__ == "__main__":
+    main()
+

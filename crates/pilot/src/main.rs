@@ -93,6 +93,20 @@ enum Command {
         #[arg(long, default_value = ADMIN_SOCKET)]
         admin_socket: PathBuf,
     },
+    /// Validate the passkey trust pinned by the customer
+    CheckFleetTrust {
+        #[arg(long)]
+        trust: PathBuf,
+    },
+    /// Validate a hosted enrollment and its signer set against a local pin
+    CheckHostedEnrollment {
+        #[arg(long)]
+        trust: PathBuf,
+        #[arg(long)]
+        account_id: String,
+        #[arg(long)]
+        sha256: String,
+    },
     /// Verify an exact fleet manifest against keys installed by the customer gate
     VerifyFleetApproval {
         #[arg(long)]
@@ -154,6 +168,22 @@ enum Error {
     Handler(#[from] pilot_link::HandlerError),
 }
 
+fn fleet_passkeys(path: &std::path::Path) -> Result<Vec<pilot_guard::FleetPasskey>, Error> {
+    use std::io::Read;
+    let mut trusted = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|_| Error::FleetApproval)?
+        .take(64 * 1024 + 1)
+        .read_to_end(&mut trusted)
+        .map_err(|_| Error::FleetApproval)?;
+    let keys: Vec<pilot_guard::FleetPasskey> =
+        serde_json::from_slice(&trusted).map_err(|_| Error::FleetApproval)?;
+    if trusted.len() > 64 * 1024 || keys.is_empty() || !keys.iter().all(|key| key.is_valid()) {
+        return Err(Error::FleetApproval);
+    }
+    Ok(keys)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
@@ -197,6 +227,16 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         Command::Version => {
             println!("pilot {}", env!("CARGO_PKG_VERSION"));
         }
+        Command::CheckFleetTrust { trust } => {
+            fleet_passkeys(&trust)?;
+        }
+        Command::CheckHostedEnrollment {
+            trust,
+            account_id,
+            sha256,
+        } => {
+            Hosted::check_pinned_enrollment(&trust, account_id, &sha256)?;
+        }
         Command::VerifyFleetApproval { trust } => {
             use std::io::Read;
             #[derive(serde::Deserialize)]
@@ -205,25 +245,14 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 manifest: String,
                 assertion: pilot_guard::FleetAssertion,
             }
-            let load = || -> Option<(Vec<pilot_guard::FleetPasskey>, Proof)> {
-                let mut trusted = Vec::new();
-                std::fs::File::open(trust)
-                    .ok()?
-                    .take(64 * 1024)
-                    .read_to_end(&mut trusted)
-                    .ok()?;
-                let mut proof = Vec::new();
-                std::io::stdin()
-                    .lock()
-                    .take(256 * 1024)
-                    .read_to_end(&mut proof)
-                    .ok()?;
-                Some((
-                    serde_json::from_slice(&trusted).ok()?,
-                    serde_json::from_slice(&proof).ok()?,
-                ))
-            };
-            let (keys, proof) = load().ok_or(Error::FleetApproval)?;
+            let keys = fleet_passkeys(&trust)?;
+            let mut proof = Vec::new();
+            std::io::stdin()
+                .lock()
+                .take(256 * 1024)
+                .read_to_end(&mut proof)
+                .map_err(|_| Error::FleetApproval)?;
+            let proof: Proof = serde_json::from_slice(&proof).map_err(|_| Error::FleetApproval)?;
             if !keys
                 .iter()
                 .any(|key| key.verifies(&proof.assertion, proof.manifest.as_bytes()))

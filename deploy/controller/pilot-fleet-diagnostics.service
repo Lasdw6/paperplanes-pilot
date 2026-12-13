@@ -1,0 +1,22 @@
+[Unit]
+Description=Check Paperplanes fleet provisioning readiness locally
+Requires=pilot-controller-imds.service
+After=pilot-controller-imds.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3.12 /usr/local/lib/pilot/fleet_diagnostics.py
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/paperplanes-fleet-ops
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target
+

@@ -1,0 +1,430 @@
+"""Offline checks for the rendered v2 controller and its diagnostics."""
+from hashlib import sha256
+import io
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from fleet_diagnostics import candidate_for, checks, supported
+from delete_provisioner import cleanup
+from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
+from provisioner_artifact import PILOT_VERSION, pin_from, verify
+from render_provisioner import AMI, REGION, REVISION, template
+
+
+PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
+        "deployment": {"instance_type": "c8i.4xlarge", "purchase": "on-demand"}}
+
+
+def policy_fixture(deployment):
+    assert deployment["state"]["use_lockfile"] and "dynamodb_table" not in deployment["state"]
+    assert deployment["endpoint"]["certificate_mode"] == "acm-dns"
+    policies = {key: {"Version": "2012-10-17", "Statement": []}
+                for key in ("provisioner", "public_endpoint", "runtime_boundary", "backend")}
+    policies["provisioner"]["Statement"] = [{
+        "Effect": "Allow", "Action": ["ec2:RunInstances"], "Resource": [f"arn:aws:ec2:{REGION}::image/{AMI}"],
+    }]
+    return policies
+
+
+class ProvisionerTests(unittest.TestCase):
+    def test_rendered_stack_uses_a_pinned_bundle_and_scoped_customer_roles(self):
+        document = template(policy_fixture, PINS, "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
+        result = document["Resources"]
+        self.assertEqual(REVISION, document["Outputs"]["ControllerBootstrapRevision"]["Value"])
+        self.assertEqual(result["StateBucket"]["Properties"]["VersioningConfiguration"], {"Status": "Enabled"})
+        self.assertTrue(all(result["StateBucket"]["Properties"]["PublicAccessBlockConfiguration"].values()))
+        transport, = result["StateBucketPolicy"]["Properties"]["PolicyDocument"]["Statement"]
+        self.assertEqual(transport["Effect"], "Deny")
+        self.assertEqual(transport["Condition"], {"Bool": {"aws:SecureTransport": "false"}})
+        assume, = result["ControllerAssume"]["Properties"]["PolicyDocument"]["Statement"]
+        self.assertEqual(assume["Action"], "sts:AssumeRole")
+        self.assertEqual(set(arn["Fn::GetAtt"][0] for arn in assume["Resource"]), {"ApplyRole", "PlanRole", "HostRole"})
+        launch = result["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
+        script, _ = launch["UserData"]["Fn::Base64"]["Fn::Sub"]
+        self.assertIn("a" * 64, script)
+        self.assertIn("--max-filesize 12345", script)
+        self.assertLess(len(script) + 8192, 16 * 1024)
+        self.assertNotIn("ssm:PutParameter", json.dumps(document))
+        self.assertIn("ssm:GetParameter", json.dumps(result["PlanPolicy0"]))
+        self.assertIn("TeardownApprovalParameter", document["Outputs"])
+        self.assertEqual(document["Parameters"]["RuntimeEndpointMode"]["Default"], "managed")
+        zone = result["ManagedRuntimeZone"]
+        self.assertEqual(zone["Condition"], "ManagedDns")
+        self.assertEqual(zone["Properties"]["Name"], {"Ref": "RuntimeHostname"})
+        self.assertEqual(result["StatusRole"]["Type"], "AWS::IAM::Role")
+        status_policy = result["StatusRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+        self.assertIn({"Effect": "Allow", "Action": "route53:GetHostedZone",
+                       "Resource": {"Fn::Sub": "arn:${AWS::Partition}:route53:::hostedzone/*"}}, status_policy)
+        self.assertNotIn("pip install", script)
+
+    def test_pilot_release_is_verified_by_bytes_and_digest(self):
+        payload = b"reviewed Pilot archive"
+        artifact = {"version": f"v{PILOT_VERSION}", "bytes": len(payload), "sha256": sha256(payload).hexdigest()}
+        pin = pin_from({"pilot_artifact": artifact})
+        self.assertEqual(verify(io.BytesIO(payload), pin), payload)
+        for wrong in (b"X" + payload[1:], payload[1:], payload + b"X"):
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                verify(io.BytesIO(wrong), pin)
+
+    def test_report_checks_zone_identity_and_readiness_compares_the_full_dns_set(self):
+        hostname = f"p-{'1' * 32}.run.paperplanes.sh"
+        zone = "ZCUSTOMER"
+        servers = ["ns-1.awsdns-1.com", "ns-2.awsdns-2.net", "ns-3.awsdns-3.org", "ns-4.awsdns-4.co.uk"]
+        host = Mock()
+        host.deployment = {"endpoint": {"hostname": hostname, "public_zone_id": zone}}
+        hosted_zone = {"Id": f"/hostedzone/{zone}", "Name": hostname + ".", "Config": {"PrivateZone": False}}
+        host.aws.return_value = {"HostedZone": hosted_zone, "DelegationSet": {"NameServers": servers[::-1]}}
+        report = zone_report(host)
+        self.assertEqual(servers, report["name_servers"])
+        header = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+
+        def apex(cmd):
+            return len(cmd) >= 2 and cmd[-2] == "paperplanes.sh."
+
+        def resolver(*cmd, **kwargs):
+            if apex(cmd):
+                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
+            if any(arg.startswith("@") for arg in cmd):
+                return header + "\n".join(f"{hostname}. 60 IN NS {server}." for server in servers) + "\n"
+            return header
+
+        self.assertIn("four", check_delegation(report, resolver))
+        def partial(*cmd, **kwargs):
+            if apex(cmd):
+                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
+            if any(arg.startswith("@") for arg in cmd):
+                return header + f"{hostname}. 60 IN NS {servers[0]}.\n"
+            return header
+        with self.assertRaisesRegex(ValueError, "exact nameservers"):
+            check_delegation(report, partial)
+        hosted_zone["Name"] = "other.run.paperplanes.sh"
+        with self.assertRaisesRegex(ValueError, "did not match"):
+            zone_report(host)
+
+    def test_stack_delete_rechecks_console_and_authoritative_dns_after_backend_cleanup(self):
+        account = "123456789012"
+        attempt = "a" * 8 + "-aaaa-4aaa-aaaa-" + "a" * 12
+        arn = f"arn:aws:cloudformation:us-east-2:{account}:stack/ppr-onboard-{attempt}/{attempt}"
+        hostname = f"p-{'d' * 32}.run.paperplanes.sh"
+        name = "ppr-" + "a" * 16
+        outputs = {"ControllerBootstrapRevision": "pilot-controller-v2", "StateBucket": "fixture-bucket",
+                   "Installation": name, "ControllerInstanceId": "i-0123456789abcdef0", "ManagedRuntimeZoneId": "ZFIXTURE"}
+        params = {"RuntimeEndpointMode": "managed", "SetupAttemptId": attempt, "RuntimeHostname": hostname}
+        stack = {"StackId": arn, "StackStatus": "CREATE_COMPLETE", "EnableTerminationProtection": True,
+                 "Outputs": [{"OutputKey": key, "OutputValue": value} for key, value in outputs.items()],
+                 "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in params.items()]}
+        events = []
+        tagged = []
+        stale_state = False
+        inventories = iter([{"Versions": [{"Key": f"installations/{name}/terraform.tfstate", "VersionId": "1"}]}, {}])
+        resources = [
+            ("Controller", "AWS::EC2::Instance", outputs["ControllerInstanceId"]),
+            ("StateBucket", "AWS::S3::Bucket", outputs["StateBucket"]),
+            ("ManagedRuntimeZone", "AWS::Route53::HostedZone", "ZFIXTURE"),
+        ]
+
+        def aws(_profile, _region, service, action, *args):
+            events.append(action)
+            if action in {'get-role', 'get-instance-profile'}:
+                operation = 'GetRole' if action == 'get-role' else 'GetInstanceProfile'
+                raise subprocess.CalledProcessError(254, ['aws'], stderr=f'(NoSuchEntity) when calling the {operation} operation: gone')
+            if action == "list-object-versions":
+                return next(inventories)
+            if action == "list-stack-resources":
+                status = "DELETE_COMPLETE" if "delete-stack" in events else "CREATE_COMPLETE"
+                return {"StackResourceSummaries": [
+                    {"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical, "ResourceStatus": status}
+                    for logical, kind, physical in resources]}
+            if action == "get-object":
+                Path(args[-1]).write_text('{"resources":[{"type":"aws_vpc","id":"vpc-old"}]}')
+                return {}
+            return {
+                "get-caller-identity": {"Account": account}, "describe-stacks": {"Stacks": [stack]},
+                "get-hosted-zone": {"DelegationSet": {"NameServers": ["ns.example"]},
+                                    "HostedZone": {"Name": hostname + ".", "Id": "ZFIXTURE", "Config": {"PrivateZone": False}}},
+                "describe-instances": {"Reservations": [{"Instances": [{"InstanceId": outputs["ControllerInstanceId"],
+                                                                         "State": {"Name": "running"}}]}]},
+                "list-objects-v2": {"KeyCount": int(stale_state)}, "get-resources": {"ResourceTagMappingList": tagged}, "delete-objects": {},
+                "stop-instances": {}, "wait": {}, "update-termination-protection": {}, "delete-stack": {},
+            }[action]
+
+        def console(*_args):
+            events.append("console")
+            return hostname, 10
+
+        def authoritative(*_args):
+            events.append("authoritative")
+
+        with (
+            tempfile.TemporaryDirectory() as scratch,
+            patch("builtins.input", return_value=arn),
+            patch("delete_provisioner.aws", side_effect=aws),
+            patch("delete_provisioner.console_teardown", side_effect=console),
+            patch("delete_provisioner.assert_parent_delegation_removed", side_effect=authoritative),
+        ):
+            cleanup("fixture", arn, Path(scratch) / "audit.json", "https://console.example", "fixture")
+        self.assertEqual(events, [
+            "get-caller-identity", "describe-stacks", "list-stack-resources", "get-hosted-zone", "console", "authoritative",
+            "list-objects-v2", "get-resources", "console", "authoritative", "describe-instances",
+            "stop-instances", "wait", "list-objects-v2", "get-resources", "list-object-versions",
+            "delete-objects", "list-object-versions", "update-termination-protection", "console",
+            "authoritative", "delete-stack", "wait", "list-stack-resources", "get-resources",
+        ])
+
+        with (tempfile.TemporaryDirectory() as scratch, patch("builtins.input", return_value=arn),
+              patch("delete_provisioner.aws", side_effect=aws), patch("delete_provisioner.console_teardown", side_effect=console),
+              patch("delete_provisioner.console_teardown_status", return_value={
+                  "abandoned": True, "abandonment_approved": True, "stack_arn": arn}),
+              patch("delete_provisioner.assert_parent_delegation_removed", side_effect=authoritative)):
+            output = Path(scratch) / "abandoned.json"
+            stale_state = True
+            events.clear()
+            with self.assertRaisesRegex(ValueError, 'Terraform still records'):
+                cleanup("fixture", arn, output, "https://console.example", "fixture")
+            self.assertNotIn('stop-instances', events)
+            tagged.append({'ResourceARN': 'arn:aws:ec2:us-east-2:123456789012:vpc/vpc-live'})
+            events.clear()
+            with self.assertRaisesRegex(ValueError, 'still carry the installation tag'):
+                cleanup("fixture", arn, output, "https://console.example", "fixture", abandoned_fleet=True)
+            self.assertNotIn('stop-instances', events)
+            tagged.clear()
+            events.clear()
+            inventories = iter([{}, {}])
+            cleanup("fixture", arn, output, "https://console.example", "fixture", abandoned_fleet=True)
+            self.assertNotIn('get-object', events)
+            self.assertEqual(events.count('get-resources'), 3)
+            self.assertTrue(json.loads(output.read_text())['abandoned_fleet'])
+
+    def test_abandoned_byo_checks_console_and_reports_exact_iam_and_route53_resources(self):
+        account = '123456789012'
+        attempt = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
+        arn = f'arn:aws:cloudformation:us-east-2:{account}:stack/ppr-onboard-{attempt}/{attempt}'
+        name = 'ppr-' + attempt.replace('-', '')[:16]
+        runtime = name + '-runtime'
+        instance = 'i-0123456789abcdef0'
+        hostname = 'runtime.example'
+        zone = 'ZPRIVATE1'
+        bucket = 'fixture-bucket'
+        outputs = {'ControllerBootstrapRevision': 'pilot-controller-v2', 'StateBucket': bucket,
+                   'Installation': name, 'ControllerInstanceId': instance}
+        params = {'RuntimeEndpointMode': 'byo', 'RuntimeHostname': hostname, 'PrivateZoneId': zone}
+        stack = {'StackId': arn, 'StackStatus': 'CREATE_COMPLETE',
+                 'Outputs': [{'OutputKey': key, 'OutputValue': value} for key, value in outputs.items()],
+                 'Parameters': [{'ParameterKey': key, 'ParameterValue': value} for key, value in params.items()]}
+        authorization = {'stack_arn': arn, 'abandoned': True, 'abandonment_approved': True}
+        changes = []
+        live = set()
+        outage = None
+        late = None
+
+        def aws(_profile, _region, service, action, *args):
+            if action in {'get-role', 'get-instance-profile'}:
+                field, kind = ('Role', 'role') if action == 'get-role' else ('InstanceProfile', 'instance-profile')
+                self.assertEqual(args, ('--' + kind + '-name', runtime))
+                if kind in live:
+                    return {field: {'Arn': f'arn:aws:iam::{account}:{kind}/{runtime}'}}
+                operation = 'GetRole' if kind == 'role' else 'GetInstanceProfile'
+                code = 'AccessDenied' if outage == kind else 'NoSuchEntity'
+                raise subprocess.CalledProcessError(254, ['aws'], stderr=f'({code}) when calling the {operation} operation: fixture')
+            if action == 'list-resource-record-sets':
+                self.assertEqual(args, ('--hosted-zone-id', zone))
+                if outage in {'route53', 'zone-missing'}:
+                    code = 'AccessDenied' if outage == 'route53' else 'NoSuchHostedZone'
+                    raise subprocess.CalledProcessError(254, ['aws'],
+                        stderr=f'({code}) when calling the ListResourceRecordSets operation: fixture')
+                records = [{'Name': 'unrelated.example.', 'Type': 'A'}]
+                if 'record' in live:
+                    records.append({'Name': hostname + '.', 'Type': 'A'})
+                if 'validation' in live:
+                    records.append({'Name': f'_{"b" * 32}.{hostname}.', 'Type': 'CNAME'})
+                return {'ResourceRecordSets': records}
+            if action == 'list-stack-resources':
+                phase = 'DELETE_COMPLETE' if 'delete-stack' in changes else 'CREATE_COMPLETE'
+                return {'StackResourceSummaries': [{'LogicalResourceId': key, 'ResourceType': kind,
+                    'PhysicalResourceId': physical, 'ResourceStatus': phase} for key, kind, physical in (
+                        ('Controller', 'AWS::EC2::Instance', instance), ('StateBucket', 'AWS::S3::Bucket', bucket))]}
+            if action in {'stop-instances', 'delete-stack'}:
+                changes.append(action)
+                if late and action == late[0]:
+                    live.add(late[1])
+            return {'get-caller-identity': {'Account': account}, 'describe-stacks': {'Stacks': [stack]},
+                    'get-resources': {'ResourceTagMappingList': []}, 'list-object-versions': {},
+                    'describe-instances': {'Reservations': [{'Instances': [{'InstanceId': instance, 'State': {'Name': 'running'}}]}]},
+                    'wait': {}, 'stop-instances': {}, 'delete-stack': {}}[action]
+
+        with (tempfile.TemporaryDirectory() as scratch, patch('builtins.input', return_value=arn),
+              patch('delete_provisioner.aws', side_effect=aws),
+              patch('delete_provisioner.console_teardown_status', side_effect=lambda *_: authorization) as status):
+            output = Path(scratch) / 'audit.json'
+
+            def run():
+                cleanup('fixture', arn, output, 'https://console.example', 'fixture', abandoned_fleet=True)
+
+            for field, wrong in [('abandoned', False), ('abandonment_approved', False), ('stack_arn', 'wrong')]:
+                old = authorization[field]
+                authorization[field] = wrong
+                with self.assertRaisesRegex(ValueError, 'Approve fleet abandonment'):
+                    run()
+                authorization[field] = old
+            status.assert_called_with('https://console.example', 'fixture', attempt, name)
+            for resource, expected in [('role', 'iam::123456789012:role/'),
+                                       ('instance-profile', 'iam::123456789012:instance-profile/'),
+                                       ('record', f'Route 53 {zone} A {hostname}'), ('validation', f'Route 53 {zone} CNAME')]:
+                with self.subTest(resource=resource):
+                    live.add(resource)
+                    with self.assertRaisesRegex(ValueError, expected):
+                        run()
+                    live.clear()
+            for outage in ('role', 'route53'):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    run()
+            self.assertEqual(changes, [])
+            outage = None
+            late = ('stop-instances', 'record')
+            with self.assertRaisesRegex(ValueError, f'Route 53 {zone} A {hostname}'):
+                run()
+            self.assertEqual(changes, ['stop-instances'])
+            live.clear()
+            changes.clear()
+            late = ('delete-stack', 'instance-profile')
+            with self.assertRaisesRegex(ValueError, 'iam::123456789012:instance-profile/'):
+                run()
+            self.assertEqual(changes, ['stop-instances', 'delete-stack'])
+            self.assertFalse(output.exists())
+            with patch.dict(authorization, {'abandoned': False}), self.assertRaisesRegex(ValueError, 'Approve fleet abandonment'):
+                run()
+            live.clear()
+            changes.clear()
+            late = None
+            outage = 'zone-missing'
+            run()
+            self.assertEqual(changes, ['stop-instances', 'delete-stack'])
+            self.assertTrue(output.exists())
+
+    def test_resumes_partial_stack_deletion_with_missing_zone_instance_and_bucket(self):
+        account = "123456789012"
+        attempt = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+        arn = f"arn:aws:cloudformation:us-east-2:{account}:stack/ppr-onboard-{attempt}/{attempt}"
+        hostname = f"p-{'d' * 32}.run.paperplanes.sh"
+        name, bucket, instance = "ppr-" + "a" * 16, "fixture-bucket", "i-0123456789abcdef0"
+        outputs = {"ControllerBootstrapRevision": "pilot-controller-v2", "StateBucket": bucket,
+                   "Installation": name, "ControllerInstanceId": instance, "ManagedRuntimeZoneId": "ZFIXTURE"}
+        params = {"RuntimeEndpointMode": "managed", "SetupAttemptId": attempt, "RuntimeHostname": hostname}
+        stack = {"StackId": arn, "StackStatus": "CREATE_COMPLETE",
+                 "Outputs": [{"OutputKey": key, "OutputValue": value} for key, value in outputs.items()],
+                 "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in params.items()]}
+        resources = {"Controller": ("AWS::EC2::Instance", instance), "StateBucket": ("AWS::S3::Bucket", bucket),
+                     "ManagedRuntimeZone": ("AWS::Route53::HostedZone", "ZFIXTURE")}
+        events = []
+        deletes = 0
+        outage = True
+
+        def missing(code, operation):
+            return subprocess.CalledProcessError(254, ["aws"], stderr=f"An error occurred ({code}) when calling the {operation} operation: fixture")
+
+        def aws(_profile, _region, service, action, *args):
+            nonlocal deletes
+            events.append((service, action))
+            if action == "list-stack-resources":
+                return {"StackResourceSummaries": [
+                    {"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical,
+                     "ResourceStatus": stack["StackStatus"]}
+                    for logical, (kind, physical) in resources.items()]}
+            if action == "delete-stack":
+                self.assertEqual(json.loads(journal.read_text())["dns"]["deadline"], 10)
+                deletes += 1
+                if deletes == 1:
+                    stack["StackStatus"] = "DELETE_FAILED"
+                else:
+                    stack["StackStatus"] = "DELETE_COMPLETE"
+                return {}
+            if action == "wait" and service == "cloudformation" and deletes == 1:
+                raise subprocess.CalledProcessError(255, ["aws", "wait"])
+            if deletes:
+                if action == "get-hosted-zone":
+                    raise missing("AccessDenied" if outage else "NoSuchHostedZone", "GetHostedZone")
+                if action == "describe-instances":
+                    raise missing("InvalidInstanceID.NotFound", "DescribeInstances")
+                if action == "list-objects-v2":
+                    raise missing("NoSuchBucket", "ListObjectsV2")
+            return {
+                "get-caller-identity": {"Account": account}, "describe-stacks": {"Stacks": [stack]},
+                "get-hosted-zone": {"DelegationSet": {"NameServers": ["ns.example"]},
+                                    "HostedZone": {"Name": hostname + ".", "Id": "ZFIXTURE", "Config": {"PrivateZone": False}}},
+                "describe-instances": {"Reservations": [{"Instances": [{"InstanceId": instance, "State": {"Name": "stopped"}}]}]},
+                "list-objects-v2": {}, "list-object-versions": {}, "get-resources": {"ResourceTagMappingList": []}, "wait": {},
+            }[action]
+
+        with (
+            tempfile.TemporaryDirectory() as scratch,
+            patch("builtins.input", return_value=arn),
+            patch("delete_provisioner.aws", side_effect=aws),
+            patch("delete_provisioner.console_teardown", return_value=(hostname, 10)),
+            patch("delete_provisioner.assert_parent_delegation_removed") as authoritative,
+        ):
+            output = Path(scratch) / "audit.json"
+            journal = output.with_name(output.name + ".pending")
+            with self.assertRaises(subprocess.CalledProcessError):
+                cleanup("fixture", arn, output, "https://console.example", "fixture")
+            self.assertTrue(journal.is_file())
+            self.assertFalse(output.exists())
+            with self.assertRaisesRegex(subprocess.CalledProcessError, "254"):
+                cleanup("fixture", arn, output, "https://console.example", "fixture")
+            self.assertEqual(deletes, 1)
+            outage = False
+            events.clear()
+            cleanup("fixture", arn, output, "https://console.example", "fixture")
+            self.assertEqual(deletes, 2)
+            self.assertFalse(journal.exists())
+            self.assertEqual(json.loads(output.read_text())["remaining_resources"], 0)
+            self.assertNotIn(("ec2", "stop-instances"), events)
+            self.assertNotIn(("s3api", "delete-objects"), events)
+            self.assertEqual(authoritative.call_args.args[:2], (hostname, ["ns.example"]))
+
+    def test_managed_teardown_requires_public_delegation_removal(self):
+        hostname = f"p-{'d' * 32}.run.paperplanes.sh"
+        servers = ["ns-1.awsdns-1.com", "ns-2.awsdns-2.net", "ns-3.awsdns-3.org", "ns-4.awsdns-4.co.uk"]
+        header = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+
+        def apex(cmd):
+            return len(cmd) >= 2 and cmd[-2] == "paperplanes.sh."
+
+        def resolver(*cmd, **kwargs):
+            if apex(cmd):
+                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
+            if any(arg.startswith("@") for arg in cmd):
+                return header + "\n".join(f"{hostname}. 60 IN NS {server}." for server in servers) + "\n"
+            return header
+        with self.assertRaisesRegex(ValueError, "Parent delegation still"):
+            assert_parent_delegation_removed(hostname, servers, resolver, 0)
+
+        def cleared(*cmd, **kwargs):
+            if apex(cmd):
+                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
+            if any(arg.startswith("@") for arg in cmd):
+                return header
+            return header
+        assert_parent_delegation_removed(hostname, servers, cleared, 0)
+
+    def test_mismatched_preflight_candidate_has_no_aws_side_effects(self):
+        config = {"deployment": {"instance_type": "c8i.4xlarge", "purchase": "on-demand",
+                                 "availability_zones": ["us-east-2a", "us-east-2b"], "host_count": 1,
+                                 "build_digest": "sha256:" + "a" * 64},
+                  "starter_profile": {"profile_id": "agent", "label": "Agent", "resources": {}}}
+        candidate = candidate_for(config["deployment"])
+        self.assertEqual(supported(config)["instance_types"], [candidate["instance_type"]])
+        self.assertEqual(supported(config)["purchase_options"], [candidate["purchase"]])
+        with patch("fleet_diagnostics.Gate") as gate:
+            output = checks(config, {}, dict(candidate, purchase="spot"))
+        self.assertFalse(output["ready"])
+        self.assertEqual(output["readiness"][0]["id"], "candidate")
+        gate.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
+

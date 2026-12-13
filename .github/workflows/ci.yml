@@ -19,6 +19,10 @@ jobs:
       - run: python -m unittest discover -s deploy/controller
       - run: pip install cfn-lint==1.61.0
       - run: cfn-lint -r us-east-1 us-east-2 -t deploy/controller/controller.json
+      - name: Lint the v2 controller template with fixture pins
+        run: |
+          PYTHONPATH=deploy/controller python -c 'import json; from test_provisioner import PINS, policy_fixture; from render_provisioner import template; print(json.dumps(template(policy_fixture, PINS, "https://release.example/v2.tar.gz", "a"*64, 12345)))' > "$RUNNER_TEMP/controller-v2.json"
+          cfn-lint -r us-east-1 us-east-2 -t "$RUNNER_TEMP/controller-v2.json"
   rust:
     runs-on: ubuntu-latest
     steps:

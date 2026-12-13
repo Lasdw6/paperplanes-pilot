@@ -172,6 +172,22 @@ impl<R: Runtime> Pilot<R> {
             .inspect_err(|_| call.guard = GuardDecision::Denied)?;
         call.guard = GuardDecision::Allowed;
 
+        if matches!(op, Op::FleetCapabilities | Op::FleetPreflight) {
+            if !self.fleet_operations() {
+                return Err(ErrorCode::Forbidden);
+            }
+            let mut granted: Vec<&str> =
+                guard.capabilities().iter().map(|op| op.as_str()).collect();
+            granted.push("fleet.operations.v1");
+            drop(guard);
+            let mut result = fleet::diagnostics(op, &params, request.deadline_ms).await?;
+            if op == Op::FleetCapabilities {
+                result["pilot_version"] = json!(env!("CARGO_PKG_VERSION"));
+                result["granted_operations"] = json!(granted);
+            }
+            return Ok(result);
+        }
+
         let _mutation = match &self.hosted {
             Some(hosted) if op.mutates() => {
                 Some(hosted.mutation.try_lock().map_err(|_| ErrorCode::Busy)?)
@@ -502,10 +518,16 @@ impl<R: Runtime> Handler for Pilot<R> {
             && fleet::enqueue(text, &self.identity)
     }
 
-    fn fleet_progress(&self) -> Vec<Value> {
-        self.fleet_operations()
-            .then(fleet::progress)
-            .unwrap_or_default()
+    fn fleet_progress(&self, durable_results: bool) -> Vec<Value> {
+        if self.fleet_operations() {
+            fleet::progress(durable_results)
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn fleet_reconcile_results(&self) -> bool {
+        self.fleet_operations() && fleet::durable_results_enabled()
     }
 
     async fn hosted_report(

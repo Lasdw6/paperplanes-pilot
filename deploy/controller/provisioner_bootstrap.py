@@ -1,0 +1,180 @@
+"""Install and configure the v2 provisioner using its verified release bundle."""
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import pwd
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import zipfile
+
+from bootstrap import CONF, atomic_write, digest, install_identity, request, run
+from provisioner_artifact import ARCHIVE, PILOT_VERSION, pin_from, verify
+
+STATE = Path("/var/lib/paperplanes-fleet-ops")
+LIB = Path("/usr/local/lib/pilot")
+UNITS = Path("/etc/systemd/system")
+ROOT = STATE / "private/release/deploy/terraform/aws/root"
+TF_URL = "https://releases.hashicorp.com/terraform/1.14.3/terraform_1.14.3_linux_amd64.zip"
+TF_SHA256 = "178b2a602251bb68b94732aceca2cc1023d87597cb83dba92cab31b6689edb4d"
+OPERATIONS = ("pilot.info", "fleet.capabilities.v1", "fleet.preflight.v1")
+
+
+def install_release(bundle):
+    pins = json.loads((bundle / "release.json").read_bytes())
+    with (bundle / ARCHIVE).open("rb") as archive:
+        pilot = verify(archive, pin_from(pins))
+    binary = Path("/usr/local/bin/terraform")
+    if not binary.is_file():
+        archive = request(TF_URL, 64 * 1024 * 1024)
+        if digest(archive) != TF_SHA256:
+            raise ValueError("Terraform checksum mismatch")
+        with zipfile.ZipFile(io.BytesIO(archive)) as package:
+            atomic_write(binary, package.read("terraform"), 0o755)
+    with tarfile.open(fileobj=io.BytesIO(pilot)) as package:
+        for name, path, mode in (
+            ("pilot", Path("/usr/local/bin/pilot"), 0o755),
+            ("pilot.service", UNITS / "pilot.service", 0o644),
+        ):
+            data = package.extractfile("pilot-linux-x86_64/" + name).read()
+            atomic_write(path, data, mode)
+    if run("/usr/local/bin/pilot", "version").decode().strip() != "pilot " + PILOT_VERSION:
+        raise ValueError("Pilot release does not match the controller pin")
+
+
+def private_directory(path, mode, uid=0, gid=0):
+    path.mkdir(parents=True, exist_ok=True)
+    os.chown(path, uid, gid)
+    path.chmod(mode)
+
+
+def write_json(path, value):
+    atomic_write(path, json.dumps(value, separators=(",", ":")).encode())
+
+
+def configure(config, bundle, user):
+    private_directory(STATE, 0o750, gid=user.pw_gid)
+    private_directory(STATE / "inbox", 0o700, user.pw_uid, user.pw_gid)
+    private_directory(STATE / "private", 0o700)
+    shutil.copytree(bundle / "python", STATE / "private/python", dirs_exist_ok=True)
+    private_directory(LIB, 0o755)
+    for name in ("fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh",
+                 "managed_dns.py"):
+        atomic_write(LIB / name, (bundle / name).read_bytes(), 0o755 if name == "fleet_host.py" else 0o644)
+    for name in ("pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot-controller-imds.service"):
+        atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
+
+    pins = json.loads((bundle / "release.json").read_bytes())
+    aws_home = STATE / "private"
+    module = ROOT.parents[3]
+    if not module.exists():
+        with tempfile.TemporaryDirectory(dir=aws_home) as scratch:
+            with tarfile.open(bundle / "runtime-module.tar") as package:
+                package.extractall(scratch, filter="data")
+            os.rename(scratch, module)
+    write_json(aws_home / "release.json", pins["module_commit"])
+    ssh = aws_home / "operator"
+    if not ssh.exists():
+        run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(ssh))
+    ssh_public_key = run("ssh-keygen", "-y", "-f", str(ssh)).decode().strip()
+    passkeys = CONF / "fleet-passkeys.json"
+    link_trust = CONF / "fleet-host-trust.json"
+    registration = json.loads(base64.b64decode(config["approval_passkey"], validate=True))
+    if registration.pop("format") != "paperplanes.passkey-registration.v1":
+        raise ValueError("invalid owner passkey registration")
+    registration = {field: registration[field] for field in ("credential_id", "public_key_cose", "rp_id", "origin")}
+    registration["origins"] = [registration.pop("origin")]
+    write_json(passkeys, [registration])
+    run("/usr/local/bin/pilot", "check-fleet-trust", "--trust", str(passkeys))
+    trust = base64.b64decode(config["host_trust"], validate=True)
+    atomic_write(link_trust, trust)
+    if digest(trust) != config["host_trust_sha256"]:
+        raise ValueError("runtime trust does not match the owner-reviewed fingerprint")
+
+    account, region, name = (config[key] for key in ("aws_account", "region", "name"))
+    aws = aws_home / ".aws"
+    private_directory(aws, 0o700)
+    profile_config = []
+    authority = {}
+    for phase in ("plan", "apply", "host"):
+        role = config[phase + "_role"]
+        profile_config.append(f"[profile {phase}]\nrole_arn = {role}\ncredential_source = Ec2InstanceMetadata\nregion = {region}\n")
+        authority[phase] = {"profile": phase,
+                            "session_arn_prefix": f"arn:aws:sts::{account}:assumed-role/{role.rsplit('/', 1)[1]}"}
+    authority["teardown"] = authority["apply"]
+    atomic_write(aws / "config", "\n".join(profile_config).encode())
+
+    deployment = pins["deployment"] | {
+        "name": name, "owner": config["console_account"], "account_id": account, "region": region,
+        "ami_id": pins["runtime_amis"][region], "ssh_public_key": ssh_public_key,
+        "availability_zones": config["zones"].split(","),
+        "runtime_permissions_boundary_arn": config["runtime_boundary"],
+        "endpoint": {"mode": "public", "hostname": config["hostname"], "certificate_mode": "acm-dns",
+                     "public_zone_id": config["zone_id"]},
+        "state": {"bucket": config["state_bucket"], "key": f"installations/{name}/terraform.tfstate",
+                  "region": region, "use_lockfile": True},
+    }
+    managed_dns = config["endpoint_mode"] == "managed"
+    if managed_dns:
+        deployment["endpoint"]["managed_public_zone"] = True
+    document = {
+        "account_id": config["console_account"], "pilot_id": config["attempt"], "stack_arn": config["stack_arn"],
+        "host_id": name, "profile_ref": pins["profile_ref"], "starter_profile": pins["starter_profile"],
+        "module_commit": pins["module_commit"], "bundled_module": True, "python": "/usr/bin/python3.12",
+        "teardown_parameter": config["teardown_parameter"],
+        "deployment": deployment, "authority": authority, "aws_home": str(aws_home), "passkeys": str(passkeys),
+        "host_helper": str(LIB / "fleet_host.py"),
+    }
+    write_json(CONF / "fleet-gate.json", document)
+    write_json(CONF / "fleet-host.json", {
+        **authority["host"], "ssh_key": str(ssh), "gateway_url": config["origin"],
+        "controller_cert": str(CONF / "pilot-client.pem"), "controller_key": str(CONF / "pilot-client.key"),
+        "trust_file": str(link_trust), "trust_sha256": config["host_trust_sha256"],
+        "spot_ceiling_hourly_usd": pins.get("spot_ceiling_hourly_usd"),
+    })
+    manifest = aws_home / "installation.json"
+    write_json(manifest, {"deployment": deployment})
+    sys.path.insert(0, str(LIB))
+    from fleet_gate import Gate
+    from fleet_host import Host
+
+    gate = Gate(document)
+    env = gate.environment("plan")
+    gate.runtime(env, "compile-manifest", manifest)
+    gate.runtime(env, "seed-state", manifest)
+    Host(document, json.loads((CONF / "fleet-host.json").read_bytes())).trust()
+
+
+def main():
+    os.umask(0o077)
+    config = json.loads(Path(sys.argv[1]).read_bytes())
+    bundle = Path(__file__).resolve().parent
+    try:
+        pwd.getpwnam("pilot")
+    except KeyError:
+        run("useradd", "--system", "--user-group", "--home-dir", "/var/lib/pilot", "--shell", "/sbin/nologin", "pilot")
+    user = pwd.getpwnam("pilot")
+    if not (CONF / "fleet-enabled").exists():
+        private_directory(CONF, 0o750, gid=user.pw_gid)
+        install_release(bundle)
+        configure(config, bundle, user)
+        if not (CONF / "pilot.toml").exists():
+            install_identity(config, release_installer=lambda _origin: None, operations=OPERATIONS)
+        drop_in = UNITS / "pilot.service.d"
+        private_directory(drop_in, 0o755)
+        atomic_write(drop_in / "controller.conf", b"[Unit]\nRequires=pilot-controller-imds.service\nAfter=pilot-controller-imds.service\n", 0o644)
+        atomic_write(CONF / "fleet-enabled", b"", 0o644)
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot.service")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except subprocess.CalledProcessError as error:
+        sys.exit("Provisioner bootstrap failed running " + Path(error.cmd[0]).name)
+

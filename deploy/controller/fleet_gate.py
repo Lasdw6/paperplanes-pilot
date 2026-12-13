@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import uuid
 
@@ -20,6 +21,7 @@ CONFIG = Path("/etc/pilot/fleet-gate.json")
 PILOT = "/usr/local/bin/pilot"
 LIMIT = 256 * 1024
 FORMAT = "paperplanes.fleet.execution.v1"
+NETWORK_MODE = "new-vpc"
 ACTIVE = {"preparing", "prepared", "waiting_for_confirmation", "applying", "destroying"}
 
 
@@ -69,9 +71,9 @@ def write(path, value, mode=0o600, group=None):
             Path(stage.name).unlink(missing_ok=True)
 
 
-def run(*args, cwd=None, env=None, data=None, timeout=1800):
+def run(*args, cwd=None, env=None, data=None, timeout=1800, stderr=subprocess.DEVNULL):
     return subprocess.run(args, cwd=cwd, env=env, input=data, text=True, timeout=timeout,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+                          stdout=subprocess.PIPE, stderr=stderr, check=True).stdout
 
 
 def read_request(path, config):
@@ -108,23 +110,27 @@ def deployment_for(revision, config):
         raise ValueError("reviewed revision and locally pinned deployment differ")
     if host["type"] != {"bare-metal": "metal", "nested": "nested"}.get(local["virtualization"]):
         raise ValueError("virtualization mode differs")
-    if (network["mode"] != "new-vpc" or network["egress"] != "nat"
+    if (network["mode"] != NETWORK_MODE or network["egress"] != "nat"
             or network["vpcCidr"] != local.get("vpc_cidr") or local.get("existing_network")):
         raise ValueError("this gate supports a new VPC with NAT")
     if endpoint["mode"] == "public" and (endpoint["domain"] != local["endpoint"]["hostname"]
-            or endpoint["certificateArn"] != local["endpoint"].get("public_certificate_arn")):
+            or endpoint.get("certificateArn") != local["endpoint"].get("public_certificate_arn")):
         raise ValueError("public endpoint differs")
     return {"deployment": local}
 
 
 class Gate:
-    def __init__(self, config, base=STATE):
+    def __init__(self, config, base=STATE, *, verify_paths=True):
         self.config = config
         self.base = base
         self.private = base / "private"
         self.inbox = base / "inbox"
+        self.results = base / "reconcile-results"
         self.progress = base / "progress.json"
         self.group = self.inbox.stat().st_gid
+        self.results.mkdir(mode=0o750, exist_ok=True)
+        os.chown(self.results, -1, self.group)
+        self.results.chmod(0o750)
         self.root = self.private / "release/deploy/terraform/aws/root"
         self.current = read(self.progress) if self.progress.exists() else None
         self.module_commit = config["module_commit"]
@@ -132,40 +138,73 @@ class Gate:
             raise ValueError("a full runtime commit pin is required")
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", config["host_id"]):
             raise ValueError("a pinned host identity is required")
-        for field in ("passkeys", "host_helper"):
+        for field in ("passkeys", "host_helper") if verify_paths else ():
             path = Path(config[field])
             mode = path.stat()
             if not path.is_absolute() or mode.st_uid != 0 or mode.st_mode & 0o022:
                 raise ValueError("the local gate trust and helper must be protected by the customer")
+        # A crash after committing the outbox entry can leave the shared snapshot one sequence behind.
+        for path in self.results.glob("*.json"):
+            result = read(path)
+            if (self.current and result["operation_id"] == self.current["operation_id"]
+                    and result["revision_sha256"] == self.current["revision_sha256"]
+                    and result["sequence"] > self.current["sequence"]):
+                self.save_progress({key: value for key, value in result.items() if key != "check_id"})
 
-    def emit(self, frame, phase, manifest=None):
+    def save_progress(self, progress):
+        write(self.progress, progress, mode=0o640, group=self.group)
+        self.current = progress
+
+    def emit(self, frame, phase, manifest=None, *, reason=None):
         prior = self.current
         seq = prior["sequence"] + 1 if prior and prior["operation_id"] == frame["operation_id"] else 1
         progress = {"operation_id": frame["operation_id"], "revision_sha256": frame["revision_sha256"],
                     "sequence": seq, "phase": phase}
         if manifest is not None:
             progress["manifest"] = manifest
+        if reason is not None:
+            progress["reason"] = reason
+        command = frame.get("command", {})
+        if command.get("kind") == "reconcile" and command.get("durable_result") is True:
+            check = str(uuid.UUID(command["check_id"]))
+            write(self.results / f"{check}.json", {**progress, "check_id": check}, mode=0o640, group=self.group)
         if phase == "destroying":
             write(self.base / "destroying.json", progress, mode=0o640, group=self.group)
-        write(self.progress, progress, mode=0o640, group=self.group)
-        self.current = progress
+        self.save_progress(progress)
         print(encoded({"operation_id": progress["operation_id"], "phase": phase, "time_ms": int(time.time() * 1000)}), flush=True)
 
     def environment(self, phase):
         role = self.config["authority"][phase]
         aws_files = Path(self.config["aws_home"]) / ".aws"
-        env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "AWS_CONFIG_FILE": str(aws_files / "config"),
+        env = {"HOME": str(aws_files.parent), "AWS_MAX_ATTEMPTS": "2", "PATH": "/usr/local/bin:/usr/bin:/bin", "AWS_CONFIG_FILE": str(aws_files / "config"),
                "AWS_SHARED_CREDENTIALS_FILE": str(aws_files / "credentials"), "AWS_PROFILE": role["profile"],
                "AWS_PAGER": "", "TF_IN_AUTOMATION": "1"}
+        if self.config.get("bundled_module"):
+            env["PYTHONPATH"] = str(aws_files.parent / "python")
         identity = json.loads(run("aws", "--profile", role["profile"], "--region", self.config["deployment"]["region"],
-                                  "sts", "get-caller-identity", env=env, timeout=30))
+                                  "sts", "get-caller-identity", env=env, timeout=8))
         if identity["Account"] != self.config["deployment"]["account_id"] or not identity["Arn"].startswith(role["session_arn_prefix"] + "/"):
             raise ValueError("incorrect customer runner role")
         return env
 
+    def check_iam(self):
+        self.environment("plan")
+        env = self.environment("apply")
+        deployment = self.config["deployment"]
+        tags = [{"ResourceType": "vpc", "Tags": [{"Key": "PaperplanesDeployment", "Value": deployment["name"]}]}]
+        answer = subprocess.run(
+            ["aws", "--profile", env["AWS_PROFILE"], "--region", deployment["region"], "ec2", "create-vpc",
+             "--cidr-block", deployment["vpc_cidr"], "--tag-specifications", json.dumps(tags), "--dry-run"],
+            env=env, capture_output=True, text=True, timeout=8, check=False,
+        )
+        if answer.returncode == 0 or "(DryRunOperation)" not in answer.stderr:
+            raise ValueError("IAM did not authorize the deployment-tagged EC2 dry run")
+        return "Scoped runner roles and EC2 VPC creation authorization verified"
+
     def runtime(self, env, *args):
-        return run("python3", "../deployment.py", "--profile", env["AWS_PROFILE"], *map(str, args),
-                   cwd=self.root, env=env)
+        output = {"stderr": subprocess.PIPE} if args[0] == "verify-empty" else {}
+        return run(self.config.get("python", "python3"), "../deployment.py", "--profile", env["AWS_PROFILE"], *map(str, args),
+                   cwd=self.root, env=env, **output)
 
     def terraform(self, env, *args):
         return run("terraform", *args, cwd=self.root, env=env)
@@ -180,6 +219,10 @@ class Gate:
         return state["lineage"], state["serial"]
 
     def pin_module(self):
+        if self.config.get("bundled_module"):
+            if read(self.private / "release.json") != self.module_commit or not self.root.is_dir():
+                raise ValueError("bundled module does not match the release pin")
+            return
         pin = self.private / "release.json"
         if pin.exists():
             if read(pin) != self.module_commit:
@@ -198,6 +241,32 @@ class Gate:
             os.rename(target, self.private / "release")
         write(pin, self.module_commit)
 
+    def release_teardown_fence(self, operation):
+        fence = operation / "teardown-fence.json"
+        if fence.exists() and read(fence).get("destroy_started") is not True:
+            run(self.config["host_helper"], "teardown-fence-release", str(fence), timeout=120)
+
+    def runtime_with_fence_renew(self, operation, *args, host_gone=False, **kwargs):
+        if host_gone:
+            return self.runtime(*args, **kwargs)
+        stop = threading.Event()
+        fence = operation / "teardown-fence.json"
+
+        def renew():
+            while not stop.wait(45):
+                try:
+                    run(self.config["host_helper"], "teardown-fence-renew", str(fence), timeout=120)
+                except subprocess.SubprocessError:
+                    pass
+
+        worker = threading.Thread(target=renew, daemon=True)
+        worker.start()
+        try:
+            return self.runtime(*args, **kwargs)
+        finally:
+            stop.set()
+            worker.join(timeout=5)
+
     def hook(self, action, path):
         """The independently installed helper owns private host access and protection checks."""
         result = json.loads(run(self.config["host_helper"], action, str(path), timeout=900))
@@ -210,8 +279,66 @@ class Gate:
                 raise ValueError("host verification timings were missing or invalid")
             print(encoded({"operation_id": self.current["operation_id"], **timings}), flush=True)
 
+    def controller_instance_gone(self, receipt):
+        if not receipt.exists():
+            return False
+        instance_id = read(receipt)["instance_id"]
+        if instance_id is None:
+            # The pinned receipt tracks the network resources even if RunInstances never succeeded.
+            return True
+        if not isinstance(instance_id, str) or not instance_id:
+            return False
+        env = self.environment("plan")
+        profile = env.get("AWS_PROFILE")
+        region = self.config.get("deployment", {}).get("region")
+        if not profile or not region:
+            return False
+        try:
+            response = subprocess.run(["aws", "--profile", profile, "--region", region,
+                                       "ec2", "describe-instances", "--instance-ids", instance_id, "--output", "json"],
+                                      env=env, capture_output=True, text=True, timeout=30)
+        except subprocess.SubprocessError:
+            return False
+        if response.returncode != 0:
+            return "(InvalidInstanceID.NotFound)" in response.stderr
+        reservations = json.loads(response.stdout)["Reservations"]
+        instances = [instance for row in reservations for instance in row["Instances"]]
+        return not instances or (len(instances) == 1 and instances[0]["InstanceId"] == instance_id
+                                 and instances[0]["State"]["Name"] == "terminated")
+
+    def approved_teardown(self, operation):
+        saved = operation / "original-teardown.json"
+        if not saved.exists():
+            # Operations dispatched by earlier versions have the original approval in prepared.json.
+            fence = operation / "teardown-fence.json"
+            if not fence.exists() or not any(read(fence).get(key) is True
+                                             for key in ("destroy_started", "destroy_started_pending")):
+                return None
+            exact = read(operation / "prepared.json")
+            if read(operation / "dispatch.json") != digest(exact):
+                raise ValueError("original teardown dispatch did not match its approval")
+            write(saved, exact)
+        original = json.loads(read(saved))
+        if digest((operation / "receipt.json").read_bytes()) != original["receipt_sha256"]:
+            raise ValueError("original teardown receipt did not match its approval")
+        return original
+
+    def assert_residual_teardown(self, original, candidate):
+        if original == candidate:
+            return
+        fields = ("operation_id", "revision_sha256", "aws_account_id", "region", "stack_arn", "installation",
+                  "host_id", "module_commit", "deployment_sha256", "state_lineage")
+        allowed = {(target["address"], target["id"]) for target in original["delete_targets"]}
+        if (any(original[key] != candidate[key] for key in fields)
+                or ("host_instance_id" in original and ("host_instance_id" not in candidate or
+                                                        original["host_instance_id"] != candidate["host_instance_id"]))
+                or candidate["state_serial"] < original["state_serial"]
+                or any((target["address"], target["id"]) not in allowed for target in candidate["delete_targets"])):
+            raise ValueError("residual plan did not match the original approved teardown")
+
     def prepare(self, frame, operation):
         command = frame["command"]
+        recovery = command.get("recovery") is True
         revision_json = command["revision_json"]
         if command["revision"] <= 0 or digest(revision_json) != frame["revision_sha256"]:
             raise ValueError("reviewed revision did not match")
@@ -220,111 +347,216 @@ class Gate:
         action = command["action"]
         if action not in {"apply", "teardown"}:
             raise ValueError("unknown fleet action")
-        self.pin_module()
-        env = self.environment("plan")
-        raw = operation / "deployment.json"
-        tfvars = operation / "deployment.tfvars.json"
+        fence_acquired = False
+        host_gone = False
+        try:
+            self.pin_module()
+            env = self.environment("plan")
+            raw = operation / "deployment.json"
+            tfvars = operation / "deployment.tfvars.json"
+            saved = operation / "plan.tfplan"
+            receipt = operation / "receipt.json"
+            write(raw, deployment)
+            if action == "apply":
+                if self.config.get("bundled_module"):
+                    self.check_iam()
+                self.hook("preflight", raw)
+            write(tfvars, json.loads(self.runtime(env, "compile-manifest", raw)))
+            backend = operation / "backend.hcl"
+            backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner"))
+            self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
+            lineage, serial = self.state_version(env)
+
+            plan_args = ["plan", "-input=false", "-lock-timeout=5m",
+                         "-var-file=" + str(tfvars),
+                         "-out=" + str(saved)]
+            if action == "teardown":
+                original = self.approved_teardown(operation) if recovery else None
+                plan_receipt = operation / "plan-receipt.json" if recovery and receipt.exists() else receipt
+                write(plan_receipt, json.loads(self.runtime(env, "receipt", tfvars)))
+                host_instance_id = read(receipt)["instance_id"]
+                fence_state = operation / "teardown-fence.json"
+                started = fence_state.exists() and read(fence_state).get("destroy_started") is True
+                host_gone = self.controller_instance_gone(receipt)
+                if not started and not host_gone:
+                    self.sync_teardown_fence(operation)
+                    if not (fence_state.exists() and read(fence_state).get("destroy_started") is True):
+                        self.hook("drain-check", receipt)
+                    fence_acquired = True
+                plan_args.append("-destroy")
+            self.terraform(env, *plan_args)
+            summary = json.loads(self.runtime(env, "summary", saved))
+            targets = summary["delete_targets"]
+            saved_plan = json.loads(self.terraform(env, "show", "-json", str(saved)))
+            changes = [{"address": row["address"], "action": row["change"]["actions"][0]}
+                       for row in saved_plan.get("resource_changes", [])
+                       if row["mode"] == "managed" and row["change"]["actions"] in (["create"], ["update"])]
+            if action == "teardown" and not targets and recovery and original:
+                if fence_acquired:
+                    self.release_teardown_fence(operation)
+                return False
+            if (action == "apply" and targets) or (action == "teardown" and not targets):
+                raise ValueError("saved plan has unexpected deletes")
+            cents = round(revision["estimates"]["selected"]["high"] * 100)
+            market = deployment["deployment"]["purchase"].replace("-", "_")
+            estimate = summary["monthly_base_estimate_usd"][market]
+            if action == "apply" and (estimate is None or round(estimate * 100) > cents):
+                raise ValueError("saved plan exceeds the reviewed estimate")
+            manifest = encoded({
+                "format": FORMAT, "account_id": frame["account_id"], "pilot_id": frame["pilot_id"],
+                "aws_account_id": summary["account_id"], "region": summary["region"], "stack_arn": self.config["stack_arn"],
+                "installation": summary["deployment"], "host_id": self.config["host_id"],
+                "operation_id": frame["operation_id"], "action": action,
+                "revision": command["revision"], "revision_sha256": frame["revision_sha256"], "module_commit": self.module_commit,
+                "plan_sha256": summary["plan_sha256"], "deployment_sha256": summary["deployment_sha256"],
+                "receipt_sha256": digest(plan_receipt.read_bytes()) if action == "teardown" else None,
+                **({"host_instance_id": host_instance_id} if action == "teardown" else {}),
+                "delete_targets": targets, "changes": changes, "state_lineage": lineage, "state_serial": serial,
+                "canary": "create-exec-cleanup-one" if action == "apply" else None,
+                "monthly_limit_cents": cents,
+                "estimated_monthly_cents": round(estimate * 100) if estimate is not None else None,
+                "data_origin": summary["data_origin"], "nonce": uuid.uuid4().hex,
+                "expires_at_ms": int(time.time() * 1000) + 900_000,
+            })
+            if action == "teardown" and original:
+                self.assert_residual_teardown(original, json.loads(manifest))
+            write(operation / "prepared.json", manifest)
+            if recovery:
+                (operation / "dispatch.json").unlink(missing_ok=True)
+            self.emit(frame, "prepared", manifest)
+        except Exception as error:
+            if fence_acquired and not host_gone:
+                try:
+                    self.release_teardown_fence(operation)
+                except Exception as release_error:
+                    raise error from release_error
+            raise
+
+    def teardown_approval(self, operation):
+        local = operation / "teardown-confirmation.json"
+        parameter = self.config.get("teardown_parameter")
+        if not parameter:
+            return read(local) if local.exists() else None
+        try:
+            env = self.environment("plan")
+            result = run("aws", "--profile", env["AWS_PROFILE"], "--region", self.config["deployment"]["region"],
+                         "ssm", "get-parameter", "--name", parameter, "--output", "json", env=env, timeout=10)
+            return json.loads(result)["Parameter"]["Value"]
+        except subprocess.SubprocessError:
+            return None
+
+    def finish_teardown(self, frame, operation, manifest, env, host_gone):
         saved = operation / "plan.tfplan"
         receipt = operation / "receipt.json"
-        write(raw, deployment)
-        if action == "apply":
-            self.hook("preflight", raw)
-        write(tfvars, json.loads(self.runtime(env, "compile-manifest", raw)))
-        backend = operation / "backend.hcl"
-        backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner"))
-        self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
-        lineage, serial = self.state_version(env)
+        plan_receipt = receipt if digest(receipt.read_bytes()) == manifest["receipt_sha256"] else operation / "plan-receipt.json"
+        try:
+            self.runtime_with_fence_renew(
+                operation,
+                env, "destroy", saved, "--sha256", manifest["plan_sha256"],
+                "--receipt", plan_receipt, "--receipt-sha256", manifest["receipt_sha256"], host_gone=host_gone,
+            )
+        except subprocess.CalledProcessError:
+            if not self.finish_detached_address(env, plan_receipt, manifest):
+                raise
+        self.runtime(env, "verify-empty", receipt)
+        if not self.revoke_completed_host(frame, operation, receipt):
+            # The destroy plan already ran. Only the completion path may retry.
+            self.emit(frame, "recovery_required")
+        return True
 
-        plan_args = ["plan", "-input=false", "-lock-timeout=5m",
-                     "-var-file=" + str(tfvars),
-                     "-out=" + str(saved)]
-        if action == "teardown":
-            write(receipt, json.loads(self.runtime(env, "receipt", tfvars)))
-            self.hook("drain-check", receipt)
-            plan_args.append("-destroy")
-        self.terraform(env, *plan_args)
-        summary = json.loads(self.runtime(env, "summary", saved))
-        targets = summary["delete_targets"]
-        saved_plan = json.loads(self.terraform(env, "show", "-json", str(saved)))
-        changes = [{"address": row["address"], "action": row["change"]["actions"][0]}
-                   for row in saved_plan.get("resource_changes", [])
-                   if row["mode"] == "managed" and row["change"]["actions"] in (["create"], ["update"])]
-        if (action == "apply" and targets) or (action == "teardown" and not targets):
-            raise ValueError("saved plan has unexpected deletes")
-        cents = round(revision["estimates"]["selected"]["high"] * 100)
-        market = deployment["deployment"]["purchase"].replace("-", "_")
-        estimate = summary["monthly_base_estimate_usd"][market]
-        if action == "apply" and (estimate is None or round(estimate * 100) > cents):
-            raise ValueError("saved plan exceeds the reviewed estimate")
-        manifest = encoded({
-            "format": FORMAT, "account_id": frame["account_id"], "pilot_id": frame["pilot_id"],
-            "aws_account_id": summary["account_id"], "region": summary["region"], "stack_arn": self.config["stack_arn"],
-            "installation": summary["deployment"], "host_id": self.config["host_id"],
-            "operation_id": frame["operation_id"], "action": action,
-            "revision": command["revision"], "revision_sha256": frame["revision_sha256"], "module_commit": self.module_commit,
-            "plan_sha256": summary["plan_sha256"], "deployment_sha256": summary["deployment_sha256"],
-            "receipt_sha256": digest(receipt.read_bytes()) if action == "teardown" else None,
-            "delete_targets": targets, "changes": changes, "state_lineage": lineage, "state_serial": serial,
-            "canary": "create-exec-cleanup-one" if action == "apply" else None,
-            "monthly_limit_cents": cents,
-            "estimated_monthly_cents": round(estimate * 100) if estimate is not None else None,
-            "data_origin": summary["data_origin"], "nonce": uuid.uuid4().hex,
-            "expires_at_ms": int(time.time() * 1000) + 900_000,
-        })
-        write(operation / "prepared.json", manifest)
-        self.emit(frame, "prepared", manifest)
+    def sync_teardown_fence(self, operation):
+        fence_state = operation / "teardown-fence.json"
+        if not fence_state.exists():
+            return
+        state = read(fence_state)
+        if state.get("destroy_started") is True:
+            return
+        if state.get("destroy_started_pending") is True:
+            self.hook("teardown-fence-begin", fence_state)
+
+    def verify_execute_approvals(self, frame, operation, exact, manifest, command):
+        if (command["manifest"] != exact or manifest["revision_sha256"] != frame["revision_sha256"]
+                or manifest["expires_at_ms"] <= time.time() * 1000):
+            raise ValueError("approval did not match prepared bytes or expired")
+        run(PILOT, "verify-fleet-approval", "--trust", self.config["passkeys"],
+            data=encoded({"manifest": exact, "assertion": command["assertion"]}), timeout=5)
+        if manifest["action"] == "teardown":
+            independently_approved = self.teardown_approval(operation)
+            if (not independently_approved or independently_approved == "unapproved"
+                    or (self.config.get("teardown_parameter") and independently_approved != digest(exact))):
+                if self.current["phase"] != "waiting_for_confirmation":
+                    self.emit(frame, "waiting_for_confirmation")
+                return False
+            if independently_approved != digest(exact):
+                raise ValueError("local destructive approval does not match this manifest")
+        return True
+
+    def teardown_destroy_can_resume(self, operation, frame, exact, manifest, host_gone):
+        fence_state = operation / "teardown-fence.json"
+        dispatch = operation / "dispatch.json"
+        if manifest["action"] != "teardown" or not dispatch.exists() or read(dispatch) != digest(exact):
+            return False
+        if frame["revision_sha256"] != manifest["revision_sha256"] or frame["operation_id"] != operation.name:
+            return False
+        if host_gone:
+            return True
+        if not fence_state.exists():
+            return False
+        self.sync_teardown_fence(operation)
+        return read(fence_state).get("destroy_started") is True
 
     def execute(self, frame, operation):
         command = frame["command"]
         exact = read(operation / "prepared.json")
         manifest = json.loads(exact)
         fence = operation / "dispatch.json"
-        if fence.exists():
-            self.emit(frame, "recovery_required")
-            return True
-        if (command["manifest"] != exact or manifest["revision_sha256"] != frame["revision_sha256"]
-                or manifest["expires_at_ms"] <= time.time() * 1000):
-            raise ValueError("approval did not match prepared bytes or expired")
-        run(PILOT, "verify-fleet-approval", "--trust", self.config["passkeys"],
-            data=encoded({"manifest": exact, "assertion": command["assertion"]}), timeout=5)
-        saved = operation / "plan.tfplan"
+        if not self.verify_execute_approvals(frame, operation, exact, manifest, command):
+            return False
         receipt = operation / "receipt.json"
         tfvars = operation / "deployment.tfvars.json"
         action = manifest["action"]
-        if action == "teardown":
-            independently_approved = operation / "teardown-confirmation.json"
-            if not independently_approved.exists():
-                if self.current["phase"] != "waiting_for_confirmation":
-                    self.emit(frame, "waiting_for_confirmation")
-                return False
-            if read(independently_approved) != digest(exact):
-                raise ValueError("local destructive approval does not match this manifest")
-            self.hook("drain-check", receipt)
-        env = self.environment(action)
-        if action == "apply":
-            self.hook("preflight", operation / "deployment.json")
-        if self.state_version(env) != (manifest["state_lineage"], manifest["state_serial"]):
-            raise ValueError("state changed after the saved plan was prepared")
-        if manifest["expires_at_ms"] <= time.time() * 1000:
-            raise ValueError("approval expired during verification")
-        write(fence, digest(exact))
-        self.emit(frame, "destroying" if action == "teardown" else "applying")
-        if action == "teardown":
-            try:
-                self.runtime(env, "destroy", saved, "--sha256", manifest["plan_sha256"],
-                             "--receipt", receipt, "--receipt-sha256", manifest["receipt_sha256"])
-            except subprocess.CalledProcessError:
-                if not self.finish_detached_address(env, receipt, manifest):
-                    raise
-            self.runtime(env, "verify-empty", receipt)
-            self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
-            self.emit(frame, "empty")
-        else:
-            self.runtime(env, "apply-approved", saved, "--sha256", manifest["plan_sha256"])
-            handoff = self.capture_handoff(env, operation, tfvars)
-            self.hook("enroll-and-verify", handoff)
-            self.emit(frame, "verified")
-        return True
+        host_gone = action == "teardown" and self.controller_instance_gone(receipt)
+        resuming = fence.exists()
+        if resuming and not self.teardown_destroy_can_resume(operation, frame, exact, manifest, host_gone):
+            self.emit(frame, "recovery_required")
+            return True
+        try:
+            fence_state = operation / "teardown-fence.json"
+            started = fence_state.exists() and read(fence_state).get("destroy_started") is True
+            if action == "teardown":
+                if not started and not host_gone:
+                    self.hook("drain-check", receipt)
+                original = self.approved_teardown(operation)
+                if original:
+                    self.assert_residual_teardown(original, manifest)
+                elif digest(receipt.read_bytes()) != manifest["receipt_sha256"]:
+                    raise ValueError("original teardown receipt did not match its approval")
+            env = self.environment(action)
+            if action == "apply":
+                self.hook("preflight", operation / "deployment.json")
+            if self.state_version(env) != (manifest["state_lineage"], manifest["state_serial"]):
+                raise ValueError("state changed after the saved plan was prepared")
+            if manifest["expires_at_ms"] <= time.time() * 1000:
+                raise ValueError("approval expired during verification")
+            if action == "teardown" and not original:
+                write(operation / "original-teardown.json", exact)
+            if not resuming:
+                write(fence, digest(exact))
+            self.emit(frame, "destroying" if action == "teardown" else "applying")
+            if action == "teardown":
+                if not started and not host_gone:
+                    self.hook("teardown-fence-begin", fence_state)
+                return self.finish_teardown(frame, operation, manifest, env, host_gone)
+            else:
+                self.runtime(env, "apply-approved", operation / "plan.tfplan", "--sha256", manifest["plan_sha256"])
+                handoff = self.capture_handoff(env, operation, tfvars)
+                self.hook("enroll-and-verify", handoff)
+                self.emit(frame, "verified")
+            return True
+        except Exception:
+            if action == "teardown" and not host_gone:
+                self.release_teardown_fence(operation)
+            raise
 
     def finish_detached_address(self, env, receipt, manifest):
         """Recover an approved NAT address after the rest of Terraform destroy completed."""
@@ -393,59 +625,168 @@ class Gate:
                         "manifest_sha256": digest(manifest)})
         return handoff
 
+    def completion_retry(self, operation, command):
+        path = operation / f"{command}-retry.json"
+        return read(path) if path.exists() else {"attempts": 0, "after": 0}
+
+    def defer_completion(self, frame, operation, command, error, reason):
+        attempts = self.completion_retry(operation, command)["attempts"] + 1
+        delay = min(15 * (2 ** min(attempts - 1, 4)), 240)
+        write(operation / f"{command}-retry.json", {"attempts": attempts, "after": time.time() + delay})
+        print(encoded({"operation_id": operation.name, "command": command, "failure": type(error).__name__,
+                       "attempt": attempts, "retry_seconds": delay}), flush=True)
+        if attempts >= 3 and (getattr(self, "current", None) or {}).get("reason") != reason:
+            # Report the obstacle without completing the pending reconcile request.
+            self.emit({key: frame[key] for key in ("operation_id", "revision_sha256")}, "recovery_required", reason=reason)
+        return False
+
+    def revoke_completed_host(self, frame, operation, receipt):
+        exact = read(operation / "original-teardown.json")
+        try:
+            self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            return self.defer_completion(frame, operation, "teardown-complete", error, "host_revocation_unconfirmed")
+        (operation / "teardown-complete-retry.json").unlink(missing_ok=True)
+        self.emit(frame, "empty")
+        return True
+
+    def complete_approved_teardown(self, frame, operation):
+        original = self.approved_teardown(operation)
+        if not original:
+            return None
+        if (original["operation_id"], original["revision_sha256"]) != (frame["operation_id"], frame["revision_sha256"]):
+            raise ValueError("teardown completion did not match the original approval")
+        retry_path = operation / "verify-empty-retry.json"
+        if any(time.time() < self.completion_retry(operation, command)["after"] for command in ("verify-empty", "teardown-complete")):
+            return False
+
+        def inconclusive(error):
+            return self.defer_completion(frame, operation, "verify-empty", error, "verify_empty_inconclusive")
+
+        receipt = operation / "receipt.json"
+        try:
+            env = self.environment("teardown")
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return inconclusive(error)
+        try:
+            self.runtime(env, "verify-empty", receipt)
+        except subprocess.CalledProcessError as error:
+            if error.returncode == 1:
+                # The pinned Runtime validates the bound receipt before making either of these reports.
+                detail = (error.stderr or "").strip()
+                if detail == "Terraform still tracks resources in this deployment.":
+                    retry_path.unlink(missing_ok=True)
+                    return None
+                if detail == "Expected a post-destroy state with the same lineage and a newer serial.":
+                    try:
+                        state = json.loads(self.terraform(env, "state", "pull"))
+                        if (state["lineage"] == original["state_lineage"] and state["serial"] >= original["state_serial"]
+                                and any(row["mode"] == "managed" and row["instances"] for row in state["resources"])):
+                            retry_path.unlink(missing_ok=True)
+                            return None
+                    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as state_error:
+                        return inconclusive(state_error)
+                try:
+                    inventory = json.loads(error.stdout or "null")
+                except ValueError:
+                    inventory = None
+                if (isinstance(inventory, dict) and inventory.get("empty") is False
+                        and isinstance(inventory.get("remaining"), list) and inventory["remaining"]):
+                    retry_path.unlink(missing_ok=True)
+                    return None
+            return inconclusive(error)
+        except (OSError, subprocess.SubprocessError) as error:
+            return inconclusive(error)
+        retry_path.unlink(missing_ok=True)
+        return self.revoke_completed_host(frame, operation, receipt)
+
     def reconcile(self, frame, operation):
         exact = read(operation / "prepared.json")
-        if read(operation / "dispatch.json") != digest(exact):
-            return
         manifest = json.loads(exact)
         if manifest["action"] == "teardown":
-            receipt = operation / "receipt.json"
-            if digest(receipt.read_bytes()) != manifest["receipt_sha256"]:
-                return
-            self.runtime(self.environment("teardown"), "verify-empty", receipt)
-            self.hook("verify-revoked", self.teardown_handoff(operation, receipt, exact))
-            self.emit(frame, "empty")
-        else:
-            handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
-            self.hook("verify-enrollment", handoff)
-            self.emit(frame, "verified")
+            return self.complete_approved_teardown(frame, operation)
+        if read(operation / "dispatch.json") != digest(exact):
+            return
+        handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
+        self.hook("verify-enrollment", handoff)
+        self.emit(frame, "verified")
 
     def step(self, frame):
         operation = self.private / frame["operation_id"]
-        kind = frame["command"]["kind"]
+        command = frame["command"]
+        kind = command["kind"]
         prior = self.current
+        recovery_prepare = kind == "prepare" and command.get("recovery") is True
+        durable_result = kind == "reconcile" and command.get("durable_result") is True
         if kind == "prepare":
-            if (prior and prior["phase"] in ACTIVE) or operation.exists():
+            if not recovery_prepare and ((prior and prior["phase"] in ACTIVE) or operation.exists()):
                 return True
-            self.emit(frame, "preparing")
-            operation.mkdir(mode=0o700)
+            if recovery_prepare and prior and prior["phase"] == "empty" and prior["operation_id"] == frame["operation_id"]:
+                return True
+            if not operation.exists():
+                operation.mkdir(mode=0o700)
         elif not prior or prior["operation_id"] != frame["operation_id"] or prior["revision_sha256"] != frame["revision_sha256"]:
             return True
         try:
             if kind == "prepare":
-                self.prepare(frame, operation)
-            elif kind == "execute" and prior["phase"] in {"prepared", "waiting_for_confirmation"}:
-                if prior["phase"] == "waiting_for_confirmation" and not (operation / "teardown-confirmation.json").exists():
-                    return False
+                if recovery_prepare and command["action"] == "teardown":
+                    complete = self.complete_approved_teardown(frame, operation)
+                    if complete is not None:
+                        return complete
+                if not recovery_prepare:
+                    self.emit(frame, "preparing")
+                return self.prepare(frame, operation) is not False
+            elif kind == "execute" and prior["phase"] in {"prepared", "waiting_for_confirmation", "recovery_required"}:
+                if prior["phase"] == "waiting_for_confirmation" and not self.config.get("teardown_parameter"):
+                    if not (operation / "teardown-confirmation.json").exists():
+                        return False
                 return self.execute(frame, operation)
-            elif kind == "reconcile" and prior["phase"] in {"quarantined", "recovery_required"}:
-                done = operation / ("checked-" + str(uuid.UUID(frame["command"]["check_id"])))
-                if done.exists():
+            elif kind == "reconcile" and (durable_result or prior["phase"] in {"quarantined", "recovery_required"}):
+                check = str(uuid.UUID(command["check_id"]))
+                done = operation / f"checked-{check}"
+                if durable_result and ((self.results / f"{check}.json").exists() or (operation / f"ack-{check}").exists()):
                     return True
-                write(done, True)
-                self.reconcile(frame, operation)
+                if not durable_result and done.exists():
+                    return True
+                if prior["phase"] in {"quarantined", "recovery_required"} and self.reconcile(frame, operation) is False:
+                    return False
                 if self.current is prior:
-                    self.emit(frame, prior["phase"])
+                    self.emit(frame, prior["phase"], prior.get("manifest"))
+                if not durable_result:
+                    write(done, True)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            if durable_result and (self.results / f"{command['check_id']}.json").exists():
+                # Restart from the already committed result if saving its snapshot failed.
+                raise
             tool = Path(error.cmd[0]).name if isinstance(error, subprocess.CalledProcessError) else None
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
                            "failure": type(error).__name__, "tool": tool}), flush=True)
             self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required")
         return True
 
+    def acknowledge_result(self, path):
+        frame = read(path)
+        check = str(uuid.UUID(frame["check_id"]))
+        operation = str(uuid.UUID(frame["operation_id"]))
+        if (frame["type"] != "fleet.operation.reconcile.ack" or path.name != f"ack-{check}.json"
+                or frame["account_id"] != self.config["account_id"] or frame["pilot_id"] != self.config["pilot_id"]):
+            raise ValueError("acknowledgment does not match the local installation")
+        pending = self.results / f"{check}.json"
+        if not pending.exists():
+            return
+        result = read(pending)
+        if any(result[key] != frame[key] for key in ("operation_id", "revision_sha256", "sequence", "check_id")):
+            raise ValueError("acknowledgment does not match the committed result")
+        write(self.private / operation / f"ack-{check}", True)
+        pending.unlink(missing_ok=True)
+
     def process_inbox(self, path):
         try:
-            frame = read_request(path, self.config)
+            if path.name.startswith("ack-"):
+                self.acknowledge_result(path)
+                frame = None
+            else:
+                frame = read_request(path, self.config)
         except FileNotFoundError:
             return
         except OSError as error:
@@ -454,7 +795,7 @@ class Gate:
         except (ValueError, KeyError, TypeError):
             pass
         else:
-            if self.step(frame):
+            if frame is None or self.step(frame):
                 path.unlink(missing_ok=True)
             return
         rejected = self.private / "rejected"

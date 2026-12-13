@@ -91,6 +91,52 @@ def check_endpoint(document):
             raise ValueError('private health check failed')
 
 
+FENCE_LEASE_MS = 120_000
+
+
+def retained_inventory(items):
+    for item in items:
+        if 'ppr.ignore' in item.get('labels', {}) or item.get('state') not in {'deleted', 'terminated'}:
+            raise ValueError('host still has protected or retained sandboxes')
+
+
+def teardown_fence_release(fence_token):
+    runtime('DELETE', 'admission/teardown-fence', 'admin',
+            {'fence_token': fence_token, 'lease_ms': FENCE_LEASE_MS})
+
+
+def teardown_fence_view(operation_id):
+    view = runtime('POST', 'admission/teardown-fence', 'admin',
+                   {'operation_id': operation_id, 'lease_ms': FENCE_LEASE_MS})
+    try:
+        retained_inventory(view['inventory']['items'])
+    except ValueError:
+        if not view.get('destroy_started'):
+            teardown_fence_release(view['fence_token'])
+        raise
+    return view
+
+
+def begin_teardown_fence(document):
+    try:
+        view = runtime('POST', 'admission/teardown-fence/destroy-started', 'admin',
+                       {'fence_token': document['fence_token'], 'lease_ms': FENCE_LEASE_MS})
+    except HTTPError as error:
+        if error.code != 409:
+            raise
+        try:
+            detail = json.load(error)
+        except ValueError:
+            raise error
+        # Runtime uses this conflict for an inactive fence or a stale token. Acquire is scoped
+        # to the operation and refuses to replace a live fence owned by another operation.
+        fault = detail.get('error') if isinstance(detail, dict) else None
+        if not isinstance(fault, dict) or fault.get('code') != 'teardown_draining':
+            raise
+        return {'verified': False, 'reacquire': True}
+    return {'verified': True, 'fence': view}
+
+
 def smoke(document):
     operation = str(uuid.UUID(document['operation_id']))
     check_endpoint(document)
@@ -132,7 +178,7 @@ def smoke(document):
 def main():
     os.umask(0o077)
     action = sys.argv[1]
-    document = json.loads(sys.stdin.read(196_609)) if action != 'drain' else {}
+    document = json.loads(sys.stdin.read(196_609))
     if action == 'enroll':
         enroll(document)
     elif action == 'probe':
@@ -144,10 +190,20 @@ def main():
         if result['operation_id'] != document['operation_id'] or not result['cleaned']:
             raise ValueError('sandbox probe is unfinished')
     elif action == 'drain':
-        # The local admin inventory includes workloads created outside the console.
-        for item in runtime('GET', 'sandboxes')['items']:
-            if 'ppr.ignore' in item.get('labels', {}) or item.get('state') not in {'deleted', 'terminated'}:
-                raise ValueError('host still has protected or retained sandboxes')
+        view = teardown_fence_view(document['operation_id'])
+        print(json.dumps({'verified': True, 'fence': view}))
+        return
+    elif action == 'teardown-fence-renew':
+        view = runtime('PUT', 'admission/teardown-fence', 'admin',
+                       {'fence_token': document['fence_token'], 'lease_ms': FENCE_LEASE_MS})
+        print(json.dumps({'verified': True, 'fence': view}))
+        return
+    elif action == 'teardown-fence-release':
+        runtime('DELETE', 'admission/teardown-fence', 'admin',
+                {'fence_token': document['fence_token'], 'lease_ms': FENCE_LEASE_MS})
+    elif action == 'teardown-fence-begin':
+        print(json.dumps(begin_teardown_fence(document)))
+        return
     else:
         raise ValueError('unknown host operation')
     print('{"verified":true}')

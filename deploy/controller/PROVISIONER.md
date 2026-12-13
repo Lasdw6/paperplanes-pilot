@@ -1,0 +1,178 @@
+# AWS provisioner controller v2
+
+The connection stack installs Pilot v0.1.0-alpha.5, Terraform 1.14.3, the pinned
+runtime module and the fleet approval gate. It creates a customer-owned
+SSE-S3 bucket with versioning, public access blocking, a TLS-only policy and
+native S3 state locking. The controller has no inbound access.
+
+## Launch
+
+In guided AWS setup, enroll an approval passkey. The browser exports its
+public key directly from the authenticator. Paste the downloaded pin into
+`ApprovalPasskey` in CloudFormation. Keep the passkey itself with the account
+owner.
+
+Supply two distinct availability zones in the selected region. In the default
+managed endpoint mode, guided setup supplies a hostname under
+`run.paperplanes.sh` and the stack creates its public Route 53 hosted zone in
+your AWS account. After your Pilot enrolls, the console verifies and delegates
+the four nameservers. ACM and runtime records stay in the customer zone.
+Choose `byo` in CloudFormation to enter your own hostname and public zone ID.
+For private endpoints, use the runtime's existing private setup.
+The stack creates the certificate, state bucket, IAM roles, SSH key and runner.
+The AWS identity launching the stack needs permission to create its resources
+and acknowledge named IAM roles. The initial template supports one runtime
+in a new VPC with NAT and public HTTPS through an ALB.
+
+Provide the base64-encoded hosted enrollment document in `HostedTrust` and
+its independently verified SHA-256 in `HostedTrustSha256`. Use your account's
+pinned data-signing and authorizer keys, the installation ID shown in guided
+setup, the exact data origin and the primary availability zone. Verify the
+account, host, origin and release profile before submitting the document.
+These are public pins. Leave TLS private keys, AWS credentials and passkey
+private keys out of CloudFormation entirely.
+
+The instance role authenticates the controller enrollment and can assume
+three customer-account roles. The plan role can read the scoped inventory and
+state and take the Terraform lock. The apply role can provision or remove the
+specific runtime installation. Compute writes use installation tags, IAM
+writes use exact names and the runtime role's permissions boundary, and Route
+53 record changes use the fixed hosted zone, record names and types. The host
+role can use SSM to reach tagged runtime instances and read quota and backend
+metadata. An instance firewall rule restricts IMDS credentials to root.
+Pilot runs unprivileged and sends filesystem requests to the root-owned gate.
+AWS IAM permissions stay on the customer controller.
+
+## Readiness and approval
+
+Send a v0 Pilot request with operation `fleet.capabilities.v1` and empty
+parameters to get the live readiness and supported settings. Use
+`fleet.preflight.v1` with `instance_type`, `purchase` and ordered
+`availability_zones` for the exact candidate. Both return the shapes defined
+in [the fleet diagnostics contract](../../contracts/pilot-protocol/v1/fleet-capabilities.json).
+An EC2 dry run confirms tag-scoped VPC authorization. EC2 offering and Service
+Quotas checks confirm the configured type and available regional vCPU quota.
+Offerings confirm that a type is sold in an AZ. They cannot guarantee available
+capacity at launch.
+The `dns_delegation` check compares public DNS with the exact Route 53
+nameservers before the gate prepares or applies a managed endpoint.
+
+Preparation still compiles the locally pinned inputs and saves an exact
+Terraform plan. The customer approves the saved manifest with the enrolled
+passkey. The root gate verifies that assertion against its AWS-side trust pin
+and checks the state lineage, serial and saved plan hash before applying.
+
+The runtime Pilot policy advertises sandbox creation for the pinned profile.
+The hosted controller path checks the locally enrolled host and profile
+authority. Hosted data tokens and DPoP bind command access to one sandbox
+and generation, and the SDK talks directly to the runtime. Legacy Pilot
+guest exec and file operations stay disabled. The legacy create RPC cannot
+create a sandbox from an enrolled hosted profile.
+
+## Remove an installation
+
+Empty the runtime and prepare a Fleet teardown in the console. Review the
+exact manifest and approve it with the owner passkey. Write the SHA-256 of the
+exact reviewed manifest to the stack's `TeardownApprovalParameter` using your
+AWS identity. The controller can read that parameter. Only the customer's
+AWS identity can write it. Keep the controller enrolled while the gate acquires
+the runtime teardown fence, destroys the approved resources, verifies the
+original cleanup receipt, and revokes the runtime host certificate. Wait until
+Fleet shows **Teardown verified** (`empty`), then select **Retire controller**
+in Settings. For a managed endpoint,
+verify public DNS no longer delegates to the Route 53 nameserver set (the
+cleanup tool rechecks this) and allow the 60-second parent TTL to elapse
+before deleting the hosted zone. The console marks teardown in its
+delegation inventory, removes parent NS records, and exposes
+`/api/setup/self-hosted/aws/managed-dns/teardown` when public delegation is
+gone. Use the reviewed stack ARN with:
+
+```sh
+python3 deploy/controller/delete_provisioner.py --profile customer --stack-arn "$stack_arn"
+```
+
+The cleanup tool verifies empty Terraform state and tagged runtime inventory,
+asks for the exact ARN, stops the controller, clears state versions, deletes
+the stack and rechecks its tracked resources and the runtime tags. It writes
+`aws-cleanup-audit.json` only after those checks pass.
+
+CloudFormation owns `StatusRole` and `ManagedRuntimeZone` in the provisioner
+stack. If someone deletes the stack directly while the controller is still
+enrolled, CloudFormation removes the role the console uses to inspect Route 53.
+The console then checks the saved nameserver set directly. It retires the
+delegation after at least three consecutive negative checks spanning 15 minutes.
+An authoritative response resets that window. Routine removal retires the
+controller and clears the parent delegation before stack deletion.
+
+When a stack update switches to BYO or replaces its hosted zone, the verifier
+uses `GetHostedZone` on the saved zone ID. The status role can read zone
+metadata by ID after those updates. Existing stacks whose role can only read
+the current zone use the same DNS evidence window if that read is denied.
+
+Use **Emergency revoke** in Settings when the controller must be disconnected
+immediately. The console requires a typed confirmation, a reason, and a
+passkey approval. This cuts off controller-driven teardown and can remove the
+managed DNS delegation while AWS resources remain. The console marks the fleet
+as abandoned and records the revocation. Open account setup to review the
+recorded resources, stack ARN, and `PaperplanesDeployment` inventory tag. Use
+**Abandon fleet and take over cleanup** and give a separate passkey approval
+before replacing the connection. Stack deletion also removes the status role
+the console uses to check that stack.
+
+Review and clean up the runtime resources in the customer account before
+removing the provisioner stack. Once the tagged inventory is empty, use the
+same reviewed stack ARN and append `--abandoned-fleet` to the cleanup command.
+Pass `--console-origin` and an account access key via `--access-key`, or set
+`PPR_CONSOLE_ORIGIN` and `PPR_ACCESS_KEY`. The console must confirm approved
+abandonment for the exact stack. The tool checks tagged inventory, the exact
+runtime IAM role and instance profile, and the runtime records in configured
+BYO Route 53 zones. It reports remaining resources for manual removal and
+allows stale Terraform state after those checks pass. The existing managed
+DNS clearance and stack ARN confirmation still apply.
+
+## Build a release
+
+Pilot `v0.1.0-alpha.5` must pass the release reliability gate and be publicly
+released before the template can go live. The renderer downloads the published
+archive anonymously from GitHub and verifies its exact size and SHA-256
+before rendering. Use a Git checkout containing the reviewed runtime module
+commit and stage the approved x86-64 AWS Session Manager plugin RPM. Supply
+a release pins JSON document with these fields:
+
+- `pilot_artifact` with `version` set to `v0.1.0-alpha.5`, exact `bytes` and
+  lowercase `sha256` from the reviewed release artifact.
+- `runtime_amis` mapping supported regions to reviewed Canonical Ubuntu AMI IDs.
+- `deployment` with the fixed runtime contract fields. Include contract version
+  1, host count 1, instance type, virtualization, purchase, sandbox volume and
+  capacity, VPC CIDR, management and guest egress, runtime and Pilot artifact
+  pins, plus the profile revision and build digests. The stack supplies account,
+  region, installation name, endpoint, state, zones, boundary and SSH public key.
+- `profile_ref` and `starter_profile` with the approved profile ID, label and
+  resource limits. Set `spot_ceiling_hourly_usd` for a Spot release.
+
+```sh
+python3 deploy/controller/render_provisioner.py \
+  --runtime-tree "$runtime_tree" --runtime-commit "$runtime_commit" \
+  --release-pins "$verified_pins" \
+  --session-plugin-rpm "$verified_session_plugin_rpm" \
+  --bundle-url "$release_https_url" --output-dir dist/aws-provisioner
+```
+
+Upload the exact bundle to the HTTPS URL. Run the same command again with
+`--publish-template s3://BUCKET/KEY` to publish the template. The publish step
+requires versioning and verifies the public Pilot archive and public bundle
+before uploading. The installer verifies the bundle, the inner Pilot
+archive and Terraform against their respective pins. The bundle includes
+the hash-pinned Linux Python wheels' contents for manifest validation.
+
+For a disposable acceptance run, render with `--test-origin` pointing to an
+isolated console's Pilot gateway with end-to-end mTLS. Use AWS profile
+`baselayer` in `us-east-2`, a dedicated installation tag and a separate
+`test.run.paperplanes.sh` or `run-test.paperplanes.sh` DNS namespace.
+Exercise readiness, preflight, passkey approval, hosted API create with the
+customer key and direct runtime exec. Record the time from stack launch to the
+first command. Verify Cloudflare has zero test delegation records and add
+that evidence to the generated AWS cleanup audit after the approved teardown.
+
+See [FLEET.md](FLEET.md) for the manual controller and recovery procedures.
+

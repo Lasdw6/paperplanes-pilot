@@ -34,6 +34,8 @@ enum Command {
         action: Action,
         revision: u32,
         revision_json: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recovery: bool,
     },
     Execute {
         manifest: String,
@@ -41,6 +43,8 @@ enum Command {
     },
     Reconcile {
         check_id: Uuid,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        durable_result: bool,
     },
 }
 
@@ -74,6 +78,30 @@ struct Progress {
     phase: Phase,
     #[serde(skip_serializing_if = "Option::is_none")]
     manifest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    check_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<RecoveryReason>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RecoveryReason {
+    VerifyEmptyInconclusive,
+    HostRevocationUnconfirmed,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ResultAck {
+    #[serde(rename = "type")]
+    message_type: String,
+    account_id: String,
+    pilot_id: String,
+    operation_id: Uuid,
+    revision_sha256: String,
+    sequence: u32,
+    check_id: Uuid,
 }
 
 fn sha256(value: &str) -> String {
@@ -93,13 +121,29 @@ pub fn enabled() -> bool {
         && Path::new(STATE).join("inbox").is_dir()
 }
 
+pub fn durable_results_enabled() -> bool {
+    Path::new(STATE).join("reconcile-results").is_dir()
+}
+
 pub fn enqueue(text: &str, identity: &Identity) -> bool {
     enabled() && enqueue_in(&Path::new(STATE).join("inbox"), text, identity).unwrap_or(false)
 }
 
 fn enqueue_in(inbox: &Path, text: &str, identity: &Identity) -> std::io::Result<bool> {
     let Ok(request) = serde_json::from_str::<Request>(text) else {
-        return Ok(false);
+        let Ok(ack) = serde_json::from_str::<ResultAck>(text) else {
+            return Ok(false);
+        };
+        if ack.message_type != "fleet.operation.reconcile.ack"
+            || ack.account_id != identity.account_id
+            || ack.pilot_id != identity.pilot_id
+            || !digest(&ack.revision_sha256)
+            || ack.sequence == 0
+        {
+            return Ok(false);
+        }
+        let path = inbox.join(format!("ack-{}.json", ack.check_id));
+        return persist(inbox, &path, &serde_json::to_vec(&ack)?);
     };
     if request.message_type != "fleet.operation.request"
         || request.account_id != identity.account_id
@@ -130,15 +174,18 @@ fn enqueue_in(inbox: &Path, text: &str, identity: &Identity) -> std::io::Result<
         {
             "execute".to_owned()
         }
-        Command::Reconcile { check_id } => format!("reconcile-{check_id}"),
+        Command::Reconcile { check_id, .. } => format!("reconcile-{check_id}"),
         _ => return Ok(false),
     };
     let path = inbox.join(format!("{}.{kind}.json", request.operation_id));
-    let contents = serde_json::to_vec(&request)?;
+    persist(inbox, &path, &serde_json::to_vec(&request)?)
+}
+
+fn persist(inbox: &Path, path: &Path, contents: &[u8]) -> std::io::Result<bool> {
     let mut file = tempfile::NamedTempFile::new_in(inbox)?;
-    file.write_all(&contents)?;
+    file.write_all(contents)?;
     file.as_file().sync_all()?;
-    match file.persist_noclobber(&path) {
+    match file.persist_noclobber(path) {
         Ok(_) => {
             #[cfg(unix)]
             fs::File::open(inbox)?.sync_all()?;
@@ -155,6 +202,55 @@ fn enqueue_in(inbox: &Path, text: &str, identity: &Identity) -> std::io::Result<
     }
 }
 
+pub async fn diagnostics(
+    op: pilot_proto::Op,
+    params: &pilot_proto::Params,
+    deadline_ms: u64,
+) -> Result<Value, pilot_proto::ErrorCode> {
+    use pilot_proto::ErrorCode;
+    #[cfg(unix)]
+    {
+        use std::time::Duration;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixStream;
+
+        let timeout = Duration::from_millis(
+            deadline_ms
+                .saturating_sub(pilot_proto::unix_ms())
+                .min(30_000),
+        );
+        tokio::time::timeout(timeout, async {
+            let mut socket = UnixStream::connect(Path::new(STATE).join("diagnostics.sock"))
+                .await
+                .map_err(|_| ErrorCode::RuntimeUnavailable)?;
+            let mut request = serde_json::to_vec(&json!({"op": op, "params": params}))
+                .map_err(|_| ErrorCode::Internal)?;
+            request.push(b'\n');
+            socket
+                .write_all(&request)
+                .await
+                .map_err(|_| ErrorCode::RuntimeUnavailable)?;
+            let mut result = Vec::new();
+            socket
+                .take(32 * 1024)
+                .read_to_end(&mut result)
+                .await
+                .map_err(|_| ErrorCode::RuntimeUnavailable)?;
+            serde_json::from_slice::<Value>(&result)
+                .ok()
+                .filter(Value::is_object)
+                .ok_or(ErrorCode::ResultUnavailable)
+        })
+        .await
+        .map_err(|_| ErrorCode::DeadlineExceeded)?
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (op, params, deadline_ms);
+        Err(ErrorCode::RuntimeUnavailable)
+    }
+}
+
 fn read_progress(path: &Path) -> Option<Progress> {
     let mut contents = Vec::new();
     fs::File::open(path)
@@ -165,6 +261,8 @@ fn read_progress(path: &Path) -> Option<Progress> {
     let progress: Progress = serde_json::from_slice(&contents).ok()?;
     if progress.sequence == 0
         || !digest(&progress.revision_sha256)
+        || (progress.reason.is_some()
+            && (!matches!(progress.phase, Phase::RecoveryRequired) || progress.check_id.is_some()))
         || match &progress.manifest {
             Some(manifest) => {
                 !matches!(progress.phase, Phase::Prepared) || manifest.len() > DOCUMENT_LIMIT
@@ -177,34 +275,128 @@ fn read_progress(path: &Path) -> Option<Progress> {
     Some(progress)
 }
 
-pub fn progress() -> Vec<Value> {
+pub fn progress(durable_results: bool) -> Vec<Value> {
     if !enabled() {
         return Vec::new();
     }
-    progress_in(Path::new(STATE))
+    progress_in(Path::new(STATE), durable_results)
 }
 
-fn progress_in(state: &Path) -> Vec<Value> {
-    let Some(current) = read_progress(&state.join("progress.json")) else {
-        return Vec::new();
-    };
+fn progress_in(state: &Path, durable_results: bool) -> Vec<Value> {
+    let current = read_progress(&state.join("progress.json"));
+    let mut results = Vec::new();
+    if durable_results && let Ok(entries) = fs::read_dir(state.join("reconcile-results")) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Some(result) = read_progress(&path)
+                && let Some(check) = result.check_id
+                && path
+                    .file_name()
+                    .is_some_and(|name| name == format!("{check}.json").as_str())
+            {
+                results.push(result);
+            }
+        }
+        results.sort_by_key(|result| (result.sequence, result.check_id));
+    }
     let mut frames = Vec::new();
-    if matches!(current.phase, Phase::Empty)
-        && let Some(prior) = read_progress(&state.join("destroying.json"))
+    if let Some(prior) = read_progress(&state.join("destroying.json"))
         && matches!(prior.phase, Phase::Destroying)
-        && prior.operation_id == current.operation_id
-        && prior.revision_sha256 == current.revision_sha256
-        && prior.sequence < current.sequence
+        && results.iter().chain(current.iter()).any(|progress| {
+            matches!(progress.phase, Phase::RecoveryRequired | Phase::Empty)
+                && prior.operation_id == progress.operation_id
+                && prior.revision_sha256 == progress.revision_sha256
+                && prior.sequence < progress.sequence
+        })
     {
         frames.push(json!({"type": "fleet.operation.progress", "progress": prior}));
     }
-    frames.push(json!({"type": "fleet.operation.progress", "progress": current}));
+    let snapshot_pending = current.as_ref().is_some_and(|snapshot| {
+        results.iter().any(|result| {
+            result.operation_id == snapshot.operation_id
+                && result.revision_sha256 == snapshot.revision_sha256
+        })
+    });
+    // Leave room for the heartbeat and other messages in the gateway ingress window.
+    for result in results.into_iter().take(8) {
+        frames.push(json!({"type": "fleet.operation.reconcile.result", "progress": result}));
+    }
+    if !snapshot_pending && let Some(current) = current {
+        frames.push(json!({"type": "fleet.operation.progress", "progress": current}));
+    }
     frames
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_replays_result_until_the_gate_consumes_a_durable_ack() {
+        let state = tempfile::tempdir().unwrap();
+        let results = state.path().join("reconcile-results");
+        let inbox = state.path().join("inbox");
+        fs::create_dir(&results).unwrap();
+        fs::create_dir(&inbox).unwrap();
+        let check = Uuid::new_v4();
+        let operation = Uuid::new_v4();
+        let sha = "a".repeat(64);
+        let result = json!({ "operation_id": operation, "check_id": check, "revision_sha256": sha,
+            "phase": "verified", "sequence": 4 });
+        let saved = results.join(format!("{check}.json"));
+        fs::write(&saved, result.to_string()).unwrap();
+        let newer = json!({ "operation_id": operation, "revision_sha256": sha,
+            "phase": "recovery_required", "sequence": 5 });
+        fs::write(state.path().join("progress.json"), newer.to_string()).unwrap();
+        let progress = || progress_in(state.path(), true);
+        let frame = json!({ "type": "fleet.operation.reconcile.result", "progress": result });
+        assert_eq!(progress(), vec![frame.clone()]);
+        assert_eq!(progress(), vec![frame.clone()]); // Reconnect before the acknowledgment arrives.
+        let identity = Identity {
+            account_id: "alice".to_owned(),
+            pilot_id: Uuid::new_v4().to_string(),
+        };
+        let ack = json!({ "type": "fleet.operation.reconcile.ack", "account_id": identity.account_id,
+            "pilot_id": identity.pilot_id, "operation_id": operation, "check_id": check, "revision_sha256": sha,
+            "sequence": 4 });
+        assert!(enqueue_in(&inbox, &ack.to_string(), &identity).unwrap());
+        assert!(enqueue_in(&inbox, &ack.to_string(), &identity).unwrap());
+        let queued = fs::read(inbox.join(format!("ack-{check}.json"))).unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&queued).unwrap(), ack);
+        assert_eq!(progress(), vec![frame]); // Restart between the durable ACK and gate consumption.
+        fs::remove_file(&saved).unwrap();
+        assert_eq!(
+            progress(),
+            vec![json!({"type": "fleet.operation.progress", "progress": newer})]
+        );
+    }
+
+    #[test]
+    fn console_fleet_commands_round_trip_through_the_inbox() {
+        let fixture = include_str!("../../../contracts/fleet-operation-requests.ndjson");
+        let cases = fixture.lines().collect::<Vec<_>>();
+        assert_eq!(cases.len(), 5);
+        for (index, wire) in cases.into_iter().enumerate() {
+            let inbox = tempfile::tempdir().unwrap();
+            let expected: Value = serde_json::from_str(wire).unwrap();
+            let identity = Identity {
+                account_id: expected["account_id"].as_str().unwrap().into(),
+                pilot_id: expected["pilot_id"].as_str().unwrap().into(),
+            };
+            assert!(enqueue_in(inbox.path(), wire, &identity).unwrap(), "{wire}");
+            let entry = fs::read_dir(inbox.path()).unwrap().next().unwrap().unwrap();
+            let stored: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+            assert_eq!(stored, expected);
+            if index == 0 {
+                assert!(stored["command"].get("recovery").is_none());
+                let mut explicit = expected.clone();
+                explicit["command"]["recovery"] = json!(false);
+                assert!(enqueue_in(inbox.path(), &explicit.to_string(), &identity).unwrap());
+            } else if index == 1 {
+                assert_eq!(stored["command"]["recovery"], json!(true));
+            }
+        }
+    }
 
     #[test]
     fn publishes_destroying_before_empty_even_on_the_same_heartbeat() {
@@ -216,13 +408,19 @@ mod tests {
         event["sequence"] = json!(5);
         let snapshot = state.path().join("progress.json");
         fs::write(&snapshot, event.to_string()).unwrap();
-        let frames = progress_in(state.path());
+        let frames = progress_in(state.path(), false);
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0]["progress"]["phase"], "destroying");
         assert_eq!(frames[1]["progress"]["phase"], "empty");
+        event["phase"] = json!("recovery_required");
+        fs::write(&snapshot, event.to_string()).unwrap();
+        let frames = progress_in(state.path(), false);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["progress"]["phase"], "destroying");
+        assert_eq!(frames[1]["progress"]["phase"], "recovery_required");
         event["operation_id"] = json!(Uuid::new_v4());
         fs::write(snapshot, event.to_string()).unwrap();
-        assert_eq!(progress_in(state.path()).len(), 1);
+        assert_eq!(progress_in(state.path(), false).len(), 1);
     }
 
     #[test]

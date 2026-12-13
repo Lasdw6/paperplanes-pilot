@@ -1,0 +1,244 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://paperplanes.dev/contracts/pilot-protocol/v1/fleet-capabilities.json",
+  "title": "Paperplanes Pilot fleet diagnostics v1",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/capabilities"
+    },
+    {
+      "$ref": "#/$defs/preflight"
+    }
+  ],
+  "$defs": {
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "ok",
+        "detail",
+        "remediation"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^(iam_permissions|state_backend|terraform|approval_gate|trust|dns_delegation|az_availability|candidate|quota:[a-z0-9.-]{1,32})$"
+        },
+        "ok": {
+          "type": "boolean"
+        },
+        "detail": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "remediation": {
+          "type": "string",
+          "maxLength": 512
+        }
+      }
+    },
+    "candidate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "instance_type",
+        "purchase",
+        "availability_zones"
+      ],
+      "properties": {
+        "instance_type": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$"
+        },
+        "purchase": {
+          "enum": [
+            "on-demand",
+            "spot"
+          ]
+        },
+        "availability_zones": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+          }
+        }
+      }
+    },
+    "starter_profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "profile_id",
+        "label",
+        "resources",
+        "image_digest"
+      ],
+      "properties": {
+        "profile_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1
+        },
+        "image_digest": {
+          "type": "string",
+          "pattern": "^sha256:[a-f0-9]{64}$"
+        },
+        "resources": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "slots",
+            "cpu_millis",
+            "memory_bytes",
+            "disk_bytes"
+          ],
+          "properties": {
+            "slots": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "cpu_millis": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "memory_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "disk_bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          }
+        }
+      }
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "pilot_version",
+        "granted_operations",
+        "readiness",
+        "supported"
+      ],
+      "properties": {
+        "pilot_version": {
+          "type": "string",
+          "minLength": 1
+        },
+        "granted_operations": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "type": "string"
+          }
+        },
+        "readiness": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/check"
+          }
+        },
+        "dns_delegation": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["hostname", "zone_id", "name_servers"],
+          "properties": {
+            "hostname": { "type": "string", "maxLength": 64, "format": "hostname" },
+            "zone_id": { "type": "string", "pattern": "^Z[A-Z0-9]{1,31}$" },
+            "name_servers": {
+              "type": "array",
+              "minItems": 4,
+              "maxItems": 4,
+              "uniqueItems": true,
+              "items": { "type": "string", "pattern": "^ns-[0-9]+\\.awsdns-[0-9]+\\.(com|net|org|co\\.uk)$" }
+            }
+          }
+        },
+        "supported": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "max_hosts",
+            "network_modes",
+            "purchase_options",
+            "instance_types",
+            "starter_profiles"
+          ],
+          "properties": {
+            "max_hosts": {
+              "const": 1
+            },
+            "network_modes": {
+              "const": [
+                "new_vpc"
+              ]
+            },
+            "purchase_options": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "enum": [
+                  "on-demand",
+                  "spot"
+                ]
+              }
+            },
+            "instance_types": {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": {
+                "type": "string"
+              }
+            },
+            "starter_profiles": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/starter_profile"
+              }
+            }
+          }
+        }
+      }
+    },
+    "preflight": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "ready",
+        "readiness"
+      ],
+      "properties": {
+        "ready": {
+          "type": "boolean"
+        },
+        "readiness": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/check"
+          }
+        }
+      }
+    }
+  }
+}
