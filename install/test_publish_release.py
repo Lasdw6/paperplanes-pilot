@@ -64,12 +64,15 @@ elif endpoint == release:
             log('rollback-read')
         elif 'delayed-publish-applied' not in entries:
             log('delayed-publish-applied')
-            draft = False
+        writes = [event for event in entries if event in ('draft=true', 'delayed-publish-applied')]
+        draft = writes[-1] == 'draft=true'
     print(json.dumps({'id': 42, 'draft': draft, 'tag_name': version}))
 elif endpoint == release + '/assets?per_page=100':
     assets = [asset(root / 'SHA256SUMS', 10), asset(root / os.environ['ARTIFACT'], 11)]
     if 'attached' in entries:
         assets.append(asset(root / report_name, 12))
+    if mode == 'partial-jq':
+        assets.append(asset(root / 'extra', 13))
     mutate = (mode.startswith('before:') and 'attached' in entries) or (mode.startswith('after:') and not draft)
     if mutate:
         change = mode.split(':', 1)[1]
@@ -99,8 +102,7 @@ else:
 PARTIAL_JQ = '''#!/bin/bash
 set -euo pipefail
 if [[ "$MUTATION" == partial-jq && "$*" == *'@tsv'* ]]; then
-    printf '10\tSHA256SUMS\t%s\tsha256:%s\n' "$(wc -c < "$FIXTURE/SHA256SUMS")" \\
-      "$(sha256sum "$FIXTURE/SHA256SUMS" | cut -d ' ' -f 1)"
+    "$REAL_JQ" "$@" | head -n 2
     exit 5
 fi
 exec "$REAL_JQ" "$@"
@@ -186,5 +188,6 @@ class PublishReleaseTest(unittest.TestCase):
 
     def test_a_partial_asset_listing_is_rejected_before_downloading_anything(self):
         run, entries = self.publish("partial-jq")
-        self.assertNotEqual(run.returncode, 0)
+        self.assertNotEqual(run.returncode, 0, entries)
         self.assertFalse(any(event.startswith("download:") for event in entries), entries)
+        self.assertNotIn("draft=false", entries)
