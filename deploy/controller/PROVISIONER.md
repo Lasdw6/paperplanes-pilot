@@ -75,9 +75,11 @@ Empty the runtime and prepare a Fleet teardown in the console. Review the
 exact manifest and approve it with the owner passkey. Write the SHA-256 of the
 exact reviewed manifest to the stack's `TeardownApprovalParameter` using your
 AWS identity. The controller can read that parameter. Only the customer's
-AWS identity can write it. After the gate acquires the runtime teardown admission fence, confirms the
-fenced inventory is empty,
-revoke the controller enrollment in the console. For a managed endpoint,
+AWS identity can write it. Keep the controller enrolled while the gate acquires
+the runtime teardown fence, destroys the approved resources, verifies the
+original cleanup receipt, and revokes the runtime host certificate. Wait until
+Fleet shows **Teardown verified** (`empty`), then select **Retire controller**
+in Settings. For a managed endpoint,
 verify public DNS no longer delegates to the Route 53 nameserver set (the
 cleanup tool rechecks this) and allow the 60-second parent TTL to elapse
 before deleting the hosted zone. The console marks teardown in its
@@ -93,6 +95,12 @@ The cleanup tool verifies empty Terraform state and tagged runtime inventory,
 asks for the exact ARN, stops the controller, clears state versions, deletes
 the stack and rechecks its tracked resources and the runtime tags. It writes
 `aws-cleanup-audit.json` only after those checks pass.
+
+Use **Emergency revoke** in Settings when the controller must be disconnected
+immediately. The console requires a typed confirmation, a reason, and a
+passkey approval. This cuts off controller-driven teardown and can remove the
+managed DNS delegation while AWS resources remain. Any remaining resources
+must be verified and cleaned up in the customer's AWS account.
 
 ## Build a release
 

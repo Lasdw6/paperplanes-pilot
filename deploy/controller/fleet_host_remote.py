@@ -111,9 +111,30 @@ def teardown_fence_view(operation_id):
     try:
         retained_inventory(view['inventory']['items'])
     except ValueError:
-        teardown_fence_release(view['fence_token'])
+        if not view.get('destroy_started'):
+            teardown_fence_release(view['fence_token'])
         raise
     return view
+
+
+def begin_teardown_fence(document):
+    try:
+        view = runtime('POST', 'admission/teardown-fence/destroy-started', 'admin',
+                       {'fence_token': document['fence_token'], 'lease_ms': FENCE_LEASE_MS})
+    except HTTPError as error:
+        if error.code != 409:
+            raise
+        try:
+            detail = json.load(error)
+        except ValueError:
+            raise error
+        # Runtime uses this conflict for an inactive fence or a stale token. Acquire is scoped
+        # to the operation and refuses to replace a live fence owned by another operation.
+        fault = detail.get('error') if isinstance(detail, dict) else None
+        if not isinstance(fault, dict) or fault.get('code') != 'teardown_draining':
+            raise
+        return {'verified': False, 'reacquire': True}
+    return {'verified': True, 'fence': view}
 
 
 def smoke(document):
@@ -181,9 +202,7 @@ def main():
         runtime('DELETE', 'admission/teardown-fence', 'admin',
                 {'fence_token': document['fence_token'], 'lease_ms': FENCE_LEASE_MS})
     elif action == 'teardown-fence-begin':
-        view = runtime('POST', 'admission/teardown-fence/destroy-started', 'admin',
-                       {'fence_token': document['fence_token'], 'lease_ms': FENCE_LEASE_MS})
-        print(json.dumps({'verified': True, 'fence': view}))
+        print(json.dumps(begin_teardown_fence(document)))
         return
     else:
         raise ValueError('unknown host operation')

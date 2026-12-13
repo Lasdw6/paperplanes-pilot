@@ -71,9 +71,9 @@ def write(path, value, mode=0o600, group=None):
             Path(stage.name).unlink(missing_ok=True)
 
 
-def run(*args, cwd=None, env=None, data=None, timeout=1800):
+def run(*args, cwd=None, env=None, data=None, timeout=1800, stderr=subprocess.DEVNULL):
     return subprocess.run(args, cwd=cwd, env=env, input=data, text=True, timeout=timeout,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+                          stdout=subprocess.PIPE, stderr=stderr, check=True).stdout
 
 
 def read_request(path, config):
@@ -182,8 +182,9 @@ class Gate:
         return "Scoped runner roles and EC2 VPC creation authorization verified"
 
     def runtime(self, env, *args):
+        output = {"stderr": subprocess.PIPE} if args[0] == "verify-empty" else {}
         return run(self.config.get("python", "python3"), "../deployment.py", "--profile", env["AWS_PROFILE"], *map(str, args),
-                   cwd=self.root, env=env)
+                   cwd=self.root, env=env, **output)
 
     def terraform(self, env, *args):
         return run("terraform", *args, cwd=self.root, env=env)
@@ -603,11 +604,36 @@ class Gate:
         if (original["operation_id"], original["revision_sha256"]) != (frame["operation_id"], frame["revision_sha256"]):
             raise ValueError("teardown completion did not match the original approval")
         receipt = operation / "receipt.json"
-        env = self.environment("teardown")
+        try:
+            env = self.environment("teardown")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            return False
         try:
             self.runtime(env, "verify-empty", receipt)
-        except subprocess.CalledProcessError:
-            return None
+        except subprocess.CalledProcessError as error:
+            if error.returncode == 1:
+                # The pinned Runtime validates the bound receipt before making either of these reports.
+                detail = (error.stderr or "").strip()
+                if detail == "Terraform still tracks resources in this deployment.":
+                    return None
+                if detail == "Expected a post-destroy state with the same lineage and a newer serial.":
+                    try:
+                        state = json.loads(self.terraform(env, "state", "pull"))
+                        if (state["lineage"] == original["state_lineage"] and state["serial"] >= original["state_serial"]
+                                and any(row["mode"] == "managed" and row["instances"] for row in state["resources"])):
+                            return None
+                    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                        return False
+                try:
+                    inventory = json.loads(error.stdout or "null")
+                except ValueError:
+                    inventory = None
+                if (isinstance(inventory, dict) and inventory.get("empty") is False
+                        and isinstance(inventory.get("remaining"), list) and inventory["remaining"]):
+                    return None
+            return False
+        except (OSError, subprocess.SubprocessError):
+            return False
         exact = read(operation / "original-teardown.json")
         try:
             self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))

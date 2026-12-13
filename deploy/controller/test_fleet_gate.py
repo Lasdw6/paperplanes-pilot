@@ -1,4 +1,5 @@
 import hashlib
+import io
 import json
 from pathlib import Path
 import os
@@ -6,6 +7,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from urllib.error import HTTPError
 from unittest.mock import Mock, call, patch
 import uuid
 
@@ -526,7 +528,7 @@ class GateTests(unittest.TestCase):
             def runtime(_env, action, *_args):
                 nonlocal destroyed
                 if action == "verify-empty" and not destroyed:
-                    raise subprocess.CalledProcessError(1, ["verify-empty"])
+                    raise subprocess.CalledProcessError(1, ["verify-empty"], stderr="Terraform still tracks resources in this deployment.")
                 if action == "destroy":
                     destroyed = True
                 return {"compile-manifest": "{}", "backend": "backend",
@@ -606,6 +608,71 @@ class GateTests(unittest.TestCase):
             self.assertEqual(read(operation / "teardown-handoff.json"), {
                 "instance_id": instance, "operation_id": operation.name, "manifest_sha256": digest(original),
             })
+
+    def test_inconclusive_aws_verification_keeps_recovery_request_for_completion(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            wire = (Path(__file__).resolve().parents[2] / "contracts/fleet-operation-requests.ndjson").read_text().splitlines()[1]
+            frame = json.loads(wire)
+            gate = Gate.__new__(Gate)
+            gate.private = Path(scratch)
+            gate.config = {key: frame[key] for key in ("account_id", "pilot_id")}
+            gate.current = {**frame, "phase": "recovery_required"}
+            operation = gate.private / frame["operation_id"]
+            operation.mkdir()
+            receipt = operation / "receipt.json"
+            write(receipt, {"instance_id": "i-0123456789abcdef0"})
+            write(operation / "original-teardown.json", encoded({
+                "operation_id": operation.name, "revision_sha256": frame["revision_sha256"], "receipt_sha256": digest(receipt.read_bytes()),
+            }))
+            request = gate.private / f"{operation.name}.prepare.json"
+            request.write_text(wire)
+            gate.environment = Mock(return_value={})
+            gate.runtime = Mock(side_effect=[subprocess.CalledProcessError(1, ["verify-empty"], stderr="AWS request timed out"), "{}"])
+            gate.prepare, gate.emit, gate.hook = Mock(), Mock(), Mock()
+            gate.process_inbox(request)
+            self.assertTrue(request.exists())
+            gate.prepare.assert_not_called()
+            gate.emit.assert_not_called()
+            gate.process_inbox(request)
+            self.assertFalse(request.exists())
+            gate.emit.assert_called_once_with(frame, "empty")
+
+    def test_stale_pending_fence_reacquires_for_the_same_operation_and_preserves_started_fence(self):
+        for already_started in (False, True):
+            with self.subTest(already_started=already_started), tempfile.TemporaryDirectory() as scratch:
+                operation = Path(scratch) / str(uuid.uuid4())
+                operation.mkdir()
+                host = Host.__new__(Host)
+                host.account, host.region, host.name = "123456789012", "us-east-2", "fleet"
+                instance = "i-0123456789abcdef0"
+                write(operation / "receipt.json", {"instance_id": instance, "account_id": host.account,
+                                                  "region": host.region, "name": host.name})
+                fence = operation / "teardown-fence.json"
+                write(fence, {"operation_id": operation.name, "fence_token": "old",
+                              "destroy_started": False, "destroy_started_pending": True})
+                host.cache = operation / "cache.json"
+                write(host.cache, {"instance_id": instance, "host_key": "fixture"})
+                host.instance = Mock()
+                host.api = Mock(return_value={"verified": True})
+                expired = HTTPError("http://fixture", 409, "Conflict", None,
+                                    io.BytesIO(b'{"error":{"code":"teardown_draining"}}'))
+                recovered = {"operation_id": operation.name, "fence_token": "fresh",
+                             "destroy_started": already_started, "inventory": {"items": []}}
+                started = {**recovered, "destroy_started": True}
+
+                def remote(_instance, action, _key, request):
+                    if action == "drain":
+                        return {"verified": True, "fence": fleet_host_remote.teardown_fence_view(request["operation_id"])}
+                    return fleet_host_remote.begin_teardown_fence(request)
+
+                host.remote = Mock(side_effect=remote)
+                responses = [expired, recovered] + ([] if already_started else [started])
+                with patch("fleet_host_remote.runtime", side_effect=responses) as runtime:
+                    host.teardown_fence("teardown-fence-begin", fence)
+                self.assertEqual(read(fence), started)
+                host.api.assert_called_once()
+                self.assertEqual(runtime.call_args_list[1].args[3]["operation_id"], operation.name)
+                self.assertEqual(runtime.call_count, 2 if already_started else 3)
 
     def test_recovery_reconstructs_handoff_without_replaying_apply(self):
         with tempfile.TemporaryDirectory() as scratch:

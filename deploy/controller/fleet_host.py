@@ -346,10 +346,19 @@ requests_per_minute = 60
         if action == 'teardown-fence-begin':
             write(fence_path, {**fence, 'destroy_started_pending': True, 'operation_id': fence_path.parent.name})
         result = self.remote(instance_id, action, key, document)
+        if action == 'teardown-fence-begin' and result.get('reacquire') is True:
+            self.drain(fence_path.parent / 'receipt.json')
+            replacement = read(fence_path)
+            if replacement['operation_id'] != fence_path.parent.name:
+                raise ValueError('replacement fence belongs to another operation')
+            if replacement['destroy_started']:
+                return
+            write(fence_path, {**replacement, 'destroy_started_pending': True})
+            result = self.remote(instance_id, action, key, replacement)
+        if result.get('verified') is not True:
+            raise ValueError('teardown fence operation failed')
         if action in {'teardown-fence-renew', 'teardown-fence-begin'}:
             write(fence_path, result['fence'])
-        elif result.get('verified') is not True:
-            raise ValueError('teardown fence operation failed')
 
 
 def main():
