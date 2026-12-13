@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from shutil import which
 import subprocess
 import tempfile
 import unittest
@@ -50,12 +51,20 @@ if args[1:3] == ['-X', 'PATCH']:
     log(args[5])
     if mode == 'publish-reply-lost' and args[5] == 'draft=false':
         sys.exit(1)
+    if mode == 'late-publish' and args[5] == 'draft=false':
+        sys.exit(1)
     sys.exit()
 endpoint = args[1]
 draft = 'draft=false' not in entries or 'draft=true' in entries
 if endpoint == 'repos/example/test/releases?per_page=100':
     print(json.dumps([[{'id': 42, 'draft': draft, 'tag_name': version}]]))
 elif endpoint == release:
+    if mode == 'late-publish' and 'draft=true' in entries:
+        if 'rollback-read' not in entries:
+            log('rollback-read')
+        elif 'delayed-publish-applied' not in entries:
+            log('delayed-publish-applied')
+            draft = False
     print(json.dumps({'id': 42, 'draft': draft, 'tag_name': version}))
 elif endpoint == release + '/assets?per_page=100':
     assets = [asset(root / 'SHA256SUMS', 10), asset(root / os.environ['ARTIFACT'], 11)]
@@ -73,6 +82,8 @@ elif endpoint == release + '/assets?per_page=100':
 elif endpoint.startswith('repos/example/test/releases/assets/'):
     name = {'10': 'SHA256SUMS', '11': os.environ['ARTIFACT'], '12': report_name}[endpoint.rsplit('/', 1)[-1]]
     assert args[-1] == 'Accept: application/octet-stream'
+    if mode == 'partial-jq':
+        log('download:' + name)
     sys.stdout.buffer.write((root / name).read_bytes())
 elif endpoint == 'repos/example/test/git/ref/tags/' + version:
     assert 'attached' in entries
@@ -83,6 +94,16 @@ elif endpoint == 'repos/example/test/git/tags/' + tag:
     print(json.dumps({'sha': tag, 'object': {'type': 'commit', 'sha': '3' * 40 if changed else commit}}))
 else:
     raise AssertionError(args)
+'''
+
+PARTIAL_JQ = '''#!/bin/bash
+set -euo pipefail
+if [[ "$MUTATION" == partial-jq && "$*" == *'@tsv'* ]]; then
+    printf '10\tSHA256SUMS\t%s\tsha256:%s\n' "$(wc -c < "$FIXTURE/SHA256SUMS")" \\
+      "$(sha256sum "$FIXTURE/SHA256SUMS" | cut -d ' ' -f 1)"
+    exit 5
+fi
+exec "$REAL_JQ" "$@"
 '''
 
 
@@ -97,6 +118,10 @@ class PublishReleaseTest(unittest.TestCase):
                 script = root / tool
                 script.write_text(FAKE_API)
                 script.chmod(0o755)
+            for tool, code in (("sleep", "#!/bin/bash\nexit 0\n"), ("jq", PARTIAL_JQ)):
+                script = root / tool
+                script.write_text(code)
+                script.chmod(0o755)
             binary = b"attested artifact"
             (root / self.artifact).write_bytes(binary)
             digest = hashlib.sha256(binary).hexdigest()
@@ -108,7 +133,8 @@ class PublishReleaseTest(unittest.TestCase):
             record = root / "record.json"
             record.write_text("[]")
             environment = {**os.environ, "PATH": str(root) + ":" + os.environ["PATH"], "FIXTURE": str(root),
-                           "MUTATION": mutation, "ARTIFACT": self.artifact, "GH_TOKEN": "test-only"}
+                           "MUTATION": mutation, "ARTIFACT": self.artifact, "GH_TOKEN": "test-only",
+                           "REAL_JQ": which("jq")}
             run = subprocess.run(["bash", str(Path(__file__).with_name("publish-release.sh")),
                                   str(root / "download"), "example/test", "v1.2.3", "1" * 40, str(report),
                                   "example", self.artifact], env=environment, capture_output=True, text=True)
@@ -152,3 +178,13 @@ class PublishReleaseTest(unittest.TestCase):
         run, entries = self.publish("publish-reply-lost")
         self.assertNotEqual(run.returncode, 0)
         self.assertEqual(entries[-2:], ["draft=false", "draft=true"])
+
+    def test_redrafts_again_when_the_delayed_publish_lands_after_the_first_read(self):
+        run, entries = self.publish("late-publish")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertEqual(entries[-5:], ["draft=false", "draft=true", "rollback-read", "delayed-publish-applied", "draft=true"])
+
+    def test_a_partial_asset_listing_is_rejected_before_downloading_anything(self):
+        run, entries = self.publish("partial-jq")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertFalse(any(event.startswith("download:") for event in entries), entries)

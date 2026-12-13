@@ -21,20 +21,35 @@ release_path="repos/$repository/releases/$release_id"
 report_name="$version.md"
 publish_pending=0
 
+draft_confirmed() {
+    timeout 5 gh api "$release_path" -H 'Cache-Control: no-cache' |
+        jq -e --argjson id "$release_id" '.id == $id and .draft == true' >/dev/null
+}
+
 on_exit() {
     local status=$?
     trap - EXIT
     if (( publish_pending )); then
         trap '' HUP INT TERM
         echo "Publication verification failed. Reverting release ID $release_id to draft." >&2
-        local attempt
-        for attempt in 1 2 3; do
-            if gh api -X PATCH "$release_path" -F draft=true >/dev/null &&
-                gh api "$release_path" | jq -e --argjson id "$release_id" '.id == $id and .draft == true' >/dev/null; then
-                exit 1
+        local poll confirmed=false
+        timeout 5 gh api -X PATCH "$release_path" -F draft=true >/dev/null || true
+        # A lost response can leave the original publication PATCH in flight.
+        # Recheck for two minutes, even when the first read shows a draft.
+        for ((poll = 0; poll <= 24; poll++)); do
+            if draft_confirmed; then
+                confirmed=true
+            else
+                echo "Release ID $release_id did not read as a draft. Reverting it again." >&2
+                timeout 5 gh api -X PATCH "$release_path" -F draft=true >/dev/null || true
+                confirmed=false
+                if draft_confirmed; then confirmed=true; fi
             fi
+            if (( poll < 24 )); then sleep 5; fi
         done
-        echo "Could not confirm rollback to draft for release ID $release_id. Inspect the release immediately." >&2
+        if [[ "$confirmed" != true ]]; then
+            echo "Could not confirm rollback to draft for release ID $release_id. Inspect the release immediately." >&2
+        fi
         exit 1
     fi
     exit "$status"
@@ -87,6 +102,11 @@ assert_inventory() {
 assert_release true
 expected_inventory=$(inventory)
 mkdir -p -- "$directory"
+asset_rows="$directory.asset-rows.tsv"
+jq -r '.[] | [.id,.name,.size,.digest] | @tsv' <<< "$expected_inventory" > "$asset_rows" ||
+    fail 'Could not enumerate the verified draft assets'
+asset_count=$(jq -er 'length' <<< "$expected_inventory")
+[[ "$(wc -l < "$asset_rows")" -eq "$asset_count" ]] || fail 'Draft asset listing is incomplete'
 while IFS=$'\t' read -r id name size digest; do
     if [[ "$name" != SHA256SUMS && "$name" != "$report_name" ]]; then
         printf '%s\n' "$@" | grep -Fxq -- "$name" || fail "Unexpected draft asset: $name"
@@ -94,7 +114,7 @@ while IFS=$'\t' read -r id name size digest; do
     gh api "repos/$repository/releases/assets/$id" -H 'Accept: application/octet-stream' > "$directory/$name"
     [[ "$(wc -c < "$directory/$name")" -eq "$size" &&
         "sha256:$(sha256sum "$directory/$name" | cut -d ' ' -f 1)" == "$digest" ]] || fail "Downloaded asset changed: $name"
-done < <(jq -r '.[] | [.id,.name,.size,.digest] | @tsv' <<< "$expected_inventory")
+done < "$asset_rows"
 
 bash "$(dirname -- "$0")/verify-release-assets.sh" "$directory" "$repository" "$version" "$commit" "$report" "$@"
 digest=$(awk -v file="$binary" '$2 == file { print $1 }' "$directory/SHA256SUMS")
