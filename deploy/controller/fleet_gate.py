@@ -261,8 +261,12 @@ class Gate:
         if not isinstance(instance_id, str) or not instance_id:
             return False
         env = self.environment("plan")
+        profile = env.get("AWS_PROFILE")
+        region = self.config.get("deployment", {}).get("region")
+        if not profile or not region:
+            return False
         try:
-            response = subprocess.run(["aws", "--profile", env["AWS_PROFILE"], "--region", self.config["deployment"]["region"],
+            response = subprocess.run(["aws", "--profile", profile, "--region", region,
                                        "ec2", "describe-instances", "--instance-ids", instance_id, "--output", "json"],
                                       env=env, capture_output=True, text=True, timeout=30)
         except subprocess.SubprocessError:
