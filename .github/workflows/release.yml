@@ -46,6 +46,7 @@ jobs:
             dist/pilot-linux-x86_64.tar.gz dist/SHA256SUMS
   publish:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    timeout-minutes: 20
     runs-on: ubuntu-24.04
     permissions:
       contents: write

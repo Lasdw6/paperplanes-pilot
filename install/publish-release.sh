@@ -13,7 +13,13 @@ binary=$1
 grep -Fx "<!-- paperplanes-reliability $component $version accepted -->" "$report"
 
 fail() { echo "$*" >&2; exit 1; }
-release_id=$(gh api "repos/$repository/releases?per_page=100" --paginate --slurp |
+read_api() {
+    local limit=$1
+    shift
+    timeout --kill-after=1s "$limit" gh api "$@"
+}
+
+release_id=$(read_api 10s "repos/$repository/releases?per_page=100" --paginate --slurp |
     jq -er --arg tag "$version" '[.[][] | select(.tag_name == $tag and .draft == true) | .id] |
       if length == 1 then .[0] else error("expected exactly one matching draft release") end')
 [[ "$release_id" =~ ^[1-9][0-9]*$ ]] || fail 'Invalid numeric release ID'
@@ -22,7 +28,7 @@ report_name="$version.md"
 publish_pending=0
 
 draft_confirmed() {
-    timeout --kill-after=1s 5s gh api "$release_path" -H 'Cache-Control: no-cache' |
+    read_api 5s "$release_path" -H 'Cache-Control: no-cache' |
         jq -e --argjson id "$release_id" '.id == $id and .draft == true' >/dev/null
 }
 
@@ -69,24 +75,24 @@ normalize_assets() {
 }
 
 inventory() {
-    gh api "$release_path/assets?per_page=100" --paginate --slurp -H 'Cache-Control: no-cache' | jq -ce 'add // []' | normalize_assets
+    read_api 10s "$release_path/assets?per_page=100" --paginate --slurp -H 'Cache-Control: no-cache' | jq -ce 'add // []' | normalize_assets
 }
 
 assert_release() {
-    gh api "$release_path" -H 'Cache-Control: no-cache' | jq -e --argjson id "$release_id" --arg tag "$version" --argjson draft "$1" \
+    read_api 10s "$release_path" -H 'Cache-Control: no-cache' | jq -e --argjson id "$release_id" --arg tag "$version" --argjson draft "$1" \
         '.id == $id and .tag_name == $tag and .draft == $draft' >/dev/null || fail 'Pinned release state or tag changed'
 }
 
 assert_tag() {
     local object type sha count=0
-    object=$(gh api "repos/$repository/git/ref/tags/$version" -H 'Cache-Control: no-cache' |
+    object=$(read_api 10s "repos/$repository/git/ref/tags/$version" -H 'Cache-Control: no-cache' |
         jq -ce --arg ref "refs/tags/$version" 'select(.ref == $ref) | .object') || fail 'Could not resolve remote tag'
     while :; do
         type=$(jq -er '.type' <<< "$object")
         sha=$(jq -er '.sha | select(test("^[0-9a-f]{40}$"))' <<< "$object")
         if [[ "$type" == commit ]]; then break; fi
         [[ "$type" == tag && "$count" -lt 16 ]] || fail 'Remote tag does not resolve to a commit'
-        object=$(gh api "repos/$repository/git/tags/$sha" |
+        object=$(read_api 10s "repos/$repository/git/tags/$sha" |
             jq -ce --arg sha "$sha" 'select(.sha == $sha) | .object') || fail 'Could not dereference annotated tag'
         count=$((count + 1))
     done
@@ -111,7 +117,7 @@ while IFS=$'\t' read -r id name size digest; do
     if [[ "$name" != SHA256SUMS && "$name" != "$report_name" ]]; then
         printf '%s\n' "$@" | grep -Fxq -- "$name" || fail "Unexpected draft asset: $name"
     fi
-    gh api "repos/$repository/releases/assets/$id" -H 'Accept: application/octet-stream' > "$directory/$name"
+    read_api 120s "repos/$repository/releases/assets/$id" -H 'Accept: application/octet-stream' > "$directory/$name"
     [[ "$(wc -c < "$directory/$name")" -eq "$size" &&
         "sha256:$(sha256sum "$directory/$name" | cut -d ' ' -f 1)" == "$digest" ]] || fail "Downloaded asset changed: $name"
 done < "$asset_rows"
