@@ -10,8 +10,6 @@ report=$5
 shift 5
 expected=("$@")
 
-mkdir -p -- "$directory"
-gh release download "$version" --repo "$repository" --dir "$directory"
 for asset in SHA256SUMS "${expected[@]}"; do
     test -f "$directory/$asset"
 done

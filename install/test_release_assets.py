@@ -2,6 +2,7 @@ import hashlib
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import tempfile
 import unittest
 
@@ -28,6 +29,7 @@ esac
             gh.chmod(0o755)
             commit = "1" * 40
             verified = root / "verified"
+            shutil.copytree(draft, root / "download")
             return subprocess.run(["bash", str(Path(__file__).with_name("verify-release-assets.sh")),
                                    str(root / "download"), "test/runtime", "v1.0.0", commit, "-", "pilot-linux-x86_64.tar.gz"],
                                   env={**os.environ, "PATH": str(root) + ":" + os.environ["PATH"],
