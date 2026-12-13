@@ -6,6 +6,8 @@ import time
 AWS_NS = re.compile(r"ns-[0-9]+\.awsdns-[0-9]+\.(?:com|net|org|co\.uk)")
 PARENT_NS_TTL_SECONDS = 60
 PARENT_CLEAR_MARGIN_SECONDS = 120
+ZONE_APEX = "paperplanes.sh"
+MANAGED_PARENT = "run.paperplanes.sh"
 
 
 def zone_report(host):
@@ -21,46 +23,99 @@ def zone_report(host):
     return {"hostname": endpoint["hostname"], "zone_id": zone_id, "name_servers": sorted(servers)}
 
 
-def parent_zone_nameservers(parent_zone, run):
-    records = run("dig", "+short", "+time=2", "+tries=1", parent_zone + ".", "NS", timeout=4)
-    servers = [item.lower().rstrip(".") for item in records.splitlines() if item.strip()]
+def _normalize(name):
+    return name.lower().rstrip(".")
+
+
+def _parse_dig(output):
+    status = None
+    answers = []
+    authority = []
+    for line in output.splitlines():
+        if line.startswith(";; ->>HEADER<<-"):
+            match = re.search(r"status:\s*([A-Z]+)", line)
+            if match:
+                status = match.group(1)
+            continue
+        if not line.strip() or line.startswith(";"):
+            continue
+        else:
+            parts = line.split()
+            if len(parts) < 5 or parts[3] != "NS":
+                continue
+            record = {"name": _normalize(parts[0]), "data": _normalize(parts[4])}
+            answers.append(record)
+    return {"status": status or "UNKNOWN", "answers": answers, "authority": authority}
+
+
+def _dig(run, *args):
+    output = run("dig", "+noall", "+authority", "+answer", "+comments", "+time=2", "+tries=1", *args, timeout=4)
+    return _parse_dig(output)
+
+
+def parent_zone_nameservers(zone_apex=ZONE_APEX, run=None):
+    run = run or (lambda *cmd, timeout=4: __import__("subprocess").check_output([*cmd], text=True, timeout=timeout))
+    result = _dig(run, zone_apex + ".", "NS")
+    if result["status"] not in {"NOERROR", "NXDOMAIN"}:
+        raise ValueError("Parent zone nameservers are unavailable")
+    servers = [record["data"] for record in result["answers"] if record["name"] == _normalize(zone_apex)]
     if not servers:
         raise ValueError("Parent zone nameservers are unavailable")
     return servers
 
 
+def _delegation_names(parsed, hostname):
+    target = _normalize(hostname)
+    names = []
+    for section in (parsed["answers"], parsed["authority"]):
+        for record in section:
+            if record["name"] == target:
+                names.append(record["data"])
+    return names
+
+
 def authoritative_delegation(hostname, parent_ns, run):
     live = set()
     for server in parent_ns:
-        records = run("dig", "+short", "+time=2", "+tries=1", "@" + server, hostname + ".", "NS", timeout=4)
-        for item in records.splitlines():
-            if item.strip():
-                live.add(item.lower().rstrip("."))
+        parsed = _dig(run, "@" + server, hostname + ".", "NS")
+        if parsed["status"] == "SERVFAIL":
+            raise ValueError("Authoritative DNS query failed")
+        if parsed["status"] not in {"NOERROR", "NXDOMAIN"}:
+            raise ValueError("Authoritative DNS returned an unexpected status")
+        live.update(_delegation_names(parsed, hostname))
     return live
 
 
-def parent_zone_for_hostname(hostname):
-    parts = hostname.lower().rstrip(".").split(".")
-    if len(parts) < 3 or not parts[0].startswith("p-"):
+def parent_zone_for_hostname(hostname, managed_parent=MANAGED_PARENT):
+    host = _normalize(hostname)
+    parent = _normalize(managed_parent)
+    if host == parent or not host.endswith("." + parent):
         raise ValueError("Managed DNS hostname has an invalid label")
-    return ".".join(parts[1:])
+    prefix = host[:-(len(parent) + 1)]
+    if not prefix.startswith("p-") or not re.fullmatch(r"p-[0-9a-f]{32}", prefix):
+        raise ValueError("Managed DNS hostname has an invalid label")
+    return ZONE_APEX
 
 
 def check_delegation(report, run):
-    parent_ns = parent_zone_nameservers(parent_zone_for_hostname(report["hostname"]), run)
+    parent_ns = parent_zone_nameservers(ZONE_APEX, run)
     live = authoritative_delegation(report["hostname"], parent_ns, run)
     if live != set(report["name_servers"]):
         raise ValueError("Public DNS does not delegate to the exact nameservers assigned by Route 53.")
     return "Public DNS delegates to the four customer Route 53 nameservers"
 
 
-def assert_parent_delegation_removed(hostname, expected, run, deadline_unix=None, parent_zone=None):
-    """Require parent NS removal at the parent's authoritative nameservers."""
+def assert_parent_delegation_removed(hostname, expected, run, deadline_unix, parent_zone=None):
+    """Require parent NS removal at the zone apex authoritative nameservers."""
+    if deadline_unix is None:
+        raise ValueError("Parent delegation clear deadline is required")
     parent_zone = parent_zone or parent_zone_for_hostname(hostname)
+    if parent_zone != ZONE_APEX:
+        raise ValueError("Managed DNS parent zone does not match the configured apex")
     parent_ns = parent_zone_nameservers(parent_zone, run)
     live = authoritative_delegation(hostname, parent_ns, run)
-    remaining = live.intersection({item.lower().rstrip(".") for item in expected})
+    remaining = live.intersection({_normalize(item) for item in expected})
     if remaining:
         raise ValueError("Parent delegation still publishes Route 53 nameservers in public DNS.")
-    if deadline_unix is not None and time.time() < deadline_unix:
+    if time.time() < deadline_unix:
         raise ValueError("Parent delegation removal is still inside its safety deadline.")

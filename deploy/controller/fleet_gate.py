@@ -222,7 +222,7 @@ class Gate:
 
     def release_teardown_fence(self, operation):
         fence = operation / "teardown-fence.json"
-        if fence.exists() and json.loads(read(fence)).get("destroy_started") is not True:
+        if fence.exists() and read(fence).get("destroy_started") is not True:
             run(self.config["host_helper"], "teardown-fence-release", str(fence), timeout=120)
 
     def runtime_with_fence_renew(self, operation, *args, **kwargs):
@@ -335,12 +335,48 @@ class Gate:
         except subprocess.SubprocessError:
             return None
 
+    def resume_teardown_destroy(self, frame, operation, exact, manifest):
+        saved = operation / "plan.tfplan"
+        receipt = operation / "receipt.json"
+        env = self.environment("teardown")
+        if self.state_version(env) != (manifest["state_lineage"], manifest["state_serial"]):
+            raise ValueError("state changed after the saved plan was prepared")
+        if manifest["expires_at_ms"] <= time.time() * 1000:
+            raise ValueError("approval expired during verification")
+        self.emit(frame, "destroying")
+        try:
+            self.runtime_with_fence_renew(
+                operation,
+                env, "destroy", saved, "--sha256", manifest["plan_sha256"],
+                "--receipt", receipt, "--receipt-sha256", manifest["receipt_sha256"],
+            )
+        except subprocess.CalledProcessError:
+            if not self.finish_detached_address(env, receipt, manifest):
+                raise
+        self.runtime(env, "verify-empty", receipt)
+        self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
+        self.emit(frame, "empty")
+        return True
+
+    def teardown_destroy_can_resume(self, operation, frame, exact, manifest):
+        fence_state = operation / "teardown-fence.json"
+        dispatch = operation / "dispatch.json"
+        if manifest["action"] != "teardown" or not dispatch.exists() or read(dispatch) != digest(exact):
+            return False
+        if frame["revision_sha256"] != manifest["revision_sha256"] or frame["operation_id"] != operation.name:
+            return False
+        if not fence_state.exists() or read(fence_state).get("destroy_started") is not True:
+            return False
+        return True
+
     def execute(self, frame, operation):
         command = frame["command"]
         exact = read(operation / "prepared.json")
         manifest = json.loads(exact)
         fence = operation / "dispatch.json"
         if fence.exists():
+            if self.teardown_destroy_can_resume(operation, frame, exact, manifest):
+                return self.resume_teardown_destroy(frame, operation, exact, manifest)
             self.emit(frame, "recovery_required")
             return True
         if (command["manifest"] != exact or manifest["revision_sha256"] != frame["revision_sha256"]
@@ -498,7 +534,7 @@ class Gate:
         try:
             if kind == "prepare":
                 self.prepare(frame, operation)
-            elif kind == "execute" and prior["phase"] in {"prepared", "waiting_for_confirmation"}:
+            elif kind == "execute" and prior["phase"] in {"prepared", "waiting_for_confirmation", "recovery_required"}:
                 if prior["phase"] == "waiting_for_confirmation" and not self.config.get("teardown_parameter"):
                     if not (operation / "teardown-confirmation.json").exists():
                         return False

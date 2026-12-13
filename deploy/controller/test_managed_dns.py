@@ -1,0 +1,53 @@
+import unittest
+
+from managed_dns import assert_parent_delegation_removed, authoritative_delegation, parent_zone_nameservers
+
+
+def apex_query(cmd):
+    return len(cmd) >= 2 and cmd[-2] == "paperplanes.sh."
+
+
+class ManagedDnsTests(unittest.TestCase):
+    def test_referral_is_not_treated_as_live_delegation(self):
+        header = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+
+        def run(*cmd, timeout=4):
+            if apex_query(cmd):
+                return header + "paperplanes.sh. 300 IN NS ns-parent.example.\n"
+            if any(arg.startswith("@") for arg in cmd):
+                return (
+                    header
+                    + "run.paperplanes.sh. 300 IN NS ns-parent.example.\n"
+                )
+            raise AssertionError(cmd)
+
+        servers = parent_zone_nameservers(run=run)
+        live = authoritative_delegation("p-" + "a" * 32 + ".run.paperplanes.sh", servers, run)
+        self.assertEqual(live, set())
+
+    def test_servfail_is_not_treated_as_absence(self):
+        header_ok = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+        header_fail = ";; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 2\n"
+
+        def run(*cmd, timeout=4):
+            if apex_query(cmd):
+                return header_ok + "paperplanes.sh. 300 IN NS ns-parent.example.\n"
+            return header_fail
+
+        servers = parent_zone_nameservers(run=run)
+        with self.assertRaisesRegex(ValueError, "Authoritative DNS query failed"):
+            authoritative_delegation("p-" + "b" * 32 + ".run.paperplanes.sh", servers, run)
+
+    def test_clear_deadline_is_required(self):
+        header = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+
+        def run(*_args, **_kwargs):
+            return header + "paperplanes.sh. 300 IN NS ns-parent.example.\n"
+
+        with self.assertRaisesRegex(ValueError, "deadline is required"):
+            assert_parent_delegation_removed(
+                "p-" + "c" * 32 + ".run.paperplanes.sh", [], run, None)
+
+
+if __name__ == "__main__":
+    unittest.main()

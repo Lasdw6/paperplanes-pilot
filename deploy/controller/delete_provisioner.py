@@ -76,8 +76,11 @@ def cleanup(profile, stack_arn, output):
         if not hostname or not zone_id:
             raise ValueError("Managed connection is missing its runtime hostname or hosted zone.")
         zone = call("route53", "get-hosted-zone", "--id", zone_id)["DelegationSet"]["NameServers"]
+        deadline = parameters.get("ParentDelegationClearDeadlineUnix")
+        if not deadline:
+            raise ValueError("Managed connection is missing its parent delegation clear deadline.")
         assert_parent_delegation_removed(hostname, zone, lambda *cmd, timeout=4: subprocess.check_output(
-            [*cmd], text=True, timeout=timeout))
+            [*cmd], text=True, timeout=timeout), float(deadline))
     assert_empty(call, name, region, bucket, account)
     if input("Enter the full reviewed stack ARN to stop and delete the controller and its state: ").strip() != stack_arn:
         raise ValueError("Stack ARN confirmation did not match.")

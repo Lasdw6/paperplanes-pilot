@@ -664,6 +664,7 @@
         "invalid_lease",
         "idempotency_conflict",
         "draining",
+        "teardown_draining",
         "deadline_exceeded"
       ]
     },
@@ -1690,7 +1691,10 @@
             "lease_expired",
             "grant_revoked",
             "invalid_request",
-            "result_unavailable"
+            "result_unavailable",
+            "guest_busy",
+            "guest_queue_full",
+            "guest_queue_timeout"
           ]
         },
         "message": {

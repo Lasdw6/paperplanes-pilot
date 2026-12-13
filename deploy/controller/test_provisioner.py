@@ -64,7 +64,7 @@ class ProvisionerTests(unittest.TestCase):
                 verify(io.BytesIO(wrong), pin)
 
     def test_report_checks_zone_identity_and_readiness_compares_the_full_dns_set(self):
-        hostname = "p-123.run.paperplanes.sh"
+        hostname = f"p-{'1' * 32}.run.paperplanes.sh"
         zone = "ZCUSTOMER"
         servers = ["ns-1.awsdns-1.com", "ns-2.awsdns-2.net", "ns-3.awsdns-3.org", "ns-4.awsdns-4.co.uk"]
         host = Mock()
@@ -73,16 +73,25 @@ class ProvisionerTests(unittest.TestCase):
         host.aws.return_value = {"HostedZone": hosted_zone, "DelegationSet": {"NameServers": servers[::-1]}}
         report = zone_report(host)
         self.assertEqual(servers, report["name_servers"])
+        header = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+
+        def apex(cmd):
+            return len(cmd) >= 2 and cmd[-2] == "paperplanes.sh."
+
         def resolver(*cmd, **kwargs):
+            if apex(cmd):
+                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
             if any(arg.startswith("@") for arg in cmd):
-                return "\n".join(server + "." for server in servers)
-            return "parent-ns.example.net.\n"
+                return header + "\n".join(f"{hostname}. 60 IN NS {server}." for server in servers) + "\n"
+            return header
 
         self.assertIn("four", check_delegation(report, resolver))
         def partial(*cmd, **kwargs):
+            if apex(cmd):
+                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
             if any(arg.startswith("@") for arg in cmd):
-                return servers[0] + "."
-            return "parent-ns.example.net.\n"
+                return header + f"{hostname}. 60 IN NS {servers[0]}.\n"
+            return header
         with self.assertRaisesRegex(ValueError, "exact nameservers"):
             check_delegation(report, partial)
         hosted_zone["Name"] = "other.run.paperplanes.sh"
@@ -90,20 +99,29 @@ class ProvisionerTests(unittest.TestCase):
             zone_report(host)
 
     def test_managed_teardown_requires_public_delegation_removal(self):
-        hostname = "p-deadbeef.run.paperplanes.sh"
+        hostname = f"p-{'d' * 32}.run.paperplanes.sh"
         servers = ["ns-1.awsdns-1.com", "ns-2.awsdns-2.net", "ns-3.awsdns-3.org", "ns-4.awsdns-4.co.uk"]
+        header = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+
+        def apex(cmd):
+            return len(cmd) >= 2 and cmd[-2] == "paperplanes.sh."
+
         def resolver(*cmd, **kwargs):
+            if apex(cmd):
+                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
             if any(arg.startswith("@") for arg in cmd):
-                return "\n".join(server + "." for server in servers)
-            return "parent-ns.example.net.\n"
+                return header + "\n".join(f"{hostname}. 60 IN NS {server}." for server in servers) + "\n"
+            return header
         with self.assertRaisesRegex(ValueError, "Parent delegation still"):
-            assert_parent_delegation_removed(hostname, servers, resolver)
+            assert_parent_delegation_removed(hostname, servers, resolver, 0)
 
         def cleared(*cmd, **kwargs):
+            if apex(cmd):
+                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
             if any(arg.startswith("@") for arg in cmd):
-                return ""
-            return "parent-ns.example.net.\n"
-        assert_parent_delegation_removed(hostname, servers, cleared)
+                return header
+            return header
+        assert_parent_delegation_removed(hostname, servers, cleared, 0)
 
     def test_mismatched_preflight_candidate_has_no_aws_side_effects(self):
         config = {"deployment": {"instance_type": "c8i.4xlarge", "purchase": "on-demand",

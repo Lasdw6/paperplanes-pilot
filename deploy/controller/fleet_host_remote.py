@@ -100,10 +100,19 @@ def retained_inventory(items):
             raise ValueError('host still has protected or retained sandboxes')
 
 
+def teardown_fence_release(fence_token):
+    runtime('DELETE', 'admission/teardown-fence', 'admin',
+            {'fence_token': fence_token, 'lease_ms': FENCE_LEASE_MS})
+
+
 def teardown_fence_view(operation_id):
     view = runtime('POST', 'admission/teardown-fence', 'admin',
                    {'operation_id': operation_id, 'lease_ms': FENCE_LEASE_MS})
-    retained_inventory(view['inventory']['items'])
+    try:
+        retained_inventory(view['inventory']['items'])
+    except ValueError:
+        teardown_fence_release(view['fence_token'])
+        raise
     return view
 
 

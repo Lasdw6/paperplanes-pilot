@@ -292,6 +292,48 @@ class GateTests(unittest.TestCase):
         with patch('fleet_host.protected', return_value=wrong), self.assertRaises(ValueError):
             host.trust()
 
+    def test_release_teardown_fence_reads_persisted_state(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            fence = operation / "teardown-fence.json"
+            write(fence, {"destroy_started": False, "fence_token": "token"})
+            gate = Gate.__new__(Gate)
+            gate.config = {"host_helper": "/fixture/host-helper"}
+            with patch("fleet_gate.run") as run:
+                gate.release_teardown_fence(operation)
+            run.assert_called_once()
+
+    def test_teardown_resumes_after_destroy_started_before_terraform(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation_id = str(uuid.uuid4())
+            operation = Path(scratch) / operation_id
+            operation.mkdir()
+            gate = Gate.__new__(Gate)
+            gate.config = {"passkeys": "/fake/trust", "host_helper": "/fixture/host-helper"}
+            gate.current = {"phase": "recovery_required"}
+            gate.hook = Mock()
+            gate.emit = Mock()
+            gate.runtime = Mock()
+            gate.runtime_with_fence_renew = lambda _operation, *args, **kwargs: gate.runtime(*args, **kwargs)
+            gate.environment = Mock(return_value={})
+            gate.terraform = Mock(return_value='{"lineage":"fixture-state","serial":1}')
+            gate.state_version = Mock(return_value=("fixture-state", 1))
+            manifest = {"action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999,
+                        "plan_sha256": "b" * 64, "receipt_sha256": "c" * 64,
+                        "state_lineage": "fixture-state", "state_serial": 1, "region": "us-east-2", "delete_targets": []}
+            exact = encoded(manifest)
+            frame = {"operation_id": operation_id, "revision_sha256": manifest["revision_sha256"],
+                     "command": {"manifest": exact, "assertion": {}}}
+            write(operation / "prepared.json", exact)
+            write(operation / "dispatch.json", digest(exact))
+            write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
+            write(operation / "teardown-fence.json", {"destroy_started": True, "fence_token": "token"})
+            write(operation / "teardown-confirmation.json", digest(exact))
+            with patch("fleet_gate.run"):
+                self.assertTrue(gate.execute(frame, operation))
+            self.assertEqual([call.args[1] for call in gate.runtime.call_args_list], ["destroy", "verify-empty"])
+            gate.hook.assert_called_once_with("teardown-complete", operation / "teardown-handoff.json")
+
     def test_recovery_reconstructs_handoff_without_replaying_apply(self):
         with tempfile.TemporaryDirectory() as scratch:
             operation = Path(scratch)
