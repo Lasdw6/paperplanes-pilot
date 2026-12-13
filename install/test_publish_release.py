@@ -63,6 +63,13 @@ draft = 'draft=false' not in entries or 'draft=true' in entries
 if endpoint == 'repos/example/test/releases?per_page=100':
     print(json.dumps([[{'id': 42, 'draft': draft, 'tag_name': version}]]))
 elif endpoint == release:
+    if mode == 'hung-post-publish-read' and not draft:
+        import signal
+        import time
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        log('post-publish-read-started')
+        time.sleep(13)
+        log('post-publish-read-exceeded-timeout')
     if mode == 'hung-rollback-read' and 'draft=true' in entries and 'rollback-read-started' not in entries:
         import signal
         import time
@@ -206,6 +213,11 @@ class PublishReleaseTest(unittest.TestCase):
         run, entries = self.publish("hung-publish")
         self.assertNotEqual(run.returncode, 0, entries)
         self.assertEqual(entries[-2:], ["draft=false", "draft=true"])
+
+    def test_a_hung_post_publish_read_times_out_and_redrafts_the_release(self):
+        run, entries = self.publish("hung-post-publish-read")
+        self.assertNotEqual(run.returncode, 0, entries)
+        self.assertEqual(entries[-3:], ["draft=false", "post-publish-read-started", "draft=true"])
 
     def test_a_partial_asset_listing_is_rejected_before_downloading_anything(self):
         run, entries = self.publish("partial-jq")
