@@ -2,10 +2,13 @@
 from hashlib import sha256
 import io
 import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 from fleet_diagnostics import candidate_for, checks, supported
+from delete_provisioner import cleanup
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
 from render_provisioner import AMI, REGION, REVISION, template
@@ -97,6 +100,57 @@ class ProvisionerTests(unittest.TestCase):
         hosted_zone["Name"] = "other.run.paperplanes.sh"
         with self.assertRaisesRegex(ValueError, "did not match"):
             zone_report(host)
+
+    def test_stack_delete_rechecks_console_and_authoritative_dns_after_backend_cleanup(self):
+        account = "123456789012"
+        attempt = "a" * 8 + "-aaaa-4aaa-aaaa-" + "a" * 12
+        arn = f"arn:aws:cloudformation:us-east-2:{account}:stack/ppr-onboard-{attempt}/{attempt}"
+        hostname = f"p-{'d' * 32}.run.paperplanes.sh"
+        name = "ppr-" + "a" * 16
+        outputs = {"ControllerBootstrapRevision": "pilot-controller-v2", "StateBucket": "fixture-bucket",
+                   "Installation": name, "ControllerInstanceId": "i-0123456789abcdef0", "ManagedRuntimeZoneId": "ZFIXTURE"}
+        params = {"RuntimeEndpointMode": "managed", "SetupAttemptId": attempt, "RuntimeHostname": hostname}
+        stack = {"StackId": arn, "EnableTerminationProtection": True,
+                 "Outputs": [{"OutputKey": key, "OutputValue": value} for key, value in outputs.items()],
+                 "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in params.items()]}
+        events = []
+        inventories = iter([{"Versions": [{"Key": f"installations/{name}/terraform.tfstate", "VersionId": "1"}]}, {}])
+
+        def aws(_profile, _region, service, action, *args):
+            events.append(action)
+            if action == "list-object-versions":
+                return next(inventories)
+            return {
+                "get-caller-identity": {"Account": account}, "describe-stacks": {"Stacks": [stack]},
+                "get-hosted-zone": {"DelegationSet": {"NameServers": ["ns.example"]}},
+                "describe-instances": {"Reservations": [{"Instances": [{"State": {"Name": "running"}}]}]},
+                "list-objects-v2": {}, "get-resources": {"ResourceTagMappingList": []}, "delete-objects": {},
+                "list-stack-resources": {"StackResourceSummaries": [{"ResourceStatus": "DELETE_COMPLETE", "ResourceType": "AWS::EC2::Instance"}]},
+                "stop-instances": {}, "wait": {}, "update-termination-protection": {}, "delete-stack": {},
+            }[action]
+
+        def console(*_args):
+            events.append("console")
+            return hostname, 10
+
+        def authoritative(*_args):
+            events.append("authoritative")
+
+        with (
+            tempfile.TemporaryDirectory() as scratch,
+            patch("builtins.input", return_value=arn),
+            patch("delete_provisioner.aws", side_effect=aws),
+            patch("delete_provisioner.console_teardown", side_effect=console),
+            patch("delete_provisioner.assert_parent_delegation_removed", side_effect=authoritative),
+        ):
+            cleanup("fixture", arn, Path(scratch) / "audit.json", "https://console.example", "fixture")
+        self.assertEqual(events, [
+            "get-caller-identity", "describe-stacks", "get-hosted-zone", "console", "authoritative",
+            "list-objects-v2", "get-resources", "console", "authoritative", "describe-instances",
+            "stop-instances", "wait", "list-objects-v2", "get-resources", "list-object-versions",
+            "delete-objects", "list-object-versions", "update-termination-protection", "console",
+            "authoritative", "delete-stack", "wait", "list-stack-resources", "get-resources",
+        ])
 
     def test_managed_teardown_requires_public_delegation_removal(self):
         hostname = f"p-{'d' * 32}.run.paperplanes.sh"

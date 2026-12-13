@@ -105,7 +105,8 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None):
     if not re.fullmatch(r"ppr-[a-f0-9]{16}", name):
         raise ValueError("Invalid installation name.")
     parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack.get("Parameters", [])}
-    if parameters.get("RuntimeEndpointMode") == "managed":
+    managed = parameters.get("RuntimeEndpointMode") == "managed"
+    if managed:
         attempt_id = parameters.get("SetupAttemptId") or outputs.get("SetupAttemptId")
         if not attempt_id:
             raise ValueError("Managed connection is missing its setup attempt id.")
@@ -116,22 +117,23 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None):
         key = access_key or os.environ.get("PPR_ACCESS_KEY")
         if not origin or not key:
             raise ValueError("Set PPR_CONSOLE_ORIGIN and PPR_ACCESS_KEY to read teardown status from the console.")
-        deadline_hostname, deadline_unix = console_teardown(origin, key, attempt_id, name)
         hostname = parameters.get("RuntimeHostname") or outputs.get("RuntimeHostname")
-        if hostname != deadline_hostname:
-            raise ValueError("Console teardown hostname does not match this stack.")
         zone = call("route53", "get-hosted-zone", "--id", zone_id)["DelegationSet"]["NameServers"]
-        dig = lambda *cmd, timeout=4: subprocess.check_output([*cmd], text=True, timeout=timeout)
-        assert_parent_delegation_removed(hostname, zone, dig, deadline_unix)
+
+        def assert_managed_clearance():
+            deadline_hostname, deadline_unix = console_teardown(origin, key, attempt_id, name)
+            if hostname != deadline_hostname:
+                raise ValueError("Console teardown hostname does not match this stack.")
+            def dig(*cmd, timeout=4):
+                return subprocess.check_output(list(cmd), text=True, timeout=timeout)
+            assert_parent_delegation_removed(hostname, zone, dig, deadline_unix)
+
+        assert_managed_clearance()
     assert_empty(call, name, region, bucket, account)
     if input("Enter the full reviewed stack ARN to stop and delete the controller and its state: ").strip() != stack_arn:
         raise ValueError("Stack ARN confirmation did not match.")
-    if parameters.get("RuntimeEndpointMode") == "managed":
-        deadline_hostname, deadline_unix = console_teardown(origin, key, attempt_id, name)
-        if hostname != deadline_hostname:
-            raise ValueError("Console teardown hostname does not match this stack.")
-        dig = lambda *cmd, timeout=4: subprocess.check_output([*cmd], text=True, timeout=timeout)
-        assert_parent_delegation_removed(hostname, zone, dig, deadline_unix)
+    if managed:
+        assert_managed_clearance()
     # Stop the runner before deleting versions. It must have no chance to acquire another lock.
     instance = call("ec2", "describe-instances", "--instance-ids", controller)["Reservations"][0]["Instances"][0]
     if instance["State"]["Name"] not in {"stopping", "stopped", "terminated", "shutting-down"}:
@@ -142,6 +144,8 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None):
     empty_backend(call, bucket, account, name)
     if stack.get("EnableTerminationProtection"):
         call("cloudformation", "update-termination-protection", "--no-enable-termination-protection", "--stack-name", stack_arn)
+    if managed:
+        assert_managed_clearance()
     call("cloudformation", "delete-stack", "--stack-name", stack_arn)
     call("cloudformation", "wait", "stack-delete-complete", "--stack-name", stack_arn)
     resources = call("cloudformation", "list-stack-resources", "--stack-name", stack_arn)["StackResourceSummaries"]

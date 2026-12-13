@@ -198,12 +198,12 @@ class GateTests(unittest.TestCase):
             gate.runtime = Mock()
             gate.environment = Mock(return_value={})
             gate.terraform = Mock(return_value='{"lineage":"fixture-state","serial":1}')
+            write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
             manifest = {"action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999,
-                        "plan_sha256": "b" * 64, "receipt_sha256": "c" * 64,
+                        "plan_sha256": "b" * 64, "receipt_sha256": digest((operation / "receipt.json").read_bytes()),
                         "state_lineage": "fixture-state", "state_serial": 1}
             exact = encoded(manifest)
             write(operation / "prepared.json", exact)
-            write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
             frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": manifest["revision_sha256"],
                      "command": {"manifest": exact, "assertion": {}}}
             with patch("fleet_gate.run") as run:
@@ -374,15 +374,15 @@ class GateTests(unittest.TestCase):
             gate.environment = Mock(return_value={})
             gate.terraform = Mock(return_value='{"lineage":"fixture-state","serial":1}')
             gate.state_version = Mock(return_value=("fixture-state", 1))
+            write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
             manifest = {"action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999,
-                        "plan_sha256": "b" * 64, "receipt_sha256": "c" * 64,
+                        "plan_sha256": "b" * 64, "receipt_sha256": digest((operation / "receipt.json").read_bytes()),
                         "state_lineage": "fixture-state", "state_serial": 1, "region": "us-east-2", "delete_targets": []}
             exact = encoded(manifest)
             frame = {"operation_id": operation_id, "revision_sha256": manifest["revision_sha256"],
                      "command": {"manifest": exact, "assertion": {}}}
             write(operation / "prepared.json", exact)
             write(operation / "dispatch.json", digest(exact))
-            write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
             write(operation / "teardown-fence.json", {"destroy_started_pending": True, "fence_token": "token"})
             write(operation / "teardown-confirmation.json", digest(exact))
             with patch("fleet_gate.run") as run:
@@ -465,21 +465,96 @@ class GateTests(unittest.TestCase):
             gate.environment = Mock(return_value={})
             gate.terraform = Mock(return_value='{"lineage":"fixture-state","serial":1}')
             gate.state_version = Mock(return_value=("fixture-state", 1))
+            write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
             manifest = {"action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999,
-                        "plan_sha256": "b" * 64, "receipt_sha256": "c" * 64,
+                        "plan_sha256": "b" * 64, "receipt_sha256": digest((operation / "receipt.json").read_bytes()),
                         "state_lineage": "fixture-state", "state_serial": 1, "region": "us-east-2", "delete_targets": []}
             exact = encoded(manifest)
             frame = {"operation_id": operation_id, "revision_sha256": manifest["revision_sha256"],
                      "command": {"manifest": exact, "assertion": {}}}
             write(operation / "prepared.json", exact)
             write(operation / "dispatch.json", digest(exact))
-            write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
             write(operation / "teardown-fence.json", {"destroy_started": True, "fence_token": "token"})
             write(operation / "teardown-confirmation.json", digest(exact))
             with patch("fleet_gate.run"):
                 self.assertTrue(gate.execute(frame, operation))
             self.assertEqual([call.args[1] for call in gate.runtime.call_args_list], ["destroy", "verify-empty"])
             gate.hook.assert_called_once_with("teardown-complete", operation / "teardown-handoff.json")
+
+    def test_residual_teardown_uses_original_receipt_and_revokes_after_host_is_gone(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation_id = str(uuid.uuid4())
+            operation = Path(scratch) / operation_id
+            operation.mkdir()
+            receipt = operation / "receipt.json"
+            instance = "i-0123456789abcdef0"
+            write(receipt, {"instance_id": instance, "serial": 1, "ids": {"aws_instance": [instance]}})
+            original_receipt = receipt.read_bytes()
+            gate = Gate.__new__(Gate)
+            gate.config = {"passkeys": "/fake/trust", "stack_arn": "stack", "host_id": "fixture-host",
+                           "deployment": {"region": "us-east-2"}}
+            gate.module_commit = "a" * 40
+            gate.current = {"phase": "recovery_required"}
+            gate.pin_module, gate.emit, gate.hook = Mock(), Mock(), Mock()
+            env = {"AWS_PROFILE": "test"}
+            gate.environment = Mock(return_value=env)
+            gate.state_version = Mock(return_value=("fixture-state", 2))
+            gate.terraform = Mock(return_value='{}')
+            revision = encoded({"estimates": {"selected": {"high": 100}}})
+            frame = {"operation_id": operation_id, "revision_sha256": digest(revision),
+                     "account_id": "tenant", "pilot_id": str(uuid.uuid4()),
+                     "command": {"revision": 1, "revision_json": revision, "action": "teardown", "recovery": True}}
+            residual = {"address": "aws_vpc.fleet", "id": "vpc-123"}
+            summary = {"account_id": "123456789012", "region": "us-east-2", "deployment": "fleet",
+                       "plan_sha256": "b" * 64, "deployment_sha256": "c" * 64, "data_origin": "https://fixture.example",
+                       "delete_targets": [residual], "monthly_base_estimate_usd": {"spot": None}}
+            original = encoded({"operation_id": operation_id, "revision_sha256": digest(revision), "action": "teardown",
+                                "aws_account_id": summary["account_id"], "region": "us-east-2", "stack_arn": "stack",
+                                "installation": "fleet", "host_id": "fixture-host", "module_commit": gate.module_commit,
+                                "deployment_sha256": summary["deployment_sha256"], "state_lineage": "fixture-state",
+                                "state_serial": 1, "receipt_sha256": digest(original_receipt),
+                                "delete_targets": [{"address": "aws_instance.host", "id": instance}, residual]})
+            write(operation / "prepared.json", original)
+            write(operation / "dispatch.json", digest(original))
+            write(operation / "teardown-fence.json", {"destroy_started": True, "fence_token": "token"})
+            gate.runtime = Mock(side_effect=lambda _env, action, *_args: {
+                "compile-manifest": "{}", "backend": "backend",
+                "receipt": encoded({"instance_id": None, "serial": 2, "ids": {"aws_vpc": ["vpc-123"]}}),
+                "summary": encoded(summary), "destroy": "{}", "verify-empty": "{}",
+            }[action])
+            not_found = subprocess.CompletedProcess([], 255, "", "(InvalidInstanceID.NotFound)")
+            with (
+                patch("fleet_gate.deployment_for", return_value={"deployment": {"purchase": "spot"}}),
+                patch("fleet_gate.subprocess.run", return_value=not_found) as describe,
+                patch("fleet_gate.run") as verify,
+            ):
+                gate.prepare(frame, operation)
+                exact = read(operation / "prepared.json")
+                plan = json.loads(exact)
+                self.assertEqual(plan["delete_targets"], [residual])
+                with self.assertRaisesRegex(ValueError, "original approved teardown"):
+                    gate.assert_residual_teardown(json.loads(original), {**plan, "delete_targets": [
+                        {"address": residual["address"], "id": "vpc-other"}]})
+                self.assertEqual(receipt.read_bytes(), original_receipt)
+                self.assertEqual(read(operation / "original-teardown.json"), original)
+                gate.hook.assert_not_called()
+                execute = {**frame, "command": {"manifest": exact, "assertion": {"approval": "residual"}}}
+                self.assertFalse(gate.execute(execute, operation))
+                write(operation / "teardown-confirmation.json", digest(exact))
+                self.assertTrue(gate.execute(execute, operation))
+                verify.assert_called_with(PILOT, "verify-fleet-approval", "--trust", gate.config["passkeys"],
+                                          data=encoded(execute["command"]), timeout=5)
+                self.assertEqual([probe.args[0][-3] for probe in describe.call_args_list], [instance, instance])
+            gate.runtime.assert_has_calls([
+                call(env, "destroy", operation / "plan.tfplan", "--sha256", plan["plan_sha256"],
+                     "--receipt", operation / "plan-receipt.json", "--receipt-sha256", plan["receipt_sha256"]),
+                call(env, "verify-empty", receipt),
+            ])
+            gate.hook.assert_called_once_with("teardown-complete", operation / "teardown-handoff.json")
+            self.assertEqual(read(operation / "teardown-handoff.json"), {
+                "instance_id": instance, "operation_id": operation_id, "manifest_sha256": digest(exact),
+            })
+            self.assertEqual(receipt.read_bytes(), original_receipt)
 
     def test_recovery_reconstructs_handoff_without_replaying_apply(self):
         with tempfile.TemporaryDirectory() as scratch:

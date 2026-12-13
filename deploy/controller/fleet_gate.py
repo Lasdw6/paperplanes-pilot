@@ -225,7 +225,9 @@ class Gate:
         if fence.exists() and read(fence).get("destroy_started") is not True:
             run(self.config["host_helper"], "teardown-fence-release", str(fence), timeout=120)
 
-    def runtime_with_fence_renew(self, operation, *args, **kwargs):
+    def runtime_with_fence_renew(self, operation, *args, host_gone=False, **kwargs):
+        if host_gone:
+            return self.runtime(*args, **kwargs)
         stop = threading.Event()
         fence = operation / "teardown-fence.json"
 
@@ -257,6 +259,8 @@ class Gate:
             print(encoded({"operation_id": self.current["operation_id"], **timings}), flush=True)
 
     def controller_instance_gone(self, receipt):
+        if not receipt.exists():
+            return False
         instance_id = read(receipt).get("instance_id")
         if not isinstance(instance_id, str) or not instance_id:
             return False
@@ -273,11 +277,38 @@ class Gate:
             return False
         if response.returncode != 0:
             return "(InvalidInstanceID.NotFound)" in response.stderr
-        payload = json.loads(response.stdout or "{}")
-        reservations = payload.get("Reservations", [])
-        if not reservations or not reservations[0].get("Instances"):
-            return True
-        return reservations[0]["Instances"][0].get("State", {}).get("Name") in {"terminated", "shutting-down"}
+        reservations = json.loads(response.stdout)["Reservations"]
+        instances = [instance for row in reservations for instance in row["Instances"]]
+        return not instances or (len(instances) == 1 and instances[0]["InstanceId"] == instance_id
+                                 and instances[0]["State"]["Name"] == "terminated")
+
+    def approved_teardown(self, operation):
+        saved = operation / "original-teardown.json"
+        if not saved.exists():
+            # Operations dispatched by earlier versions have the original approval in prepared.json.
+            fence = operation / "teardown-fence.json"
+            if not fence.exists() or not any(read(fence).get(key) is True
+                                             for key in ("destroy_started", "destroy_started_pending")):
+                return None
+            exact = read(operation / "prepared.json")
+            if read(operation / "dispatch.json") != digest(exact):
+                raise ValueError("original teardown dispatch did not match its approval")
+            write(saved, exact)
+        original = json.loads(read(saved))
+        if digest((operation / "receipt.json").read_bytes()) != original["receipt_sha256"]:
+            raise ValueError("original teardown receipt did not match its approval")
+        return original
+
+    def assert_residual_teardown(self, original, candidate):
+        if original == candidate:
+            return
+        fields = ("operation_id", "revision_sha256", "aws_account_id", "region", "stack_arn", "installation",
+                  "host_id", "module_commit", "deployment_sha256", "state_lineage")
+        allowed = {(target["address"], target["id"]) for target in original["delete_targets"]}
+        if (any(original[key] != candidate[key] for key in fields)
+                or candidate["state_serial"] < original["state_serial"]
+                or any((target["address"], target["id"]) not in allowed for target in candidate["delete_targets"])):
+            raise ValueError("residual plan did not match the original approved teardown")
 
     def prepare(self, frame, operation):
         command = frame["command"]
@@ -291,6 +322,7 @@ class Gate:
         if action not in {"apply", "teardown"}:
             raise ValueError("unknown fleet action")
         fence_acquired = False
+        host_gone = False
         try:
             self.pin_module()
             env = self.environment("plan")
@@ -313,15 +345,16 @@ class Gate:
                          "-var-file=" + str(tfvars),
                          "-out=" + str(saved)]
             if action == "teardown":
-                write(receipt, json.loads(self.runtime(env, "receipt", tfvars)))
+                original = self.approved_teardown(operation) if recovery else None
+                plan_receipt = operation / "plan-receipt.json" if recovery and receipt.exists() else receipt
+                write(plan_receipt, json.loads(self.runtime(env, "receipt", tfvars)))
                 fence_state = operation / "teardown-fence.json"
-                if recovery:
-                    (operation / "dispatch.json").unlink(missing_ok=True)
-                if not (recovery and fence_state.exists() and read(fence_state).get("destroy_started") is True):
-                    if not self.controller_instance_gone(receipt):
+                started = fence_state.exists() and read(fence_state).get("destroy_started") is True
+                host_gone = self.controller_instance_gone(receipt)
+                if not started and not host_gone:
+                    self.sync_teardown_fence(operation)
+                    if not (fence_state.exists() and read(fence_state).get("destroy_started") is True):
                         self.hook("drain-check", receipt)
-                    fence_acquired = True
-                elif fence_state.exists():
                     fence_acquired = True
                 plan_args.append("-destroy")
             self.terraform(env, *plan_args)
@@ -345,7 +378,7 @@ class Gate:
                 "operation_id": frame["operation_id"], "action": action,
                 "revision": command["revision"], "revision_sha256": frame["revision_sha256"], "module_commit": self.module_commit,
                 "plan_sha256": summary["plan_sha256"], "deployment_sha256": summary["deployment_sha256"],
-                "receipt_sha256": digest(receipt.read_bytes()) if action == "teardown" else None,
+                "receipt_sha256": digest(plan_receipt.read_bytes()) if action == "teardown" else None,
                 "delete_targets": targets, "changes": changes, "state_lineage": lineage, "state_serial": serial,
                 "canary": "create-exec-cleanup-one" if action == "apply" else None,
                 "monthly_limit_cents": cents,
@@ -353,10 +386,14 @@ class Gate:
                 "data_origin": summary["data_origin"], "nonce": uuid.uuid4().hex,
                 "expires_at_ms": int(time.time() * 1000) + 900_000,
             })
+            if action == "teardown" and original:
+                self.assert_residual_teardown(original, json.loads(manifest))
             write(operation / "prepared.json", manifest)
+            if recovery:
+                (operation / "dispatch.json").unlink(missing_ok=True)
             self.emit(frame, "prepared", manifest)
         except Exception as error:
-            if fence_acquired:
+            if fence_acquired and not host_gone:
                 try:
                     self.release_teardown_fence(operation)
                 except Exception as release_error:
@@ -376,23 +413,18 @@ class Gate:
         except subprocess.SubprocessError:
             return None
 
-    def resume_teardown_destroy(self, frame, operation, exact, manifest):
+    def finish_teardown(self, frame, operation, exact, manifest, env, host_gone):
         saved = operation / "plan.tfplan"
         receipt = operation / "receipt.json"
-        env = self.environment("teardown")
-        if self.state_version(env) != (manifest["state_lineage"], manifest["state_serial"]):
-            raise ValueError("state changed after the saved plan was prepared")
-        if manifest["expires_at_ms"] <= time.time() * 1000:
-            raise ValueError("approval expired during verification")
-        self.emit(frame, "destroying")
+        plan_receipt = receipt if digest(receipt.read_bytes()) == manifest["receipt_sha256"] else operation / "plan-receipt.json"
         try:
             self.runtime_with_fence_renew(
                 operation,
                 env, "destroy", saved, "--sha256", manifest["plan_sha256"],
-                "--receipt", receipt, "--receipt-sha256", manifest["receipt_sha256"],
+                "--receipt", plan_receipt, "--receipt-sha256", manifest["receipt_sha256"], host_gone=host_gone,
             )
         except subprocess.CalledProcessError:
-            if not self.finish_detached_address(env, receipt, manifest):
+            if not self.finish_detached_address(env, plan_receipt, manifest):
                 raise
         self.runtime(env, "verify-empty", receipt)
         self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
@@ -426,13 +458,15 @@ class Gate:
                 raise ValueError("local destructive approval does not match this manifest")
         return True
 
-    def teardown_destroy_can_resume(self, operation, frame, exact, manifest):
+    def teardown_destroy_can_resume(self, operation, frame, exact, manifest, host_gone):
         fence_state = operation / "teardown-fence.json"
         dispatch = operation / "dispatch.json"
         if manifest["action"] != "teardown" or not dispatch.exists() or read(dispatch) != digest(exact):
             return False
         if frame["revision_sha256"] != manifest["revision_sha256"] or frame["operation_id"] != operation.name:
             return False
+        if host_gone:
+            return True
         if not fence_state.exists():
             return False
         self.sync_teardown_fence(operation)
@@ -443,24 +477,27 @@ class Gate:
         exact = read(operation / "prepared.json")
         manifest = json.loads(exact)
         fence = operation / "dispatch.json"
-        if fence.exists():
-            if not self.verify_execute_approvals(frame, operation, exact, manifest, command):
-                return False
-            if self.teardown_destroy_can_resume(operation, frame, exact, manifest):
-                return self.resume_teardown_destroy(frame, operation, exact, manifest)
-            self.emit(frame, "recovery_required")
-            return True
-        approved = self.verify_execute_approvals(frame, operation, exact, manifest, command)
-        if approved is False:
+        if not self.verify_execute_approvals(frame, operation, exact, manifest, command):
             return False
-        saved = operation / "plan.tfplan"
         receipt = operation / "receipt.json"
         tfvars = operation / "deployment.tfvars.json"
         action = manifest["action"]
-        teardown_started = False
+        host_gone = action == "teardown" and self.controller_instance_gone(receipt)
+        resuming = fence.exists()
+        if resuming and not self.teardown_destroy_can_resume(operation, frame, exact, manifest, host_gone):
+            self.emit(frame, "recovery_required")
+            return True
         try:
+            fence_state = operation / "teardown-fence.json"
+            started = fence_state.exists() and read(fence_state).get("destroy_started") is True
             if action == "teardown":
-                self.hook("drain-check", receipt)
+                if not started and not host_gone:
+                    self.hook("drain-check", receipt)
+                original = self.approved_teardown(operation)
+                if original:
+                    self.assert_residual_teardown(original, manifest)
+                elif digest(receipt.read_bytes()) != manifest["receipt_sha256"]:
+                    raise ValueError("original teardown receipt did not match its approval")
             env = self.environment(action)
             if action == "apply":
                 self.hook("preflight", operation / "deployment.json")
@@ -468,32 +505,23 @@ class Gate:
                 raise ValueError("state changed after the saved plan was prepared")
             if manifest["expires_at_ms"] <= time.time() * 1000:
                 raise ValueError("approval expired during verification")
-            write(fence, digest(exact))
+            if action == "teardown" and not original:
+                write(operation / "original-teardown.json", exact)
+            if not resuming:
+                write(fence, digest(exact))
             self.emit(frame, "destroying" if action == "teardown" else "applying")
             if action == "teardown":
-                teardown_started = True
-                fence_state = operation / "teardown-fence.json"
-                self.hook("teardown-fence-begin", fence_state)
-                try:
-                    self.runtime_with_fence_renew(
-                        operation,
-                        env, "destroy", saved, "--sha256", manifest["plan_sha256"],
-                        "--receipt", receipt, "--receipt-sha256", manifest["receipt_sha256"],
-                    )
-                except subprocess.CalledProcessError:
-                    if not self.finish_detached_address(env, receipt, manifest):
-                        raise
-                self.runtime(env, "verify-empty", receipt)
-                self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
-                self.emit(frame, "empty")
+                if not started and not host_gone:
+                    self.hook("teardown-fence-begin", fence_state)
+                return self.finish_teardown(frame, operation, exact, manifest, env, host_gone)
             else:
-                self.runtime(env, "apply-approved", saved, "--sha256", manifest["plan_sha256"])
+                self.runtime(env, "apply-approved", operation / "plan.tfplan", "--sha256", manifest["plan_sha256"])
                 handoff = self.capture_handoff(env, operation, tfvars)
                 self.hook("enroll-and-verify", handoff)
                 self.emit(frame, "verified")
             return True
         except Exception:
-            if action == "teardown":
+            if action == "teardown" and not host_gone:
                 self.release_teardown_fence(operation)
             raise
 
@@ -571,8 +599,10 @@ class Gate:
         manifest = json.loads(exact)
         if manifest["action"] == "teardown":
             receipt = operation / "receipt.json"
-            if digest(receipt.read_bytes()) != manifest["receipt_sha256"]:
+            original = self.approved_teardown(operation)
+            if not original:
                 return
+            self.assert_residual_teardown(original, manifest)
             self.runtime(self.environment("teardown"), "verify-empty", receipt)
             self.hook("verify-revoked", self.teardown_handoff(operation, receipt, exact))
             self.emit(frame, "empty")
