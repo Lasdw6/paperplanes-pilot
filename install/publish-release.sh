@@ -142,7 +142,7 @@ assert_release true
 assert_inventory
 assert_tag
 publish_pending=1
-gh api -X PATCH "$release_path" -F draft=false >/dev/null
+timeout --kill-after=1s 10s gh api -X PATCH "$release_path" -F draft=false >/dev/null
 assert_release false
 assert_inventory
 assert_tag
