@@ -333,15 +333,18 @@ requests_per_minute = 60
         write(operation / 'teardown-fence.json', result['fence'])
 
     def teardown_fence(self, action, fence_path):
-        fence = read(Path(fence_path))
-        receipt = read(Path(fence_path).parent / 'receipt.json')
+        fence_path = Path(fence_path)
+        fence = read(fence_path)
+        receipt = read(fence_path.parent / 'receipt.json')
         instance_id = receipt['instance_id']
         self.instance(instance_id)
-        document = {**fence, 'operation_id': Path(fence_path).parent.name}
+        document = {**fence, 'operation_id': fence_path.parent.name}
         if self.cache.exists():
             key = read(self.cache)['host_key']
         else:
             key = ' '.join(self.ssm(instance_id, 'cat /etc/ssh/ssh_host_ed25519_key.pub').split()[:2])
+        if action == 'teardown-fence-begin':
+            write(fence_path, {**fence, 'destroy_started_pending': True, 'operation_id': fence_path.parent.name})
         result = self.remote(instance_id, action, key, document)
         if action in {'teardown-fence-renew', 'teardown-fence-begin'}:
             write(fence_path, result['fence'])

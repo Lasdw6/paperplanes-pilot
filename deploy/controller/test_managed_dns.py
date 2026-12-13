@@ -38,6 +38,22 @@ class ManagedDnsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Authoritative DNS query failed"):
             authoritative_delegation("p-" + "b" * 32 + ".run.paperplanes.sh", servers, run)
 
+    def test_requires_matching_ns_from_every_parent_server(self):
+        header = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+        hostname = "p-" + "e" * 32 + ".run.paperplanes.sh"
+
+        def run(*cmd, **kwargs):
+            if len(cmd) >= 2 and cmd[-2] == "paperplanes.sh.":
+                return header + "paperplanes.sh. 300 IN NS parent-a.example.\n"
+            if any(arg == "@parent-a.example" for arg in cmd):
+                return header + f"{hostname}. 60 IN NS ns-a.example.\n"
+            if any(arg == "@parent-b.example" for arg in cmd):
+                return header + f"{hostname}. 60 IN NS ns-b.example.\n"
+            raise AssertionError(cmd)
+
+        with self.assertRaisesRegex(ValueError, "different delegated NS sets"):
+            authoritative_delegation(hostname, ["parent-a.example", "parent-b.example"], run)
+
     def test_clear_deadline_is_required(self):
         header = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
 

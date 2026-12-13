@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 import uuid
 
-from fleet_gate import Gate, deployment_for, digest, encoded, write
+from fleet_gate import Gate, deployment_for, digest, encoded, read, write
 from fleet_host import Host
 import fleet_host_remote
 
@@ -302,6 +302,39 @@ class GateTests(unittest.TestCase):
             with patch("fleet_gate.run") as run:
                 gate.release_teardown_fence(operation)
             run.assert_called_once()
+
+    def test_resume_rejects_a_changed_manifest(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation_id = str(uuid.uuid4())
+            operation = Path(scratch) / operation_id
+            operation.mkdir()
+            gate = Gate.__new__(Gate)
+            gate.config = {"passkeys": "/fake/trust", "host_helper": "/fixture/host-helper"}
+            gate.current = {"phase": "recovery_required"}
+            gate.hook = Mock()
+            gate.emit = Mock()
+            manifest = {"action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999}
+            exact = encoded(manifest)
+            frame = {"operation_id": operation_id, "revision_sha256": manifest["revision_sha256"],
+                     "command": {"manifest": encoded({**manifest, "expires_at_ms": 1}), "assertion": {}}}
+            write(operation / "prepared.json", exact)
+            write(operation / "dispatch.json", digest(exact))
+            write(operation / "teardown-fence.json", {"destroy_started": True, "fence_token": "token"})
+            write(operation / "teardown-confirmation.json", digest(exact))
+            with patch("fleet_gate.run"), self.assertRaises(ValueError):
+                gate.execute(frame, operation)
+
+    def test_sync_replays_a_pending_destroy_start(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            fence = operation / "teardown-fence.json"
+            write(fence, {"destroy_started_pending": True, "fence_token": "token"})
+            gate = Gate.__new__(Gate)
+            gate.config = {"host_helper": "/fixture/host-helper"}
+            gate.hook = Mock(side_effect=lambda _action, path: write(path, {"destroy_started": True, "fence_token": "token"}))
+            gate.sync_teardown_fence(operation)
+            gate.hook.assert_called_once_with("teardown-fence-begin", fence)
+            self.assertTrue(read(fence)["destroy_started"])
 
     def test_teardown_resumes_after_destroy_started_before_terraform(self):
         with tempfile.TemporaryDirectory() as scratch:

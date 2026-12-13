@@ -266,31 +266,38 @@ class Gate:
         action = command["action"]
         if action not in {"apply", "teardown"}:
             raise ValueError("unknown fleet action")
-        self.pin_module()
-        env = self.environment("plan")
-        raw = operation / "deployment.json"
-        tfvars = operation / "deployment.tfvars.json"
-        saved = operation / "plan.tfplan"
-        receipt = operation / "receipt.json"
-        write(raw, deployment)
-        if action == "apply":
-            if self.config.get("bundled_module"):
-                self.check_iam()
-            self.hook("preflight", raw)
-        write(tfvars, json.loads(self.runtime(env, "compile-manifest", raw)))
-        backend = operation / "backend.hcl"
-        backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner"))
-        self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
-        lineage, serial = self.state_version(env)
+        fence_acquired = False
+        try:
+            self.pin_module()
+            env = self.environment("plan")
+            raw = operation / "deployment.json"
+            tfvars = operation / "deployment.tfvars.json"
+            saved = operation / "plan.tfplan"
+            receipt = operation / "receipt.json"
+            write(raw, deployment)
+            if action == "apply":
+                if self.config.get("bundled_module"):
+                    self.check_iam()
+                self.hook("preflight", raw)
+            write(tfvars, json.loads(self.runtime(env, "compile-manifest", raw)))
+            backend = operation / "backend.hcl"
+            backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner"))
+            self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
+            lineage, serial = self.state_version(env)
 
-        plan_args = ["plan", "-input=false", "-lock-timeout=5m",
-                     "-var-file=" + str(tfvars),
-                     "-out=" + str(saved)]
-        if action == "teardown":
-            write(receipt, json.loads(self.runtime(env, "receipt", tfvars)))
-            self.hook("drain-check", receipt)
-            plan_args.append("-destroy")
-        self.terraform(env, *plan_args)
+            plan_args = ["plan", "-input=false", "-lock-timeout=5m",
+                         "-var-file=" + str(tfvars),
+                         "-out=" + str(saved)]
+            if action == "teardown":
+                write(receipt, json.loads(self.runtime(env, "receipt", tfvars)))
+                self.hook("drain-check", receipt)
+                fence_acquired = (operation / "teardown-fence.json").exists()
+                plan_args.append("-destroy")
+            self.terraform(env, *plan_args)
+        except Exception:
+            if fence_acquired:
+                self.release_teardown_fence(operation)
+            raise
         summary = json.loads(self.runtime(env, "summary", saved))
         targets = summary["delete_targets"]
         saved_plan = json.loads(self.terraform(env, "show", "-json", str(saved)))
@@ -358,6 +365,33 @@ class Gate:
         self.emit(frame, "empty")
         return True
 
+    def sync_teardown_fence(self, operation):
+        fence_state = operation / "teardown-fence.json"
+        if not fence_state.exists():
+            return
+        state = read(fence_state)
+        if state.get("destroy_started") is True:
+            return
+        if state.get("destroy_started_pending") is True:
+            self.hook("teardown-fence-begin", fence_state)
+
+    def verify_execute_approvals(self, frame, operation, exact, manifest, command):
+        if (command["manifest"] != exact or manifest["revision_sha256"] != frame["revision_sha256"]
+                or manifest["expires_at_ms"] <= time.time() * 1000):
+            raise ValueError("approval did not match prepared bytes or expired")
+        run(PILOT, "verify-fleet-approval", "--trust", self.config["passkeys"],
+            data=encoded({"manifest": exact, "assertion": command["assertion"]}), timeout=5)
+        if manifest["action"] == "teardown":
+            independently_approved = self.teardown_approval(operation)
+            if (not independently_approved or independently_approved == "unapproved"
+                    or (self.config.get("teardown_parameter") and independently_approved != digest(exact))):
+                if self.current["phase"] != "waiting_for_confirmation":
+                    self.emit(frame, "waiting_for_confirmation")
+                return False
+            if independently_approved != digest(exact):
+                raise ValueError("local destructive approval does not match this manifest")
+        return True
+
     def teardown_destroy_can_resume(self, operation, frame, exact, manifest):
         fence_state = operation / "teardown-fence.json"
         dispatch = operation / "dispatch.json"
@@ -365,9 +399,10 @@ class Gate:
             return False
         if frame["revision_sha256"] != manifest["revision_sha256"] or frame["operation_id"] != operation.name:
             return False
-        if not fence_state.exists() or read(fence_state).get("destroy_started") is not True:
+        if not fence_state.exists():
             return False
-        return True
+        self.sync_teardown_fence(operation)
+        return read(fence_state).get("destroy_started") is True
 
     def execute(self, frame, operation):
         command = frame["command"]
@@ -375,15 +410,15 @@ class Gate:
         manifest = json.loads(exact)
         fence = operation / "dispatch.json"
         if fence.exists():
+            if not self.verify_execute_approvals(frame, operation, exact, manifest, command):
+                return False
             if self.teardown_destroy_can_resume(operation, frame, exact, manifest):
                 return self.resume_teardown_destroy(frame, operation, exact, manifest)
             self.emit(frame, "recovery_required")
             return True
-        if (command["manifest"] != exact or manifest["revision_sha256"] != frame["revision_sha256"]
-                or manifest["expires_at_ms"] <= time.time() * 1000):
-            raise ValueError("approval did not match prepared bytes or expired")
-        run(PILOT, "verify-fleet-approval", "--trust", self.config["passkeys"],
-            data=encoded({"manifest": exact, "assertion": command["assertion"]}), timeout=5)
+        approved = self.verify_execute_approvals(frame, operation, exact, manifest, command)
+        if approved is False:
+            return False
         saved = operation / "plan.tfplan"
         receipt = operation / "receipt.json"
         tfvars = operation / "deployment.tfvars.json"
@@ -391,14 +426,6 @@ class Gate:
         teardown_started = False
         try:
             if action == "teardown":
-                independently_approved = self.teardown_approval(operation)
-                if (not independently_approved or independently_approved == "unapproved"
-                        or (self.config.get("teardown_parameter") and independently_approved != digest(exact))):
-                    if self.current["phase"] != "waiting_for_confirmation":
-                        self.emit(frame, "waiting_for_confirmation")
-                    return False
-                if independently_approved != digest(exact):
-                    raise ValueError("local destructive approval does not match this manifest")
                 self.hook("drain-check", receipt)
             env = self.environment(action)
             if action == "apply":

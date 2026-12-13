@@ -31,19 +31,28 @@ def _parse_dig(output):
     status = None
     answers = []
     authority = []
+    section = None
     for line in output.splitlines():
         if line.startswith(";; ->>HEADER<<-"):
             match = re.search(r"status:\s*([A-Z]+)", line)
             if match:
                 status = match.group(1)
             continue
+        if line.startswith(";; ANSWER SECTION"):
+            section = "answers"
+            continue
+        if line.startswith(";; AUTHORITY SECTION"):
+            section = "authority"
+            continue
         if not line.strip() or line.startswith(";"):
             continue
+        parts = line.split()
+        if len(parts) < 5 or parts[3] != "NS":
+            continue
+        record = {"name": _normalize(parts[0]), "data": _normalize(parts[4])}
+        if section == "authority":
+            authority.append(record)
         else:
-            parts = line.split()
-            if len(parts) < 5 or parts[3] != "NS":
-                continue
-            record = {"name": _normalize(parts[0]), "data": _normalize(parts[4])}
             answers.append(record)
     return {"status": status or "UNKNOWN", "answers": answers, "authority": authority}
 
@@ -75,14 +84,20 @@ def _delegation_names(parsed, hostname):
 
 
 def authoritative_delegation(hostname, parent_ns, run):
-    live = set()
+    observed = []
     for server in parent_ns:
         parsed = _dig(run, "@" + server, hostname + ".", "NS")
         if parsed["status"] == "SERVFAIL":
             raise ValueError("Authoritative DNS query failed")
         if parsed["status"] not in {"NOERROR", "NXDOMAIN"}:
             raise ValueError("Authoritative DNS returned an unexpected status")
-        live.update(_delegation_names(parsed, hostname))
+        observed.append(set(_delegation_names(parsed, hostname)))
+    if not observed:
+        return set()
+    live = observed[0]
+    for names in observed[1:]:
+        if names != live:
+            raise ValueError("Parent nameservers reported different delegated NS sets")
     return live
 
 
