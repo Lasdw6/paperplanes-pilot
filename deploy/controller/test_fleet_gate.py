@@ -595,12 +595,14 @@ class GateTests(unittest.TestCase):
             gate.environment = Mock(return_value={})
             gate.hook = Mock(side_effect=[subprocess.CalledProcessError(1, ["host-helper"]), None])
 
-            for _ in range(2):
-                self.assertTrue(gate.step(read_request(path, gate.config)))
+            gate.process_inbox(path)
+            self.assertTrue(path.exists())
+            gate.process_inbox(path)
+            self.assertFalse(path.exists())
             gate.prepare.assert_not_called()
             self.assertEqual(gate.runtime.call_args_list, [call({}, "verify-empty", receipt)] * 2)
             self.assertEqual(gate.hook.call_args_list, [call("teardown-complete", operation / "teardown-handoff.json")] * 2)
-            self.assertEqual([event.args[1] for event in gate.emit.call_args_list], ["recovery_required", "empty"])
+            self.assertEqual([event.args[1] for event in gate.emit.call_args_list], ["empty"])
             self.assertEqual(read(operation / "teardown-handoff.json"), {
                 "instance_id": instance, "operation_id": operation.name, "manifest_sha256": digest(original),
             })

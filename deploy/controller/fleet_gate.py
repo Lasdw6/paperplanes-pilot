@@ -364,6 +364,10 @@ class Gate:
             changes = [{"address": row["address"], "action": row["change"]["actions"][0]}
                        for row in saved_plan.get("resource_changes", [])
                        if row["mode"] == "managed" and row["change"]["actions"] in (["create"], ["update"])]
+            if action == "teardown" and not targets and recovery and original:
+                if fence_acquired:
+                    self.release_teardown_fence(operation)
+                return False
             if (action == "apply" and targets) or (action == "teardown" and not targets):
                 raise ValueError("saved plan has unexpected deletes")
             cents = round(revision["estimates"]["selected"]["high"] * 100)
@@ -595,7 +599,7 @@ class Gate:
     def complete_approved_teardown(self, frame, operation):
         original = self.approved_teardown(operation)
         if not original:
-            return False
+            return None
         if (original["operation_id"], original["revision_sha256"]) != (frame["operation_id"], frame["revision_sha256"]):
             raise ValueError("teardown completion did not match the original approval")
         receipt = operation / "receipt.json"
@@ -603,9 +607,15 @@ class Gate:
         try:
             self.runtime(env, "verify-empty", receipt)
         except subprocess.CalledProcessError:
-            return False
+            return None
         exact = read(operation / "original-teardown.json")
-        self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
+        try:
+            self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            # The gateway deduplicates command frames. Keep this inbox entry for a local retry.
+            print(encoded({"operation_id": operation.name, "command": "teardown-complete",
+                           "failure": type(error).__name__}), flush=True)
+            return False
         self.emit(frame, "empty")
         return True
 
@@ -613,8 +623,7 @@ class Gate:
         exact = read(operation / "prepared.json")
         manifest = json.loads(exact)
         if manifest["action"] == "teardown":
-            self.complete_approved_teardown(frame, operation)
-            return
+            return self.complete_approved_teardown(frame, operation)
         if read(operation / "dispatch.json") != digest(exact):
             return
         handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
@@ -638,10 +647,13 @@ class Gate:
             return True
         try:
             if kind == "prepare":
-                if recovery_prepare and command["action"] == "teardown" and self.complete_approved_teardown(frame, operation):
-                    return True
-                self.emit(frame, "preparing")
-                self.prepare(frame, operation)
+                if recovery_prepare and command["action"] == "teardown":
+                    complete = self.complete_approved_teardown(frame, operation)
+                    if complete is not None:
+                        return complete
+                if not recovery_prepare:
+                    self.emit(frame, "preparing")
+                return self.prepare(frame, operation) is not False
             elif kind == "execute" and prior["phase"] in {"prepared", "waiting_for_confirmation", "recovery_required"}:
                 if prior["phase"] == "waiting_for_confirmation" and not self.config.get("teardown_parameter"):
                     if not (operation / "teardown-confirmation.json").exists():
@@ -651,8 +663,9 @@ class Gate:
                 done = operation / ("checked-" + str(uuid.UUID(frame["command"]["check_id"])))
                 if done.exists():
                     return True
+                if self.reconcile(frame, operation) is False:
+                    return False
                 write(done, True)
-                self.reconcile(frame, operation)
                 if self.current is prior:
                     self.emit(frame, prior["phase"])
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
