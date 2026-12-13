@@ -62,11 +62,13 @@ enum Phase {
     Prepared,
     WaitingForConfirmation,
     Applying,
+    Verifying,
     Destroying,
     Quarantined,
     Verified,
     Empty,
     RecoveryRequired,
+    ExecutionNotStarted,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -80,6 +82,10 @@ struct Progress {
     manifest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     check_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reconcile_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    manifest_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<RecoveryReason>,
 }
@@ -259,7 +265,18 @@ fn read_progress(path: &Path) -> Option<Progress> {
         .read_to_end(&mut contents)
         .ok()?;
     let progress: Progress = serde_json::from_slice(&contents).ok()?;
+    let valid_reconcile = match (&progress.reconcile_id, &progress.manifest_sha256) {
+        (None, None) => !matches!(progress.phase, Phase::ExecutionNotStarted),
+        (Some(_), Some(hash)) => {
+            matches!(
+                progress.phase,
+                Phase::Verifying | Phase::ExecutionNotStarted
+            ) && digest(hash)
+        }
+        _ => false,
+    };
     if progress.sequence == 0
+        || !valid_reconcile
         || !digest(&progress.revision_sha256)
         || (progress.reason.is_some()
             && (!matches!(progress.phase, Phase::RecoveryRequired) || progress.check_id.is_some()))
@@ -300,6 +317,19 @@ fn progress_in(state: &Path, durable_results: bool) -> Vec<Value> {
         results.sort_by_key(|result| (result.sequence, result.check_id));
     }
     let mut frames = Vec::new();
+    if let Some(prior) = read_progress(&state.join("applying.json"))
+        && matches!(prior.phase, Phase::Applying)
+        && results.iter().chain(current.iter()).any(|progress| {
+            matches!(
+                progress.phase,
+                Phase::Verifying | Phase::Verified | Phase::RecoveryRequired | Phase::Quarantined
+            ) && prior.operation_id == progress.operation_id
+                && prior.revision_sha256 == progress.revision_sha256
+                && prior.sequence < progress.sequence
+        })
+    {
+        frames.push(json!({"type": "fleet.operation.progress", "progress": prior}));
+    }
     if let Some(prior) = read_progress(&state.join("destroying.json"))
         && matches!(prior.phase, Phase::Destroying)
         && results.iter().chain(current.iter()).any(|progress| {
@@ -307,6 +337,18 @@ fn progress_in(state: &Path, durable_results: bool) -> Vec<Value> {
                 && prior.operation_id == progress.operation_id
                 && prior.revision_sha256 == progress.revision_sha256
                 && prior.sequence < progress.sequence
+        })
+    {
+        frames.push(json!({"type": "fleet.operation.progress", "progress": prior}));
+    }
+    if let Some(prior) = read_progress(&state.join("verifying.json"))
+        && matches!(prior.phase, Phase::Verifying)
+        && let Some(check) = prior.reconcile_id
+        && results.iter().any(|result| {
+            result.check_id == Some(check)
+                && result.operation_id == prior.operation_id
+                && result.revision_sha256 == prior.revision_sha256
+                && result.sequence > prior.sequence
         })
     {
         frames.push(json!({"type": "fleet.operation.progress", "progress": prior}));
@@ -375,7 +417,7 @@ mod tests {
     fn console_fleet_commands_round_trip_through_the_inbox() {
         let fixture = include_str!("../../../contracts/fleet-operation-requests.ndjson");
         let cases = fixture.lines().collect::<Vec<_>>();
-        assert_eq!(cases.len(), 5);
+        assert_eq!(cases.len(), 7);
         for (index, wire) in cases.into_iter().enumerate() {
             let inbox = tempfile::tempdir().unwrap();
             let expected: Value = serde_json::from_str(wire).unwrap();
@@ -392,10 +434,75 @@ mod tests {
                 let mut explicit = expected.clone();
                 explicit["command"]["recovery"] = json!(false);
                 assert!(enqueue_in(inbox.path(), &explicit.to_string(), &identity).unwrap());
-            } else if index == 1 {
-                assert_eq!(stored["command"]["recovery"], json!(true));
             }
         }
+    }
+
+    #[test]
+    fn serializes_applying_and_reconcile_progress_for_console() {
+        let fixture = include_str!("../../../contracts/onboarding-apply-progress.ndjson");
+        let cases: Vec<Value> = fixture
+            .lines()
+            .map(|wire| serde_json::from_str(wire).unwrap())
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        fs::write(path.join("applying.json"), cases[0]["progress"].to_string()).unwrap();
+        for current in &cases[1..] {
+            fs::write(path.join("progress.json"), current["progress"].to_string()).unwrap();
+            if current["progress"]["phase"] == "execution_not_started" {
+                assert_eq!(progress_in(path, false), vec![current.clone()]);
+            } else {
+                assert_eq!(
+                    progress_in(path, false),
+                    vec![cases[0].clone(), current.clone()]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn publishes_apply_and_reconcile_prerequisites_before_the_durable_result() {
+        let state = tempfile::tempdir().unwrap();
+        let results = state.path().join("reconcile-results");
+        fs::create_dir(&results).unwrap();
+        let frames: Vec<Value> =
+            include_str!("../../../contracts/onboarding-apply-progress.ndjson")
+                .lines()
+                .map(|wire| serde_json::from_str(wire).unwrap())
+                .collect();
+        let applying = &frames[0];
+        let verifying = &frames[2];
+        let check = verifying["progress"]["reconcile_id"].as_str().unwrap();
+        let mut result = verifying["progress"].clone();
+        let result_fields = result.as_object_mut().unwrap();
+        result_fields.remove("reconcile_id");
+        result_fields.remove("manifest_sha256");
+        result_fields.insert("check_id".into(), json!(check));
+        result_fields.insert("sequence".into(), json!(11));
+        result_fields.insert("phase".into(), json!("verified"));
+        fs::write(
+            state.path().join("applying.json"),
+            applying["progress"].to_string(),
+        )
+        .unwrap();
+        fs::write(
+            state.path().join("verifying.json"),
+            verifying["progress"].to_string(),
+        )
+        .unwrap();
+        fs::write(results.join(format!("{check}.json")), result.to_string()).unwrap();
+        let mut snapshot = result.clone();
+        snapshot.as_object_mut().unwrap().remove("check_id");
+        fs::write(state.path().join("progress.json"), snapshot.to_string()).unwrap();
+        assert_eq!(
+            progress_in(state.path(), true),
+            vec![
+                applying.clone(),
+                verifying.clone(),
+                json!({"type": "fleet.operation.reconcile.result", "progress": result}),
+            ]
+        );
     }
 
     #[test]

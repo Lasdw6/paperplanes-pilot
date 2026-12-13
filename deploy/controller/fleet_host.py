@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Receipt-bound installation, smoke test, and drain for a managed runtime host."""
+from datetime import datetime
 import hashlib
 import json
 import os
@@ -12,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
@@ -38,8 +39,6 @@ if [ ! -s authority.der ]; then
   openssl genpkey -algorithm Ed25519 -outform DER -out authority.der
 fi
 cat client.csr
-openssl pkey -inform DER -in authority.der -pubout -outform DER | tail -c 32 | od -An -v -tx1 | tr -d ' \\n'
-printf '\\n'
 cat /etc/ssh/ssh_host_ed25519_key.pub
 '''
 
@@ -224,6 +223,24 @@ class Host:
                                   '-i', self.config['ssh_key'], 'ubuntu@' + instance_id, remote,
                                   env=self.env, data=json.dumps(payload or {}), timeout=300))
 
+    def activation_message(self, context, challenge):
+        revision = context['revision']
+        return '\n'.join(['paperplanes.fleet.activation.v2', self.gate['account_id'], self.gate['host_id'],
+                          context['instance_id'], context['operation_id'], str(revision), challenge])
+
+    def confirm_activation(self, context, host_key):
+        def issue(**fields):
+            return self.api('activation', context, **fields)
+        slot = self.retry(issue)
+        if slot.get('verified'):
+            return
+        challenge = slot.get('challenge')
+        if not challenge:
+            raise ValueError('activation challenge missing')
+        signed = self.remote(context['instance_id'], 'activation-sign', host_key,
+                             {'message': self.activation_message(context, challenge)})
+        self.retry(lambda: issue(activation_signature=signed['signature']))
+
     def retry(self, request, seconds=160):
         deadline = time.monotonic() + seconds
         while True:
@@ -232,15 +249,42 @@ class Host:
                 if response is not False:
                     return response
             except HTTPError as error:
-                if error.code != 409:
+                if error.code not in {409, 503}:
                     raise
-            except subprocess.CalledProcessError:
+            except (URLError, TimeoutError, json.JSONDecodeError, subprocess.CalledProcessError):
                 pass
             if time.monotonic() >= deadline:
                 raise TimeoutError('host did not reach the required state')
             time.sleep(3)
 
-    def enroll(self, handoff, verify_only=False):
+    def wait_for_launch_evidence(self, context):
+        deadline = time.monotonic() + 780
+        while time.monotonic() < deadline:
+            result = self.retry(lambda: self.api('record-deployment', context), seconds=30)
+            if result.get('recorded'):
+                return
+            evidence = result.get('launch_evidence') or {}
+            status = evidence.get('status')
+            if status != 'waiting_for_launch_evidence':
+                raise ValueError(f'AWS launch evidence: {status}')
+            next_check = datetime.fromisoformat(evidence['next_check_at']).timestamp()
+            time.sleep(max(2, min(60, next_check - time.time())))
+        raise TimeoutError('AWS launch evidence wait expired')
+
+    def verify_progress(self, operation_dir):
+        path = Path(operation_dir) / 'verify-progress.json'
+        return read(path) if path.exists() else {}
+
+    def mark_verify_step(self, operation_dir, step):
+        path = Path(operation_dir) / 'verify-progress.json'
+        progress = self.verify_progress(operation_dir)
+        progress[step] = True
+        write(path, progress)
+
+    def enroll(self, handoff_path, verify_only=False):
+        handoff_path = Path(handoff_path)
+        handoff = read(handoff_path)
+        operation_dir = handoff_path.parent
         instance_id = handoff['host']['instance_id']
         instance = self.instance(instance_id)
         market = 'spot' if instance.get('InstanceLifecycle') == 'spot' else 'on-demand'
@@ -257,31 +301,62 @@ class Host:
         context = {**handoff, 'instance_id': instance_id, 'data_origin': origin}
         probe = {'operation_id': handoff['operation_id'], 'data_origin': origin, 'trust_ca': tls and tls['trust_ca']}
         started = time.monotonic()
-        if verify_only:
-            previous = read(self.cache)
-            if previous['instance_id'] != instance_id or previous['operation_id'] != handoff['operation_id']:
+        enrollment_path = operation_dir / 'enrollment-response.json'
+        bootstrap_path = operation_dir / 'bootstrap.json'
+        progress = self.verify_progress(operation_dir)
+        if not progress.get('deployment'):
+            self.wait_for_launch_evidence(context)
+            self.mark_verify_step(operation_dir, 'deployment')
+        if bootstrap_path.exists():
+            bootstrap_material = read(bootstrap_path)
+        elif progress.get('enrollment') and self.cache.exists():
+            bootstrap_material = read(self.cache)
+            if any(bootstrap_material.get(field) != context[field]
+                   for field in ('operation_id', 'manifest_sha256', 'instance_id')):
                 raise ValueError('no matching host installation to verify')
-            key = previous['host_key']
         else:
             if not re.fullmatch(r'[a-z]{2}-[a-z]+-[0-9]+', self.region):
                 raise ValueError('invalid commercial AWS region')
             bootstrap = shlex.join(['sh', '-c', protected(str(BOOTSTRAP)), 'fleet-bootstrap', self.region])
             output = self.retry(lambda: self.ssm(instance_id, 'set -e\n' + bootstrap + '\n' + PUBLIC_KEYS, 400), seconds=600)
-            csr, footer, keys = output.partition('-----END CERTIFICATE REQUEST-----\n')
-            authority, ssh_key = keys.splitlines()
-            key = ' '.join(ssh_key.split()[:2])
-            enrollment = self.retry(lambda: self.api('enroll', context, authority_key=authority, csr_pem=csr + footer,
-                                                     enrollment_sha256=digest(trust)))
-            write(self.cache, {key_name: context[key_name] for key_name in ('operation_id', 'manifest_sha256', 'instance_id')} | {'host_key': key})
+            csr, footer, ssh_key = output.partition('-----END CERTIFICATE REQUEST-----\n')
+            if not footer:
+                raise ValueError('host bootstrap did not return a CSR')
+            bootstrap_material = {'csr': csr + footer, 'host_key': ' '.join(ssh_key.split()[:2])}
+            write(bootstrap_path, bootstrap_material)
+        key = bootstrap_material['host_key']
+        if not enrollment_path.exists():
+            status = self.retry(lambda: self.api('enrollment-status', context))
+            enrollment = status.get('enrollment')
+            if enrollment is None:
+                nonce = self.retry(lambda: self.api('enrollment-nonce', context)['nonce'])
+                binding = {'account_id': self.gate['account_id'], 'attempt_id': self.gate['pilot_id'],
+                           'operation_id': context['operation_id'], 'manifest_sha256': context['manifest_sha256'], 'nonce': nonce}
+                attestation = self.retry(lambda: self.remote(instance_id, 'enrollment-attestation', key, binding))
+                enrollment = self.retry(lambda: self.api('enroll', context, authority_key=attestation['authority_public_key'],
+                                                         csr_pem=bootstrap_material['csr'], enrollment_nonce=nonce,
+                                                         host_enrollment_attestation=attestation, enrollment_sha256=digest(trust)))
+            write(enrollment_path, enrollment)
+        if not progress.get('enrollment'):
+            write(self.cache, {field: context[field] for field in ('operation_id', 'manifest_sha256', 'instance_id')} | {'host_key': key})
+            self.mark_verify_step(operation_dir, 'enrollment')
+        if not progress.get('install'):
+            enrollment = read(enrollment_path)
             options = self.install_options(enrollment)
             bundle = {**probe, **options, 'enrollment': enrollment, 'trust': trust, 'trust_sha256': digest(trust), 'tls': tls}
             self.retry(lambda: self.remote(instance_id, 'enroll', key, bundle), seconds=300)
+            self.mark_verify_step(operation_dir, 'install')
+        if not progress.get('activation'):
+            self.confirm_activation(context, key)
+            self.mark_verify_step(operation_dir, 'activation')
         self.retry(lambda: self.api('status', context)['verified'])
-        result = self.remote(instance_id, 'verify' if verify_only else 'probe', key, probe)
-        if result.get('verified') is not True:
-            raise ValueError('host readiness check failed')
-        if not verify_only:
-            return {'handoff_seconds': round(time.monotonic() - started, 3), 'first_sandbox_seconds': result['seconds']}
+        if not progress.get('smoke'):
+            result = self.remote(instance_id, 'probe', key, probe)
+            if result.get('verified') is not True:
+                raise ValueError('host readiness check failed')
+            self.mark_verify_step(operation_dir, 'smoke')
+            if not verify_only:
+                return {'handoff_seconds': round(time.monotonic() - started, 3), 'first_sandbox_seconds': result['seconds']}
 
     def install_options(self, enrollment):
         gateway = 'wss://' + urlsplit(self.config['gateway_url']).netloc + '/pilot'

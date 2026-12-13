@@ -22,6 +22,7 @@ pub(crate) fn valid_recovery(value: &Value) -> bool {
     valid("RuntimeRecovery", value)
 }
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use state::StateFile;
 use std::{
     path::{Path, PathBuf},
@@ -43,6 +44,8 @@ const CAPABILITIES: &[&str] = &[
     authority::CAPABILITY,
     "hosted.customer_delete.v1",
     "hosted.signers.v1",
+    pilot_link::SIGNER_REPORT_CAPABILITY,
+    pilot_link::SIGNER_FENCE_CAPABILITY,
     HEALTH_CAPABILITY,
     BACKUP_CAPABILITY,
     OPERATIONS_CAPABILITY,
@@ -58,6 +61,41 @@ fn authorization_fresh(issued: u64, expires: u64, now: u64) -> bool {
 fn issuer_clock_skew_ms(issued: u64, received_ms: u64) -> i64 {
     let max = i128::from(MAX_SAFE_JSON_INTEGER);
     (i128::from(issued) * 1000 - i128::from(received_ms)).clamp(-max, max) as i64
+}
+
+struct SignerAck {
+    digest: String,
+    kid: String,
+    since: Instant,
+}
+
+// Bootstrap tokens live for up to five minutes. Allow an additional minute
+// for earlier reports, in-flight requests and clock skew.
+const SIGNER_RETIREMENT_DELAY: Duration = Duration::from_secs(360);
+
+fn admits_reported_signer_version(
+    expected: Option<u64>,
+    installed: Option<u64>,
+    bound_create: bool,
+) -> bool {
+    expected.is_none() || (bound_create && expected == installed)
+}
+
+fn retains_signer_keys(
+    old: &[Value],
+    next: &[Value],
+    ack: Option<&SignerAck>,
+    digest: &str,
+) -> bool {
+    let retains = |entry: &Value| next.contains(entry);
+    old.iter().all(retains)
+        || ack.is_some_and(|ack| {
+            ack.digest == digest
+                && ack.since.elapsed() >= SIGNER_RETIREMENT_DELAY
+                && old
+                    .iter()
+                    .any(|entry| entry["kid"] == ack.kid && retains(entry))
+        })
 }
 
 struct DeleteAuthorization {
@@ -76,6 +114,7 @@ pub struct Hosted {
     data_ready: AtomicBool,
     clock_skew_ms: AtomicI64,
     security: AsyncMutex<()>,
+    signer_ack: Mutex<Option<SignerAck>>,
     pub(crate) mutation: AsyncMutex<()>,
 }
 
@@ -202,6 +241,7 @@ impl Hosted {
             data_ready: AtomicBool::new(false),
             clock_skew_ms: AtomicI64::new(0),
             security: AsyncMutex::new(()),
+            signer_ack: Mutex::new(None),
             mutation: AsyncMutex::new(()),
         })
     }
@@ -371,6 +411,42 @@ impl Hosted {
         })
     }
 
+    pub(crate) fn active_signer_set(&self) -> Option<String> {
+        if !self.data_ready.load(Ordering::Acquire) {
+            return None;
+        }
+        self.state.lock().ok()?.get()?.signed_set.clone()
+    }
+
+    pub(crate) fn ack_signer_report(&self, digest: &str, kid: &str) {
+        let Some(signed) = self.active_signer_set() else {
+            return;
+        };
+        if hex::encode(Sha256::digest(signed.as_bytes())) != digest {
+            return;
+        }
+        let Some(claims) = self.enrollment.signer_claims(&signed) else {
+            return;
+        };
+        if !claims["signers"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|key| key["kid"] == kid))
+        {
+            return;
+        }
+        if let Ok(mut ack) = self.signer_ack.lock()
+            && !ack
+                .as_ref()
+                .is_some_and(|ack| ack.digest == digest && ack.kid == kid)
+        {
+            *ack = Some(SignerAck {
+                digest: digest.into(),
+                kid: kid.into(),
+                since: Instant::now(),
+            });
+        }
+    }
+
     pub(crate) async fn prepare_data(&self) -> bool {
         if self.data_ready.load(Ordering::Acquire) {
             return true;
@@ -432,6 +508,28 @@ impl Hosted {
                 .ok_or((ErrorCode::Internal, false))?;
             if version < prior || (version == prior && signed != saved) {
                 return Err((ErrorCode::Forbidden, false));
+            }
+            if version > prior {
+                let old = self
+                    .enrollment
+                    .signer_claims(saved)
+                    .ok_or((ErrorCode::Forbidden, false))?;
+                let next = self
+                    .enrollment
+                    .signer_claims(signed)
+                    .ok_or((ErrorCode::Forbidden, false))?;
+                let ack = self
+                    .signer_ack
+                    .lock()
+                    .map_err(|_| (ErrorCode::Internal, false))?;
+                if !retains_signer_keys(
+                    old["signers"].as_array().unwrap(),
+                    next["signers"].as_array().unwrap(),
+                    ack.as_ref(),
+                    &hex::encode(Sha256::digest(saved.as_bytes())),
+                ) {
+                    return Err((ErrorCode::Forbidden, false));
+                }
             }
         }
         let result = self
@@ -512,8 +610,23 @@ impl Hosted {
         };
         let _security = match op {
             HostedOp::InstallSigners | HostedOp::RevokeAccess => Some(self.security.lock().await),
+            HostedOp::Create if request.signer_set_version.is_some() => {
+                Some(self.security.lock().await)
+            }
             _ => None,
         };
+        if request.signer_set_version.is_some() {
+            let installed = self
+                .active_signer_set()
+                .and_then(|signed| self.enrollment.signer_version(&signed));
+            if !admits_reported_signer_version(
+                request.signer_set_version,
+                installed,
+                op == HostedOp::Create && body["binding"].is_object(),
+            ) {
+                return Err((ErrorCode::Forbidden, false));
+            }
+        }
         if op == HostedOp::RevokeAccess {
             if body["kind"] == "trust_root"
                 || !self
@@ -864,6 +977,75 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fences_a_stale_report_and_retains_old_keys_until_the_overlap_is_acknowledged() {
+        let old = json!({"kid":"old","public_jwk":{"x":"original"}});
+        let new = json!({"kid":"new","public_jwk":{"x":"rotated"}});
+        let overlap = [old.clone(), new.clone()];
+        assert!(retains_signer_keys(
+            std::slice::from_ref(&old),
+            &overlap,
+            None,
+            "v1"
+        ));
+        assert!(!admits_reported_signer_version(Some(1), Some(2), true));
+        assert!(!admits_reported_signer_version(Some(2), None, true));
+        assert!(!admits_reported_signer_version(Some(2), Some(2), false));
+        assert!(admits_reported_signer_version(Some(2), Some(2), true));
+
+        let mut ack = SignerAck {
+            kid: "new".into(),
+            digest: "v2".into(),
+            since: Instant::now(),
+        };
+        let next = std::slice::from_ref(&new);
+        assert!(!retains_signer_keys(&overlap, next, None, "v2"));
+        assert!(!retains_signer_keys(&overlap, next, Some(&ack), "v2"));
+        ack.since -= SIGNER_RETIREMENT_DELAY;
+        assert!(!retains_signer_keys(&overlap, next, Some(&ack), "stale"));
+        assert!(retains_signer_keys(&overlap, next, Some(&ack), "v2"));
+        assert!(!retains_signer_keys(
+            &overlap,
+            std::slice::from_ref(&old),
+            Some(&ack),
+            "v2"
+        ));
+    }
+
+    #[test]
+    fn validates_both_console_signup_bundles_and_rejects_a_cross_tenant_signer_set() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let fixture = include_str!("../../../contracts/onboarding-tenant-trust.ndjson");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("enrollment.json");
+        let mut documents = Vec::new();
+        for line in fixture.lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            let bytes = STANDARD.decode(row["bundle"].as_str().unwrap()).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+            Hosted::check_pinned_enrollment(
+                &path,
+                row["account_id"].as_str().unwrap().into(),
+                row["sha256"].as_str().unwrap(),
+            )
+            .unwrap();
+            documents.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+        }
+        assert_eq!(documents.len(), 2);
+        let mut crossed = documents[1].clone();
+        crossed["initial_signer_set"] = documents[0]["initial_signer_set"].clone();
+        let bytes = serde_json::to_vec(&crossed).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(
+            Hosted::check_pinned_enrollment(
+                &path,
+                crossed["account_id"].as_str().unwrap().into(),
+                &hex::encode(Sha256::digest(bytes))
+            )
+            .is_err()
+        );
+    }
 
     #[test]
     fn accepts_the_backup_coordination_report_without_storage_credentials() {

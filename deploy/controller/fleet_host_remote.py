@@ -1,4 +1,5 @@
 """Fixed host commands sent over customer-authenticated SSH."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -137,6 +138,59 @@ def begin_teardown_fence(document):
     return {'verified': True, 'fence': view}
 
 
+def imds_token():
+    request = Request('http://169.254.169.254/latest/api/token', method='PUT', headers={'X-aws-ec2-metadata-token-ttl-seconds': '60'})
+    with build_opener(NoRedirects(), ProxyHandler({})).open(request, timeout=2) as response:
+        return response.read().decode()
+
+
+def imds_get(path, token):
+    request = Request('http://169.254.169.254' + path, headers={'X-aws-ec2-metadata-token': token})
+    with build_opener(NoRedirects(), ProxyHandler({})).open(request, timeout=2) as response:
+        return response.read().decode()
+
+
+def enrollment_attestation(binding):
+    token = imds_token()
+    document = imds_get('/latest/dynamic/instance-identity/document', token)
+    identity_signature = imds_get('/latest/dynamic/instance-identity/signature', token).strip()
+    public_hex = subprocess.check_output(['openssl', 'pkey', '-inform', 'DER', '-in', str(ROOT / 'authority.der'),
+                                          '-pubout', '-outform', 'DER'], stderr=subprocess.DEVNULL)[-32:].hex()
+    fields = ['paperplanes.fleet.host-enrollment.v1', document, identity_signature, public_hex,
+              binding['account_id'], binding['attempt_id'], binding['operation_id'], binding['manifest_sha256'],
+              binding['nonce']]
+    message = '\n'.join(fields).encode()
+    with tempfile.NamedTemporaryFile('wb', delete=False) as raw:
+        raw.write(message)
+        raw_path = raw.name
+    try:
+        authority_signature = subprocess.check_output(['openssl', 'pkeyutl', '-sign', '-inkey', str(ROOT / 'authority.der'),
+                                                       '-keyform', 'DER', '-rawin', '-in', raw_path], stderr=subprocess.DEVNULL)
+    finally:
+        Path(raw_path).unlink(missing_ok=True)
+    return {
+        'format': 'paperplanes.fleet.host-enrollment.v1',
+        'identity_document': document,
+        'identity_signature': identity_signature,
+        'authority_public_key': public_hex,
+        'authority_signature': base64.urlsafe_b64encode(authority_signature).decode().rstrip('='),
+    }
+
+
+def activation_sign(document):
+    message = document['message'].encode()
+    key_path = ROOT / 'authority.der'
+    with tempfile.NamedTemporaryFile('wb', delete=False) as raw:
+        raw.write(message)
+        raw_path = raw.name
+    try:
+        signature = subprocess.check_output(['openssl', 'pkeyutl', '-sign', '-inkey', str(key_path),
+                                             '-keyform', 'DER', '-rawin', '-in', raw_path], stderr=subprocess.DEVNULL)
+    finally:
+        Path(raw_path).unlink(missing_ok=True)
+    return {'signature': base64.urlsafe_b64encode(signature).decode().rstrip('=')}
+
+
 def smoke(document):
     operation = str(uuid.UUID(document['operation_id']))
     check_endpoint(document)
@@ -203,6 +257,12 @@ def main():
                 {'fence_token': document['fence_token'], 'lease_ms': FENCE_LEASE_MS})
     elif action == 'teardown-fence-begin':
         print(json.dumps(begin_teardown_fence(document)))
+        return
+    elif action == 'activation-sign':
+        print(json.dumps(activation_sign(document)))
+        return
+    elif action == 'enrollment-attestation':
+        print(json.dumps(enrollment_attestation(document)))
         return
     else:
         raise ValueError('unknown host operation')
