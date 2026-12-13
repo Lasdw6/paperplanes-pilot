@@ -256,8 +256,28 @@ class Gate:
                 raise ValueError("host verification timings were missing or invalid")
             print(encoded({"operation_id": self.current["operation_id"], **timings}), flush=True)
 
+    def controller_instance_gone(self, receipt):
+        instance_id = read(receipt).get("instance_id")
+        if not isinstance(instance_id, str) or not instance_id:
+            return False
+        env = self.environment("plan")
+        try:
+            response = subprocess.run(["aws", "--profile", env["AWS_PROFILE"], "--region", self.config["deployment"]["region"],
+                                       "ec2", "describe-instances", "--instance-ids", instance_id, "--output", "json"],
+                                      env=env, capture_output=True, text=True, timeout=30)
+        except subprocess.SubprocessError:
+            return False
+        if response.returncode != 0:
+            return "(InvalidInstanceID.NotFound)" in response.stderr
+        payload = json.loads(response.stdout or "{}")
+        reservations = payload.get("Reservations", [])
+        if not reservations or not reservations[0].get("Instances"):
+            return True
+        return reservations[0]["Instances"][0].get("State", {}).get("Name") in {"terminated", "shutting-down"}
+
     def prepare(self, frame, operation):
         command = frame["command"]
+        recovery = command.get("recovery") is True
         revision_json = command["revision_json"]
         if command["revision"] <= 0 or digest(revision_json) != frame["revision_sha256"]:
             raise ValueError("reviewed revision did not match")
@@ -290,52 +310,54 @@ class Gate:
                          "-out=" + str(saved)]
             if action == "teardown":
                 write(receipt, json.loads(self.runtime(env, "receipt", tfvars)))
-                current = getattr(self, "current", None)
-                recovery = current and current["phase"] == "recovery_required"
                 fence_state = operation / "teardown-fence.json"
                 if recovery:
                     (operation / "dispatch.json").unlink(missing_ok=True)
                 if not (recovery and fence_state.exists() and read(fence_state).get("destroy_started") is True):
-                    self.hook("drain-check", receipt)
+                    if not self.controller_instance_gone(receipt):
+                        self.hook("drain-check", receipt)
                     fence_acquired = True
                 elif fence_state.exists():
                     fence_acquired = True
                 plan_args.append("-destroy")
             self.terraform(env, *plan_args)
-        except Exception:
+            summary = json.loads(self.runtime(env, "summary", saved))
+            targets = summary["delete_targets"]
+            saved_plan = json.loads(self.terraform(env, "show", "-json", str(saved)))
+            changes = [{"address": row["address"], "action": row["change"]["actions"][0]}
+                       for row in saved_plan.get("resource_changes", [])
+                       if row["mode"] == "managed" and row["change"]["actions"] in (["create"], ["update"])]
+            if (action == "apply" and targets) or (action == "teardown" and not targets):
+                raise ValueError("saved plan has unexpected deletes")
+            cents = round(revision["estimates"]["selected"]["high"] * 100)
+            market = deployment["deployment"]["purchase"].replace("-", "_")
+            estimate = summary["monthly_base_estimate_usd"][market]
+            if action == "apply" and (estimate is None or round(estimate * 100) > cents):
+                raise ValueError("saved plan exceeds the reviewed estimate")
+            manifest = encoded({
+                "format": FORMAT, "account_id": frame["account_id"], "pilot_id": frame["pilot_id"],
+                "aws_account_id": summary["account_id"], "region": summary["region"], "stack_arn": self.config["stack_arn"],
+                "installation": summary["deployment"], "host_id": self.config["host_id"],
+                "operation_id": frame["operation_id"], "action": action,
+                "revision": command["revision"], "revision_sha256": frame["revision_sha256"], "module_commit": self.module_commit,
+                "plan_sha256": summary["plan_sha256"], "deployment_sha256": summary["deployment_sha256"],
+                "receipt_sha256": digest(receipt.read_bytes()) if action == "teardown" else None,
+                "delete_targets": targets, "changes": changes, "state_lineage": lineage, "state_serial": serial,
+                "canary": "create-exec-cleanup-one" if action == "apply" else None,
+                "monthly_limit_cents": cents,
+                "estimated_monthly_cents": round(estimate * 100) if estimate is not None else None,
+                "data_origin": summary["data_origin"], "nonce": uuid.uuid4().hex,
+                "expires_at_ms": int(time.time() * 1000) + 900_000,
+            })
+            write(operation / "prepared.json", manifest)
+            self.emit(frame, "prepared", manifest)
+        except Exception as error:
             if fence_acquired:
-                self.release_teardown_fence(operation)
+                try:
+                    self.release_teardown_fence(operation)
+                except Exception as release_error:
+                    raise error from release_error
             raise
-        summary = json.loads(self.runtime(env, "summary", saved))
-        targets = summary["delete_targets"]
-        saved_plan = json.loads(self.terraform(env, "show", "-json", str(saved)))
-        changes = [{"address": row["address"], "action": row["change"]["actions"][0]}
-                   for row in saved_plan.get("resource_changes", [])
-                   if row["mode"] == "managed" and row["change"]["actions"] in (["create"], ["update"])]
-        if (action == "apply" and targets) or (action == "teardown" and not targets):
-            raise ValueError("saved plan has unexpected deletes")
-        cents = round(revision["estimates"]["selected"]["high"] * 100)
-        market = deployment["deployment"]["purchase"].replace("-", "_")
-        estimate = summary["monthly_base_estimate_usd"][market]
-        if action == "apply" and (estimate is None or round(estimate * 100) > cents):
-            raise ValueError("saved plan exceeds the reviewed estimate")
-        manifest = encoded({
-            "format": FORMAT, "account_id": frame["account_id"], "pilot_id": frame["pilot_id"],
-            "aws_account_id": summary["account_id"], "region": summary["region"], "stack_arn": self.config["stack_arn"],
-            "installation": summary["deployment"], "host_id": self.config["host_id"],
-            "operation_id": frame["operation_id"], "action": action,
-            "revision": command["revision"], "revision_sha256": frame["revision_sha256"], "module_commit": self.module_commit,
-            "plan_sha256": summary["plan_sha256"], "deployment_sha256": summary["deployment_sha256"],
-            "receipt_sha256": digest(receipt.read_bytes()) if action == "teardown" else None,
-            "delete_targets": targets, "changes": changes, "state_lineage": lineage, "state_serial": serial,
-            "canary": "create-exec-cleanup-one" if action == "apply" else None,
-            "monthly_limit_cents": cents,
-            "estimated_monthly_cents": round(estimate * 100) if estimate is not None else None,
-            "data_origin": summary["data_origin"], "nonce": uuid.uuid4().hex,
-            "expires_at_ms": int(time.time() * 1000) + 900_000,
-        })
-        write(operation / "prepared.json", manifest)
-        self.emit(frame, "prepared", manifest)
 
     def teardown_approval(self, operation):
         local = operation / "teardown-confirmation.json"
@@ -557,16 +579,16 @@ class Gate:
 
     def step(self, frame):
         operation = self.private / frame["operation_id"]
-        kind = frame["command"]["kind"]
+        command = frame["command"]
+        kind = command["kind"]
         prior = self.current
+        recovery_prepare = kind == "prepare" and command.get("recovery") is True
         if kind == "prepare":
-            if prior and prior["phase"] == "recovery_required":
-                self.emit(frame, "preparing")
-            elif (prior and prior["phase"] in ACTIVE) or operation.exists():
+            if not recovery_prepare and ((prior and prior["phase"] in ACTIVE) or operation.exists()):
                 return True
-            else:
-                self.emit(frame, "preparing")
+            if not operation.exists():
                 operation.mkdir(mode=0o700)
+            self.emit(frame, "preparing")
         elif not prior or prior["operation_id"] != frame["operation_id"] or prior["revision_sha256"] != frame["revision_sha256"]:
             return True
         try:

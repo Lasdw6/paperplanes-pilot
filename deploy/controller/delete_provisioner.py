@@ -126,6 +126,12 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None):
     assert_empty(call, name, region, bucket, account)
     if input("Enter the full reviewed stack ARN to stop and delete the controller and its state: ").strip() != stack_arn:
         raise ValueError("Stack ARN confirmation did not match.")
+    if parameters.get("RuntimeEndpointMode") == "managed":
+        deadline_hostname, deadline_unix = console_teardown(origin, key, attempt_id, name)
+        if hostname != deadline_hostname:
+            raise ValueError("Console teardown hostname does not match this stack.")
+        dig = lambda *cmd, timeout=4: subprocess.check_output([*cmd], text=True, timeout=timeout)
+        assert_parent_delegation_removed(hostname, zone, dig, deadline_unix)
     # Stop the runner before deleting versions. It must have no chance to acquire another lock.
     instance = call("ec2", "describe-instances", "--instance-ids", controller)["Reservations"][0]["Instances"][0]
     if instance["State"]["Name"] not in {"stopping", "stopped", "terminated", "shutting-down"}:
