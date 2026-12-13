@@ -7,7 +7,8 @@ AWS_NS = re.compile(r"ns-[0-9]+\.awsdns-[0-9]+\.(?:com|net|org|co\.uk)")
 PARENT_NS_TTL_SECONDS = 60
 PARENT_CLEAR_MARGIN_SECONDS = 120
 ZONE_APEX = "paperplanes.sh"
-MANAGED_PARENT = "run.paperplanes.sh"
+MANAGED_PARENTS = ("run.paperplanes.sh", "test.run.paperplanes.sh")
+MANAGED_PARENT = MANAGED_PARENTS[0]
 
 
 def zone_report(host):
@@ -101,14 +102,21 @@ def authoritative_delegation(hostname, parent_ns, run):
     return live
 
 
-def parent_zone_for_hostname(hostname, managed_parent=MANAGED_PARENT):
+def managed_parent_for_hostname(hostname):
     host = _normalize(hostname)
-    parent = _normalize(managed_parent)
-    if host == parent or not host.endswith("." + parent):
-        raise ValueError("Managed DNS hostname has an invalid label")
-    prefix = host[:-(len(parent) + 1)]
-    if not prefix.startswith("p-") or not re.fullmatch(r"p-[0-9a-f]{32}", prefix):
-        raise ValueError("Managed DNS hostname has an invalid label")
+    for managed_parent in MANAGED_PARENTS:
+        parent = _normalize(managed_parent)
+        if host == parent or not host.endswith("." + parent):
+            continue
+        prefix = host[:-(len(parent) + 1)]
+        if not prefix.startswith("p-") or not re.fullmatch(r"p-[0-9a-f]{32}", prefix):
+            raise ValueError("Managed DNS hostname has an invalid label")
+        return managed_parent
+    raise ValueError("Managed DNS hostname has an invalid label")
+
+
+def parent_zone_for_hostname(hostname, managed_parent=None):
+    managed_parent_for_hostname(hostname) if managed_parent is None else None
     return ZONE_APEX
 
 
@@ -124,7 +132,8 @@ def assert_parent_delegation_removed(hostname, expected, run, deadline_unix, par
     """Require parent NS removal at the zone apex authoritative nameservers."""
     if deadline_unix is None:
         raise ValueError("Parent delegation clear deadline is required")
-    parent_zone = parent_zone or parent_zone_for_hostname(hostname)
+    managed_parent_for_hostname(hostname)
+    parent_zone = parent_zone or ZONE_APEX
     if parent_zone != ZONE_APEX:
         raise ValueError("Managed DNS parent zone does not match the configured apex")
     parent_ns = parent_zone_nameservers(parent_zone, run)

@@ -290,8 +290,16 @@ class Gate:
                          "-out=" + str(saved)]
             if action == "teardown":
                 write(receipt, json.loads(self.runtime(env, "receipt", tfvars)))
-                self.hook("drain-check", receipt)
-                fence_acquired = (operation / "teardown-fence.json").exists()
+                current = getattr(self, "current", None)
+                recovery = current and current["phase"] == "recovery_required"
+                fence_state = operation / "teardown-fence.json"
+                if recovery:
+                    (operation / "dispatch.json").unlink(missing_ok=True)
+                if not (recovery and fence_state.exists() and read(fence_state).get("destroy_started") is True):
+                    self.hook("drain-check", receipt)
+                    fence_acquired = True
+                elif fence_state.exists():
+                    fence_acquired = True
                 plan_args.append("-destroy")
             self.terraform(env, *plan_args)
         except Exception:
@@ -552,10 +560,13 @@ class Gate:
         kind = frame["command"]["kind"]
         prior = self.current
         if kind == "prepare":
-            if (prior and prior["phase"] in ACTIVE) or operation.exists():
+            if prior and prior["phase"] == "recovery_required":
+                self.emit(frame, "preparing")
+            elif (prior and prior["phase"] in ACTIVE) or operation.exists():
                 return True
-            self.emit(frame, "preparing")
-            operation.mkdir(mode=0o700)
+            else:
+                self.emit(frame, "preparing")
+                operation.mkdir(mode=0o700)
         elif not prior or prior["operation_id"] != frame["operation_id"] or prior["revision_sha256"] != frame["revision_sha256"]:
             return True
         try:
