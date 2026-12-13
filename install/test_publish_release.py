@@ -49,6 +49,12 @@ if args[1:3] == ['-X', 'PATCH']:
     assert args[3] == release, args
     assert args[4] == '-F', args
     log(args[5])
+    if mode == 'hung-publish' and args[5] == 'draft=false':
+        import signal
+        import time
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        time.sleep(13)
+        log('publish-exceeded-timeout')
     if mode in ('publish-reply-lost', 'late-publish', 'hung-rollback-read') and args[5] == 'draft=false':
         sys.exit(1)
     sys.exit()
@@ -195,6 +201,11 @@ class PublishReleaseTest(unittest.TestCase):
         run, entries = self.publish("hung-rollback-read")
         self.assertNotEqual(run.returncode, 0, entries)
         self.assertEqual(entries[-3:], ["draft=true", "rollback-read-started", "draft=true"])
+
+    def test_a_hung_publish_request_times_out_and_enters_the_rollback_settle_loop(self):
+        run, entries = self.publish("hung-publish")
+        self.assertNotEqual(run.returncode, 0, entries)
+        self.assertEqual(entries[-2:], ["draft=false", "draft=true"])
 
     def test_a_partial_asset_listing_is_rejected_before_downloading_anything(self):
         run, entries = self.publish("partial-jq")
