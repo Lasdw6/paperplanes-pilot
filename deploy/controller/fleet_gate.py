@@ -125,8 +125,12 @@ class Gate:
         self.base = base
         self.private = base / "private"
         self.inbox = base / "inbox"
+        self.results = base / "reconcile-results"
         self.progress = base / "progress.json"
         self.group = self.inbox.stat().st_gid
+        self.results.mkdir(mode=0o750, exist_ok=True)
+        os.chown(self.results, -1, self.group)
+        self.results.chmod(0o750)
         self.root = self.private / "release/deploy/terraform/aws/root"
         self.current = read(self.progress) if self.progress.exists() else None
         self.module_commit = config["module_commit"]
@@ -139,6 +143,17 @@ class Gate:
             mode = path.stat()
             if not path.is_absolute() or mode.st_uid != 0 or mode.st_mode & 0o022:
                 raise ValueError("the local gate trust and helper must be protected by the customer")
+        # A crash after committing the outbox entry can leave the shared snapshot one sequence behind.
+        for path in self.results.glob("*.json"):
+            result = read(path)
+            if (self.current and result["operation_id"] == self.current["operation_id"]
+                    and result["revision_sha256"] == self.current["revision_sha256"]
+                    and result["sequence"] > self.current["sequence"]):
+                self.save_progress({key: value for key, value in result.items() if key != "check_id"})
+
+    def save_progress(self, progress):
+        write(self.progress, progress, mode=0o640, group=self.group)
+        self.current = progress
 
     def emit(self, frame, phase, manifest=None):
         prior = self.current
@@ -147,10 +162,13 @@ class Gate:
                     "sequence": seq, "phase": phase}
         if manifest is not None:
             progress["manifest"] = manifest
+        command = frame.get("command", {})
+        if command.get("kind") == "reconcile" and command.get("durable_result") is True:
+            check = str(uuid.UUID(command["check_id"]))
+            write(self.results / f"{check}.json", {**progress, "check_id": check}, mode=0o640, group=self.group)
         if phase == "destroying":
             write(self.base / "destroying.json", progress, mode=0o640, group=self.group)
-        write(self.progress, progress, mode=0o640, group=self.group)
-        self.current = progress
+        self.save_progress(progress)
         print(encoded({"operation_id": progress["operation_id"], "phase": phase, "time_ms": int(time.time() * 1000)}), flush=True)
 
     def environment(self, phase):
@@ -262,7 +280,10 @@ class Gate:
     def controller_instance_gone(self, receipt):
         if not receipt.exists():
             return False
-        instance_id = read(receipt).get("instance_id")
+        instance_id = read(receipt)["instance_id"]
+        if instance_id is None:
+            # The pinned receipt tracks the network resources even if RunInstances never succeeded.
+            return True
         if not isinstance(instance_id, str) or not instance_id:
             return False
         env = self.environment("plan")
@@ -662,6 +683,7 @@ class Gate:
         kind = command["kind"]
         prior = self.current
         recovery_prepare = kind == "prepare" and command.get("recovery") is True
+        durable_result = kind == "reconcile" and command.get("durable_result") is True
         if kind == "prepare":
             if not recovery_prepare and ((prior and prior["phase"] in ACTIVE) or operation.exists()):
                 return True
@@ -685,25 +707,52 @@ class Gate:
                     if not (operation / "teardown-confirmation.json").exists():
                         return False
                 return self.execute(frame, operation)
-            elif kind == "reconcile" and prior["phase"] in {"quarantined", "recovery_required"}:
-                done = operation / ("checked-" + str(uuid.UUID(frame["command"]["check_id"])))
-                if done.exists():
+            elif kind == "reconcile" and (durable_result or prior["phase"] in {"quarantined", "recovery_required"}):
+                check = str(uuid.UUID(command["check_id"]))
+                done = operation / f"checked-{check}"
+                if durable_result and ((self.results / f"{check}.json").exists() or (operation / f"ack-{check}").exists()):
                     return True
-                if self.reconcile(frame, operation) is False:
+                if not durable_result and done.exists():
+                    return True
+                if prior["phase"] in {"quarantined", "recovery_required"} and self.reconcile(frame, operation) is False:
                     return False
-                write(done, True)
                 if self.current is prior:
-                    self.emit(frame, prior["phase"])
+                    self.emit(frame, prior["phase"], prior.get("manifest"))
+                if not durable_result:
+                    write(done, True)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            if durable_result and (self.results / f"{command['check_id']}.json").exists():
+                # Restart from the already committed result if saving its snapshot failed.
+                raise
             tool = Path(error.cmd[0]).name if isinstance(error, subprocess.CalledProcessError) else None
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
                            "failure": type(error).__name__, "tool": tool}), flush=True)
             self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required")
         return True
 
+    def acknowledge_result(self, path):
+        frame = read(path)
+        check = str(uuid.UUID(frame["check_id"]))
+        operation = str(uuid.UUID(frame["operation_id"]))
+        if (frame["type"] != "fleet.operation.reconcile.ack" or path.name != f"ack-{check}.json"
+                or frame["account_id"] != self.config["account_id"] or frame["pilot_id"] != self.config["pilot_id"]):
+            raise ValueError("acknowledgment does not match the local installation")
+        pending = self.results / f"{check}.json"
+        if not pending.exists():
+            return
+        result = read(pending)
+        if any(result[key] != frame[key] for key in ("operation_id", "revision_sha256", "sequence", "check_id")):
+            raise ValueError("acknowledgment does not match the committed result")
+        write(self.private / operation / f"ack-{check}", True)
+        pending.unlink(missing_ok=True)
+
     def process_inbox(self, path):
         try:
-            frame = read_request(path, self.config)
+            if path.name.startswith("ack-"):
+                self.acknowledge_result(path)
+                frame = None
+            else:
+                frame = read_request(path, self.config)
         except FileNotFoundError:
             return
         except OSError as error:
@@ -712,7 +761,7 @@ class Gate:
         except (ValueError, KeyError, TypeError):
             pass
         else:
-            if self.step(frame):
+            if frame is None or self.step(frame):
                 path.unlink(missing_ok=True)
             return
         rejected = self.private / "rejected"

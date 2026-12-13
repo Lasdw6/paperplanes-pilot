@@ -96,6 +96,19 @@ asks for the exact ARN, stops the controller, clears state versions, deletes
 the stack and rechecks its tracked resources and the runtime tags. It writes
 `aws-cleanup-audit.json` only after those checks pass.
 
+CloudFormation owns `StatusRole` and `ManagedRuntimeZone` in the provisioner
+stack. If someone deletes the stack directly while the controller is still
+enrolled, CloudFormation removes the role the console uses to inspect Route 53.
+The console then checks the saved nameserver set directly. It retires the
+delegation after at least three consecutive negative checks spanning 15 minutes.
+An authoritative response resets that window. Routine removal retires the
+controller and clears the parent delegation before stack deletion.
+
+When a stack update switches to BYO or replaces its hosted zone, the verifier
+uses `GetHostedZone` on the saved zone ID. The status role can read zone
+metadata by ID after those updates. Existing stacks whose role can only read
+the current zone use the same DNS evidence window if that read is denied.
+
 Use **Emergency revoke** in Settings when the controller must be disconnected
 immediately. The console requires a typed confirmation, a reason, and a
 passkey approval. This cuts off controller-driven teardown and can remove the

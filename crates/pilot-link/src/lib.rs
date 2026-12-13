@@ -304,8 +304,12 @@ pub trait Handler: Sync {
         false
     }
 
-    fn fleet_progress(&self) -> Vec<Value> {
+    fn fleet_progress(&self, _durable_results: bool) -> Vec<Value> {
         Vec::new()
+    }
+
+    fn fleet_reconcile_results(&self) -> bool {
+        false
     }
 
     async fn hosted_report(
@@ -513,7 +517,8 @@ impl Link {
         tls: Arc<ClientConfig>,
         hosted: Option<HostedHello<'_>>,
         fleet_operations: bool,
-    ) -> Result<(Socket, bool, Option<HostedSession>), ConnectionError> {
+        fleet_reconcile_results: bool,
+    ) -> Result<(Socket, bool, Option<HostedSession>, bool), ConnectionError> {
         if self.url.scheme() != "wss" {
             return Err(ConnectionError::Connect);
         }
@@ -589,10 +594,13 @@ impl Link {
                 if fleet_operations {
                     let mut hello =
                         serde_json::to_value(hello).map_err(|_| ConnectionError::Message)?;
-                    hello["capabilities"]
+                    let capabilities = hello["capabilities"]
                         .as_array_mut()
-                        .ok_or(ConnectionError::Message)?
-                        .push(json!("fleet.operations.v1"));
+                        .ok_or(ConnectionError::Message)?;
+                    capabilities.push(json!("fleet.operations.v1"));
+                    if fleet_reconcile_results {
+                        capabilities.push(json!("fleet.reconcile-results.v1"));
+                    }
                     send_value(&mut socket, &hello).await?;
                 } else {
                     send(&mut socket, hello).await?;
@@ -625,6 +633,7 @@ impl Link {
                             signed_watermark: false,
                             busy: [false; 4],
                         }),
+                        false,
                     ));
                 }
                 Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
@@ -632,7 +641,16 @@ impl Link {
                         version,
                         cert_renewal,
                     }) if version == VERSION => {
-                        return Ok((socket, cert_renewal, None));
+                        #[derive(Deserialize)]
+                        struct FleetAck {
+                            #[serde(default)]
+                            fleet_reconcile_results: bool,
+                        }
+                        let durable_results = fleet_operations
+                            && fleet_reconcile_results
+                            && serde_json::from_str::<FleetAck>(&text)
+                                .is_ok_and(|ack| ack.fleet_reconcile_results);
+                        return Ok((socket, cert_renewal, None, durable_results));
                     }
                     _ => return Err(ConnectionError::Negotiation),
                 },
@@ -671,18 +689,18 @@ impl Link {
             let attempt_tls = candidate.as_ref().map_or(&tls, |(pair, _)| &pair.tls);
             let connected = tokio::select! {
                 _ = shutdown.changed() => return Ok(()),
-                result = timeout(CONNECT_TIMEOUT, self.connect(attempt_tls.clone(), handler.hosted_hello(), handler.fleet_operations())) => {
+                result = timeout(CONNECT_TIMEOUT, self.connect(attempt_tls.clone(), handler.hosted_hello(), handler.fleet_operations(), handler.fleet_reconcile_results())) => {
                     result.unwrap_or(Err(ConnectionError::Connect))
                 }
             };
-            let connected = connected.and_then(|(socket, renewal, hosted)| {
+            let connected = connected.and_then(|(socket, renewal, hosted, durable_results)| {
                 if hosted
                     .as_ref()
                     .is_some_and(|session| !handler.begin_hosted_session(session.epoch))
                 {
                     return Err(ConnectionError::Negotiation);
                 }
-                Ok((socket, renewal, hosted))
+                Ok((socket, renewal, hosted, durable_results))
             });
             let connected = if let Some((pair, reply)) = candidate.take() {
                 let renewal = self.renewal.as_ref().expect("configured renewal");
@@ -712,7 +730,7 @@ impl Link {
                 connected
             };
             let error = match connected {
-                Ok((mut socket, cert_renewal, hosted)) => {
+                Ok((mut socket, cert_renewal, hosted, durable_results)) => {
                     tracing::info!("console session established");
                     let started = Instant::now();
                     let mut ingress = Ingress::default();
@@ -741,6 +759,7 @@ impl Link {
                             &cancellation,
                             &mut ingress,
                             hosted,
+                            durable_results,
                             validity.map(|validity| validity.expires_at),
                             SessionRenewal {
                                 session: renewal.map(|(renewal, validity)| RenewalSession::new(renewal, &self.identity, validity, retry_after)),
@@ -940,6 +959,7 @@ async fn session<'a>(
     cancellation: &'a Cancellation,
     ingress: &mut Ingress,
     mut hosted: Option<HostedSession>,
+    durable_results: bool,
     certificate_expires_at_unix: Option<u64>,
     mut renewal: SessionRenewal<'_, '_>,
 ) -> Result<Option<Credentials>, ConnectionError> {
@@ -978,7 +998,7 @@ async fn session<'a>(
                 } else {
                     send(socket, FromPilot::Heartbeat { seq: next_seq }).await?;
                     if hosted.is_none() {
-                        for progress in handler.fleet_progress() {
+                        for progress in handler.fleet_progress(durable_results) {
                             send_value(socket, &progress).await?;
                         }
                     }
@@ -1029,7 +1049,8 @@ async fn session<'a>(
                                 kind: String,
                             }
                             if serde_json::from_str::<MessageType>(&text)
-                                .is_ok_and(|message| message.kind == "fleet.operation.request")
+                                .is_ok_and(|message| message.kind == "fleet.operation.request"
+                                    || (durable_results && message.kind == "fleet.operation.reconcile.ack"))
                             {
                                 if !handler.fleet_operation(&text) {
                                     return Err(ConnectionError::Message);

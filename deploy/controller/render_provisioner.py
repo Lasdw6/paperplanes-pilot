@@ -286,10 +286,11 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         Condition="ManagedDns")
     status_policy = resources["StatusRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
     status_policy[0]["Action"] = ["cloudformation:DescribeStacks", "cloudformation:DescribeStackResource"]
-    status_policy.extend({"Fn::If": ["ManagedDns", statement, ref("AWS::NoValue")]} for statement in (
-        allow("route53:GetHostedZone", sub("arn:${AWS::Partition}:route53:::hostedzone/${ManagedRuntimeZone}")),
+    # The verifier also checks the previously saved zone ID after a BYO update or replacement.
+    status_policy.append(allow("route53:GetHostedZone", sub("arn:${AWS::Partition}:route53:::hostedzone/*")))
+    status_policy.append({"Fn::If": ["ManagedDns",
         allow("ec2:DescribeInstanceStatus", "*", {"StringEquals": {"aws:RequestedRegion": ref("AWS::Region")}}),
-    ))
+        ref("AWS::NoValue")]})
     policies = role_policies(runtime_policies, pins)
     installation = installation_name()
     resources["RuntimeBoundary"] = resource("IAM::ManagedPolicy", ManagedPolicyName={"Fn::Join": ["", [installation, "-runtime-boundary"]]},

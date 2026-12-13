@@ -17,6 +17,198 @@ import fleet_host_remote
 
 
 class GateTests(unittest.TestCase):
+    def test_hostless_failed_launch_can_destroy_tracked_resources(self):
+        for retry in (False, True):
+            with self.subTest(retry=retry), tempfile.TemporaryDirectory() as scratch:
+                base = Path(scratch)
+                for directory in ('private', 'inbox'):
+                    (base / directory).mkdir()
+                config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40,
+                          "host_id": "fixture-host", "stack_arn": "fixture-stack", "passkeys": "fixture-trust"}
+                gate = Gate(config, base, verify_paths=False)
+                target = {"address": "module.vpc.aws_vpc.this[0]", "id": "vpc-12345678"}
+                live = set()
+                launches = []
+                planning = {"destroy": False}
+                receipt = {"instance_id": None, "ids": {"vpc": target["id"]}}
+                revision = encoded({"estimates": {"selected": {"high": 100}}})
+
+                def terraform(_env, command, *args):
+                    if command == 'plan':
+                        planning['destroy'] = '-destroy' in args
+                    return '{}'
+
+                def runtime(_env, command, *args):
+                    if command == 'apply-approved':
+                        live.add(target['id'])
+                        launches.append('RunInstances')
+                        raise subprocess.CalledProcessError(1, ['aws', 'ec2', 'run-instances'])
+                    if command == 'receipt':
+                        self.assertEqual(live, {target['id']})
+                        return encoded(receipt)
+                    if command == 'destroy':
+                        self.assertEqual(read(args[args.index('--receipt') + 1]), receipt)
+                        live.remove(target['id'])
+                    if command == 'verify-empty':
+                        self.assertEqual(read(args[0]), receipt)
+                        self.assertFalse(live)
+                    if command == 'summary':
+                        return encoded({"delete_targets": [target] if planning['destroy'] else [],
+                                        "monthly_base_estimate_usd": {"on_demand": 50}, "account_id": "123456789012",
+                                        "region": "us-east-1", "deployment": "fixture", "plan_sha256": "b" * 64,
+                                        "deployment_sha256": "c" * 64, "data_origin": "https://fixture.example"})
+                    return '{}'
+
+                def hook(action, path):
+                    if action == 'teardown-complete':
+                        self.assertEqual(read(path)['instance_id'], None)
+                    elif action != 'preflight':
+                        raise ValueError(f'{action} requires a runtime instance')
+
+                gate.pin_module = Mock()
+                gate.environment = Mock(return_value={})
+                gate.state_version = Mock(side_effect=lambda _: (str(uuid.NAMESPACE_URL) if live else None, len(live)))
+                gate.terraform = Mock(side_effect=terraform)
+                gate.runtime = Mock(side_effect=runtime)
+                gate.hook = Mock(side_effect=hook)
+                frame = {"type": "fleet.operation.request", **{key: config[key] for key in ('account_id', 'pilot_id')},
+                         "operation_id": str(uuid.uuid4()), "revision_sha256": digest(revision)}
+
+                def prepare(action, recovery=False):
+                    gate.step({**frame, 'command': {'kind': 'prepare', 'action': action, 'revision': 1,
+                                                    'revision_json': revision, 'recovery': recovery}})
+                    self.assertEqual(gate.current['phase'], 'prepared')
+
+                def execute(teardown=False):
+                    exact = gate.current['manifest']
+                    if teardown:
+                        write(gate.private / frame['operation_id'] / 'teardown-confirmation.json', digest(exact))
+                    gate.step({**frame, 'command': {'kind': 'execute', 'manifest': exact, 'assertion': {}}})
+
+                with patch('fleet_gate.deployment_for', return_value={'deployment': {'purchase': 'on-demand'}}), \
+                        patch('fleet_gate.run'):
+                    prepare('apply')
+                    execute()
+                    self.assertEqual(gate.current['phase'], 'quarantined')
+                    if retry:
+                        prepare('apply', recovery=True)
+                        execute()
+                        self.assertEqual(gate.current['phase'], 'quarantined')
+                    self.assertEqual(len(launches), 1 + retry)
+                    frame['operation_id'] = str(uuid.uuid4())
+                    prepare('teardown')
+                    self.assertEqual(json.loads(gate.current['manifest'])['delete_targets'], [target])
+                    execute(teardown=True)
+                    self.assertEqual(gate.current['phase'], 'empty')
+                    self.assertFalse(live)
+
+    def test_reconcile_result_survives_crash_after_marking_request_complete(self):
+        class Crash(BaseException):
+            pass
+
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ('private', 'inbox'):
+                (base / directory).mkdir()
+            config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40,
+                      "host_id": "fixture-host"}
+            gate = Gate(config, base, verify_paths=False)
+            check, op = str(uuid.uuid4()), str(uuid.uuid4())
+            (gate.private / op).mkdir()
+            frame = {"type": "fleet.operation.request", **{key: config[key] for key in ('account_id', 'pilot_id')},
+                     "operation_id": op, "revision_sha256": "b" * 64,
+                     "command": {"kind": "reconcile", "check_id": check}}
+            path = gate.inbox / f"{op}.reconcile-{check}.json"
+            write(path, frame)
+            gate.emit(frame, 'recovery_required')
+            gate.reconcile = Mock(return_value=None)
+
+            def crash_after_marker(path, value, **kwargs):
+                write(path, value, **kwargs)
+                if path.name == f'checked-{check}':
+                    raise Crash()
+
+            with patch('fleet_gate.write', side_effect=crash_after_marker), self.assertRaises(Crash):
+                gate.process_inbox(path)
+            restarted = Gate(config, base, verify_paths=False)
+            restarted.process_inbox(path)
+            self.assertFalse(path.exists())
+            self.assertEqual(read(restarted.progress)['sequence'], 2)
+
+    def test_durable_reconcile_replays_exact_result_at_each_filesystem_boundary(self):
+        class Crash(BaseException):
+            pass
+
+        for boundary in ('before-result', 'after-result', 'after-snapshot', 'after-ack'):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as scratch:
+                base = Path(scratch)
+                for directory in ('private', 'inbox'):
+                    (base / directory).mkdir()
+                config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40,
+                          "host_id": "fixture-host"}
+                gate = Gate(config, base, verify_paths=False)
+                check, op = str(uuid.uuid4()), str(uuid.uuid4())
+                (gate.private / op).mkdir()
+                identity = {key: config[key] for key in ('account_id', 'pilot_id')}
+                frame = {"type": "fleet.operation.request", **identity, "operation_id": op, "revision_sha256": "b" * 64,
+                         "command": {"kind": "reconcile", "check_id": check, "durable_result": True}}
+                request = gate.inbox / f"{op}.reconcile-{check}.json"
+                pending = gate.results / f"{check}.json"
+                marker = gate.private / op / f"ack-{check}"
+                write(request, frame)
+                gate.emit({"operation_id": op, "revision_sha256": frame['revision_sha256']}, 'recovery_required')
+                gate.reconcile = Mock(side_effect=lambda frame, _: gate.emit(frame, 'verified'))
+
+                def crash_around_write(path, value, **kwargs):
+                    if boundary == 'before-result' and path == pending:
+                        raise Crash()
+                    write(path, value, **kwargs)
+                    if ((boundary == 'after-result' and path == pending)
+                            or (boundary == 'after-snapshot' and path == gate.progress)):
+                        raise Crash()
+
+                with patch('fleet_gate.write', side_effect=crash_around_write):
+                    if boundary == 'after-ack':
+                        gate.process_inbox(request)
+                    else:
+                        with self.assertRaises(Crash):
+                            gate.process_inbox(request)
+                gate = Gate(config, base, verify_paths=False)
+                gate.reconcile = Mock(side_effect=lambda frame, _: gate.emit(frame, 'verified'))
+                gate.process_inbox(request)
+                self.assertEqual(gate.reconcile.call_count, int(boundary == 'before-result'))
+                self.assertFalse(request.exists())
+                expected = {"check_id": check, "operation_id": op, "revision_sha256": frame['revision_sha256'],
+                            "sequence": 2, "phase": "verified"}
+                self.assertEqual(read(pending), expected)
+                self.assertEqual(read(gate.progress)['sequence'], 2)
+                ack = gate.inbox / f'ack-{check}.json'
+                ack_frame = {key: expected[key] for key in ('check_id', 'operation_id', 'revision_sha256', 'sequence')}
+                ack_frame.update(identity, type='fleet.operation.reconcile.ack')
+                write(ack, {**ack_frame, 'sequence': 3})
+                gate.process_inbox(ack)
+                self.assertEqual(read(pending), expected)
+                write(ack, ack_frame)
+
+                def crash_after_ack(path, value, **kwargs):
+                    write(path, value, **kwargs)
+                    if path == marker:
+                        raise Crash()
+
+                if boundary == 'after-ack':
+                    with patch('fleet_gate.write', side_effect=crash_after_ack), self.assertRaises(Crash):
+                        gate.process_inbox(ack)
+                    self.assertTrue(pending.exists())
+                    gate = Gate(config, base, verify_paths=False)
+                gate.process_inbox(ack)
+                self.assertTrue(marker.exists())
+                self.assertFalse(pending.exists())
+                write(request, frame)
+                gate.reconcile = Mock(side_effect=AssertionError('acknowledged check was executed again'))
+                gate.process_inbox(request)
+                self.assertFalse(pending.exists())
+                self.assertFalse(request.exists())
+
     def test_invalid_frames_are_retained_in_private_quarantine(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

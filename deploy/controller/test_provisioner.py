@@ -55,7 +55,10 @@ class ProvisionerTests(unittest.TestCase):
         zone = result["ManagedRuntimeZone"]
         self.assertEqual(zone["Condition"], "ManagedDns")
         self.assertEqual(zone["Properties"]["Name"], {"Ref": "RuntimeHostname"})
-        self.assertIn("route53:GetHostedZone", json.dumps(result["StatusRole"]))
+        self.assertEqual(result["StatusRole"]["Type"], "AWS::IAM::Role")
+        status_policy = result["StatusRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+        self.assertIn({"Effect": "Allow", "Action": "route53:GetHostedZone",
+                       "Resource": {"Fn::Sub": "arn:${AWS::Partition}:route53:::hostedzone/*"}}, status_policy)
         self.assertNotIn("pip install", script)
 
     def test_pilot_release_is_verified_by_bytes_and_digest(self):
