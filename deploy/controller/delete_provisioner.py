@@ -136,7 +136,7 @@ def stop_controller(call, controller):
     call("ec2", "wait", "instance-stopped", "--instance-ids", controller)
 
 
-def cleanup(profile, stack_arn, output, console_origin=None, access_key=None):
+def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *, abandoned_fleet=False):
     pattern = r"arn:aws:cloudformation:(us-east-[12]):([0-9]{12}):stack/(ppr-onboard-[0-9a-f-]{36})/[0-9a-f-]+"
     match = re.fullmatch(pattern, stack_arn)
     if not match:
@@ -154,6 +154,8 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None):
     reviewed = read(journal) if resume else None
     if reviewed and any(reviewed[key] != value for key, value in identity.items()):
         raise ValueError("The saved cleanup review is for a different stack.")
+    if reviewed and reviewed.get("abandoned_fleet", False) != abandoned_fleet:
+        raise ValueError("Resume with the same fleet cleanup mode as the saved review.")
     stack = None
     try:
         stack, = call("cloudformation", "describe-stacks", "--stack-name", stack_arn)["Stacks"]
@@ -178,9 +180,16 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None):
                    "hostname": parameters.get("RuntimeHostname") or outputs.get("RuntimeHostname")}
             if not all(dns.values()):
                 raise ValueError("Managed connection is missing its setup attempt, hostname, or hosted zone.")
-        reviewed = {**identity, "installation": name, "bucket": bucket, "controller": controller, "dns": dns}
+        reviewed = {**identity, "installation": name, "bucket": bucket, "controller": controller, "dns": dns,
+                    "abandoned_fleet": abandoned_fleet}
     if not re.fullmatch(r"ppr-[a-f0-9]{16}", name) or not re.fullmatch(r"i-[a-f0-9]{8,17}", controller):
         raise ValueError("Invalid installation or controller identity.")
+
+    def assert_fleet_empty():
+        if abandoned_fleet:
+            assert_no_runtime_tags(call, name, region)
+        else:
+            assert_empty(call, name, region, bucket, account)
 
     def assert_managed_clearance():
         if not dns:
@@ -225,13 +234,13 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None):
                     dns["servers"] = servers
             assert_managed_clearance()
             if not resume:
-                assert_empty(call, name, region, bucket, account)
+                assert_fleet_empty()
             if input("Enter the full reviewed stack ARN to stop and delete the controller and its state: ").strip() != stack_arn:
                 raise ValueError("Stack ARN confirmation did not match.")
             assert_managed_clearance()
             stop_controller(call, controller)
             try:
-                assert_empty(call, name, region, bucket, account)
+                assert_fleet_empty()
                 empty_backend(call, bucket, account, name)
             except subprocess.CalledProcessError as error:
                 if not resume or not any(missing(error, "NoSuchBucket", op) for op in ("ListObjectsV2", "ListObjectVersions")):
@@ -252,6 +261,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None):
     if tags["ResourceTagMappingList"]:
         raise ValueError("The installation still has tagged runtime resources.")
     audit = {"account_id": account, "region": region, "stack_arn": stack_arn, "installation": name,
+             "abandoned_fleet": abandoned_fleet,
              "verified_at": datetime.now(timezone.utc).isoformat(), "remaining_resources": 0,
              "stack_resources": [{"type": row["ResourceType"], "id": row.get("PhysicalResourceId"),
                                   "status": row["ResourceStatus"]} for row in resources]}
@@ -268,12 +278,14 @@ if __name__ == "__main__":
     parser.add_argument("--output", default=Path("aws-cleanup-audit.json"), type=Path)
     parser.add_argument("--console-origin")
     parser.add_argument("--access-key")
+    parser.add_argument("--abandoned-fleet", action="store_true",
+                        help="Verify empty tagged runtime inventory after manual fleet cleanup; allow stale Terraform state.")
     arguments = parser.parse_args()
     if arguments.output.exists():
         parser.error("choose an unused audit file path")
     try:
         cleanup(arguments.profile, arguments.stack_arn, arguments.output,
-                arguments.console_origin, arguments.access_key)
+                arguments.console_origin, arguments.access_key, abandoned_fleet=arguments.abandoned_fleet)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
 

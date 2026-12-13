@@ -34,7 +34,7 @@ enum Command {
         action: Action,
         revision: u32,
         revision_json: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         recovery: bool,
     },
     Execute {
@@ -80,6 +80,14 @@ struct Progress {
     manifest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     check_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<RecoveryReason>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RecoveryReason {
+    VerifyEmptyInconclusive,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -252,6 +260,8 @@ fn read_progress(path: &Path) -> Option<Progress> {
     let progress: Progress = serde_json::from_slice(&contents).ok()?;
     if progress.sequence == 0
         || !digest(&progress.revision_sha256)
+        || (progress.reason.is_some()
+            && (!matches!(progress.phase, Phase::RecoveryRequired) || progress.check_id.is_some()))
         || match &progress.manifest {
             Some(manifest) => {
                 !matches!(progress.phase, Phase::Prepared) || manifest.len() > DOCUMENT_LIMIT
@@ -376,8 +386,13 @@ mod tests {
             let entry = fs::read_dir(inbox.path()).unwrap().next().unwrap().unwrap();
             let stored: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
             assert_eq!(stored, expected);
-            if index < 2 {
-                assert_eq!(stored["command"]["recovery"], json!(index == 1));
+            if index == 0 {
+                assert!(stored["command"].get("recovery").is_none());
+                let mut explicit = expected.clone();
+                explicit["command"]["recovery"] = json!(false);
+                assert!(enqueue_in(inbox.path(), &explicit.to_string(), &identity).unwrap());
+            } else if index == 1 {
+                assert_eq!(stored["command"]["recovery"], json!(true));
             }
         }
     }

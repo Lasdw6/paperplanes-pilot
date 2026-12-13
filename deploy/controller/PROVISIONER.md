@@ -112,8 +112,19 @@ the current zone use the same DNS evidence window if that read is denied.
 Use **Emergency revoke** in Settings when the controller must be disconnected
 immediately. The console requires a typed confirmation, a reason, and a
 passkey approval. This cuts off controller-driven teardown and can remove the
-managed DNS delegation while AWS resources remain. Any remaining resources
-must be verified and cleaned up in the customer's AWS account.
+managed DNS delegation while AWS resources remain. The console marks the fleet
+as abandoned and records the revocation. Open account setup to review the
+recorded resources, stack ARN, and `PaperplanesDeployment` inventory tag. If AWS
+confirms deletion of the exact stack, you can replace the saved connection.
+When the status role is unavailable, use **Abandon fleet and take over cleanup**
+in account setup and give a separate passkey approval to replace the connection.
+
+Review and clean up the runtime resources in the customer account before
+removing the provisioner stack. Once the tagged inventory is empty, use the
+same reviewed stack ARN and append `--abandoned-fleet` to the cleanup command.
+This mode checks the tagged inventory before and after stopping the controller
+and after stack deletion. It allows stale Terraform state and keeps the stack
+identity, DNS clearance, and ARN confirmation checks.
 
 ## Build a release
 

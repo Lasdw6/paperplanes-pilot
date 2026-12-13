@@ -155,13 +155,15 @@ class Gate:
         write(self.progress, progress, mode=0o640, group=self.group)
         self.current = progress
 
-    def emit(self, frame, phase, manifest=None):
+    def emit(self, frame, phase, manifest=None, *, reason=None):
         prior = self.current
         seq = prior["sequence"] + 1 if prior and prior["operation_id"] == frame["operation_id"] else 1
         progress = {"operation_id": frame["operation_id"], "revision_sha256": frame["revision_sha256"],
                     "sequence": seq, "phase": phase}
         if manifest is not None:
             progress["manifest"] = manifest
+        if reason is not None:
+            progress["reason"] = reason
         command = frame.get("command", {})
         if command.get("kind") == "reconcile" and command.get("durable_result") is True:
             check = str(uuid.UUID(command["check_id"]))
@@ -624,11 +626,28 @@ class Gate:
             return None
         if (original["operation_id"], original["revision_sha256"]) != (frame["operation_id"], frame["revision_sha256"]):
             raise ValueError("teardown completion did not match the original approval")
+        retry_path = operation / "verify-empty-retry.json"
+        retry = read(retry_path) if retry_path.exists() else {"attempts": 0, "after": 0}
+        if time.time() < retry["after"]:
+            return False
+
+        def inconclusive(error):
+            attempts = retry["attempts"] + 1
+            delay = min(15 * (2 ** min(attempts - 1, 4)), 240)
+            write(retry_path, {"attempts": attempts, "after": time.time() + delay})
+            print(encoded({"operation_id": operation.name, "command": "verify-empty", "failure": type(error).__name__,
+                           "attempt": attempts, "retry_seconds": delay}), flush=True)
+            if attempts >= 3 and not (getattr(self, "current", None) or {}).get("reason"):
+                # The request remains pending. Send a status snapshot without completing its reconcile check.
+                self.emit({key: frame[key] for key in ("operation_id", "revision_sha256")}, "recovery_required",
+                          reason="verify_empty_inconclusive")
+            return False
+
         receipt = operation / "receipt.json"
         try:
             env = self.environment("teardown")
-        except (OSError, ValueError, subprocess.SubprocessError):
-            return False
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return inconclusive(error)
         try:
             self.runtime(env, "verify-empty", receipt)
         except subprocess.CalledProcessError as error:
@@ -636,25 +655,29 @@ class Gate:
                 # The pinned Runtime validates the bound receipt before making either of these reports.
                 detail = (error.stderr or "").strip()
                 if detail == "Terraform still tracks resources in this deployment.":
+                    retry_path.unlink(missing_ok=True)
                     return None
                 if detail == "Expected a post-destroy state with the same lineage and a newer serial.":
                     try:
                         state = json.loads(self.terraform(env, "state", "pull"))
                         if (state["lineage"] == original["state_lineage"] and state["serial"] >= original["state_serial"]
                                 and any(row["mode"] == "managed" and row["instances"] for row in state["resources"])):
+                            retry_path.unlink(missing_ok=True)
                             return None
-                    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-                        return False
+                    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as state_error:
+                        return inconclusive(state_error)
                 try:
                     inventory = json.loads(error.stdout or "null")
                 except ValueError:
                     inventory = None
                 if (isinstance(inventory, dict) and inventory.get("empty") is False
                         and isinstance(inventory.get("remaining"), list) and inventory["remaining"]):
+                    retry_path.unlink(missing_ok=True)
                     return None
-            return False
-        except (OSError, subprocess.SubprocessError):
-            return False
+            return inconclusive(error)
+        except (OSError, subprocess.SubprocessError) as error:
+            return inconclusive(error)
+        retry_path.unlink(missing_ok=True)
         exact = read(operation / "original-teardown.json")
         try:
             self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))

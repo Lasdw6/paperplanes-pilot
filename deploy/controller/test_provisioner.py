@@ -118,6 +118,8 @@ class ProvisionerTests(unittest.TestCase):
                  "Outputs": [{"OutputKey": key, "OutputValue": value} for key, value in outputs.items()],
                  "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in params.items()]}
         events = []
+        tagged = []
+        stale_state = False
         inventories = iter([{"Versions": [{"Key": f"installations/{name}/terraform.tfstate", "VersionId": "1"}]}, {}])
         resources = [
             ("Controller", "AWS::EC2::Instance", outputs["ControllerInstanceId"]),
@@ -134,13 +136,16 @@ class ProvisionerTests(unittest.TestCase):
                 return {"StackResourceSummaries": [
                     {"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical, "ResourceStatus": status}
                     for logical, kind, physical in resources]}
+            if action == "get-object":
+                Path(args[-1]).write_text('{"resources":[{"type":"aws_vpc","id":"vpc-old"}]}')
+                return {}
             return {
                 "get-caller-identity": {"Account": account}, "describe-stacks": {"Stacks": [stack]},
                 "get-hosted-zone": {"DelegationSet": {"NameServers": ["ns.example"]},
                                     "HostedZone": {"Name": hostname + ".", "Id": "ZFIXTURE", "Config": {"PrivateZone": False}}},
                 "describe-instances": {"Reservations": [{"Instances": [{"InstanceId": outputs["ControllerInstanceId"],
                                                                          "State": {"Name": "running"}}]}]},
-                "list-objects-v2": {}, "get-resources": {"ResourceTagMappingList": []}, "delete-objects": {},
+                "list-objects-v2": {"KeyCount": int(stale_state)}, "get-resources": {"ResourceTagMappingList": tagged}, "delete-objects": {},
                 "stop-instances": {}, "wait": {}, "update-termination-protection": {}, "delete-stack": {},
             }[action]
 
@@ -166,6 +171,28 @@ class ProvisionerTests(unittest.TestCase):
             "delete-objects", "list-object-versions", "update-termination-protection", "console",
             "authoritative", "delete-stack", "wait", "list-stack-resources", "get-resources",
         ])
+
+        with (tempfile.TemporaryDirectory() as scratch, patch("builtins.input", return_value=arn),
+              patch("delete_provisioner.aws", side_effect=aws), patch("delete_provisioner.console_teardown", side_effect=console),
+              patch("delete_provisioner.assert_parent_delegation_removed", side_effect=authoritative)):
+            output = Path(scratch) / "abandoned.json"
+            stale_state = True
+            events.clear()
+            with self.assertRaisesRegex(ValueError, 'Terraform still records'):
+                cleanup("fixture", arn, output, "https://console.example", "fixture")
+            self.assertNotIn('stop-instances', events)
+            tagged.append({'ResourceARN': 'arn:aws:ec2:us-east-2:123456789012:vpc/vpc-live'})
+            events.clear()
+            with self.assertRaisesRegex(ValueError, 'still carry the installation tag'):
+                cleanup("fixture", arn, output, "https://console.example", "fixture", abandoned_fleet=True)
+            self.assertNotIn('stop-instances', events)
+            tagged.clear()
+            events.clear()
+            inventories = iter([{}, {}])
+            cleanup("fixture", arn, output, "https://console.example", "fixture", abandoned_fleet=True)
+            self.assertNotIn('get-object', events)
+            self.assertEqual(events.count('get-resources'), 3)
+            self.assertTrue(json.loads(output.read_text())['abandoned_fleet'])
 
     def test_resumes_partial_stack_deletion_with_missing_zone_instance_and_bucket(self):
         account = "123456789012"

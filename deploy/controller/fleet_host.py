@@ -312,6 +312,16 @@ max_concurrent_sandboxes = {self.deployment["max_sandboxes"]}
 requests_per_minute = 60
 '''
 
+    def matching_enrollment(self, instance_id):
+        try:
+            context = read(self.cache)
+        except FileNotFoundError:
+            return None
+        return context if context['instance_id'] == instance_id else None
+
+    def instance_host_key(self, instance_id):
+        return ' '.join(self.ssm(instance_id, 'cat /etc/ssh/ssh_host_ed25519_key.pub').split()[:2])
+
     def drain(self, receipt_path):
         receipt = read(Path(receipt_path))
         operation = Path(receipt_path).parent
@@ -320,13 +330,13 @@ requests_per_minute = 60
         instance_id = receipt['instance_id']
         self.instance(instance_id)
         document = {**receipt, 'operation_id': operation.name}
-        if self.cache.exists():
-            context = read(self.cache)
-            if context['instance_id'] != instance_id or not self.api('drain', context)['verified']:
+        context = self.matching_enrollment(instance_id)
+        if context:
+            if not self.api('drain', context)['verified']:
                 raise ValueError('console still holds protected or retained sandboxes')
             key = context['host_key']
         else:
-            key = ' '.join(self.ssm(instance_id, 'cat /etc/ssh/ssh_host_ed25519_key.pub').split()[:2])
+            key = self.instance_host_key(instance_id)
         result = self.remote(instance_id, 'drain', key, document)
         if result.get('verified') is not True or 'fence' not in result:
             raise ValueError('host runtime inventory is not empty')
@@ -339,10 +349,8 @@ requests_per_minute = 60
         instance_id = receipt['instance_id']
         self.instance(instance_id)
         document = {**fence, 'operation_id': fence_path.parent.name}
-        if self.cache.exists():
-            key = read(self.cache)['host_key']
-        else:
-            key = ' '.join(self.ssm(instance_id, 'cat /etc/ssh/ssh_host_ed25519_key.pub').split()[:2])
+        context = self.matching_enrollment(instance_id)
+        key = context['host_key'] if context else self.instance_host_key(instance_id)
         if action == 'teardown-fence-begin':
             write(fence_path, {**fence, 'destroy_started_pending': True, 'operation_id': fence_path.parent.name})
         result = self.remote(instance_id, action, key, document)
@@ -360,6 +368,13 @@ requests_per_minute = 60
         if action in {'teardown-fence-renew', 'teardown-fence-begin'}:
             write(fence_path, result['fence'])
 
+    def complete_teardown(self, document, revoke):
+        action = 'revoke' if revoke else 'revoked'
+        if not self.retry(lambda: self.api(action, document)['verified']):
+            raise ValueError('managed host certificate is still active')
+        if revoke:
+            self.cache.unlink(missing_ok=True)
+
 
 def main():
     os.umask(0o077)
@@ -376,9 +391,7 @@ def main():
     elif action in {'teardown-fence-renew', 'teardown-fence-release', 'teardown-fence-begin'}:
         host.teardown_fence(action, path)
     elif action in {'teardown-complete', 'verify-revoked'}:
-        revoke = 'revoke' if action == 'teardown-complete' else 'revoked'
-        if not host.retry(lambda: host.api(revoke, document)['verified']):
-            raise ValueError('managed host certificate is still active')
+        host.complete_teardown(document, revoke=action == 'teardown-complete')
     else:
         raise ValueError('unknown host operation')
     print(json.dumps({'verified': True, **({'timings': timings} if timings else {})}))
