@@ -46,6 +46,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash install/test-host-install.sh
+      - run: python3 -m unittest discover -s install -p test_release_assets.py
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - run: rustup toolchain install stable --profile minimal --target x86_64-unknown-linux-musl
       - run: cargo +stable build --locked --release -p pilot --target x86_64-unknown-linux-musl
