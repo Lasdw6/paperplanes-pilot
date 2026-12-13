@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 import uuid
 
-from fleet_gate import Gate, deployment_for, digest, encoded, read, write
+from fleet_gate import PILOT, Gate, deployment_for, digest, encoded, read, write
 from fleet_host import Host
 import fleet_host_remote
 
@@ -335,6 +335,120 @@ class GateTests(unittest.TestCase):
             gate.sync_teardown_fence(operation)
             gate.hook.assert_called_once_with("teardown-fence-begin", fence)
             self.assertTrue(read(fence)["destroy_started"])
+
+    def test_pending_destroy_start_waits_for_approvals_before_replay(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation_id = str(uuid.uuid4())
+            operation = Path(scratch) / operation_id
+            operation.mkdir()
+            manifest = {"action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999}
+            exact = encoded(manifest)
+            write(operation / "prepared.json", exact)
+            write(operation / "dispatch.json", digest(exact))
+            write(operation / "teardown-fence.json", {"destroy_started_pending": True, "fence_token": "token"})
+            gate = Gate.__new__(Gate)
+            gate.config = {"passkeys": "/fake/trust", "host_helper": "/fixture/host-helper"}
+            gate.current = {"phase": "recovery_required"}
+            gate.hook = Mock()
+            gate.emit = Mock()
+            frame = {"operation_id": operation_id, "revision_sha256": manifest["revision_sha256"],
+                     "command": {"manifest": exact, "assertion": {}}}
+            with patch("fleet_gate.run"):
+                self.assertFalse(gate.execute(frame, operation))
+            gate.hook.assert_not_called()
+            self.assertTrue(read(operation / "teardown-fence.json")["destroy_started_pending"])
+
+    def test_restart_resumes_teardown_after_runtime_destroy_start_without_local_ack(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation_id = str(uuid.uuid4())
+            operation = Path(scratch) / operation_id
+            operation.mkdir()
+            gate = Gate.__new__(Gate)
+            gate.config = {"passkeys": "/fake/trust", "host_helper": "/fixture/host-helper"}
+            gate.current = {"phase": "recovery_required"}
+            gate.hook = Mock(side_effect=lambda action, path: write(
+                path, {"destroy_started": True, "fence_token": "token"}) if action == "teardown-fence-begin" else None)
+            gate.emit = Mock()
+            gate.runtime = Mock()
+            gate.runtime_with_fence_renew = lambda _operation, *args, **kwargs: gate.runtime(*args, **kwargs)
+            gate.environment = Mock(return_value={})
+            gate.terraform = Mock(return_value='{"lineage":"fixture-state","serial":1}')
+            gate.state_version = Mock(return_value=("fixture-state", 1))
+            manifest = {"action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999,
+                        "plan_sha256": "b" * 64, "receipt_sha256": "c" * 64,
+                        "state_lineage": "fixture-state", "state_serial": 1, "region": "us-east-2", "delete_targets": []}
+            exact = encoded(manifest)
+            frame = {"operation_id": operation_id, "revision_sha256": manifest["revision_sha256"],
+                     "command": {"manifest": exact, "assertion": {}}}
+            write(operation / "prepared.json", exact)
+            write(operation / "dispatch.json", digest(exact))
+            write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
+            write(operation / "teardown-fence.json", {"destroy_started_pending": True, "fence_token": "token"})
+            write(operation / "teardown-confirmation.json", digest(exact))
+            with patch("fleet_gate.run") as run:
+                self.assertTrue(gate.execute(frame, operation))
+            run.assert_any_call(PILOT, "verify-fleet-approval", "--trust", gate.config["passkeys"],
+                                data=encoded({"manifest": exact, "assertion": frame["command"]["assertion"]}), timeout=5)
+            gate.hook.assert_any_call("teardown-fence-begin", operation / "teardown-fence.json")
+            self.assertTrue(read(operation / "teardown-fence.json")["destroy_started"])
+            self.assertEqual([call.args[1] for call in gate.runtime.call_args_list], ["destroy", "verify-empty"])
+
+    def test_prepare_releases_fence_when_destroy_plan_fails(self):
+        local = {
+            "name": "fleet", "owner": "operator", "account_id": "123456789012", "region": "us-east-2",
+            "instance_type": "c8i.4xlarge", "purchase": "spot", "host_count": 1,
+            "availability_zones": ["us-east-2a"], "virtualization": "nested", "vpc_cidr": "10.50.0.0/16",
+            "max_sandboxes": 4, "build_digest": "sha256:" + "a" * 64, "endpoint": {"mode": "private"},
+        }
+        revision = {
+            "aws": {"aws_account_id": local["account_id"], "stack_arn": "stack-fixture"},
+            "host": {"region": local["region"], "instance": local["instance_type"], "market": "spot", "type": "nested",
+                     "count": 1, "zones": local["availability_zones"]},
+            "network": {"mode": "new-vpc", "egress": "nat", "vpcCidr": local["vpc_cidr"]},
+            "endpoint": {"mode": "private", "clientReachable": True}, "blockers": [], "awsChecksConfirmed": True,
+            "mappings": [{"imageDigest": local["build_digest"], "profile": "agent@1", "peak": 1}],
+            "estimates": {"selected": {"high": 100}},
+        }
+        revision_json = encoded(revision)
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            gate = Gate.__new__(Gate)
+            gate.config = {
+                "passkeys": "/fake/trust", "host_helper": "/fixture/host-helper", "stack_arn": "stack-fixture",
+                "host_id": "fixture-host", "profile_ref": "agent@1", "module_commit": "a" * 40,
+                "deployment": local,
+            }
+            gate.pin_module = Mock()
+            gate.environment = Mock(return_value={})
+
+            def hook(action, path):
+                if action == "drain-check":
+                    write(path, {"instance_id": "i-0123456789abcdef0"})
+                    write(operation / "teardown-fence.json", {"destroy_started": False, "fence_token": "token"})
+
+            gate.hook = Mock(side_effect=hook)
+            gate.runtime = Mock(side_effect=lambda _env, cmd, *_args: {
+                "compile-manifest": encoded({"deployment": local}),
+                "backend": "backend",
+                "receipt": encoded({"instance_id": "i-0123456789abcdef0"}),
+            }[cmd])
+            gate.terraform = Mock(side_effect=["", RuntimeError("plan failed")])
+            gate.state_version = Mock(return_value=("fixture-state", 1))
+            frame = {
+                "account_id": local["account_id"], "pilot_id": str(uuid.uuid4()),
+                "operation_id": str(uuid.uuid4()), "revision_sha256": digest(revision_json),
+                "command": {"revision": 1, "revision_json": revision_json, "action": "teardown"},
+            }
+            with patch("fleet_gate.run") as run, self.assertRaises(RuntimeError):
+                gate.prepare(frame, operation)
+            run.assert_any_call(gate.config["host_helper"], "teardown-fence-release", str(operation / "teardown-fence.json"),
+                                timeout=120)
+            gate.terraform = Mock(side_effect=["", RuntimeError("plan failed")])
+            with patch("fleet_gate.run") as run_again, self.assertRaises(RuntimeError):
+                gate.prepare(frame, operation)
+            run_again.assert_any_call(gate.config["host_helper"], "teardown-fence-release", str(operation / "teardown-fence.json"),
+                                      timeout=120)
+            self.assertEqual(sum(1 for c in gate.hook.call_args_list if c.args[0] == "drain-check"), 2)
 
     def test_teardown_resumes_after_destroy_started_before_terraform(self):
         with tempfile.TemporaryDirectory() as scratch:
