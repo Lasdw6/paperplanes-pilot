@@ -22,7 +22,7 @@ report_name="$version.md"
 publish_pending=0
 
 draft_confirmed() {
-    timeout 5 gh api "$release_path" -H 'Cache-Control: no-cache' |
+    timeout --kill-after=1s 5s gh api "$release_path" -H 'Cache-Control: no-cache' |
         jq -e --argjson id "$release_id" '.id == $id and .draft == true' >/dev/null
 }
 
@@ -33,7 +33,7 @@ on_exit() {
         trap '' HUP INT TERM
         echo "Publication verification failed. Reverting release ID $release_id to draft." >&2
         local poll confirmed=false
-        timeout 5 gh api -X PATCH "$release_path" -F draft=true >/dev/null || true
+        timeout --kill-after=1s 5s gh api -X PATCH "$release_path" -F draft=true >/dev/null || true
         # A lost response can leave the original publication PATCH in flight.
         # Recheck for two minutes, even when the first read shows a draft.
         for ((poll = 0; poll <= 24; poll++)); do
@@ -41,7 +41,7 @@ on_exit() {
                 confirmed=true
             else
                 echo "Release ID $release_id did not read as a draft. Reverting it again." >&2
-                timeout 5 gh api -X PATCH "$release_path" -F draft=true >/dev/null || true
+                timeout --kill-after=1s 5s gh api -X PATCH "$release_path" -F draft=true >/dev/null || true
                 confirmed=false
                 if draft_confirmed; then confirmed=true; fi
             fi

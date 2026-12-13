@@ -49,9 +49,7 @@ if args[1:3] == ['-X', 'PATCH']:
     assert args[3] == release, args
     assert args[4] == '-F', args
     log(args[5])
-    if mode == 'publish-reply-lost' and args[5] == 'draft=false':
-        sys.exit(1)
-    if mode == 'late-publish' and args[5] == 'draft=false':
+    if mode in ('publish-reply-lost', 'late-publish', 'hung-rollback-read') and args[5] == 'draft=false':
         sys.exit(1)
     sys.exit()
 endpoint = args[1]
@@ -59,6 +57,13 @@ draft = 'draft=false' not in entries or 'draft=true' in entries
 if endpoint == 'repos/example/test/releases?per_page=100':
     print(json.dumps([[{'id': 42, 'draft': draft, 'tag_name': version}]]))
 elif endpoint == release:
+    if mode == 'hung-rollback-read' and 'draft=true' in entries and 'rollback-read-started' not in entries:
+        import signal
+        import time
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        log('rollback-read-started')
+        time.sleep(8)
+        log('rollback-read-exceeded-timeout')
     if mode == 'late-publish' and 'draft=true' in entries:
         if 'rollback-read' not in entries:
             log('rollback-read')
@@ -185,6 +190,11 @@ class PublishReleaseTest(unittest.TestCase):
         run, entries = self.publish("late-publish")
         self.assertNotEqual(run.returncode, 0)
         self.assertEqual(entries[-5:], ["draft=false", "draft=true", "rollback-read", "delayed-publish-applied", "draft=true"])
+
+    def test_a_rollback_read_that_ignores_termination_cannot_extend_the_request_deadline(self):
+        run, entries = self.publish("hung-rollback-read")
+        self.assertNotEqual(run.returncode, 0, entries)
+        self.assertEqual(entries[-3:], ["draft=true", "rollback-read-started", "draft=true"])
 
     def test_a_partial_asset_listing_is_rejected_before_downloading_anything(self):
         run, entries = self.publish("partial-jq")
