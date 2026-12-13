@@ -224,7 +224,7 @@ class GateTests(unittest.TestCase):
             self.assertEqual([call.args[1] for call in gate.runtime.call_args_list], ["destroy", "verify-empty"])
             self.assertEqual([call.args[1] for call in gate.emit.call_args_list], ["destroying", "empty"])
             self.assertEqual([call.args[0] for call in gate.hook.call_args_list],
-                             ["drain-check", "teardown-complete"])
+                             ["drain-check", "teardown-fence-begin", "teardown-complete"])
 
     def test_drain_refusal_prevents_terraform_dispatch_with_both_approvals(self):
         with tempfile.TemporaryDirectory() as scratch:

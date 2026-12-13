@@ -343,7 +343,7 @@ requests_per_minute = 60
         else:
             key = ' '.join(self.ssm(instance_id, 'cat /etc/ssh/ssh_host_ed25519_key.pub').split()[:2])
         result = self.remote(instance_id, action, key, document)
-        if action == 'teardown-fence-renew':
+        if action in {'teardown-fence-renew', 'teardown-fence-begin'}:
             write(fence_path, result['fence'])
         elif result.get('verified') is not True:
             raise ValueError('teardown fence operation failed')

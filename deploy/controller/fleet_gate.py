@@ -352,50 +352,53 @@ class Gate:
         receipt = operation / "receipt.json"
         tfvars = operation / "deployment.tfvars.json"
         action = manifest["action"]
-        if action == "teardown":
-            independently_approved = self.teardown_approval(operation)
-            if (not independently_approved or independently_approved == "unapproved"
-                    or (self.config.get("teardown_parameter") and independently_approved != digest(exact))):
-                if self.current["phase"] != "waiting_for_confirmation":
-                    self.emit(frame, "waiting_for_confirmation")
-                return False
-            if independently_approved != digest(exact):
-                raise ValueError("local destructive approval does not match this manifest")
-            self.hook("drain-check", receipt)
-        env = self.environment(action)
-        if action == "apply":
-            self.hook("preflight", operation / "deployment.json")
-        if self.state_version(env) != (manifest["state_lineage"], manifest["state_serial"]):
-            raise ValueError("state changed after the saved plan was prepared")
-        if manifest["expires_at_ms"] <= time.time() * 1000:
-            raise ValueError("approval expired during verification")
-        write(fence, digest(exact))
-        self.emit(frame, "destroying" if action == "teardown" else "applying")
-        if action == "teardown":
-            fence_state = operation / "teardown-fence.json"
-            try:
+        teardown_started = False
+        try:
+            if action == "teardown":
+                independently_approved = self.teardown_approval(operation)
+                if (not independently_approved or independently_approved == "unapproved"
+                        or (self.config.get("teardown_parameter") and independently_approved != digest(exact))):
+                    if self.current["phase"] != "waiting_for_confirmation":
+                        self.emit(frame, "waiting_for_confirmation")
+                    return False
+                if independently_approved != digest(exact):
+                    raise ValueError("local destructive approval does not match this manifest")
+                self.hook("drain-check", receipt)
+            env = self.environment(action)
+            if action == "apply":
+                self.hook("preflight", operation / "deployment.json")
+            if self.state_version(env) != (manifest["state_lineage"], manifest["state_serial"]):
+                raise ValueError("state changed after the saved plan was prepared")
+            if manifest["expires_at_ms"] <= time.time() * 1000:
+                raise ValueError("approval expired during verification")
+            write(fence, digest(exact))
+            self.emit(frame, "destroying" if action == "teardown" else "applying")
+            if action == "teardown":
+                teardown_started = True
+                fence_state = operation / "teardown-fence.json"
                 self.hook("teardown-fence-begin", fence_state)
-                self.runtime_with_fence_renew(
-                    operation,
-                    env, "destroy", saved, "--sha256", manifest["plan_sha256"],
-                    "--receipt", receipt, "--receipt-sha256", manifest["receipt_sha256"],
-                )
-            except subprocess.CalledProcessError:
-                if not self.finish_detached_address(env, receipt, manifest):
-                    self.release_teardown_fence(operation)
-                    raise
-            except Exception:
+                try:
+                    self.runtime_with_fence_renew(
+                        operation,
+                        env, "destroy", saved, "--sha256", manifest["plan_sha256"],
+                        "--receipt", receipt, "--receipt-sha256", manifest["receipt_sha256"],
+                    )
+                except subprocess.CalledProcessError:
+                    if not self.finish_detached_address(env, receipt, manifest):
+                        raise
+                self.runtime(env, "verify-empty", receipt)
+                self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
+                self.emit(frame, "empty")
+            else:
+                self.runtime(env, "apply-approved", saved, "--sha256", manifest["plan_sha256"])
+                handoff = self.capture_handoff(env, operation, tfvars)
+                self.hook("enroll-and-verify", handoff)
+                self.emit(frame, "verified")
+            return True
+        except Exception:
+            if action == "teardown":
                 self.release_teardown_fence(operation)
-                raise
-            self.runtime(env, "verify-empty", receipt)
-            self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
-            self.emit(frame, "empty")
-        else:
-            self.runtime(env, "apply-approved", saved, "--sha256", manifest["plan_sha256"])
-            handoff = self.capture_handoff(env, operation, tfvars)
-            self.hook("enroll-and-verify", handoff)
-            self.emit(frame, "verified")
-        return True
+            raise
 
     def finish_detached_address(self, env, receipt, manifest):
         """Recover an approved NAT address after the rest of Terraform destroy completed."""
