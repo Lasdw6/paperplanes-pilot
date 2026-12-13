@@ -3,6 +3,7 @@ from hashlib import sha256
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -110,22 +111,33 @@ class ProvisionerTests(unittest.TestCase):
         outputs = {"ControllerBootstrapRevision": "pilot-controller-v2", "StateBucket": "fixture-bucket",
                    "Installation": name, "ControllerInstanceId": "i-0123456789abcdef0", "ManagedRuntimeZoneId": "ZFIXTURE"}
         params = {"RuntimeEndpointMode": "managed", "SetupAttemptId": attempt, "RuntimeHostname": hostname}
-        stack = {"StackId": arn, "EnableTerminationProtection": True,
+        stack = {"StackId": arn, "StackStatus": "CREATE_COMPLETE", "EnableTerminationProtection": True,
                  "Outputs": [{"OutputKey": key, "OutputValue": value} for key, value in outputs.items()],
                  "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in params.items()]}
         events = []
         inventories = iter([{"Versions": [{"Key": f"installations/{name}/terraform.tfstate", "VersionId": "1"}]}, {}])
+        resources = [
+            ("Controller", "AWS::EC2::Instance", outputs["ControllerInstanceId"]),
+            ("StateBucket", "AWS::S3::Bucket", outputs["StateBucket"]),
+            ("ManagedRuntimeZone", "AWS::Route53::HostedZone", "ZFIXTURE"),
+        ]
 
         def aws(_profile, _region, service, action, *args):
             events.append(action)
             if action == "list-object-versions":
                 return next(inventories)
+            if action == "list-stack-resources":
+                status = "DELETE_COMPLETE" if "delete-stack" in events else "CREATE_COMPLETE"
+                return {"StackResourceSummaries": [
+                    {"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical, "ResourceStatus": status}
+                    for logical, kind, physical in resources]}
             return {
                 "get-caller-identity": {"Account": account}, "describe-stacks": {"Stacks": [stack]},
-                "get-hosted-zone": {"DelegationSet": {"NameServers": ["ns.example"]}},
-                "describe-instances": {"Reservations": [{"Instances": [{"State": {"Name": "running"}}]}]},
+                "get-hosted-zone": {"DelegationSet": {"NameServers": ["ns.example"]},
+                                    "HostedZone": {"Name": hostname + ".", "Id": "ZFIXTURE", "Config": {"PrivateZone": False}}},
+                "describe-instances": {"Reservations": [{"Instances": [{"InstanceId": outputs["ControllerInstanceId"],
+                                                                         "State": {"Name": "running"}}]}]},
                 "list-objects-v2": {}, "get-resources": {"ResourceTagMappingList": []}, "delete-objects": {},
-                "list-stack-resources": {"StackResourceSummaries": [{"ResourceStatus": "DELETE_COMPLETE", "ResourceType": "AWS::EC2::Instance"}]},
                 "stop-instances": {}, "wait": {}, "update-termination-protection": {}, "delete-stack": {},
             }[action]
 
@@ -145,12 +157,92 @@ class ProvisionerTests(unittest.TestCase):
         ):
             cleanup("fixture", arn, Path(scratch) / "audit.json", "https://console.example", "fixture")
         self.assertEqual(events, [
-            "get-caller-identity", "describe-stacks", "get-hosted-zone", "console", "authoritative",
+            "get-caller-identity", "describe-stacks", "list-stack-resources", "get-hosted-zone", "console", "authoritative",
             "list-objects-v2", "get-resources", "console", "authoritative", "describe-instances",
             "stop-instances", "wait", "list-objects-v2", "get-resources", "list-object-versions",
             "delete-objects", "list-object-versions", "update-termination-protection", "console",
             "authoritative", "delete-stack", "wait", "list-stack-resources", "get-resources",
         ])
+
+    def test_resumes_partial_stack_deletion_with_missing_zone_instance_and_bucket(self):
+        account = "123456789012"
+        attempt = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+        arn = f"arn:aws:cloudformation:us-east-2:{account}:stack/ppr-onboard-{attempt}/{attempt}"
+        hostname = f"p-{'d' * 32}.run.paperplanes.sh"
+        name, bucket, instance = "ppr-" + "a" * 16, "fixture-bucket", "i-0123456789abcdef0"
+        outputs = {"ControllerBootstrapRevision": "pilot-controller-v2", "StateBucket": bucket,
+                   "Installation": name, "ControllerInstanceId": instance, "ManagedRuntimeZoneId": "ZFIXTURE"}
+        params = {"RuntimeEndpointMode": "managed", "SetupAttemptId": attempt, "RuntimeHostname": hostname}
+        stack = {"StackId": arn, "StackStatus": "CREATE_COMPLETE",
+                 "Outputs": [{"OutputKey": key, "OutputValue": value} for key, value in outputs.items()],
+                 "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in params.items()]}
+        resources = {"Controller": ("AWS::EC2::Instance", instance), "StateBucket": ("AWS::S3::Bucket", bucket),
+                     "ManagedRuntimeZone": ("AWS::Route53::HostedZone", "ZFIXTURE")}
+        events = []
+        deletes = 0
+        outage = True
+
+        def missing(code, operation):
+            return subprocess.CalledProcessError(254, ["aws"], stderr=f"An error occurred ({code}) when calling the {operation} operation: fixture")
+
+        def aws(_profile, _region, service, action, *args):
+            nonlocal deletes
+            events.append((service, action))
+            if action == "list-stack-resources":
+                return {"StackResourceSummaries": [
+                    {"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical,
+                     "ResourceStatus": stack["StackStatus"]}
+                    for logical, (kind, physical) in resources.items()]}
+            if action == "delete-stack":
+                self.assertEqual(json.loads(journal.read_text())["dns"]["deadline"], 10)
+                deletes += 1
+                if deletes == 1:
+                    stack["StackStatus"] = "DELETE_FAILED"
+                else:
+                    stack["StackStatus"] = "DELETE_COMPLETE"
+                return {}
+            if action == "wait" and service == "cloudformation" and deletes == 1:
+                raise subprocess.CalledProcessError(255, ["aws", "wait"])
+            if deletes:
+                if action == "get-hosted-zone":
+                    raise missing("AccessDenied" if outage else "NoSuchHostedZone", "GetHostedZone")
+                if action == "describe-instances":
+                    raise missing("InvalidInstanceID.NotFound", "DescribeInstances")
+                if action == "list-objects-v2":
+                    raise missing("NoSuchBucket", "ListObjectsV2")
+            return {
+                "get-caller-identity": {"Account": account}, "describe-stacks": {"Stacks": [stack]},
+                "get-hosted-zone": {"DelegationSet": {"NameServers": ["ns.example"]},
+                                    "HostedZone": {"Name": hostname + ".", "Id": "ZFIXTURE", "Config": {"PrivateZone": False}}},
+                "describe-instances": {"Reservations": [{"Instances": [{"InstanceId": instance, "State": {"Name": "stopped"}}]}]},
+                "list-objects-v2": {}, "list-object-versions": {}, "get-resources": {"ResourceTagMappingList": []}, "wait": {},
+            }[action]
+
+        with (
+            tempfile.TemporaryDirectory() as scratch,
+            patch("builtins.input", return_value=arn),
+            patch("delete_provisioner.aws", side_effect=aws),
+            patch("delete_provisioner.console_teardown", return_value=(hostname, 10)),
+            patch("delete_provisioner.assert_parent_delegation_removed") as authoritative,
+        ):
+            output = Path(scratch) / "audit.json"
+            journal = output.with_name(output.name + ".pending")
+            with self.assertRaises(subprocess.CalledProcessError):
+                cleanup("fixture", arn, output, "https://console.example", "fixture")
+            self.assertTrue(journal.is_file())
+            self.assertFalse(output.exists())
+            with self.assertRaisesRegex(subprocess.CalledProcessError, "254"):
+                cleanup("fixture", arn, output, "https://console.example", "fixture")
+            self.assertEqual(deletes, 1)
+            outage = False
+            events.clear()
+            cleanup("fixture", arn, output, "https://console.example", "fixture")
+            self.assertEqual(deletes, 2)
+            self.assertFalse(journal.exists())
+            self.assertEqual(json.loads(output.read_text())["remaining_resources"], 0)
+            self.assertNotIn(("ec2", "stop-instances"), events)
+            self.assertNotIn(("s3api", "delete-objects"), events)
+            self.assertEqual(authoritative.call_args.args[:2], (hostname, ["ns.example"]))
 
     def test_managed_teardown_requires_public_delegation_removal(self):
         hostname = f"p-{'d' * 32}.run.paperplanes.sh"

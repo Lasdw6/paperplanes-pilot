@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from fleet_gate import read, write
 from managed_dns import assert_parent_delegation_removed
 
 
@@ -33,6 +34,10 @@ def assert_empty(call, name, region, bucket, account):
             raw = state.read_text()
             if raw and json.loads(raw)["resources"]:
                 raise ValueError("Terraform still records runtime resources. Complete fleet teardown first.")
+    assert_no_runtime_tags(call, name, region)
+
+
+def assert_no_runtime_tags(call, name, region):
     tags = call("resourcegroupstaggingapi", "get-resources", "--tag-filters", f"Key=PaperplanesDeployment,Values={name}")
     if tags["ResourceTagMappingList"]:
         raise ValueError(f"Runtime resources still carry the installation tag in {region}.")
@@ -86,70 +91,162 @@ def empty_backend(call, bucket, account, name):
         raise ValueError("The backend still has object versions.")
 
 
+def missing(error, code, operation):
+    return f"({code}) when calling the {operation} operation:" in (error.stderr or "")
+
+
+def stack_resources(call, arn):
+    resources = call("cloudformation", "list-stack-resources", "--stack-name", arn)["StackResourceSummaries"]
+    if not resources:
+        raise ValueError("CloudFormation returned no tracked stack resources.")
+    return resources
+
+
+def resource_ids(resources):
+    ids = {}
+    for row in resources:
+        kind, physical = row["ResourceType"], row.get("PhysicalResourceId")
+        if kind == "AWS::Route53::HostedZone" and physical:
+            physical = physical.split("/")[-1]
+        ids[row["LogicalResourceId"]] = [kind, physical]
+    return ids
+
+
+def stop_controller(call, controller):
+    try:
+        reservations = call("ec2", "describe-instances", "--instance-ids", controller)["Reservations"]
+    except subprocess.CalledProcessError as error:
+        if not missing(error, "InvalidInstanceID.NotFound", "DescribeInstances"):
+            raise
+        return
+    instances = [instance for row in reservations for instance in row["Instances"]]
+    if not instances:
+        return
+    instance, = instances
+    if instance["InstanceId"] != controller:
+        raise ValueError("EC2 returned a different controller instance.")
+    state = instance["State"]["Name"]
+    if state == "terminated":
+        return
+    if state == "shutting-down":
+        call("ec2", "wait", "instance-terminated", "--instance-ids", controller)
+        return
+    if state not in {"stopping", "stopped"}:
+        call("ec2", "stop-instances", "--instance-ids", controller)
+    call("ec2", "wait", "instance-stopped", "--instance-ids", controller)
+
+
 def cleanup(profile, stack_arn, output, console_origin=None, access_key=None):
     pattern = r"arn:aws:cloudformation:(us-east-[12]):([0-9]{12}):stack/(ppr-onboard-[0-9a-f-]{36})/[0-9a-f-]+"
     match = re.fullmatch(pattern, stack_arn)
     if not match:
         raise ValueError("Select the exact ARN of a v2 connection stack.")
     region, account, _ = match.groups()
+
     def call(*args):
         return aws(profile, region, *args)
 
     if call("sts", "get-caller-identity")["Account"] != account:
         raise ValueError("The AWS profile does not match the selected stack account.")
-    stack, = call("cloudformation", "describe-stacks", "--stack-name", stack_arn)["Stacks"]
-    outputs = {row["OutputKey"]: row["OutputValue"] for row in stack["Outputs"]}
-    if outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2" or stack["StackId"] != stack_arn:
-        raise ValueError("Select an exact v2 connection stack ARN.")
-    bucket, name, controller = (outputs[key] for key in ("StateBucket", "Installation", "ControllerInstanceId"))
-    if not re.fullmatch(r"ppr-[a-f0-9]{16}", name):
-        raise ValueError("Invalid installation name.")
-    parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack.get("Parameters", [])}
-    managed = parameters.get("RuntimeEndpointMode") == "managed"
-    if managed:
-        attempt_id = parameters.get("SetupAttemptId") or outputs.get("SetupAttemptId")
-        if not attempt_id:
-            raise ValueError("Managed connection is missing its setup attempt id.")
-        zone_id = outputs.get("ManagedRuntimeZoneId")
-        if not zone_id:
-            raise ValueError("Managed connection is missing its hosted zone.")
+    journal = output.with_name(output.name + ".pending")
+    resume = journal.exists()
+    identity = {"stack_arn": stack_arn, "region": region, "account_id": account}
+    reviewed = read(journal) if resume else None
+    if reviewed and any(reviewed[key] != value for key, value in identity.items()):
+        raise ValueError("The saved cleanup review is for a different stack.")
+    stack = None
+    try:
+        stack, = call("cloudformation", "describe-stacks", "--stack-name", stack_arn)["Stacks"]
+    except subprocess.CalledProcessError as error:
+        if not resume or not missing(error, "ValidationError", "DescribeStacks") or (
+                f"Stack with id {stack_arn} does not exist" not in (error.stderr or "")):
+            raise
+    if stack:
+        outputs = {row["OutputKey"]: row["OutputValue"] for row in stack.get("Outputs", [])}
+        if stack["StackId"] != stack_arn or (not resume and outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2"):
+            raise ValueError("Select an exact v2 connection stack ARN.")
+    status = stack.get("StackStatus") if stack else None
+    if reviewed:
+        name, bucket, controller, dns = (reviewed[key] for key in ("installation", "bucket", "controller", "dns"))
+    else:
+        bucket, name, controller = (outputs[key] for key in ("StateBucket", "Installation", "ControllerInstanceId"))
+        parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack.get("Parameters", [])}
+        dns = None
+        if parameters.get("RuntimeEndpointMode") == "managed":
+            dns = {"attempt_id": parameters.get("SetupAttemptId") or outputs.get("SetupAttemptId"),
+                   "zone_id": outputs.get("ManagedRuntimeZoneId"),
+                   "hostname": parameters.get("RuntimeHostname") or outputs.get("RuntimeHostname")}
+            if not all(dns.values()):
+                raise ValueError("Managed connection is missing its setup attempt, hostname, or hosted zone.")
+        reviewed = {**identity, "installation": name, "bucket": bucket, "controller": controller, "dns": dns}
+    if not re.fullmatch(r"ppr-[a-f0-9]{16}", name) or not re.fullmatch(r"i-[a-f0-9]{8,17}", controller):
+        raise ValueError("Invalid installation or controller identity.")
+
+    def assert_managed_clearance():
+        if not dns:
+            return
         origin = console_origin or os.environ.get("PPR_CONSOLE_ORIGIN")
         key = access_key or os.environ.get("PPR_ACCESS_KEY")
         if not origin or not key:
             raise ValueError("Set PPR_CONSOLE_ORIGIN and PPR_ACCESS_KEY to read teardown status from the console.")
-        hostname = parameters.get("RuntimeHostname") or outputs.get("RuntimeHostname")
-        zone = call("route53", "get-hosted-zone", "--id", zone_id)["DelegationSet"]["NameServers"]
+        hostname, deadline = console_teardown(origin, key, dns["attempt_id"], name)
+        if dns["hostname"] != hostname:
+            raise ValueError("Console teardown hostname does not match this stack.")
+        def dig(*cmd, timeout=4):
+            return subprocess.check_output(list(cmd), text=True, timeout=timeout)
+        assert_parent_delegation_removed(hostname, dns["servers"], dig, deadline)
+        dns["deadline"] = deadline
 
-        def assert_managed_clearance():
-            deadline_hostname, deadline_unix = console_teardown(origin, key, attempt_id, name)
-            if hostname != deadline_hostname:
-                raise ValueError("Console teardown hostname does not match this stack.")
-            def dig(*cmd, timeout=4):
-                return subprocess.check_output(list(cmd), text=True, timeout=timeout)
-            assert_parent_delegation_removed(hostname, zone, dig, deadline_unix)
+    resources = stack_resources(call, stack_arn)
+    tracked = resource_ids(resources)
+    expected = [["AWS::S3::Bucket", bucket], ["AWS::EC2::Instance", controller]]
+    if dns:
+        expected.append(["AWS::Route53::HostedZone", dns["zone_id"]])
+    if any(resource not in tracked.values() for resource in expected) or (resume and reviewed["resources"] != tracked):
+        raise ValueError("CloudFormation resources did not match the reviewed stack.")
+    reviewed["resources"] = tracked
 
-        assert_managed_clearance()
-    assert_empty(call, name, region, bucket, account)
-    if input("Enter the full reviewed stack ARN to stop and delete the controller and its state: ").strip() != stack_arn:
-        raise ValueError("Stack ARN confirmation did not match.")
-    if managed:
-        assert_managed_clearance()
-    # Stop the runner before deleting versions. It must have no chance to acquire another lock.
-    instance = call("ec2", "describe-instances", "--instance-ids", controller)["Reservations"][0]["Instances"][0]
-    if instance["State"]["Name"] not in {"stopping", "stopped", "terminated", "shutting-down"}:
-        call("ec2", "stop-instances", "--instance-ids", controller)
-    if instance["State"]["Name"] not in {"terminated", "shutting-down"}:
-        call("ec2", "wait", "instance-stopped", "--instance-ids", controller)
-    assert_empty(call, name, region, bucket, account)
-    empty_backend(call, bucket, account, name)
-    if stack.get("EnableTerminationProtection"):
-        call("cloudformation", "update-termination-protection", "--no-enable-termination-protection", "--stack-name", stack_arn)
-    if managed:
-        assert_managed_clearance()
-    call("cloudformation", "delete-stack", "--stack-name", stack_arn)
-    call("cloudformation", "wait", "stack-delete-complete", "--stack-name", stack_arn)
-    resources = call("cloudformation", "list-stack-resources", "--stack-name", stack_arn)["StackResourceSummaries"]
-    if not resources or any(row["ResourceStatus"] != "DELETE_COMPLETE" for row in resources):
+    if status not in {"DELETE_COMPLETE", None}:
+        if status != "DELETE_IN_PROGRESS":
+            if dns:
+                try:
+                    hosted = call("route53", "get-hosted-zone", "--id", dns["zone_id"])
+                except subprocess.CalledProcessError as error:
+                    if not resume or not missing(error, "NoSuchHostedZone", "GetHostedZone"):
+                        raise
+                else:
+                    zone = hosted["HostedZone"]
+                    if (zone["Name"].rstrip(".") != dns["hostname"] or zone["Id"].split("/")[-1] != dns["zone_id"]
+                            or zone["Config"]["PrivateZone"]):
+                        raise ValueError("Route 53 returned a different hosted zone.")
+                    servers = sorted(hosted["DelegationSet"]["NameServers"])
+                    if resume and servers != dns["servers"]:
+                        raise ValueError("Route 53 no longer matches the reviewed DNS evidence.")
+                    dns["servers"] = servers
+            assert_managed_clearance()
+            if not resume:
+                assert_empty(call, name, region, bucket, account)
+            if input("Enter the full reviewed stack ARN to stop and delete the controller and its state: ").strip() != stack_arn:
+                raise ValueError("Stack ARN confirmation did not match.")
+            assert_managed_clearance()
+            stop_controller(call, controller)
+            try:
+                assert_empty(call, name, region, bucket, account)
+                empty_backend(call, bucket, account, name)
+            except subprocess.CalledProcessError as error:
+                if not resume or not any(missing(error, "NoSuchBucket", op) for op in ("ListObjectsV2", "ListObjectVersions")):
+                    raise
+                assert_no_runtime_tags(call, name, region)
+            if stack.get("EnableTerminationProtection"):
+                call("cloudformation", "update-termination-protection", "--no-enable-termination-protection", "--stack-name", stack_arn)
+            assert_managed_clearance()
+            write(journal, reviewed)
+            call("cloudformation", "delete-stack", "--stack-name", stack_arn)
+        call("cloudformation", "wait", "stack-delete-complete", "--stack-name", stack_arn)
+        resources = stack_resources(call, stack_arn)
+    elif not resume:
+        raise ValueError("A reviewed cleanup record is required to verify a deleted stack.")
+    if resource_ids(resources) != reviewed["resources"] or any(row["ResourceStatus"] != "DELETE_COMPLETE" for row in resources):
         raise ValueError("CloudFormation did not verify deletion of every tracked stack resource.")
     tags = call("resourcegroupstaggingapi", "get-resources", "--tag-filters", f"Key=PaperplanesDeployment,Values={name}")
     if tags["ResourceTagMappingList"]:
@@ -161,6 +258,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None):
     with output.open("x", encoding="utf-8") as destination:
         json.dump(audit, destination, indent=2)
         destination.write("\n")
+    journal.unlink()
 
 
 if __name__ == "__main__":

@@ -592,24 +592,34 @@ class Gate:
                         "manifest_sha256": digest(manifest)})
         return handoff
 
+    def complete_approved_teardown(self, frame, operation):
+        original = self.approved_teardown(operation)
+        if not original:
+            return False
+        if (original["operation_id"], original["revision_sha256"]) != (frame["operation_id"], frame["revision_sha256"]):
+            raise ValueError("teardown completion did not match the original approval")
+        receipt = operation / "receipt.json"
+        env = self.environment("teardown")
+        try:
+            self.runtime(env, "verify-empty", receipt)
+        except subprocess.CalledProcessError:
+            return False
+        exact = read(operation / "original-teardown.json")
+        self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
+        self.emit(frame, "empty")
+        return True
+
     def reconcile(self, frame, operation):
         exact = read(operation / "prepared.json")
-        if read(operation / "dispatch.json") != digest(exact):
-            return
         manifest = json.loads(exact)
         if manifest["action"] == "teardown":
-            receipt = operation / "receipt.json"
-            original = self.approved_teardown(operation)
-            if not original:
-                return
-            self.assert_residual_teardown(original, manifest)
-            self.runtime(self.environment("teardown"), "verify-empty", receipt)
-            self.hook("verify-revoked", self.teardown_handoff(operation, receipt, exact))
-            self.emit(frame, "empty")
-        else:
-            handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
-            self.hook("verify-enrollment", handoff)
-            self.emit(frame, "verified")
+            self.complete_approved_teardown(frame, operation)
+            return
+        if read(operation / "dispatch.json") != digest(exact):
+            return
+        handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
+        self.hook("verify-enrollment", handoff)
+        self.emit(frame, "verified")
 
     def step(self, frame):
         operation = self.private / frame["operation_id"]
@@ -620,13 +630,17 @@ class Gate:
         if kind == "prepare":
             if not recovery_prepare and ((prior and prior["phase"] in ACTIVE) or operation.exists()):
                 return True
+            if recovery_prepare and prior and prior["phase"] == "empty" and prior["operation_id"] == frame["operation_id"]:
+                return True
             if not operation.exists():
                 operation.mkdir(mode=0o700)
-            self.emit(frame, "preparing")
         elif not prior or prior["operation_id"] != frame["operation_id"] or prior["revision_sha256"] != frame["revision_sha256"]:
             return True
         try:
             if kind == "prepare":
+                if recovery_prepare and command["action"] == "teardown" and self.complete_approved_teardown(frame, operation):
+                    return True
+                self.emit(frame, "preparing")
                 self.prepare(frame, operation)
             elif kind == "execute" and prior["phase"] in {"prepared", "waiting_for_confirmation", "recovery_required"}:
                 if prior["phase"] == "waiting_for_confirmation" and not self.config.get("teardown_parameter"):

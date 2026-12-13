@@ -34,6 +34,8 @@ enum Command {
         action: Action,
         revision: u32,
         revision_json: String,
+        #[serde(default)]
+        recovery: bool,
     },
     Execute {
         manifest: String,
@@ -238,7 +240,7 @@ fn progress_in(state: &Path) -> Vec<Value> {
         return Vec::new();
     };
     let mut frames = Vec::new();
-    if matches!(current.phase, Phase::Empty)
+    if matches!(current.phase, Phase::RecoveryRequired | Phase::Empty)
         && let Some(prior) = read_progress(&state.join("destroying.json"))
         && matches!(prior.phase, Phase::Destroying)
         && prior.operation_id == current.operation_id
@@ -256,6 +258,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn console_fleet_commands_round_trip_through_the_inbox() {
+        let fixture = include_str!("../../../contracts/fleet-operation-requests.ndjson");
+        let cases = fixture.lines().collect::<Vec<_>>();
+        assert_eq!(cases.len(), 4);
+        for (index, wire) in cases.into_iter().enumerate() {
+            let inbox = tempfile::tempdir().unwrap();
+            let expected: Value = serde_json::from_str(wire).unwrap();
+            let identity = Identity {
+                account_id: expected["account_id"].as_str().unwrap().into(),
+                pilot_id: expected["pilot_id"].as_str().unwrap().into(),
+            };
+            assert!(enqueue_in(inbox.path(), wire, &identity).unwrap(), "{wire}");
+            let entry = fs::read_dir(inbox.path()).unwrap().next().unwrap().unwrap();
+            let stored: Value = serde_json::from_slice(&fs::read(entry.path()).unwrap()).unwrap();
+            assert_eq!(stored, expected);
+            if index < 2 {
+                assert_eq!(stored["command"]["recovery"], json!(index == 1));
+            }
+        }
+    }
+
+    #[test]
     fn publishes_destroying_before_empty_even_on_the_same_heartbeat() {
         let state = tempfile::tempdir().unwrap();
         let mut event = json!({ "operation_id": Uuid::new_v4(), "revision_sha256": "a".repeat(64),
@@ -269,6 +293,12 @@ mod tests {
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0]["progress"]["phase"], "destroying");
         assert_eq!(frames[1]["progress"]["phase"], "empty");
+        event["phase"] = json!("recovery_required");
+        fs::write(&snapshot, event.to_string()).unwrap();
+        let frames = progress_in(state.path());
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["progress"]["phase"], "destroying");
+        assert_eq!(frames[1]["progress"]["phase"], "recovery_required");
         event["operation_id"] = json!(Uuid::new_v4());
         fs::write(snapshot, event.to_string()).unwrap();
         assert_eq!(progress_in(state.path()).len(), 1);
