@@ -45,11 +45,16 @@ setup attempt and certificate. Use the console to revoke the old enrollment.
 
 ## Release and teardown
 
-Publish the rendered [controller template](controller.json) as an immutable
-versioned object. The renderer pins the regional AMI, gateway origin, release
-archive digest, and local policy. Run `python deploy/controller/render.py` after
-reviewing changes to the renderer or bootstrap. `--test-origin` is for disposable
-local-console fixtures.
+The rendered [controller template](controller.json) pins
+[Pilot v0.1.0-alpha.5](https://github.com/Lasdw6/paperplanes-pilot/releases/tag/v0.1.0-alpha.5).
+Deploy the matching gateway first. Run
+`python -B deploy/controller/check_artifact.py` from the repository root.
+The preflight downloads the exact gateway URL without credentials or
+redirects. It checks the length and SHA-256 using the same code as controller
+bootstrap. Publish the template as an immutable versioned object after the
+preflight passes.
+Run `python deploy/controller/render.py` after reviewing changes to the
+renderer or bootstrap. `--test-origin` is for disposable local-console fixtures.
 
 After the AWS admin approves teardown, disable termination protection and delete
 the stack. CloudFormation removes the instance, root disk, network, and both

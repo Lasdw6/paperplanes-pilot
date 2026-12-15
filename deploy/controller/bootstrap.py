@@ -16,9 +16,9 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 
 IMDS = "http://169.254.169.254/latest"
 STS_BODY = b"Action=GetCallerIdentity&Version=2011-06-15"
-ARTIFACT = "/v0/bootstrap/artifacts/v0.1.0-alpha.3/pilot-linux-x86_64.tar.gz"
-ARTIFACT_SHA256 = "e59b45cd3b69cb02b4f9b927ece6bcbd2e0bb4aa30b67588dbe52d4b2d7b378c"
-ARTIFACT_BYTES = 7662624
+ARTIFACT = "/v0/bootstrap/artifacts/v0.1.0-alpha.5/pilot-linux-x86_64.tar.gz"
+ARTIFACT_SHA256 = "b5a21005c767dde5b5df18e5478669f535d1ab91433f88bc55892048a2582b9d"
+ARTIFACT_BYTES = 7871082
 CONF = Path("/etc/pilot")
 
 
@@ -93,10 +93,15 @@ def run(*args):
     return subprocess.run(args, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL).stdout
 
 
-def install_release(origin):
+def download_release(origin):
     archive = request(origin + ARTIFACT, ARTIFACT_BYTES)
-    if digest(archive) != ARTIFACT_SHA256:
+    if len(archive) != ARTIFACT_BYTES or digest(archive) != ARTIFACT_SHA256:
         raise ValueError("release digest mismatch")
+    return archive
+
+
+def install_release(origin):
+    archive = download_release(origin)
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as package:
         binary = package.extractfile("pilot-linux-x86_64/pilot").read()
         unit = package.extractfile("pilot-linux-x86_64/pilot.service").read()
