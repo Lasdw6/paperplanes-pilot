@@ -1,6 +1,6 @@
 # Install Pilot on Ubuntu 24.04
 
-Use an x86-64 Ubuntu 24.04 host with systemd and outbound access to the console gateway. Install [Paperplanes runtime v0.1.0-alpha.16](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.16/docs/install.md) and issue distinct `operate` and `admin` tokens. Keep the runtime on loopback when both services share a host.
+Use an x86-64 Ubuntu 24.04 host with systemd and outbound access to the console gateway. Install [Paperplanes runtime v0.1.0-alpha.16](https://github.com/Lasdw6/Paperplanes/blob/main/docs/install.md) and issue distinct `operate` and `admin` tokens. Keep the runtime on loopback when both services share a host.
 
 Pilot release operators can follow the [release reliability checklist](reliability/README.md) to validate a staged candidate.
 
@@ -53,7 +53,11 @@ In **Settings**, expand **Self-hosted fleet**. Name the Pilot and select **Creat
 
 The defaults connect Pilot in **read-only** mode. Fleet hides **Create sandbox** when no connected manual Pilot grants create access and the hosted API is disabled. For lifecycle access, the command below adds create, pause, resume and delete to the default inventory permissions. It limits creation to the `agent` profile and caps active sandboxes at two. Each delete requires fresh human approval.
 
-The default `hardware` policy requires an attested hardware authenticator trusted by Pilot, with user verification, such as a supported YubiKey with a FIDO2 PIN. Have it ready before setup. For development or alpha testing with a synced passkey, you can explicitly add `--allow-unattested-passkeys` to the first setup command. This allows trust on first use for unattested credentials. Pilot cannot verify their hardware origin, so a compromised console could substitute a software credential during registration. Pilot logs a warning. See the [threat model](threat-model.md).
+The default `hardware` policy requires an attested hardware authenticator trusted by Pilot, with user verification, such as a supported YubiKey with a FIDO2 PIN. Have it ready before setup.
+
+For development or alpha testing with a synced passkey, you can explicitly add `--allow-unattested-passkeys` to the first setup command. This allows trust on first use for unattested credentials. Pilot cannot verify their hardware origin, so a compromised console could substitute a software credential during registration. See the [threat model](threat-model.md).
+
+With `--allow-unattested-passkeys`, setup sets `attestation_policy = "any"`. In step 3, `pilot approval-key add` prints the trust-on-first-use warning to standard error after a successful import under this policy. Pilot also records it in the audit log for the key addition. Setup, service startup and challenge generation do not emit this warning.
 
 ```sh
 sudo pilot setup --bundle 'pilot-<pilot-id>.zip' \
@@ -69,7 +73,11 @@ For read-only access, replace all three grant flags with `--read-only`. Without 
 
 ### Change an existing installation
 
-Rerunning setup for the same enrollment preserves the installed policy, credentials and journal. To enable lifecycle access on a read-only Pilot, run `sudoedit /etc/pilot/pilot.toml`. Under the existing `[policy]` section, update these three keys in place. Keep the other settings, including the approval key and journal paths. The example retains the default inventory permissions.
+Rerunning setup for the same enrollment preserves the installed policy, credentials and journal.
+
+#### Opt in to additional operations
+
+To enable lifecycle access on a read-only Pilot, run `sudoedit /etc/pilot/pilot.toml`. Under the existing `[policy]` section, update these three keys in place. Keep the other settings, including the approval key and journal paths. The example retains the default inventory permissions.
 
 ```toml
 allowed_ops = [
@@ -122,3 +130,5 @@ To exercise early certificate renewal, run `sudo pilot renew --now` while connec
 ## 5. Revoke an incomplete manual enrollment
 
 Revocation requires an approval passkey registered for that Pilot. In **Settings**, expand **Self-hosted fleet**, select **Revoke** beside the Pilot ID and approve with that passkey. If setup stopped before registration and you still control the host and bundle, finish setup for the same enrollment, complete step 3, then revoke it. If you cannot finish registration or use a registered passkey, contact the console operator with the Pilot ID. Keep the ZIP and keys private. Stopping the service or deleting the ZIP leaves the enrollment active in the console.
+
+When retiring the host, verify that the enrollment shows **Revoked** before following the [runtime uninstall procedure](https://github.com/Lasdw6/Paperplanes/blob/main/docs/install.md#uninstall-a-host). Rotating the Pilot certificate keeps the enrollment active. Only pass `--enrollment-revoked` to `paperplanes-uninstall` after revocation.
