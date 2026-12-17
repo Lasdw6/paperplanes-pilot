@@ -167,6 +167,12 @@ gone. Use the reviewed stack ARN with:
 python3 deploy/controller/delete_provisioner.py --profile customer --stack-arn "$stack_arn"
 ```
 
+Fleet publishes `empty` only after the runtime verifies the post-destroy state
+and the controller verifies live AWS inventory. Initial teardown and recovery
+use the same verification. The teardown role reads the exact CloudFormation
+stack and its S3 evidence versions through the guarded, audited AWS transport.
+Incomplete evidence, including a pending ACM request, blocks completion.
+
 The cleanup tool verifies empty Terraform state and tagged runtime inventory,
 asks for the exact ARN, stops the controller, clears state versions, deletes
 the stack and rechecks its tracked resources and the runtime tags. It writes
@@ -268,8 +274,10 @@ unreadable source prevents a zero-resource audit. Terraform's normal lockfile
 delete markers are excluded.
 
 If cleanup stops before the purge, rerun it with the same output path. The
-tool can continue when the AWS version history still matches the review. If
-that history is incomplete, it reports the resources it can still find.
+tool can continue when the AWS version history still matches the review and
+all journaled identities pass a fresh inventory. The journal includes controller
+volumes and interfaces discovered during inventory. A detached attachment still
+has to pass lookup by ID. If the history is incomplete, it reports the resources it can still find.
 Preserve the pending file and surviving AWS evidence for manual verification.
 Managed DNS mode, hostname and zone come from CloudFormation. The Console must
 confirm clearance and the authoritative parent must have no remaining

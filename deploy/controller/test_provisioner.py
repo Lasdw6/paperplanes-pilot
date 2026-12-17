@@ -1,4 +1,6 @@
 """Offline checks for the rendered v2 controller and its diagnostics."""
+import ast
+from contextlib import nullcontext
 from hashlib import sha256
 import io
 import json
@@ -9,9 +11,12 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
 from fleet_diagnostics import candidate_for, checks, state_backend, supported
+from cleanup_inventory import live_inventory
 from delete_provisioner import cleanup
+from fleet_gate import Gate, digest, encoded, write
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
 import provisioner_bootstrap
@@ -61,9 +66,9 @@ class CleanupAws:
         self.hostname = f"p-{'d' * 32}.run.paperplanes.sh" if mode == "managed" else "runtime.example"
         self.outputs = {"ControllerBootstrapRevision": "pilot-controller-v2", "StateBucket": self.bucket,
                         "Installation": self.name, "ControllerInstanceId": self.controller,
-                        "RuntimeVpcCidr": self.cidr}
+                        "RuntimeVpcCidr": self.cidr, "RuntimeHostname": self.hostname}
         self.parameters = {"RuntimeEndpointMode": mode, "RuntimeHostname": self.hostname, "SetupAttemptId": self.attempt,
-                           "RuntimeVpcCidr": self.cidr}
+                           "RuntimeVpcCidr": self.cidr, "RuntimeHostname": self.hostname}
         self.resources = {"Controller": ("AWS::EC2::Instance", self.controller),
                           "StateBucket": ("AWS::S3::Bucket", self.bucket),
                           "ManagementVpc": ("AWS::EC2::VPC", self.management_vpc),
@@ -308,6 +313,18 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("terraform.tfstate", json.dumps(seed["Resource"]))
         self.assertNotIn(".tflock", json.dumps(seed["Resource"]))
         self.assertEqual(permits("Teardown", "ec2:RunInstances"), [])
+        stack_read, = permits("Teardown", "cloudformation:ListStackResources")
+        self.assertEqual(stack_read["Resource"], {"Ref": "AWS::StackId"})
+        history_list, = permits("Teardown", "s3:ListBucketVersions")
+        self.assertIn("s3:prefix", history_list["Condition"]["StringEquals"])
+        history_read, = permits("Teardown", "s3:GetObjectVersion")
+        resources = json.dumps(history_read["Resource"])
+        for key in ("terraform.tfstate", "controller-launch.json", "controller-certificate.json"):
+            self.assertIn(key, resources)
+        self.assertNotIn(".tflock", resources)
+        for role in ("Plan", "Apply", "Bootstrap", "Host"):
+            self.assertEqual(permits(role, "s3:GetObjectVersion"), [])
+            self.assertEqual(permits(role, "cloudformation:ListStackResources"), [])
         self.assertEqual(permits("Teardown", "ec2:ModifyInstanceAttribute"), [])
         self.assertEqual(permits("Apply", "ec2:ModifyInstanceAttribute"), [])
         self.assertEqual(permits("Apply", "ec2:TerminateInstances"), [])
@@ -334,7 +351,7 @@ class ProvisionerTests(unittest.TestCase):
                        "Resource": {"Fn::Sub": "arn:${AWS::Partition}:route53:::hostedzone/*"}}, status_policy)
         self.assertNotIn("pip install", script)
 
-    def test_private_acceptance_template_has_no_dns_or_acm_permissions(self):
+    def test_private_acceptance_template_limits_acm_to_inventory_reads_and_has_no_dns(self):
         private = {"hostname": "runtime.ppr-accept-12345678.test",
                    "key_parameter": "/paperplanes/acceptance/ppr-accept-12345678/tls-key",
                    "tag": "ppr-accept-12345678"}
@@ -353,7 +370,13 @@ class ProvisionerTests(unittest.TestCase):
                             "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
         rendered = json.dumps(document)
         self.assertNotIn("route53:", rendered)
-        self.assertNotIn("acm:", rendered)
+        acm_actions = {action for name, resource in document["Resources"].items() if name.startswith("TeardownPolicy")
+                       for statement in resource["Properties"]["PolicyDocument"]["Statement"]
+                       for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])
+                       if action.startswith("acm:")}
+        self.assertEqual(acm_actions, {"acm:ListCertificates", "acm:DescribeCertificate"})
+        self.assertNotIn("acm:RequestCertificate", rendered)
+        self.assertNotIn("acm:DeleteCertificate", rendered)
         self.assertNotIn("AWS::Route53::HostedZone", rendered)
         self.assertIn(private["key_parameter"], rendered)
         self.assertEqual(document["Parameters"]["RuntimeHostname"]["AllowedValues"], [private["hostname"]])
@@ -730,6 +753,165 @@ class ProvisionerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, fixture.management_vpc):
                 self.run_cleanup(fixture, output)
             self.assertFalse(output.exists())
+
+    def test_resumed_cleanup_checks_detached_controller_volumes_from_the_journal(self):
+        for abandoned in (False, True):
+            with self.subTest(abandoned=abandoned), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                volume = "vol-0123456789abcdef0"
+                fixture.controller_details["BlockDeviceMappings"] = [
+                    {"Ebs": {"VolumeId": volume, "DeleteOnTermination": True}}]
+                attachment = ("describe-volumes", f"Name=attachment.instance-id,Values={fixture.controller}")
+                fixture.network[attachment] = [{"VolumeId": volume, "Attachments": [{"InstanceId": fixture.controller}]}]
+                output = Path(scratch) / "audit.json"
+                journal = output.with_suffix(".json.pending")
+                with patch("delete_provisioner.empty_backend", side_effect=OSError("crash before purge")):
+                    with self.assertRaisesRegex(OSError, "crash before purge"):
+                        self.run_cleanup(fixture, output, abandoned=abandoned)
+                saved = json.loads(journal.read_text())
+                self.assertIn(["aws_ebs_volume", volume], saved["runtime_identities"])
+                self.assertIn(["aws_vpc", fixture.management_vpc], saved["stack_identities"])
+                fixture.controller_details.clear()
+                del fixture.network[attachment]
+                fixture.network[("describe-volumes", f"Name=volume-id,Values={volume}")] = [
+                    {"VolumeId": volume, "Attachments": []}]
+                fixture.events.clear()
+                with self.assertRaisesRegex(ValueError, volume):
+                    self.run_cleanup(fixture, output, abandoned=abandoned)
+                self.assertNotIn("stop-instances", fixture.actions())
+                self.assertNotIn("delete-objects", fixture.actions())
+                self.assertFalse(output.exists())
+
+    def test_fleet_teardown_checks_live_inventory_before_reporting_empty(self):
+        for attempt in ("initial", "recovery", "durable-reconcile"):
+            for problem in ("pending-acm", "unreadable-acm", "timed-out-acm"):
+                with self.subTest(attempt=attempt, problem=problem), tempfile.TemporaryDirectory() as scratch:
+                    fixture = CleanupAws()
+                    env = {"AWS_PROFILE": "teardown"}
+                    if problem == "pending-acm":
+                        fixture.snapshots[fixture.cert_key]["2"] = {"arn": None, "requesting": "fixture-event"}
+                    else:
+                        fixture.unreadable.add("list-certificates")
+                    gate = Gate.__new__(Gate)
+                    gate.config = {"stack_arn": fixture.arn, "aws_transport": True, "deployment": {
+                        "account_id": fixture.account, "region": fixture.region, "name": fixture.name,
+                        "vpc_cidr": fixture.cidr, "state": {"bucket": fixture.bucket, "key": fixture.state_key},
+                        "endpoint": {"mode": "public", "hostname": fixture.hostname, "public_zone_id": "ZFIXTURE"},
+                    }}
+                    gate.current = None
+                    gate.private = Path(scratch)
+                    gate.results = gate.private / "results"
+                    gate.results.mkdir()
+                    gate.runtime, gate.hook, gate.emit = Mock(return_value="{}"), Mock(), Mock()
+                    gate.runtime_with_fence_renew, gate.aws_transport = Mock(), Mock()
+                    gate.environment = Mock(return_value=env)
+                    gate.guarded_env = nullcontext
+                    gate.scoped_command = lambda *args: args
+                    operation_id = str(uuid4())
+                    operation = Path(scratch) / operation_id
+                    operation.mkdir()
+                    receipt = operation / "receipt.json"
+                    write(receipt, {"instance_id": None})
+                    frame = {"operation_id": operation_id, "revision_sha256": "a" * 64,
+                             "command": {"kind": "reconcile", "check_id": str(uuid4()), "durable_result": True}}
+                    if attempt == "durable-reconcile":
+                        gate.current = {**frame, "phase": "empty"}
+                    manifest = {**frame, "receipt_sha256": digest(receipt.read_bytes()), "plan_sha256": "b" * 64}
+                    write(operation / "original-teardown.json", encoded(manifest))
+
+                    def cli(*argv, **options):
+                        self.assertIs(options["env"], env)
+                        self.assertEqual(argv[:7], ("aws", "--profile", "teardown", "--region", fixture.region, "--output", "json"))
+                        try:
+                            return encoded(fixture("test", fixture.region, *argv[7:]))
+                        except subprocess.CalledProcessError:
+                            if problem == "timed-out-acm" and argv[7:9] == ("acm", "list-certificates"):
+                                raise subprocess.TimeoutExpired(argv, 45) from None
+                            raise
+
+                    with (patch("fleet_gate.run", side_effect=cli),
+                          patch("fleet_gate.time.time", return_value=100) as clock,
+                          patch("cleanup_inventory.live_inventory", wraps=live_inventory) as inventory):
+                        if attempt == "initial":
+                            gate.finish_teardown(frame, operation, manifest, env, host_gone=True)
+                        elif attempt == "durable-reconcile":
+                            self.assertFalse(gate.step(frame))
+                        else:
+                            self.assertFalse(gate.complete_approved_teardown(frame, operation))
+                        gate.runtime.assert_called_once_with(env, "verify-empty", receipt)
+                        inventory.assert_called_once()
+                        gate.hook.assert_not_called()
+                        self.assertNotIn("empty", [event.args[1] for event in gate.emit.call_args_list])
+                        self.assertIn("list-certificates", fixture.actions())
+                        self.assertTrue(any(event[:2] == ("s3api", "list-object-versions") and "--prefix" in event
+                                            for event in fixture.events))
+                        fixture.snapshots[fixture.cert_key]["3"] = {"arn": None}
+                        fixture.unreadable.clear()
+                        clock.return_value = 115
+                        if attempt == "durable-reconcile":
+                            self.assertTrue(gate.step(frame))
+                            gate.hook.assert_not_called()
+                        else:
+                            self.assertTrue(gate.complete_approved_teardown(frame, operation))
+                        self.assertEqual(inventory.call_count, 2)
+                        self.assertEqual(gate.runtime.call_count, 2)
+                        gate.emit.assert_called_with(frame, "empty", inventory_verified=True)
+
+    def test_zero_resource_emitters_use_live_inventory_in_the_same_invocation(self):
+        directory = Path(__file__).resolve().parent
+        with self.assertRaisesRegex(ValueError, "live inventory verification"):
+            Gate.__new__(Gate).emit({}, "empty")
+
+        def literal(node, value):
+            return isinstance(node, ast.Constant) and type(node.value) is type(value) and node.value == value
+
+        def name(node):
+            return getattr(node, "attr", getattr(node, "id", None))
+
+        def emits_certificate(node):
+            if isinstance(node, ast.Call) and name(node.func) == "emit":
+                phases = node.args[1:2] + [field.value for field in node.keywords if field.arg == "phase"]
+                return (any(any(literal(phase, value) for value in ("empty", "certified", "zero")) for phase in phases)
+                        or any(field.arg == "inventory_verified" for field in node.keywords))
+            if isinstance(node, ast.Dict):
+                return any((literal(key, "remaining_resources") and literal(value, 0))
+                           or (any(literal(key, field) for field in ("empty", "certified")) and literal(value, True))
+                           or (literal(key, "phase") and any(literal(value, field) for field in ("empty", "certified", "zero")))
+                           for key, value in zip(node.keys, node.values))
+            return False
+
+        emitters = []
+        trees = {}
+        for path in directory.glob("*.py"):
+            if path.name.startswith("test_"):
+                continue
+            tree = trees[path.name] = ast.parse(path.read_text(encoding="utf-8"))
+            functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+            for node in ast.walk(tree):
+                if emits_certificate(node):
+                    enclosing = [function for function in functions if function.lineno <= node.lineno <= function.end_lineno]
+                    function = max(enclosing, key=lambda fn: fn.lineno)
+                    emitters.append((path.name, function.name, node.lineno, function))
+        self.assertCountEqual([(path, function) for path, function, _, _ in emitters], [
+            ("delete_provisioner.py", "cleanup"), ("fleet_gate.py", "complete_approved_teardown")])
+        for path, _, line, function in emitters:
+            if path == "delete_provisioner.py":
+                self.assertTrue(any(isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+                    and name(statement.value.func) == "check_inventory" and statement.lineno < line
+                    and any(field.arg == "before_stack_removal" and literal(field.value, False)
+                            for field in statement.value.keywords) for statement in function.body))
+            else:
+                for required in ("runtime", "verify_teardown_inventory"):
+                    self.assertTrue(any(isinstance(statement, ast.Try) and statement.lineno < line
+                        and isinstance(statement.body[0], ast.Expr) and isinstance(statement.body[0].value, ast.Call)
+                        and name(statement.body[0].value.func) == required for statement in function.body))
+        for file, caller, required in (
+            ("delete_provisioner.py", "check_inventory", "assert_inventory_empty"),
+            ("fleet_gate.py", "verify_teardown_inventory", "assert_inventory_empty"),
+            ("cleanup_inventory.py", "assert_inventory_empty", "live_inventory"),
+        ):
+            function, = [node for node in ast.walk(trees[file]) if isinstance(node, ast.FunctionDef) and node.name == caller]
+            self.assertTrue(any(isinstance(node, ast.Call) and name(node.func) == required for node in ast.walk(function)))
 
     def test_controller_attachments_are_verified_after_cloudformation_deletion(self):
         for leaked_resource in ("volume", "interface"):

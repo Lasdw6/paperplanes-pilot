@@ -108,6 +108,7 @@ class GateTests(unittest.TestCase):
                           "host_id": "fixture-host", "stack_arn": "fixture-stack", "passkeys": "fixture-trust",
                           "deployment": {"region": "us-east-1"}}
                 gate = Gate(config, base, verify_paths=False)
+                gate.verify_teardown_inventory = Mock()
                 target = {"address": "module.vpc.aws_vpc.this[0]", "id": "vpc-12345678"}
                 live = set()
                 launches = []
@@ -506,7 +507,9 @@ class GateTests(unittest.TestCase):
     def test_teardown_requires_the_exact_local_confirmation_before_dispatch(self):
         with tempfile.TemporaryDirectory() as scratch:
             operation = Path(scratch)
+            operation_id = str(uuid.uuid4())
             gate = Gate.__new__(Gate)
+            gate.verify_teardown_inventory = Mock()
             gate.config = {"passkeys": "/fake/trust"}
             gate.current = {"phase": "prepared"}
             gate.hook = Mock()
@@ -515,12 +518,12 @@ class GateTests(unittest.TestCase):
             gate.environment = Mock(return_value={})
             gate.terraform = Mock(return_value='{"lineage":"fixture-state","serial":1}')
             write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
-            manifest = {"action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999,
+            manifest = {"operation_id": operation_id, "action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999,
                         "plan_sha256": "b" * 64, "receipt_sha256": digest((operation / "receipt.json").read_bytes()),
                         "state_lineage": "fixture-state", "state_serial": 1}
             exact = encoded(manifest)
             write(operation / "prepared.json", exact)
-            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": manifest["revision_sha256"],
+            frame = {"operation_id": operation_id, "revision_sha256": manifest["revision_sha256"],
                      "command": {"manifest": exact, "assertion": {}}}
             with patch("fleet_gate.run") as run:
                 self.assertFalse(gate.execute(frame, operation))
@@ -731,6 +734,7 @@ class GateTests(unittest.TestCase):
             operation = Path(scratch) / operation_id
             operation.mkdir()
             gate = Gate.__new__(Gate)
+            gate.verify_teardown_inventory = Mock()
             gate.config = {"passkeys": "/fake/trust", "host_helper": "/fixture/host-helper"}
             gate.current = {"phase": "recovery_required"}
             gate.hook = Mock(side_effect=lambda action, path: write(
@@ -742,7 +746,7 @@ class GateTests(unittest.TestCase):
             gate.terraform = Mock(return_value='{"lineage":"fixture-state","serial":1}')
             gate.state_version = Mock(return_value=("fixture-state", 1))
             write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
-            manifest = {"action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999,
+            manifest = {"operation_id": operation_id, "action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999,
                         "plan_sha256": "b" * 64, "receipt_sha256": digest((operation / "receipt.json").read_bytes()),
                         "state_lineage": "fixture-state", "state_serial": 1, "region": "us-east-2", "delete_targets": []}
             exact = encoded(manifest)
@@ -823,6 +827,7 @@ class GateTests(unittest.TestCase):
             operation = Path(scratch) / operation_id
             operation.mkdir()
             gate = Gate.__new__(Gate)
+            gate.verify_teardown_inventory = Mock()
             gate.config = {"passkeys": "/fake/trust", "host_helper": "/fixture/host-helper"}
             gate.current = {"phase": "recovery_required"}
             gate.hook = Mock()
@@ -833,7 +838,7 @@ class GateTests(unittest.TestCase):
             gate.terraform = Mock(return_value='{"lineage":"fixture-state","serial":1}')
             gate.state_version = Mock(return_value=("fixture-state", 1))
             write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
-            manifest = {"action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999,
+            manifest = {"operation_id": operation_id, "action": "teardown", "revision_sha256": "a" * 64, "expires_at_ms": 9999999999999,
                         "plan_sha256": "b" * 64, "receipt_sha256": digest((operation / "receipt.json").read_bytes()),
                         "state_lineage": "fixture-state", "state_serial": 1, "region": "us-east-2", "delete_targets": []}
             exact = encoded(manifest)
@@ -858,6 +863,7 @@ class GateTests(unittest.TestCase):
             write(receipt, {"instance_id": instance, "serial": 1, "ids": {"aws_instance": [instance]}})
             original_receipt = receipt.read_bytes()
             gate = Gate.__new__(Gate)
+            gate.verify_teardown_inventory = Mock()
             gate.private = Path(scratch)
             gate.config = {"passkeys": "/fake/trust", "stack_arn": "stack", "host_id": "fixture-host",
                            "deployment": {"region": "us-east-2"}, "account_id": "tenant", "pilot_id": str(uuid.uuid4())}
@@ -945,6 +951,7 @@ class GateTests(unittest.TestCase):
             fixture = Path(__file__).resolve().parents[2] / "contracts/fleet-operation-requests.ndjson"
             wire = fixture.read_text().splitlines()[1]
             gate = Gate.__new__(Gate)
+            gate.verify_teardown_inventory = Mock()
             gate.private = Path(scratch)
             frame = json.loads(wire)
             gate.config = {key: frame[key] for key in ("account_id", "pilot_id")}
@@ -995,6 +1002,7 @@ class GateTests(unittest.TestCase):
             wire = (Path(__file__).resolve().parents[2] / "contracts/fleet-operation-requests.ndjson").read_text().splitlines()[1]
             frame = json.loads(wire)
             gate = Gate.__new__(Gate)
+            gate.verify_teardown_inventory = Mock()
             gate.private = Path(scratch)
             gate.config = {key: frame[key] for key in ("account_id", "pilot_id")}
             gate.current = {**frame, "phase": "recovery_required"}
@@ -1032,7 +1040,7 @@ class GateTests(unittest.TestCase):
                 clock.return_value = 205
                 gate.process_inbox(request)
             self.assertFalse(request.exists())
-            gate.emit.assert_called_with(frame, "empty")
+            gate.emit.assert_called_with(frame, "empty", inventory_verified=True)
             self.assertFalse((operation / 'verify-empty-retry.json').exists())
 
     def test_stale_pending_fence_reacquires_for_the_same_operation_and_preserves_started_fence(self):
@@ -1273,6 +1281,8 @@ class GateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             operation = Path(scratch)
             gate = Gate.__new__(Gate)
+            gate.current = None
+            gate.verify_teardown_inventory = Mock()
             gate.config = {"host_id": "fixture-host", "host_helper": "/fixture/host-helper", "deployment": {"region": "us-east-2"}}
             gate.hook = Mock()
             gate.emit = Mock()

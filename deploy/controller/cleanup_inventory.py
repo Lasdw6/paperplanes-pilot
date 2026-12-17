@@ -1,11 +1,16 @@
 """Read live AWS inventory for guided fleet cleanup."""
 from hashlib import sha256
 from ipaddress import IPv4Network
+import json
+from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 
-INVENTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError)
+INVENTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
+
+CONTROL_DEFAULTS = {"launch": {"active": None, "approvals": {}}, "certificate": {"arn": None}}
 
 
 # EC2 filters by ID return an empty list once the resource is absent. Some
@@ -326,9 +331,6 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
 
     physical = stack_identity_candidates(tracked)
     expected = physical if before_stack_removal else set()
-    for row in identities | (physical - expected):
-        remaining.update(inspect("recorded identity " + " ".join(map(str, row)), remaining_identities, {row}))
-
     def tagged(call, name):
         result = call("resourcegroupstaggingapi", "get-resources", "--tag-filters", f"Key=PaperplanesDeployment,Values={name}")
         return [f"{row['ResourceARN']} (still carries the installation tag)"
@@ -369,4 +371,126 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
         remaining.update(identifier for kind, identifier in discovered - expected)
     except INVENTORY_ERRORS:
         unavailable.append("instances, subnets, interfaces, volumes or addresses in the deployment network")
+    for row in (identities | physical) - expected - attached:
+        remaining.update(inspect("recorded identity " + " ".join(map(str, row)), remaining_identities, {row}))
     return sorted(remaining), sorted(unavailable), attached
+
+
+def backend_keys(name):
+    prefix = f"installations/{name}/"
+    return prefix + "terraform.tfstate", {prefix + f"controller-{record}.json": record for record in CONTROL_DEFAULTS}
+
+
+def backend_versions(call, bucket, account, *, prefix=None):
+    scope = ("--prefix", prefix) if prefix is not None else ()
+    page = call("s3api", "list-object-versions", "--bucket", bucket, "--expected-bucket-owner", account, *scope)
+    if page.get("IsTruncated") or page.get("NextToken"):
+        raise ValueError("S3 did not return the complete backend version inventory.")
+    return page
+
+
+def read_backend_version(call, bucket, account, key, version, path, state_key, records, identities):
+    path.unlink(missing_ok=True)
+    call("s3api", "get-object", "--bucket", bucket, "--expected-bucket-owner", account, "--key", key,
+         "--version-id", version, str(path))
+    raw = path.read_bytes()
+    if key == state_key and not raw:
+        return None  # Bootstrap's zero-byte Terraform seed.
+    document = json.loads(raw)
+    if not isinstance(document, dict):
+        raise ValueError("An S3 backend version does not contain an object.")
+    if key == state_key:
+        identities.update(state_identities(document))
+    elif records[key] == "launch":
+        active = document["active"]
+        if active is not None:
+            if not isinstance(active, dict):
+                raise ValueError("The S3 launch ledger contains an invalid reservation.")
+            if active.get("instance_id"):
+                identities.add(("aws_instance", active["instance_id"]))
+            else:
+                identities.add(("launch_client_token_sha256", active["client_token_sha256"]))
+    elif document["arn"]:
+        identities.add(("aws_acm_certificate", document["arn"]))
+    return document
+
+
+def inspect_backend(call, bucket, account, name, page, identities):
+    state_key, records = backend_keys(name)
+    allowed = {state_key, state_key + ".tflock"} | records.keys()
+    current = {}
+    fingerprint = []
+    errors = []
+    with tempfile.TemporaryDirectory() as scratch:
+        path = Path(scratch) / "record.json"
+        for collection in ("Versions", "DeleteMarkers"):
+            for row in page.get(collection, []):
+                key, version, latest = row["Key"], row["VersionId"], row["IsLatest"]
+                if key not in allowed:
+                    errors.append("State bucket versions include an unexpected key.")
+                    continue
+                fingerprint.append((collection, key, version, latest))
+                if collection == "DeleteMarkers":
+                    # Terraform routinely releases .tflock with DeleteObject.
+                    # Any marker on evidence can hide a previous partial purge,
+                    # even when a newer object was written above it.
+                    if key != state_key + ".tflock":
+                        errors.append(f"A surviving delete marker for {key} makes the backend history incomplete.")
+                    continue
+                try:
+                    document = True if key == state_key + ".tflock" else read_backend_version(
+                        call, bucket, account, key, version, path, state_key, records, identities)
+                except INVENTORY_ERRORS:
+                    errors.append(f"An S3 version of {key} could not be verified.")
+                    continue
+                if latest:
+                    current[key] = document
+    if not ({state_key} | records.keys()) <= current.keys():
+        errors.append("The current Terraform state or controller ledgers are missing from S3.")
+    if state_key + ".tflock" in current:
+        errors.append("The state bucket still has a lockfile.")
+    for key, record in records.items():
+        if key not in current:
+            continue
+        document = current[key]
+        if record == "launch" and document["active"] is not None and not document["active"].get("instance_id"):
+            errors.append("The controller has an unresolved EC2 launch reservation.")
+        if record == "certificate" and "requesting" in document:
+            errors.append("The controller has an unresolved ACM certificate request.")
+    if errors:
+        raise ValueError(" ".join(sorted(set(errors))))
+    return current, sha256(json.dumps(sorted(fingerprint)).encode()).hexdigest()
+
+
+def stack_resources(call, arn):
+    result = call("cloudformation", "list-stack-resources", "--stack-name", arn)
+    resources = result["StackResourceSummaries"]
+    if not resources or result.get("NextToken"):
+        raise ValueError("CloudFormation returned no tracked stack resources.")
+    return resources
+
+
+def resource_ids(resources):
+    ids = {}
+    for row in resources:
+        kind, physical = row["ResourceType"], row.get("PhysicalResourceId")
+        if kind == "AWS::Route53::HostedZone" and physical:
+            physical = physical.split("/")[-1]
+        ids[row["LogicalResourceId"]] = [kind, physical]
+    return ids
+
+
+def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_dns, *,
+                           before_stack_removal, incomplete=None):
+    remaining, unavailable, attachments = live_inventory(
+        call, name, hostname, cidr, tracked, identities, byo_dns, before_stack_removal=before_stack_removal)
+    if incomplete or unavailable:
+        detail = [incomplete] if incomplete else []
+        if remaining:
+            detail.append("Live resources found: " + ", ".join(remaining))
+        if unavailable:
+            detail.append("Inventory checks unavailable: " + ", ".join(unavailable))
+        raise ValueError("Cannot certify zero remaining resources without complete AWS evidence. " + "\n".join(detail))
+    if remaining:
+        raise ValueError("Review and remove these remaining runtime resources before cleanup:\n" + "\n".join(remaining))
+    return attachments

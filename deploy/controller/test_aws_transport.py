@@ -70,6 +70,56 @@ class GuardedTransportTests(unittest.TestCase):
                 self.assertEqual(event["resource_ids"], ids)
                 self.assertFalse(list((self.private / "aws-audit-outbox").glob("*.json")))
 
+    def test_teardown_inventory_reads_are_scoped_and_audited(self):
+        transport = self.transport
+        stack = "arn:aws:cloudformation:us-east-2:123456789012:stack/ppr-onboard-test/id"
+        transport.config["stack_arn"] = stack
+        transport.deployment["name"] = "test"
+        transport.phase = "teardown"
+        permissions = ["s3:ListBucketVersions", "s3:GetObjectVersion", "s3:DeleteObject",
+                       "cloudformation:DescribeStacks", "cloudformation:ListStackResources"]
+        transport.config["aws_transport"]["teardown"] = permissions
+        transport.config["aws_transport"]["apply"] += permissions
+        headers = {"x-amz-expected-bucket-owner": "123456789012"}
+        bucket = "/test-customer-state"
+        prefix = bucket + "/installations/test/"
+        stack_query = urlencode({"Action": "ListStackResources", "StackName": stack}).encode()
+        cases = [
+            ("s3", "GET", bucket + "?versions&prefix=installations%2Ftest%2F", headers, b"", "s3:ListBucketVersions"),
+            ("s3", "GET", prefix + "controller-launch.json?versionId=old", headers, b"", "s3:GetObjectVersion"),
+            ("s3", "GET", prefix + "controller-certificate.json?versionId=old", headers, b"", "s3:GetObjectVersion"),
+            ("s3", "GET", prefix + "terraform.tfstate?versionId=old", headers, b"", "s3:GetObjectVersion"),
+            ("cloudformation", "POST", "/", {}, stack_query, "cloudformation:ListStackResources"),
+        ]
+        for service, method, target, context, body, op in cases:
+            with self.subTest(op=op, target=target):
+                self.upstream.reset_mock()
+                transport.guard.deliver.reset_mock()
+                transport.dispatch(service, method, target, context, body)
+                self.upstream.assert_called_once()
+                transport.guard.deliver.assert_called_once()
+                event, = transport.guard.deliver.call_args.args[0]
+                self.assertEqual(event["op"], op)
+                self.assertEqual(event["guard_decision"], "allow")
+
+        self.upstream.reset_mock()
+        for service, method, target, context, body in (
+            ("s3", "GET", bucket + "?versions", headers, b""),
+            ("s3", "GET", bucket + "?versions&prefix=installations%2Fother%2F", headers, b""),
+            ("s3", "GET", bucket + "?versions&prefix=installations%2Ftest%2F&delimiter=%2F", headers, b""),
+            ("s3", "GET", prefix + "controller-launch.json?versionId=old", {}, b""),
+            ("s3", "GET", prefix + "other.json?versionId=old", headers, b""),
+            ("s3", "DELETE", prefix + "terraform.tfstate.tflock?versionId=old", headers, b""),
+            ("cloudformation", "POST", "/", {}, stack_query + b"other"),
+        ):
+            with self.subTest(service=service, target=target):
+                with self.assertRaises(GuardDenied):
+                    transport.dispatch(service, method, target, context, body)
+        transport.phase = "apply"
+        with self.assertRaises(GuardDenied):
+            transport.dispatch("s3", "GET", prefix + "controller-launch.json?versionId=old", headers, b"")
+        self.upstream.assert_not_called()
+
     def test_session_termination_audits_only_the_session_started_by_the_proxy(self):
         transport = self.transport
         transport.config["aws_transport"]["host"] = ["ssm:TerminateSession"]

@@ -29,6 +29,7 @@ HOST = "endpoint-name.invalid"
 OWNER = "local-owner-marker"
 AMI = "ami-aabcdef"
 INSTANCE_TYPE = "ppr-instance-type-marker"
+STACK = "ppr-controller-stack-marker"
 EC2_READS = ["DescribeAddresses", "DescribeAddressesAttribute", "DescribeAvailabilityZones", "DescribeImages", "DescribeInstances",
              "DescribeInstanceAttribute", "DescribeInstanceCreditSpecifications", "DescribeInstanceStatus",
              "DescribeInstanceTypeOfferings", "DescribeInstanceTypes", "DescribeInternetGateways", "DescribeKeyPairs",
@@ -40,7 +41,8 @@ ELB_READS = ["DescribeListeners", "DescribeListenerAttributes", "DescribeListene
              "DescribeLoadBalancerAttributes", "DescribeRules", "DescribeSSLPolicies", "DescribeTags",
              "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth"]
 FILES = (
-    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
+    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py",
+    "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
     "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
 )
@@ -260,6 +262,8 @@ def role_policies(runtime_policies, pins):
             return value
         if value == INSTANCE_TYPE:
             return ref("RuntimeInstanceType")
+        if value == STACK:
+            return ref("AWS::StackId")
         replacements = {
             NAME: "${Installation}", ACCOUNT: "${AWS::AccountId}", REGION: "${AWS::Region}",
             BUCKET: "${StateBucket}", ZONE: "${RuntimePublicZoneId}", HOST: "${RuntimeHostname}",
@@ -366,6 +370,15 @@ def role_policies(runtime_policies, pins):
         if statement["Action"] == ["route53:ChangeResourceRecordSets"]:
             restrict_record_actions(statement, ["DELETE"])
     teardown = backend + subset(runner + endpoint, reads) + teardown_mutations
+    state_prefix = deployment["state"]["key"].rsplit("/", 1)[0] + "/"
+    teardown += [
+        allow(["cloudformation:DescribeStacks", "cloudformation:ListStackResources"], STACK),
+        allow("s3:ListBucketVersions", f"arn:aws:s3:::{BUCKET}", {"StringEquals": {"s3:prefix": state_prefix}}),
+        allow("s3:GetObjectVersion", [state_arn, *(f"arn:aws:s3:::{BUCKET}/{state_prefix}controller-{ledger}.json"
+                                                 for ledger in ("launch", "certificate"))]),
+        allow("acm:ListCertificates", "*", regional_reads),
+        allow("acm:DescribeCertificate", f"arn:aws:acm:{REGION}:{ACCOUNT}:certificate/*", regional_reads),
+    ]
     apply = backend + subset(runner + endpoint, lambda action: not action.startswith(("ssm:", "ssmmessages:"))
                              and action != "ec2:ModifyInstanceAttribute"
                              and (action not in destroy_actions or action in {

@@ -20,12 +20,13 @@ from xml.etree import ElementTree
 
 from aws_guard import AwsGuard, EC2_RESOURCE, GuardDenied, check_deployment
 from bootstrap import IMDS, request
+from cleanup_inventory import CONTROL_DEFAULTS, backend_keys
 from fleet_gate import read, strict_object, write
 
 
 MAX_BODY = 32 * 1024 * 1024
 AWS_ENDPOINTS = {
-    "ec2": ("EC2",), "s3": ("S3",), "sts": ("STS",), "iam": ("IAM",), "acm": ("ACM",),
+    "cloudformation": ("CLOUDFORMATION",), "ec2": ("EC2",), "s3": ("S3",), "sts": ("STS",), "iam": ("IAM",), "acm": ("ACM",),
     "elasticloadbalancing": ("ELASTIC_LOAD_BALANCING", "ELASTIC_LOAD_BALANCING_V2"),
     "route53": ("ROUTE_53", "ROUTE53"), "ssm": ("SSM",), "servicequotas": ("SERVICE_QUOTAS",),
     "tagging": ("RESOURCE_GROUPS_TAGGING_API", "RESOURCE_GROUPS_TAGGING"), "logs": ("CLOUDWATCH_LOGS", "LOGS"),
@@ -35,7 +36,7 @@ FORWARDED = {"content-type", "content-md5", "if-match", "if-none-match", "range"
              "x-amz-server-side-encryption", "x-amz-target", "x-amz-checksum-crc32", "x-amz-checksum-crc32c",
              "x-amz-checksum-sha256", "x-amz-checksum-sha1", "x-amz-sdk-checksum-algorithm", "x-amz-checksum-mode"}
 RESPONSE_ID = {"requestid", "x-amzn-requestid", "x-amzn-request-id", "x-amz-request-id"}
-QUERY_SERVICES = {"ec2", "sts", "iam", "elasticloadbalancing"}
+QUERY_SERVICES = {"cloudformation", "ec2", "sts", "iam", "elasticloadbalancing"}
 READ_ACTION = re.compile(r"(?:Describe|Get|List|Head)[A-Z]")
 # Only the controller's scoped permission probe uses EC2 DryRun.
 EC2_DRY_RUN_ACTIONS = {"CreateVpc"}
@@ -44,7 +45,6 @@ SPOT_MARKET_OPTIONS = {
     "InstanceMarketOptions.SpotOptions.InstanceInterruptionBehavior": "terminate",
     "InstanceMarketOptions.SpotOptions.SpotInstanceType": "one-time",
 }
-CONTROL_DEFAULTS = {"launch": {"active": None, "approvals": {}}, "certificate": {"arn": None}}
 
 
 def isolated_command(command):
@@ -157,6 +157,8 @@ def read_operation(service, method, url, headers, body):
                         "location": "GetBucketLocation", "list-type": "ListBucket", "versions": "ListBucketVersions"}
         if not key and method == "GET":
             operation = next((action for name, action in bucket_reads.items() if name in queries), "ListBucket")
+        elif key and method == "GET" and "versionId" in queries:
+            operation = "GetObjectVersion"
         else:
             operation = {"GET": "GetObject", "HEAD": "HeadObject" if key else "HeadBucket",
                          "PUT": "PutObject", "DELETE": "DeleteObject"}.get(method)
@@ -330,14 +332,26 @@ class GuardedTransport:
         if service == "s3":
             state = self.deployment["state"]
             key = parameters["key"]
-            if (parameters["bucket"] != state["bucket"] or
-                    (key and key not in {state["key"], state["key"] + ".tflock"}) or
-                    (operation in {"GetObject", "PutObject", "DeleteObject", "HeadObject"} and not key)):
+            query = parameters["query"]
+            valid_keys = {state["key"], state["key"] + ".tflock"}
+            if operation == "GetObjectVersion":
+                _, records = backend_keys(self.deployment["name"])
+                valid_keys = {state["key"], *records}
+            if (parameters["bucket"] != state["bucket"] or (key and key not in valid_keys)
+                    or (operation in {"GetObject", "GetObjectVersion", "PutObject", "DeleteObject", "HeadObject"} and not key)):
                 raise GuardDenied("resource", "The S3 request targets a different Terraform state.")
             if operation == "ListBucket":
                 prefix = parameters["query"].get("prefix", "")
                 if prefix not in {state["key"], state["key"] + ".workspaces/"}:
                     raise GuardDenied("resource", "The S3 listing must be scoped to this Terraform installation.")
+            if operation in {"GetObjectVersion", "ListBucketVersions"}:
+                prefix = state["key"].rsplit("/", 1)[0] + "/"
+                if (self.phase != "teardown" or headers.get("x-amz-expected-bucket-owner") != self.deployment["account_id"]
+                        or (operation == "GetObjectVersion" and not query.get("versionId"))
+                        or (operation == "ListBucketVersions" and (query.get("prefix") != prefix or "delimiter" in query))):
+                    raise GuardDenied("resource", "Historical reads require the exact installation state and owner.")
+            elif "versionId" in query:
+                raise GuardDenied("operation", "Terraform cannot modify historical object versions.")
             if operation == "DeleteObject" and key != state["key"] + ".tflock":
                 raise GuardDenied("resource", "The controller can only delete the Terraform lock object.")
             if self.phase == "bootstrap" and (operation != "PutObject" or key != state["key"]):
@@ -348,6 +362,9 @@ class GuardedTransport:
                         raise GuardDenied("resource", "Bootstrap may only initialize missing Terraform state with an empty object.")
                 elif self.phase not in {"apply", "teardown"}:
                     raise GuardDenied("resource", "Planning can only write the Terraform lock object.")
+        elif service == "cloudformation":
+            if operation not in {"DescribeStacks", "ListStackResources"} or parameters.get("StackName") != self.config["stack_arn"]:
+                raise GuardDenied("resource", "CloudFormation reads require the exact controller stack ARN.")
         elif service == "ec2" and operation == "CreateVpc" and parameters.get("CidrBlock") != self.deployment["vpc_cidr"]:
             raise GuardDenied("network", "EC2 must create the stack-reviewed VPC CIDR.")
         elif service == "ec2" and operation == "RunInstances":
@@ -684,6 +701,8 @@ class GuardedTransport:
             target_id = "arn:aws:s3:::" + parameters["bucket"]
             key = parameters["key"]
             ids.append(target_id + "/" + key if key else target_id)
+        elif service == "cloudformation":
+            ids.append(parameters["StackName"])
         elif service == "ssm" and operation == "GetParameter":
             name_hash = hashlib.sha256(parameters["Name"].encode()).hexdigest()
             ids.append("ssm-parameter-sha256:" + name_hash)

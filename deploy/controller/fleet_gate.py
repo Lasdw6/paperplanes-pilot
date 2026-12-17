@@ -18,6 +18,10 @@ import threading
 import time
 import uuid
 
+from cleanup_inventory import (
+    INVENTORY_ERRORS, assert_inventory_empty, backend_versions, inspect_backend, resource_ids, stack_resources,
+)
+
 STATE = Path("/var/lib/paperplanes-fleet-ops")
 CONFIG = Path("/etc/pilot/fleet-gate.json")
 PILOT = "/usr/local/bin/pilot"
@@ -170,7 +174,9 @@ class Gate:
         write(self.progress, progress, mode=0o640, group=self.group)
         self.current = progress
 
-    def emit(self, frame, phase, manifest=None, *, reason=None, reconcile_manifest=None):
+    def emit(self, frame, phase, manifest=None, *, reason=None, reconcile_manifest=None, inventory_verified=False):
+        if phase == "empty" and not inventory_verified:
+            raise ValueError("A fleet can report empty only after live inventory verification.")
         prior = self.current
         seq = prior["sequence"] + 1 if prior and prior["operation_id"] == frame["operation_id"] else 1
         progress = {"operation_id": frame["operation_id"], "revision_sha256": frame["revision_sha256"],
@@ -564,8 +570,7 @@ class Gate:
         except subprocess.CalledProcessError:
             if not self.finish_detached_address(env, plan_receipt, manifest):
                 raise
-        self.runtime(env, "verify-empty", receipt)
-        if not self.revoke_completed_host(frame, operation, receipt):
+        if not self.complete_approved_teardown(frame, operation, env):
             # The destroy plan already ran. Only the completion path may retry.
             self.emit(frame, "recovery_required")
         return True
@@ -764,19 +769,63 @@ class Gate:
             self.emit({key: frame[key] for key in ("operation_id", "revision_sha256")}, "recovery_required", reason=reason)
         return False
 
-    def revoke_completed_host(self, frame, operation, receipt):
-        exact = read(operation / "original-teardown.json")
-        try:
-            self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
-            if self.config.get("aws_transport"):
-                self.aws_transport({"AWS_PROFILE": "teardown"}).release_launch(read(receipt)["instance_id"])
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-            return self.defer_completion(frame, operation, "teardown-complete", error, "host_revocation_unconfirmed")
-        (operation / "teardown-complete-retry.json").unlink(missing_ok=True)
-        self.emit(frame, "empty")
-        return True
+    def verify_teardown_inventory(self, env, receipt):
+        deployment = self.config["deployment"]
+        stack_arn = self.config["stack_arn"]
+        account, region, name = (deployment[key] for key in ("account_id", "region", "name"))
+        endpoint, state = deployment["endpoint"], deployment["state"]
+        with self.guarded_env(env) as scoped:
+            def call(*args):
+                command = self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", region,
+                                              "--output", "json", *args)
+                response = json.loads(run(*command, env=scoped, timeout=45, stderr=subprocess.PIPE))
+                if not isinstance(response, dict):
+                    raise ValueError("AWS returned an invalid inventory response.")
+                return response
 
-    def complete_approved_teardown(self, frame, operation):
+            answer = call("cloudformation", "describe-stacks", "--stack-name", stack_arn)
+            stack, = answer["Stacks"]
+            tracked = resource_ids(stack_resources(call, stack_arn))
+            parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack["Parameters"]}
+            outputs = {row["OutputKey"]: row["OutputValue"] for row in stack["Outputs"]}
+            hostname, cidr = parameters.get("RuntimeHostname"), parameters.get("RuntimeVpcCidr")
+            mode = parameters.get("RuntimeEndpointMode")
+            expected_mode = ("private" if endpoint["mode"] == "private" else
+                             "managed" if endpoint.get("managed_public_zone") else "byo")
+            if (stack["StackId"] != stack_arn or answer.get("NextToken") or stack["StackStatus"] not in {
+                    "CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE"}
+                    or outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2"
+                    or outputs.get("Installation") != name or not hostname or hostname != endpoint["hostname"]
+                    or outputs.get("RuntimeHostname") != hostname
+                    or not cidr or cidr != deployment["vpc_cidr"] or outputs.get("RuntimeVpcCidr") != cidr
+                    or mode != expected_mode
+                    or tracked.get("Controller") != ["AWS::EC2::Instance", outputs.get("ControllerInstanceId")]
+                    or tracked.get("StateBucket") != ["AWS::S3::Bucket", state["bucket"]]
+                    or outputs.get("StateBucket") != state["bucket"]
+                    or not tracked.get("ManagementVpc") or not tracked.get("ManagementSubnet")):
+                raise ValueError("CloudFormation could not verify the inventory scope for this deployment.")
+            zone = outputs.get("ManagedRuntimeZoneId") if mode == "managed" else parameters.get("PublicZoneId")
+            if mode != "private" and (not zone or zone != endpoint["public_zone_id"] or (
+                    mode == "managed" and tracked.get("ManagedRuntimeZone") != ["AWS::Route53::HostedZone", zone])):
+                raise ValueError("CloudFormation could not verify the runtime hosted zone.")
+            dns = {"hostname": hostname, "zones": [zone]} if zone else None
+            recorded = set()
+            instance_id = read(receipt)["instance_id"]
+            if instance_id is not None:
+                recorded.add(("aws_instance", instance_id))
+            prefix = state["key"].rsplit("/", 1)[0] + "/"
+            incomplete = None
+            try:
+                versions = backend_versions(call, state["bucket"], account, prefix=prefix)
+                inspect_backend(call, state["bucket"], account, name, versions, recorded)
+            except INVENTORY_ERRORS as error:
+                incomplete = str(error) if type(error) is ValueError else "AWS backend versions could not be verified."
+            assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,
+                                   before_stack_removal=True, incomplete=incomplete)
+            if backend_versions(call, state["bucket"], account, prefix=prefix) != versions:
+                raise ValueError("The S3 backend changed during live fleet inventory.")
+
+    def complete_approved_teardown(self, frame, operation, env=None):
         original = self.approved_teardown(operation)
         if not original:
             return None
@@ -791,7 +840,8 @@ class Gate:
 
         receipt = operation / "receipt.json"
         try:
-            env = self.environment("teardown")
+            if env is None:
+                env = self.environment("teardown")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return inconclusive(error)
         try:
@@ -823,8 +873,24 @@ class Gate:
             return inconclusive(error)
         except (OSError, subprocess.SubprocessError) as error:
             return inconclusive(error)
+        try:
+            self.verify_teardown_inventory(env, receipt)
+        except INVENTORY_ERRORS as error:
+            return inconclusive(error)
         retry_path.unlink(missing_ok=True)
-        return self.revoke_completed_host(frame, operation, receipt)
+        prior = self.current or {}
+        if (prior.get("phase"), prior.get("operation_id"), prior.get("revision_sha256")) != (
+                "empty", frame["operation_id"], frame["revision_sha256"]):
+            exact = read(operation / "original-teardown.json")
+            try:
+                self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
+                if self.config.get("aws_transport"):
+                    self.aws_transport({"AWS_PROFILE": "teardown"}).release_launch(read(receipt)["instance_id"])
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                return self.defer_completion(frame, operation, "teardown-complete", error, "host_revocation_unconfirmed")
+        (operation / "teardown-complete-retry.json").unlink(missing_ok=True)
+        self.emit(frame, "empty", inventory_verified=True)
+        return True
 
     def reconcile(self, frame, operation):
         exact = read(operation / "prepared.json")
@@ -879,6 +945,12 @@ class Gate:
                 if durable_result and ((self.results / f"{check}.json").exists() or (operation / f"ack-{check}").exists()):
                     return True
                 if not durable_result and done.exists():
+                    return True
+                if prior["phase"] == "empty":
+                    complete = self.complete_approved_teardown(frame, operation)
+                    if complete is not None:
+                        return complete
+                    self.emit(frame, "recovery_required", reason="verify_empty_inconclusive")
                     return True
                 if prior["phase"] in {"prepared", "applying", "verifying", "quarantined", "recovery_required"} and self.reconcile(frame, operation) is False:
                     return False

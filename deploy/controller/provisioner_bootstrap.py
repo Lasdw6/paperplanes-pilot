@@ -59,7 +59,7 @@ def write_json(path, value):
 
 def install_controller_files(bundle):
     private_directory(LIB, 0o755)
-    for name in ("aws_guard.py", "aws_transport.py", "bootstrap.py", "fleet_gate.py", "fleet_diagnostics.py",
+    for name in ("aws_guard.py", "aws_transport.py", "bootstrap.py", "cleanup_inventory.py", "fleet_gate.py", "fleet_diagnostics.py",
                  "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py",
                  "ssm_transport.py", "managed_dns.py"):
         atomic_write(LIB / name, (bundle / name).read_bytes(), 0o755 if name == "fleet_host.py" else 0o644)
