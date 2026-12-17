@@ -23,25 +23,7 @@ from managed_dns import check_delegation, zone_report
 
 HOST_CONFIG = Path('/etc/pilot/fleet-host.json')
 REMOTE = Path(__file__).with_name('fleet_host_remote.py')
-BOOTSTRAP = Path(__file__).with_name('fleet_host_bootstrap.sh')
 INSTANCE_ID = re.compile(r'i-[a-f0-9]{8,17}\Z')
-HOST_KEYS = '/var/lib/paperplanes-bootstrap/fleet-handoff'
-PUBLIC_KEYS = f'''set -eu
-umask 077
-install -d -m 0700 {HOST_KEYS}
-cd {HOST_KEYS}
-if [ ! -s client.key ]; then
-  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out client.key
-fi
-if [ ! -s client.csr ]; then
-  openssl req -new -key client.key -subj '/CN=Paperplanes managed runtime' -out client.csr
-fi
-if [ ! -s authority.der ]; then
-  openssl genpkey -algorithm Ed25519 -outform DER -out authority.der
-fi
-cat client.csr
-cat /etc/ssh/ssh_host_ed25519_key.pub
-'''
 
 
 class NoRedirects(HTTPRedirectHandler):
@@ -196,9 +178,10 @@ class Host:
         with opener.open(request, timeout=8) as response:
             return json.loads(response.read(16_385))
 
-    def ssm(self, instance_id, script, seconds=120):
-        parameters = json.dumps({'commands': [script], 'executionTimeout': [str(seconds)]})
-        command = self.aws('ssm', 'send-command', '--instance-ids', instance_id, '--document-name', 'AWS-RunShellScript',
+    def ssm(self, instance_id, operation, seconds=120):
+        parameters = json.dumps({'Operation': [operation]})
+        command = self.aws('ssm', 'send-command', '--instance-ids', instance_id,
+                           '--document-name', self.gate['host_document'], '--document-version', '1',
                            '--parameters', parameters)['Command']['CommandId']
         started = time.monotonic()
         while time.monotonic() - started < seconds + 10:
@@ -325,10 +308,7 @@ class Host:
                    for field in ('operation_id', 'manifest_sha256', 'instance_id')):
                 raise ValueError('no matching host installation to verify')
         else:
-            if not re.fullmatch(r'[a-z]{2}-[a-z]+-[0-9]+', self.region):
-                raise ValueError('invalid commercial AWS region')
-            bootstrap = shlex.join(['sh', '-c', protected(str(BOOTSTRAP)), 'fleet-bootstrap', self.region])
-            output = self.retry(lambda: self.ssm(instance_id, 'set -e\n' + bootstrap + '\n' + PUBLIC_KEYS, 400), seconds=600)
+            output = self.retry(lambda: self.ssm(instance_id, 'Bootstrap', 400), seconds=600)
             csr, footer, ssh_key = output.partition('-----END CERTIFICATE REQUEST-----\n')
             if not footer:
                 raise ValueError('host bootstrap did not return a CSR')
@@ -405,7 +385,7 @@ requests_per_minute = 60
         return context if context['instance_id'] == instance_id else None
 
     def instance_host_key(self, instance_id):
-        return ' '.join(self.ssm(instance_id, 'cat /etc/ssh/ssh_host_ed25519_key.pub').split()[:2])
+        return ' '.join(self.ssm(instance_id, 'HostKey').split()[:2])
 
     def drain(self, receipt_path):
         receipt = read(Path(receipt_path))

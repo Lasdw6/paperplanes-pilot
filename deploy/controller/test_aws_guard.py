@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from aws_guard import AwsGuard, GuardDenied, provider_response
+from aws_guard import AwsGuard, GuardDenied
 
 
 class AwsGuardTests(unittest.TestCase):
@@ -75,9 +75,3 @@ class AwsGuardTests(unittest.TestCase):
             request.return_value = (200, {}, b'{"rejectedLogEventsInfo":{"tooNewLogEventStartIndex":0}}')
             with self.assertRaises(GuardDenied):
                 guard.deliver([event])
-
-    def test_terraform_event_reports_only_known_metadata(self):
-        result = provider_response({"@message": "HTTP Response Received", "rpc.service": "EC2", "rpc.method": "RunInstances",
-            "http.response.header.x_amzn_requestid": "a12345678-0bcd-1234-abcd-abcdef013234",
-            "tf_aws.resource_attribute.id": "i-1234567890abcdef0", "http.response.body": "sensitive-contents"})
-        self.assertEqual(result, ("EC2:RunInstances", "a12345678-0bcd-1234-abcd-abcdef013234", ["i-1234567890abcdef0"], "response"))

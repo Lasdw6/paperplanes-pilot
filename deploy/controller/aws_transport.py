@@ -4,7 +4,7 @@ import datetime
 import fcntl
 import hashlib
 import hmac
-from http.client import HTTPSConnection
+from http.client import HTTPException, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_network
 import json
@@ -20,7 +20,7 @@ from xml.etree import ElementTree
 
 from aws_guard import AwsGuard, EC2_RESOURCE, GuardDenied, check_deployment
 from bootstrap import IMDS, request
-from fleet_gate import read, write
+from fleet_gate import read, strict_object, write
 
 
 MAX_BODY = 32 * 1024 * 1024
@@ -37,6 +37,7 @@ FORWARDED = {"content-type", "content-md5", "if-match", "if-none-match", "range"
 RESPONSE_ID = {"requestid", "x-amzn-requestid", "x-amzn-request-id", "x-amz-request-id"}
 QUERY_SERVICES = {"ec2", "sts", "iam", "elasticloadbalancing"}
 READ_ACTION = re.compile(r"(?:Describe|Get|List|Head)[A-Z]")
+CONTROL_DEFAULTS = {"launch": {"active": None, "approvals": {}}, "certificate": {"arn": None}}
 
 
 def isolated_command(command):
@@ -137,11 +138,12 @@ def read_operation(service, method, url, headers, body):
         prefixes = {"acm": "CertificateManager", "ssm": "AmazonSSM", "servicequotas": "ServiceQuotasV20190624",
                     "tagging": "ResourceGroupsTaggingAPI_20170126", "logs": "Logs_20140328"}
         prefix, _, operation = target.partition(".")
-        value = json.loads(body)
+        value = json.loads(body, object_pairs_hook=strict_object)
         if prefix == prefixes[service] and re.fullmatch(r"[A-Z][a-zA-Z0-9]{0,63}", operation) and isinstance(value, dict):
             return operation, value
     elif service == "s3":
-        queries = dict(parse_qsl(url.query, keep_blank_values=True))
+        fields = parse_qsl(url.query, keep_blank_values=True)
+        queries = strict_object(fields)
         bucket, _, key = unquote(url.path[1:]).partition("/")
         bucket_reads = {"versioning": "GetBucketVersioning", "encryption": "GetEncryptionConfiguration",
                         "publicAccessBlock": "GetBucketPublicAccessBlock", "policy": "GetBucketPolicy",
@@ -157,7 +159,8 @@ def read_operation(service, method, url, headers, body):
 
 
 class GuardedTransport:
-    def __init__(self, config, private, phase, caller, session, *, upstream=http_aws, credential_source=instance_credentials):
+    def __init__(self, config, private, phase, caller, session, *, launch_approval=None,
+                 upstream=http_aws, credential_source=instance_credentials):
         self.config = config
         self.guard = AwsGuard(config, private, caller)
         self.deployment = config["deployment"]
@@ -168,9 +171,52 @@ class GuardedTransport:
         self.credential_source = credential_source
         self.credentials = None
         self.lock = threading.Lock()
-        self.launch_lock = threading.Lock()
-        self.launch_token = None
+        self.launch_approval = launch_approval
         self.ssm_session = None
+        self.ssm_commands = {}
+
+    def control_request(self, name, method, value=None, etag=None):
+        # Only the controller's own role reaches these objects. They are outside the runner's S3 allowlist.
+        if name not in CONTROL_DEFAULTS:
+            raise ValueError("unknown controller record")
+        state = self.deployment["state"]
+        key = state["key"].rsplit("/", 1)[0] + f"/controller-{name}.json"
+        target = f"/{state['bucket']}/{key}"
+        headers = {"x-amz-expected-bucket-owner": self.deployment["account_id"]}
+        body = b""
+        if method == "PUT":
+            headers.update({"content-type": "application/json", "if-match" if etag else "if-none-match": etag or "*"})
+            body = json.dumps(value, separators=(",", ":")).encode()
+        return self.forward("s3", "GetObject" if method == "GET" else "PutObject", self.credential_source(),
+                            method, target, headers, body, [f"arn:aws:s3:::{state['bucket']}/{key}"])
+
+    def seed_control(self):
+        for name, value in CONTROL_DEFAULTS.items():
+            status, _, _ = self.control_request(name, "PUT", value)
+            if status not in {200, 412}:
+                raise GuardDenied("resource", "AWS could not initialize the installation's controller records.")
+
+    def read_control(self, name):
+        status, headers, body = self.control_request(name, "GET")
+        etag = headers.get("etag")
+        if status != 200 or not etag or not re.fullmatch(r'"[a-f0-9]+(?:-[0-9]+)?"', etag):
+            raise GuardDenied("resource", "AWS could not verify the installation's controller record.")
+        return json.loads(body), etag
+
+    def write_control(self, name, value, etag):
+        status, _, _ = self.control_request(name, "PUT", value, etag)
+        if status != 200:
+            raise GuardDenied("resource", "The installation's controller record changed or could not be saved.")
+
+    def release_launch(self, instance_id):
+        ledger, etag = self.read_control("launch")
+        active = ledger["active"]
+        if active is None:
+            return
+        if active.get("instance_id") != instance_id:
+            raise GuardDenied("host_count", "The verified teardown does not match the recorded launch.")
+        ledger["active"] = None
+        self.write_control("launch", ledger, etag)
 
     def query(self, service, operation, version, **parameters):
         body = urlencode({"Action": operation, "Version": version, **parameters}).encode()
@@ -210,17 +256,14 @@ class GuardedTransport:
                                                - datetime.timedelta(minutes=2))
             return self.credentials
 
-    def forward(self, service, operation, credentials, method, target, headers, body, resources=(), include_returned=True):
-        directory = self.guard.private / "aws-audit-outbox"
-        directory.mkdir(mode=0o700, exist_ok=True)
-        event = self.guard.record(f"{service}:{operation}", "allow", resources=resources, result="dispatch_pending")
-        event["event_id"] = str(uuid4())
-        pending = directory / f"{event['event_id']}.json"
-        write(pending, event)
+    def forward(self, service, operation, credentials, method, target, headers, body, resources=(), include_returned=True, *, mutation=None):
+        if mutation is None:
+            mutation = not READ_ACTION.match(operation)
+        event = self.guard.begin(f"{service}:{operation}", resources, mutation=mutation)
         try:
             response = self.upstream(service, self.region, credentials, method, target, headers, body)
-        except OSError:
-            self.complete_audit(pending, event, None, "transport_error")
+        except (OSError, HTTPException):
+            self.guard.finish(event, None, "transport_error")
             raise
         status, response_headers, response_body = response
         request_id = next((value for key, value in response_headers.items() if key in RESPONSE_ID
@@ -247,30 +290,17 @@ class GuardedTransport:
                     pass
             if code and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,63}", code):
                 event["error_code"] = code
-        self.complete_audit(pending, event, request_id, "response" if status < 400 else "error")
+        elif service == "acm" and operation == "RequestCertificate":
+            try:
+                arn = json.loads(response_body).get("CertificateArn")
+            except (AttributeError, ValueError):
+                arn = None
+            if self.is_certificate_arn(arn):
+                event["resource_ids"] = [arn]
+        self.guard.finish(event, request_id, "response" if status < 400 else "error")
         return response
 
-    def complete_audit(self, pending, event, request_id, result):
-        write(pending, {**event, "request_id": request_id, "result": result})
-        self.flush_audit()
-
-    def flush_audit(self):
-        directory = self.guard.private / "aws-audit-outbox"
-        if not directory.is_dir():
-            return
-        with (directory / "delivery.lock").open("a", encoding="ascii") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            now = int(time.time() * 1000)
-            for pending in sorted(directory.glob("*.json")):
-                event = read(pending)
-                if event["result"] == "dispatch_pending":
-                    if event["time_ms"] > now - 120_000:
-                        continue
-                    event["result"] = "response_unknown"
-                self.guard.deliver([event])
-                pending.unlink()
-
-    def authorize(self, service, operation, parameters):
+    def authorize(self, service, operation, parameters, headers, body):
         check_deployment(self.deployment, self.guard.limits)
         permissions = self.config["aws_transport"][self.phase]
         permission_service = "tag" if service == "tagging" else service
@@ -295,18 +325,44 @@ class GuardedTransport:
                     raise GuardDenied("resource", "The S3 listing must be scoped to this Terraform installation.")
             if operation == "DeleteObject" and key != state["key"] + ".tflock":
                 raise GuardDenied("resource", "The controller can only delete the Terraform lock object.")
+            if self.phase == "bootstrap" and (operation != "PutObject" or key != state["key"]):
+                raise GuardDenied("resource", "Bootstrap may only initialize missing Terraform state.")
+            if operation == "PutObject" and key == state["key"]:
+                if self.phase == "bootstrap":
+                    if headers.get("if-none-match") != "*" or body:
+                        raise GuardDenied("resource", "Bootstrap may only initialize missing Terraform state with an empty object.")
+                elif self.phase not in {"apply", "teardown"}:
+                    raise GuardDenied("resource", "Planning can only write the Terraform lock object.")
         elif service == "ec2" and operation == "CreateVpc" and parameters.get("CidrBlock") != self.deployment["vpc_cidr"]:
             raise GuardDenied("network", "EC2 must create the stack-reviewed VPC CIDR.")
         elif service == "ec2" and operation == "RunInstances":
-            self.authorize_launch(parameters)
+            return self.authorize_launch(parameters)
+        elif service == "ec2" and operation == "ModifyInstanceAttribute":
+            raise GuardDenied("operation", "The controller cannot change instance attributes after launch.")
         elif service == "ssm" and operation in {"StartSession", "SendCommand"}:
             document = parameters.get("DocumentName")
-            expected = "AWS-StartSSHSession" if operation == "StartSession" else "AWS-RunShellScript"
+            expected = "AWS-StartSSHSession" if operation == "StartSession" else self.config.get("host_document")
             ids = [parameters.get("Target")] if operation == "StartSession" else parameters.get("InstanceIds")
-            if (document != expected or not isinstance(ids, list) or len(ids) != 1
+            if (not expected or document != expected or not isinstance(ids, list) or len(ids) != 1
                     or not isinstance(ids[0], str) or not re.fullmatch(r"i-[a-f0-9]{17}", ids[0])):
                 raise GuardDenied("resource", "SSM requires the installation's single managed instance and fixed document.")
+            arguments = parameters.get("Parameters")
+            if operation == "StartSession":
+                valid = set(parameters) == {"Target", "DocumentName", "Parameters"} and arguments == {"portNumber": ["22"]}
+            else:
+                valid = (set(parameters) == {"InstanceIds", "DocumentName", "DocumentVersion", "Parameters"}
+                         and parameters.get("DocumentVersion") == "1" and arguments in (
+                             {"Operation": ["Bootstrap"]}, {"Operation": ["HostKey"]},
+                         ))
+            if not valid:
+                raise GuardDenied("operation", "SSM permits only the fixed runtime host document parameters.")
             self.validate_ssm_instance(ids[0])
+        elif service == "ssm" and operation == "GetCommandInvocation":
+            command_id = parameters.get("CommandId")
+            if (set(parameters) != {"CommandId", "InstanceId"} or not isinstance(command_id, str)
+                    or self.ssm_commands.get(command_id) != parameters.get("InstanceId")
+                    or command_id not in self.ssm_commands):
+                raise GuardDenied("resource", "SSM may read only a command issued by this controller for this host.")
         elif service == "ssm" and operation in {"ResumeSession", "TerminateSession"}:
             if operation == "ResumeSession" or not self.ssm_session or parameters.get("SessionId") != self.ssm_session:
                 raise GuardDenied("resource", "SSM may close only the guarded SSH session. Start a new session to reconnect.")
@@ -321,16 +377,15 @@ class GuardedTransport:
             zone = self.deployment["endpoint"]["public_zone_id"]
             if zone not in parameters["path"].split("/"):
                 raise GuardDenied("resource", "The Route 53 request targets a different runtime zone.")
-        elif service == "acm" and operation == "RequestCertificate":
-            if (parameters.get("DomainName") != self.deployment["endpoint"]["hostname"]
-                    or parameters.get("SubjectAlternativeNames") or parameters.get("ValidationMethod") != "DNS"):
-                raise GuardDenied("resource", "The ACM request must match the reviewed runtime hostname.")
+        elif service == "acm" and operation in {"RequestCertificate", "AddTagsToCertificate", "DeleteCertificate", "RemoveTagsFromCertificate"}:
+            return self.authorize_certificate(operation, parameters)
         elif service == "iam":
             role_name = self.deployment["name"] + "-runtime"
             if any(name in parameters and parameters[name] != role_name for name in ("RoleName", "InstanceProfileName")):
                 raise GuardDenied("resource", "The IAM request targets a different instance role or profile.")
         if not READ_ACTION.match(operation) and parameters.get("DryRun") != "true":
             self.consume_mutation()
+        return None
 
     def consume_mutation(self):
         limit = self.guard.limits.get("mutations_per_minute", 300)
@@ -365,7 +420,76 @@ class GuardedTransport:
         if value.findtext("instanceId") != instance or value.findtext("instanceType") != self.deployment["instance_type"]:
             raise GuardDenied("resource", "SSM can only target the stack-reviewed runtime host.")
 
+    def is_certificate_arn(self, arn):
+        account = self.deployment["account_id"]
+        return isinstance(arn, str) and re.fullmatch(
+            rf"arn:aws:acm:{self.region}:{account}:certificate/[a-f0-9]{{8}}(?:-[a-f0-9]{{4}}){{3}}-[a-f0-9]{{12}}", arn,
+        ) is not None
+
+    def authorize_certificate(self, operation, parameters):
+        endpoint = self.deployment["endpoint"]
+        hostname = endpoint["hostname"]
+        phase = "teardown" if operation == "DeleteCertificate" else "apply"
+        if endpoint["mode"] != "public" or self.phase != phase or operation == "RemoveTagsFromCertificate":
+            raise GuardDenied("operation", "The controller cannot perform this ACM operation.")
+        if operation in {"RequestCertificate", "AddTagsToCertificate"}:
+            tags = parameters.get("Tags")
+            required = self.guard.limits["required_tags"]
+            if (not isinstance(tags, list) or any(not isinstance(tag, dict) or set(tag) != {"Key", "Value"}
+                                                or not isinstance(tag["Key"], str) or not isinstance(tag["Value"], str)
+                                                for tag in tags)):
+                raise GuardDenied("required_tags", "ACM requires the installation tags.")
+            values = {tag["Key"]: tag["Value"] for tag in tags}
+            if (len(values) != len(tags) or not set(values) <= set(required) | {"PaperplanesTestExpiresAt"}
+                    or any(values.get(key) != value for key, value in required.items())):
+                raise GuardDenied("required_tags", "ACM requires the installation tags.")
+        if operation == "RequestCertificate":
+            options = parameters.get("Options", {})
+            if (parameters.get("DomainName") != hostname or parameters.get("SubjectAlternativeNames", []) not in ([], [hostname])
+                    or parameters.get("ValidationMethod") != "DNS" or parameters.get("CertificateAuthorityArn")
+                    or not isinstance(options, dict) or options.get("Export", "DISABLED") != "DISABLED"):
+                raise GuardDenied("resource", "The ACM request must match the reviewed runtime hostname.")
+            self.consume_mutation()
+            record, etag = self.read_control("certificate")
+            if record != {"arn": None}:
+                raise GuardDenied("resource", "The installation already has a requested or issued ACM certificate.")
+            pending = {"arn": None, "requesting": self.session}
+            self.write_control("certificate", pending, etag)
+
+            def record_certificate(status, response):
+                record, etag = self.read_control("certificate")
+                if record != pending:
+                    raise GuardDenied("resource", "The installation's certificate request changed.")
+                if status == 200:
+                    arn = json.loads(response).get("CertificateArn")
+                    if not self.is_certificate_arn(arn):
+                        raise GuardDenied("resource", "AWS returned an invalid installation certificate ARN.")
+                    self.write_control("certificate", {"arn": arn}, etag)
+                elif 400 <= status < 500 and status not in {408, 409, 429}:
+                    self.write_control("certificate", {"arn": None}, etag)
+
+            return record_certificate
+        arn = parameters.get("CertificateArn")
+        if not self.is_certificate_arn(arn):
+            raise GuardDenied("resource", "The ACM operation requires an installation certificate ARN.")
+        record, etag = self.read_control("certificate")
+        if record.get("arn") != arn:
+            raise GuardDenied("resource", "The controller did not issue this ACM certificate for the installation.")
+        self.consume_mutation()
+        if operation == "DeleteCertificate":
+            def clear_certificate(status, _response):
+                if status == 200:
+                    self.write_control("certificate", {"arn": None}, etag)
+
+            return clear_certificate
+        return None
+
     def authorize_launch(self, parameters):
+        approval = self.launch_approval
+        if (self.phase != "apply" or not approval or not re.fullmatch(r"[a-f0-9]{64}", self.session)
+                or not re.fullmatch(r"[a-f0-9]{64}", approval["plan_sha256"])
+                or approval["expires_at_ms"] <= int(time.time() * 1000) or approval["host_count"] != 1):
+            raise GuardDenied("host_count", "EC2 launch requires the current owner-approved plan and host count.")
         if parameters.get("InstanceType") != self.deployment["instance_type"]:
             raise GuardDenied("instance_type", "EC2 must launch the stack-reviewed instance type.")
         if parameters.get("ImageId") != self.deployment["ami_id"]:
@@ -399,10 +523,42 @@ class GuardedTransport:
         token = parameters.get("ClientToken", "")
         if not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", token):
             raise GuardDenied("host_count", "EC2 launch requires an idempotency token.")
-        with self.launch_lock:
-            if self.launch_token is not None and self.launch_token != token:
-                raise GuardDenied("host_count", "This approved controller operation already dispatched a launch.")
-            self.launch_token = token
+        status, inventory = self.query("ec2", "DescribeInstances", "2016-11-15", **{
+            "Filter.1.Name": "tag:PaperplanesDeployment", "Filter.1.Value.1": self.deployment["name"],
+            "Filter.2.Name": "instance-state-name",
+            **{f"Filter.2.Value.{index}": state for index, state in enumerate(
+                ("pending", "running", "stopping", "stopped", "shutting-down"), 1)},
+        })
+        existing = inventory.findall("{*}reservationSet/{*}item/{*}instancesSet/{*}item")
+        if (status != 200 or inventory.findtext("{*}nextToken")
+                or len(existing) + approval["host_count"] > self.guard.limits["max_hosts"]):
+            raise GuardDenied("host_count", "The live tagged AWS inventory would exceed the approved host limit.")
+        if approval["expires_at_ms"] <= int(time.time() * 1000):
+            raise GuardDenied("host_count", "The owner-approved launch expired while checking AWS inventory.")
+        self.consume_mutation()
+        ledger, etag = self.read_control("launch")
+        if ledger["active"] is not None or self.session in ledger["approvals"]:
+            raise GuardDenied("host_count", "This installation or approval already has a launch reservation.")
+        reservation = {"approval_sha256": self.session, "plan_sha256": approval["plan_sha256"],
+                       "host_count": approval["host_count"], "client_token_sha256": hashlib.sha256(token.encode()).hexdigest()}
+        ledger["approvals"][self.session] = {"plan_sha256": approval["plan_sha256"], "host_count": approval["host_count"]}
+        ledger["active"] = reservation
+        self.write_control("launch", ledger, etag)
+
+        def record_instance(status, response):
+            if status != 200:
+                return
+            result = ElementTree.fromstring(response)
+            instances = result.findall("{*}instancesSet/{*}item/{*}instanceId")
+            if len(instances) != 1 or not re.fullmatch(r"i-[a-f0-9]{17}", instances[0].text or ""):
+                raise GuardDenied("host_count", "AWS did not confirm the single approved launch.")
+            ledger, etag = self.read_control("launch")
+            if ledger["active"] != reservation:
+                raise GuardDenied("host_count", "The installation's launch reservation changed.")
+            ledger["active"] = {**reservation, "instance_id": instances[0].text}
+            self.write_control("launch", ledger, etag)
+
+        return record_instance
 
     def validate_launch_template(self, parameters):
         template = parameters.get("LaunchTemplate.LaunchTemplateId", "")
@@ -462,13 +618,16 @@ class GuardedTransport:
                 if isinstance(value, list):
                     values.extend(value)
             ids = sorted({value for value in values if isinstance(value, str) and EC2_RESOURCE.fullmatch(value)})
-            self.authorize(service, operation, parameters)
-        except (GuardDenied, ValueError) as error:
-            code = error.code if isinstance(error, GuardDenied) else "operation"
-            message = str(error) if isinstance(error, GuardDenied) else "Invalid guarded AWS request."
-            write(self.guard.private / "aws-guard-denial.json", {"code": code, "message": message, "operation_id": self.guard.caller})
-            self.guard.audit(f"{service}:{operation}", "deny", resources=ids, error=code)
+            if service == "acm" and self.is_certificate_arn(parameters.get("CertificateArn")):
+                ids.append(parameters["CertificateArn"])
+            complete = self.authorize(service, operation, parameters, headers, body)
+        except GuardDenied as error:
+            self.deny(service, operation, error, ids)
             raise
+        except (ValueError, TypeError) as error:
+            denial = GuardDenied("operation", "Invalid guarded AWS request.")
+            self.deny(service, operation, denial, ids)
+            raise denial from error
         if service == "s3":
             target_id = "arn:aws:s3:::" + parameters["bucket"]
             key = parameters["key"]
@@ -482,8 +641,19 @@ class GuardedTransport:
         include_returned = operation != "DescribeInstances" or bool(ids) or any(
             key.startswith("Filter.") and key.endswith(".Name") and value == "tag:PaperplanesDeployment"
             for key, value in parameters.items())
-        self.flush_audit()
-        return self.forward(service, operation, self.role_credentials(), method, target, headers, body, ids, include_returned)
+        response = self.forward(service, operation, self.role_credentials(), method, target, headers, body, ids,
+                                include_returned, mutation=not READ_ACTION.match(operation) and parameters.get("DryRun") != "true")
+        if complete:
+            complete(response[0], response[2])
+        if service == "ssm" and operation == "SendCommand" and response[0] == 200:
+            command_id = json.loads(response[2])["Command"]["CommandId"]
+            self.ssm_commands[command_id] = parameters["InstanceIds"][0]
+        return response
+
+    def deny(self, service, operation, error, resources=()):
+        write(self.guard.private / "aws-guard-denial.json",
+              {"code": error.code, "message": str(error), "operation_id": self.guard.caller})
+        self.guard.audit(f"{service}:{operation}", "deny", resources=resources, error=error.code)
 
 
 def tags_by_type(parameters):
@@ -503,14 +673,16 @@ def handler_for(transport, service, local_user):
                 if not authorization.startswith("AWS4-HMAC-SHA256 Credential=" + local_user + "/"):
                     self.send_error(403)
                     return
-                length = int(self.headers.get("Content-Length", "0"))
-                if self.headers.get("Transfer-Encoding") or not 0 <= length <= MAX_BODY:
-                    raise GuardDenied("operation", "Unsupported AWS request framing.")
+                length = self.headers.get("Content-Length", "0")
+                if self.headers.get("Transfer-Encoding") or not re.fullmatch(r"[0-9]{1,8}", length) or int(length) > MAX_BODY:
+                    denial = GuardDenied("operation", "Unsupported AWS request framing.")
+                    transport.deny(service, "Unrecognized", denial)
+                    raise denial
                 status, headers, body = transport.dispatch(service, self.command, self.path,
-                    {key.lower(): value for key, value in self.headers.items()}, self.rfile.read(length))
+                    {key.lower(): value for key, value in self.headers.items()}, self.rfile.read(int(length)))
             except GuardDenied as error:
                 status, headers, body = 403, {"content-type": "application/json"}, json.dumps({"code": error.code}).encode()
-            except (OSError, ValueError, KeyError, StopIteration, ElementTree.ParseError):
+            except (OSError, HTTPException, ValueError, KeyError, StopIteration, ElementTree.ParseError):
                 status, headers, body = 502, {}, b"Guarded AWS request could not be completed"
             self.send_response(status)
             for key, value in headers.items():
@@ -530,7 +702,8 @@ def handler_for(transport, service, local_user):
 def guarded_environment(config, private, env, caller, transport=None):
     phase = env["AWS_PROFILE"]
     session = env.get("PPR_AWS_SESSION", "ppr-controller")
-    transport = transport or GuardedTransport(config, private, phase, caller, session)
+    transport = transport or GuardedTransport(config, private, phase, caller, session,
+                                               launch_approval=env.get("PPR_AWS_LAUNCH_APPROVAL"))
     with tempfile.TemporaryDirectory(dir=private) as directory, contextlib.ExitStack() as servers:
         credentials = Path(directory) / "credentials"
         local_user = "PPRLOCAL" + secrets.token_hex(20)
@@ -547,6 +720,7 @@ def guarded_environment(config, private, env, caller, transport=None):
                   "AWS_RESPONSE_CHECKSUM_VALIDATION": "WHEN_REQUIRED", "AWS_MAX_ATTEMPTS": "1",
                   "AWS_ENDPOINT_URL": "http://127.0.0.1:1",
                   "TF_CLI_CONFIG_FILE": str(private / "terraform.rc")}
+        scoped.pop("PPR_AWS_LAUNCH_APPROVAL", None)
         for service, aliases in AWS_ENDPOINTS.items():
             server = servers.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), handler_for(transport, service, local_user)))
             worker = threading.Thread(target=lambda listener=server: listener.serve_forever(poll_interval=0.05), daemon=True)

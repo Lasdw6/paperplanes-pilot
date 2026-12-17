@@ -13,6 +13,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from fleet_gate import read, write
+from aws_transport import CONTROL_DEFAULTS
 from managed_dns import assert_parent_delegation_removed
 
 
@@ -23,17 +24,25 @@ def aws(profile, region, *command):
 
 
 def assert_empty(call, name, region, bucket, account):
-    key = f"installations/{name}/terraform.tfstate"
+    prefix = f"installations/{name}"
+    key = f"{prefix}/terraform.tfstate"
+    records = {f"{prefix}/controller-{record}.json": record for record in CONTROL_DEFAULTS}
     contents = call("s3api", "list-objects-v2", "--bucket", bucket, "--expected-bucket-owner", account)
-    if any(row["Key"] != key for row in contents.get("Contents", [])):
+    keys = {row["Key"] for row in contents.get("Contents", [])}
+    if contents.get("IsTruncated") or keys - ({key} | records.keys()):
         raise ValueError("The state bucket still has a lockfile or an unexpected object.")
-    if contents.get("KeyCount"):
-        with tempfile.TemporaryDirectory() as scratch:
-            state = Path(scratch) / "state.json"
-            call("s3api", "get-object", "--bucket", bucket, "--key", key, "--expected-bucket-owner", account, str(state))
-            raw = state.read_text()
-            if raw and json.loads(raw)["resources"]:
-                raise ValueError("Terraform still records runtime resources. Complete fleet teardown first.")
+    with tempfile.TemporaryDirectory() as scratch:
+        for object_key in sorted(keys):
+            document = Path(scratch) / "state.json"
+            call("s3api", "get-object", "--bucket", bucket, "--key", object_key, "--expected-bucket-owner", account, str(document))
+            raw = document.read_text()
+            if object_key == key:
+                if raw and json.loads(raw)["resources"]:
+                    raise ValueError("Terraform still records runtime resources. Complete fleet teardown first.")
+            elif records[object_key] == "launch" and json.loads(raw)["active"] is not None:
+                raise ValueError("A launch is still reserved. Complete fleet teardown or approve abandoned-fleet cleanup.")
+            elif records[object_key] == "certificate" and json.loads(raw) != {"arn": None}:
+                raise ValueError("The installation still records an ACM certificate or pending request.")
     assert_no_runtime_tags(call, name, region)
 
 
@@ -83,7 +92,8 @@ def empty_backend(call, bucket, account, name):
     key = f"installations/{name}/terraform.tfstate"
     page = call("s3api", "list-object-versions", "--bucket", bucket, "--expected-bucket-owner", account)
     versions = page.get("Versions", []) + page.get("DeleteMarkers", [])
-    if any(row["Key"] not in {key, key + ".tflock"} for row in versions):
+    allowed = {key, key + ".tflock"} | {f"installations/{name}/controller-{record}.json" for record in CONTROL_DEFAULTS}
+    if any(row["Key"] not in allowed for row in versions):
         raise ValueError("State bucket versions include an unexpected key.")
     for start in range(0, len(versions), 1000):
         objects = [{key: row[key] for key in ("Key", "VersionId")} for row in versions[start:start + 1000]]
@@ -323,7 +333,11 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         resources = stack_resources(call, stack_arn)
     elif not resume:
         raise ValueError("A reviewed cleanup record is required to verify a deleted stack.")
-    if resource_ids(resources) != reviewed["resources"] or any(row["ResourceStatus"] != "DELETE_COMPLETE" for row in resources):
+    allowed_retained = {"ControllerAuditLog": "AWS::Logs::LogGroup", "ControllerAuditStream": "AWS::Logs::LogStream"}
+    retained = [row for row in resources if row["ResourceStatus"] == "DELETE_SKIPPED"
+                and allowed_retained.get(row["LogicalResourceId"]) == row["ResourceType"]]
+    if resource_ids(resources) != reviewed["resources"] or any(
+            row["ResourceStatus"] != "DELETE_COMPLETE" and row not in retained for row in resources):
         raise ValueError("CloudFormation did not verify deletion of every tracked stack resource.")
     if abandoned_fleet:
         assert_no_abandoned_resources(call, name, region, byo_dns)
@@ -332,6 +346,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     audit = {"account_id": account, "region": region, "stack_arn": stack_arn, "installation": name,
              "abandoned_fleet": abandoned_fleet,
              "verified_at": datetime.now(timezone.utc).isoformat(), "remaining_resources": 0,
+             "retained_audit_resources": [row.get("PhysicalResourceId") for row in retained],
              "stack_resources": [{"type": row["ResourceType"], "id": row.get("PhysicalResourceId"),
                                   "status": row["ResourceStatus"]} for row in resources]}
     with output.open("x", encoding="utf-8") as destination:

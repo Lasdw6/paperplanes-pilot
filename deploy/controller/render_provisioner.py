@@ -264,6 +264,7 @@ def role_policies(runtime_policies, pins):
             NAME: "${Installation}", ACCOUNT: "${AWS::AccountId}", REGION: "${AWS::Region}",
             BUCKET: "${StateBucket}", ZONE: "${RuntimePublicZoneId}", HOST: "${RuntimeHostname}",
             OWNER: "${ConsoleAccountId}", AMI: "${RuntimeAmi}",
+            "ppr-host-document-fixture": "${AWS::StackName}-runtime-host",
         }
         rendered = value
         for sample, variable in replacements.items():
@@ -311,6 +312,12 @@ def role_policies(runtime_policies, pins):
         runner = subset(runner, lambda action: not action.startswith("route53:"))
     endpoint = rendered["public_endpoint"]["Statement"]
     backend = rendered["backend"]["Statement"]
+    state_arn = f"arn:aws:s3:::{BUCKET}/{deployment['state']['key']}"
+    plan_backend = subset(backend, reads) + subset(
+        [statement for statement in backend if statement["Resource"] == state_arn + ".tflock"],
+        lambda action: action in {"s3:PutObject", "s3:DeleteObject"},
+    )
+    bootstrap = [allow("s3:PutObject", state_arn, {"StringEquals": {"s3:if-none-match": "*"}})]
     regional_reads = {"StringEquals": {"aws:RequestedRegion": REGION}}
     host_access = [allow(["ec2:DescribeAvailabilityZones", "ec2:DescribeInstances", "ec2:DescribeInstanceTypeOfferings",
                           "ec2:DescribeInstanceTypes", "ec2:DescribeSpotPriceHistory"], "*", regional_reads),
@@ -320,7 +327,7 @@ def role_policies(runtime_policies, pins):
                    allow("s3:GetObject", f"arn:aws:s3:::{BUCKET}/{deployment['state']['key']}"),
                    allow("ssm:SendCommand", f"arn:aws:ec2:{REGION}:{ACCOUNT}:instance/*",
                          {"StringEquals": {"ssm:resourceTag/PaperplanesDeployment": NAME}}),
-                   allow("ssm:SendCommand", f"arn:aws:ssm:{REGION}::document/AWS-RunShellScript"),
+                   allow("ssm:SendCommand", f"arn:aws:ssm:{REGION}:{ACCOUNT}:document/ppr-host-document-fixture"),
                    allow("ssm:GetCommandInvocation", "*", {"StringEquals": {"aws:RequestedRegion": REGION}})]
     session_actions = ["ssm:TerminateSession", "ssmmessages:OpenDataChannel"]
     host_access += subset(runner, lambda action: action.startswith(("ssm:", "ssmmessages:")) and action not in session_actions)
@@ -332,12 +339,46 @@ def role_policies(runtime_policies, pins):
     else:
         host_access.append(allow("route53:GetHostedZone", f"arn:aws:route53:::hostedzone/{ZONE}"))
     teardown_parameter = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter/paperplanes/{NAME}/teardown"
-    plan = backend + subset(runner + endpoint, reads) + [allow("ssm:GetParameter", teardown_parameter)]
-    apply = backend + subset(runner + endpoint, lambda action: not action.startswith(("ssm:", "ssmmessages:")))
+    plan = plan_backend + subset(runner + endpoint, reads) + [allow("ssm:GetParameter", teardown_parameter)]
+    destroy_actions = {
+        "ec2:TerminateInstances", "ec2:CancelSpotInstanceRequests", "ec2:ReleaseAddress",
+        "ec2:DetachInternetGateway", "ec2:DisassociateRouteTable", "ec2:DeleteRoute", "ec2:DeleteSubnet",
+        "ec2:DeleteVpc", "ec2:DeleteRouteTable", "ec2:DeleteInternetGateway", "ec2:DeleteNatGateway",
+        "ec2:RevokeSecurityGroupIngress", "ec2:RevokeSecurityGroupEgress", "ec2:DeleteSecurityGroup",
+        "ec2:DeleteKeyPair", "ec2:DeleteLaunchTemplate", "iam:DeleteRole", "iam:DeleteRolePolicy",
+        "iam:RemoveRoleFromInstanceProfile", "iam:DeleteInstanceProfile", "route53:ChangeResourceRecordSets",
+        "logs:DeleteLogGroup", "logs:DeleteLogStream", "elasticloadbalancing:DeregisterTargets",
+        "elasticloadbalancing:DeleteLoadBalancer", "elasticloadbalancing:DeleteTargetGroup",
+        "elasticloadbalancing:DeleteListener", "elasticloadbalancing:DeleteRule",
+    }
+    def restrict_record_actions(statement, actions):
+        conditions = {operator: dict(values) for operator, values in statement["Condition"].items()}
+        expected = conditions.setdefault("ForAllValues:StringEquals", {})
+        key = "route53:ChangeResourceRecordSetsActions"
+        expected[key] = actions
+        conditions.setdefault("Null", {})[key] = "false"
+        statement["Condition"] = conditions
+
+    teardown_mutations = subset(runner + endpoint, lambda action: action in destroy_actions)
+    for statement in teardown_mutations:
+        if any(action.startswith("iam:") and action in destroy_actions for action in statement["Action"]):
+            statement["Condition"] = {"StringEquals": {"aws:ResourceTag/PaperplanesDeployment": NAME}}
+        if statement["Action"] == ["route53:ChangeResourceRecordSets"]:
+            restrict_record_actions(statement, ["DELETE"])
+    teardown = backend + subset(runner + endpoint, reads) + teardown_mutations
+    apply = backend + subset(runner + endpoint, lambda action: not action.startswith(("ssm:", "ssmmessages:"))
+                             and action != "ec2:ModifyInstanceAttribute"
+                             and (action not in destroy_actions or action in {
+                                 "ec2:RevokeSecurityGroupEgress", "route53:ChangeResourceRecordSets",
+                             }))
+    for statement in apply:
+        if statement["Action"] == ["route53:ChangeResourceRecordSets"]:
+            restrict_record_actions(statement, ["CREATE", "UPSERT"])
     linked_roles = []
     if not private:
-        apply.append(allow("acm:DeleteCertificate", f"arn:aws:acm:{REGION}:{ACCOUNT}:certificate/*",
-                           {"StringEquals": {"aws:ResourceTag/PaperplanesDeployment": NAME}}))
+        teardown.append(allow("acm:DeleteCertificate", f"arn:aws:acm:{REGION}:{ACCOUNT}:certificate/*",
+                              {"StringEquals": {"aws:ResourceTag/PaperplanesDeployment": NAME,
+                                                "aws:ResourceTag/Name": NAME, "aws:ResourceTag/ppr.owner": OWNER}}))
         linked_roles.append(("elasticloadbalancing.amazonaws.com", "AWSServiceRoleForElasticLoadBalancing"))
     if deployment["purchase"] == "spot":
         linked_roles.append(("spot.amazonaws.com", "AWSServiceRoleForEC2Spot"))
@@ -356,7 +397,8 @@ def role_policies(runtime_policies, pins):
             apply.append(allow("ec2:RunInstances", instance_arn, {"StringEquals": {
                 **tags, "aws:RequestTag/ppr.owner": OWNER, "aws:RequestTag/Name": NAME,
                 "aws:RequestedRegion": REGION, "ec2:InstanceType": INSTANCE_TYPE}}))
-    return {"Plan": list(compact(plan)), "Apply": list(compact(apply)), "Host": list(compact(host_access)),
+    return {"Plan": list(compact(plan)), "Bootstrap": list(compact(bootstrap)), "Apply": list(compact(apply)),
+            "Teardown": list(compact(teardown)), "Host": list(compact(host_access)),
             "Boundary": substitute(rendered["runtime_boundary"])}
 
 
@@ -414,6 +456,18 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     resources["ControllerAuditLog"] = resource("Logs::LogGroup", LogGroupName=sub("/paperplanes/${AWS::StackName}/audit"),
                                                 RetentionInDays=ref("AuditRetentionDays"))
     resources["ControllerAuditStream"] = resource("Logs::LogStream", LogGroupName=ref("ControllerAuditLog"), LogStreamName="controller")
+    for name in ("ControllerAuditLog", "ControllerAuditStream"):
+        resources[name].update(DeletionPolicy="Retain", UpdateReplacePolicy="Retain")
+    host_commands = Path(__file__).with_name("fleet_host_bootstrap.sh").read_text()
+    resources["RuntimeHostDocument"] = resource("SSM::Document", Name=sub("${AWS::StackName}-runtime-host"),
+        DocumentType="Command", DocumentFormat="JSON", Content={
+            "schemaVersion": "2.2",
+            "parameters": {"Operation": {"type": "String", "allowedValues": ["Bootstrap", "HostKey"],
+                                         "description": "Approved runtime host operation"}},
+            "mainSteps": [{"name": "runtimeHost", "action": "aws:runShellScript", "inputs": {
+                "timeoutSeconds": "400", "runCommand": [sub(host_commands)],
+            }}],
+        })
     resources["ManagedRuntimeZone"] = dict(resource("Route53::HostedZone",
         Name=ref("RuntimeHostname"), HostedZoneTags=[{"Key": "PaperplanesSetup", "Value": ref("SetupAttemptId")}]),
         Condition="ManagedDns")
@@ -439,9 +493,14 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         resources[role] = resource("IAM::Role", ManagedPolicyArns=managed,
                                    AssumeRolePolicyDocument=policy([allow_trust(getatt("ControllerRole", "Arn"))]))
     # Attach after role creation to avoid a cycle in the trust dependency graph.
+    records = [{"Fn::Sub": [f"${{StateBucket.Arn}}/installations/${{Installation}}/controller-{name}.json",
+                           {"Installation": installation}]} for name in ("launch", "certificate")]
     resources["ControllerAssume"] = resource("IAM::Policy", PolicyName="AssumeFleetRoles", Roles=[ref("ControllerRole")],
                                             PolicyDocument=policy([allow("sts:AssumeRole", role_arns),
-                                                allow("logs:PutLogEvents", sub("arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ControllerAuditLog}:log-stream:controller"))]))
+                                                allow("logs:PutLogEvents", sub("arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ControllerAuditLog}:log-stream:controller")),
+                                                allow("s3:GetObject", records),
+                                                allow("s3:PutObject", records, {"StringEquals": {"s3:if-none-match": "*"}}),
+                                                allow("s3:PutObject", records, {"Null": {"s3:if-match": "false"}})]))
     resources["StateBucket"] = resource("S3::Bucket", BucketEncryption={
         "ServerSideEncryptionConfiguration": [{"ServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}],
     }, PublicAccessBlockConfiguration={
@@ -459,6 +518,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "console_account": "${ConsoleAccountId}", "attempt": "${SetupAttemptId}", "external_id": "${ExternalId}",
         "stack_arn": "${AWS::StackId}", "state_bucket": "${StateBucket}", "name": "${Installation}",
         "plan_role": "${PlanRole.Arn}", "apply_role": "${ApplyRole.Arn}", "host_role": "${HostRole.Arn}",
+        "bootstrap_role": "${BootstrapRole.Arn}", "teardown_role": "${TeardownRole.Arn}",
+        "host_document": "${RuntimeHostDocument}",
         "runtime_boundary": "${RuntimeBoundary}", "teardown_parameter": "${TeardownApproval}", "approval_passkey": "${ApprovalPasskey}",
         "host_trust": "${HostedTrust}", "host_trust_sha256": "${HostedTrustSha256}", "hostname": "${RuntimeHostname}",
         "zone_id": "${RuntimePublicZoneId}", "zones": "${RuntimeZones}", "endpoint_mode": "${RuntimeEndpointMode}",
@@ -572,7 +633,7 @@ def main():
     pins["aws_transport"] = {
         role.lower(): sorted({action for document in policies[role] for statement in document["Statement"]
                              for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])})
-        for role in ("Plan", "Apply", "Host")
+        for role in ("Plan", "Bootstrap", "Apply", "Teardown", "Host")
     }
     args.output_dir.mkdir(parents=True, exist_ok=True)
     payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate)

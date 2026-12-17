@@ -385,15 +385,24 @@ class GateTests(unittest.TestCase):
             for path in (bootstrap, root / 'cloud-init', root / 'systemctl'):
                 path.chmod(0o700)
             script = Path(__file__).with_name('fleet_host_bootstrap.sh').read_text()
+            keys = root / 'handoff'
+            keys.mkdir()
+            for name in ('client.key', 'client.csr', 'authority.der'):
+                (keys / name).write_text('fixture\n')
+            host_key = root / 'host.pub'
+            host_key.write_text('fixture host key\n')
             for original, fixture in (('/etc/apt/sources.list.d/ubuntu.sources', source),
                                       ('/usr/local/sbin/paperplanes-bootstrap', bootstrap),
                                       ('/var/lib/paperplanes-bootstrap/ready', ready),
-                                      ('/run/paperplanes-fleet-bootstrap.lock', root / 'bootstrap.lock')):
+                                      ('/run/paperplanes-fleet-bootstrap.lock', root / 'bootstrap.lock'),
+                                      ('/var/lib/paperplanes-bootstrap/fleet-handoff', keys),
+                                      ('/etc/ssh/ssh_host_ed25519_key.pub', host_key),
+                                      ('{{Operation}}', 'Bootstrap'), ('${AWS::Region}', 'us-east-2')):
                 script = script.replace(original, str(fixture))
 
             def run_bootstrap(cloud, final):
                 env = {**os.environ, 'PATH': f'{root}:' + os.environ['PATH'], 'CLOUD_STATE': cloud, 'FINAL_STATE': final}
-                return subprocess.run(['sh', '-c', script, 'bootstrap', 'us-east-2'], env=env).returncode
+                return subprocess.run(['sh', '-c', script], capture_output=True, env=env).returncode
 
             self.assertEqual(run_bootstrap('running', 'activating'), 75)
             self.assertFalse(ready.exists())

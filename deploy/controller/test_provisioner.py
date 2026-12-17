@@ -14,7 +14,7 @@ from delete_provisioner import cleanup
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
 import provisioner_bootstrap
-from render_provisioner import AMI, REGION, REVISION, template
+from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, template
 
 
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
@@ -28,7 +28,14 @@ def policy_fixture(deployment):
                 for key in ("provisioner", "public_endpoint", "runtime_boundary", "backend")}
     policies["provisioner"]["Statement"] = [{
         "Effect": "Allow", "Action": ["ec2:RunInstances"], "Resource": [f"arn:aws:ec2:{REGION}::image/{AMI}"],
-    }]
+    }, {"Effect": "Allow", "Action": ["ec2:TerminateInstances", "ec2:ModifyInstanceAttribute"],
+        "Resource": f"arn:aws:ec2:{REGION}:{ACCOUNT}:instance/*",
+        "Condition": {"StringEquals": {"aws:ResourceTag/PaperplanesDeployment": NAME}}}]
+    state = f"arn:aws:s3:::{BUCKET}/{deployment['state']['key']}"
+    policies["backend"]["Statement"] = [
+        {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": state},
+        {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], "Resource": state + ".tflock"},
+    ]
     return policies
 
 
@@ -89,12 +96,37 @@ class ProvisionerTests(unittest.TestCase):
         transport, = result["StateBucketPolicy"]["Properties"]["PolicyDocument"]["Statement"]
         self.assertEqual(transport["Effect"], "Deny")
         self.assertEqual(transport["Condition"], {"Bool": {"aws:SecureTransport": "false"}})
-        assume, audit = result["ControllerAssume"]["Properties"]["PolicyDocument"]["Statement"]
+        assume, audit, *records = result["ControllerAssume"]["Properties"]["PolicyDocument"]["Statement"]
         self.assertEqual(assume["Action"], "sts:AssumeRole")
-        self.assertEqual(set(arn["Fn::GetAtt"][0] for arn in assume["Resource"]), {"ApplyRole", "PlanRole", "HostRole"})
+        self.assertEqual(set(arn["Fn::GetAtt"][0] for arn in assume["Resource"]),
+                         {"ApplyRole", "PlanRole", "BootstrapRole", "TeardownRole", "HostRole"})
+        self.assertEqual([row["Action"] for row in records], ["s3:GetObject", "s3:PutObject", "s3:PutObject"])
         self.assertEqual(audit["Action"], "logs:PutLogEvents")
         self.assertTrue(audit["Resource"]["Fn::Sub"].endswith(":log-stream:controller"))
         self.assertEqual(result["ControllerAuditLog"]["Properties"]["RetentionInDays"], {"Ref": "AuditRetentionDays"})
+        for logical in ("ControllerAuditLog", "ControllerAuditStream"):
+            self.assertEqual(result[logical]["DeletionPolicy"], "Retain")
+            self.assertEqual(result[logical]["UpdateReplacePolicy"], "Retain")
+        def statements(role):
+            return [item for logical, policy in result.items() if logical.startswith(role + "Policy")
+                    for item in policy["Properties"]["PolicyDocument"]["Statement"]]
+        def permits(role, action):
+            return [item for item in statements(role) if action in item["Action"]]
+        lock_write, = permits("Plan", "s3:PutObject")
+        self.assertIn("terraform.tfstate.tflock", json.dumps(lock_write["Resource"]))
+        seed, = permits("Bootstrap", "s3:PutObject")
+        self.assertEqual(seed["Condition"], {"StringEquals": {"s3:if-none-match": "*"}})
+        self.assertIn("terraform.tfstate", json.dumps(seed["Resource"]))
+        self.assertNotIn(".tflock", json.dumps(seed["Resource"]))
+        self.assertEqual(permits("Teardown", "ec2:RunInstances"), [])
+        self.assertEqual(permits("Teardown", "ec2:ModifyInstanceAttribute"), [])
+        self.assertEqual(permits("Apply", "ec2:ModifyInstanceAttribute"), [])
+        self.assertEqual(permits("Apply", "ec2:TerminateInstances"), [])
+        terminate, = permits("Teardown", "ec2:TerminateInstances")
+        self.assertIn("aws:ResourceTag/PaperplanesDeployment", terminate["Condition"]["StringEquals"])
+        self.assertNotIn("AWS-RunShellScript", json.dumps(statements("Host")))
+        ssm_document = result["RuntimeHostDocument"]["Properties"]["Content"]
+        self.assertEqual(ssm_document["parameters"]["Operation"]["allowedValues"], ["Bootstrap", "HostKey"])
         launch = result["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
         script, _ = launch["UserData"]["Fn::Base64"]["Fn::Sub"]
         self.assertIn("a" * 64, script)
@@ -220,6 +252,7 @@ class ProvisionerTests(unittest.TestCase):
             ("Controller", "AWS::EC2::Instance", outputs["ControllerInstanceId"]),
             ("StateBucket", "AWS::S3::Bucket", outputs["StateBucket"]),
             ("ManagedRuntimeZone", "AWS::Route53::HostedZone", "ZFIXTURE"),
+            ("ControllerAuditLog", "AWS::Logs::LogGroup", "/paperplanes/fixture/audit"),
         ]
 
         def aws(_profile, _region, service, action, *args):
@@ -232,7 +265,8 @@ class ProvisionerTests(unittest.TestCase):
             if action == "list-stack-resources":
                 status = "DELETE_COMPLETE" if "delete-stack" in events else "CREATE_COMPLETE"
                 return {"StackResourceSummaries": [
-                    {"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical, "ResourceStatus": status}
+                    {"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical,
+                     "ResourceStatus": "DELETE_SKIPPED" if logical == "ControllerAuditLog" and status == "DELETE_COMPLETE" else status}
                     for logical, kind, physical in resources]}
             if action == "get-object":
                 Path(args[-1]).write_text('{"resources":[{"type":"aws_vpc","id":"vpc-old"}]}')
@@ -243,7 +277,8 @@ class ProvisionerTests(unittest.TestCase):
                                     "HostedZone": {"Name": hostname + ".", "Id": "ZFIXTURE", "Config": {"PrivateZone": False}}},
                 "describe-instances": {"Reservations": [{"Instances": [{"InstanceId": outputs["ControllerInstanceId"],
                                                                          "State": {"Name": "running"}}]}]},
-                "list-objects-v2": {"KeyCount": int(stale_state)}, "get-resources": {"ResourceTagMappingList": tagged}, "delete-objects": {},
+                "list-objects-v2": {"Contents": [{"Key": f"installations/{name}/terraform.tfstate"}] if stale_state else []},
+                "get-resources": {"ResourceTagMappingList": tagged}, "delete-objects": {},
                 "stop-instances": {}, "wait": {}, "update-termination-protection": {}, "delete-stack": {},
             }[action]
 
@@ -261,7 +296,9 @@ class ProvisionerTests(unittest.TestCase):
             patch("delete_provisioner.console_teardown", side_effect=console),
             patch("delete_provisioner.assert_parent_delegation_removed", side_effect=authoritative),
         ):
-            cleanup("fixture", arn, Path(scratch) / "audit.json", "https://console.example", "fixture")
+            output = Path(scratch) / "audit.json"
+            cleanup("fixture", arn, output, "https://console.example", "fixture")
+            self.assertEqual(json.loads(output.read_text())["retained_audit_resources"], ["/paperplanes/fixture/audit"])
         self.assertEqual(events, [
             "get-caller-identity", "describe-stacks", "list-stack-resources", "get-hosted-zone", "console", "authoritative",
             "list-objects-v2", "get-resources", "console", "authoritative", "describe-instances",

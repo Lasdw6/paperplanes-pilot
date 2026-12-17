@@ -120,12 +120,11 @@ def configure(config, bundle, user):
     private_directory(aws, 0o700)
     profile_config = []
     authority = {}
-    for phase in ("plan", "apply", "host"):
+    for phase in ("plan", "bootstrap", "apply", "teardown", "host"):
         role = config[phase + "_role"]
         profile_config.append(f"[profile {phase}]\nrole_arn = {role}\ncredential_source = Ec2InstanceMetadata\nregion = {region}\n")
         authority[phase] = {"profile": phase, "role_arn": role,
                             "session_arn_prefix": f"arn:aws:sts::{account}:assumed-role/{role.rsplit('/', 1)[1]}"}
-    authority["teardown"] = authority["apply"]
     atomic_write(aws / "config", "\n".join(profile_config).encode())
 
     deployment = pins["deployment"] | {
@@ -154,6 +153,7 @@ def configure(config, bundle, user):
         "teardown_parameter": config["teardown_parameter"],
         "deployment": deployment, "authority": authority, "aws_home": str(aws_home), "passkeys": str(passkeys),
         "host_helper": str(LIB / "fleet_host.py"),
+        "host_document": config["host_document"],
         "aws_transport": pins["aws_transport"],
         "aws_guard": {
             "regions": [region], "instance_types": [config["instance_type"]], "max_hosts": 1,
@@ -196,7 +196,9 @@ def configure(config, bundle, user):
     gate = Gate(document)
     env = gate.environment("plan")
     gate.runtime(env, "compile-manifest", manifest)
-    gate.runtime(env, "seed-state", manifest)
+    bootstrap_env = gate.environment("bootstrap")
+    gate.runtime(bootstrap_env, "seed-state", manifest)
+    gate.aws_transport(bootstrap_env).seed_control()
     host = Host(document, host_config)
     if private:
         parameter = host.aws("ssm", "get-parameter", "--name", private["key_parameter"], "--with-decryption")["Parameter"]

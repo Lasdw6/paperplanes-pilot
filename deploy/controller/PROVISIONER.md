@@ -77,9 +77,12 @@ CFN updates to bootstrap
 pin values should be reviewed as controller replacements.
 
 The stack binds the IAM runner's launch permissions to the selected type, region,
-AMI and installation tags. Terraform uses separate plan and apply roles. The
-controller role alone can write to the `controller` audit stream. The Console
-links to `/paperplanes/<stack-name>/audit`. `AuditRetentionDays` defaults to 30.
+AMI and installation tags. The plan role reads state and writes or releases its
+lock. The bootstrap role can seed only an absent state object with an empty,
+conditional write. The apply role can launch resources, and the separate
+teardown role can destroy reviewed resources without launch permissions. Only
+the controller role can write to the `controller` audit stream. The Console
+links to `/paperplanes/<stack-name>/audit`.
 
 Terraform, its S3 backend, and the controller's AWS CLI use loopback SDK
 endpoints. The controller checks each operation against the applicable IAM
@@ -87,23 +90,38 @@ role's action list before it signs and sends the request. It checks the exact
 S3 state and lock keys, the configured region, and the launch type, AMI,
 count, network and tags. The launch template must be a numbered version
 owned by the installation and may supply only the required resource tags.
+Immediately before dispatching a launch, the broker counts live tagged hosts
+and conditionally reserves the installation's host slot in its versioned S3
+state bucket. This ledger binds the launch to the approved manifest, the saved
+plan hash and the approved host count. Teardown releases the verified host's
+slot and preserves the consumed approval. If the launch outcome is unknown,
+the reservation stays in place for customer reconciliation. Public ACM requests
+can include the exact runtime hostname as their sole SAN and must apply
+installation tags at creation. The broker records the returned ARN in S3 and
+checks it before any later certificate tag or delete request.
 Terraform and the AWS CLI run with synthetic
 credentials in a systemd scope that can reach only loopback. Bootstrap verifies
 that the scope blocks access to EC2 metadata. Terraform providers are fetched
 into a local mirror before the scope starts. The runtime keeps the pinned
 Terraform lock file.
 
-Session Manager control requests use the same broker. The plugin uses a
+Session Manager control requests use the same broker. Host bootstrap and
+host-key reads use the versioned stack SSM document with an enumerated
+`Operation` parameter. SSH sessions use the AWS SSH document on port 22.
+The plugin uses a
 single-use loopback WebSocket that forwards only the AWS-returned session at
 the regional `ssmmessages` endpoint. The SSH host key still authenticates the
 runtime. The broker retains the input, credentials and AWS responses in memory.
 The audit event contains `time_ms`, `op`, `request_id`, `resource_ids`,
 `guard_decision`, `caller`, `error_code`, and `result`. The caller is the Console
 fleet operation UUID when a fleet operation is active. SSM parameter names are
-represented by their SHA-256 digests. Brokered requests also
-have an `event_id` and a local outbox entry so the audit event survives an
-interrupted response or CloudWatch delivery. CloudWatch consumers can deduplicate
-delivery retries by `event_id`.
+represented by their SHA-256 digests. Before a mutation can reach AWS,
+CloudWatch must acknowledge its `intent` record. An audit delivery failure at
+that step refuses the mutation. The following `result` shares the `event_id`
+and records the AWS request ID when available. Reads emit one `result`, and
+rejected requests emit a `denial`. The controller writes results and denials
+to a local outbox and retries delivery after an interruption. Consumers
+deduplicate CloudWatch retries by `(event_id, phase)`.
 
 The broker uses IMDSv2 to get its own identity. The audit stream writer has
 access to the one stream and its delivery calls end the audit chain. It cannot
@@ -146,7 +164,10 @@ python3 deploy/controller/delete_provisioner.py --profile customer --stack-arn "
 The cleanup tool verifies empty Terraform state and tagged runtime inventory,
 asks for the exact ARN, stops the controller, clears state versions, deletes
 the stack and rechecks its tracked resources and the runtime tags. It writes
-`aws-cleanup-audit.json` only after those checks pass.
+`aws-cleanup-audit.json` only after those checks pass. The audit log group and
+stream survive stack deletion or replacement. Their events expire after
+`AuditRetentionDays` (30 days by default). Delete the retained group manually
+once you no longer need it.
 
 CloudFormation owns `StatusRole` and `ManagedRuntimeZone` in the provisioner
 stack. If someone deletes the stack directly while the controller is still

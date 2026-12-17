@@ -232,6 +232,10 @@ class Gate:
 
     def guarded_env(self, env):
         if not self.config.get("aws_transport"):
+            if self.config.get("aws_guard"):
+                from aws_guard import GuardDenied
+
+                raise GuardDenied("operation", "The guarded AWS transport is required.")
             return nullcontext(env)
         from aws_transport import guarded_environment
 
@@ -286,12 +290,6 @@ class Gate:
         output = {"stderr": subprocess.PIPE} if args[0] in {"apply-approved", "verify-empty"} else {}
         script = Path(__file__).with_name("provisioner_summary.py") if (
             self.config.get("aws_guard") and args[0] == "summary") else "../deployment.py"
-        if not self.config.get("aws_transport") and self.config.get("aws_guard") and args[0] == "apply-approved":
-            from aws_guard import AwsGuard
-
-            guard = AwsGuard(self.config, self.private, self.current["operation_id"])
-            command = [self.config.get("python", "python3"), "../deployment.py", "--profile", env["AWS_PROFILE"], *map(str, args)]
-            return guard.audited_apply(command, env, self.root)
         with self.guarded_env(env) as scoped:
             try:
                 return run(*self.scoped_command(self.config.get("python", "python3"), script, "--profile", env["AWS_PROFILE"], *map(str, args)),
@@ -653,7 +651,10 @@ class Gate:
                 from aws_guard import AwsGuard
 
                 plan = json.loads(self.terraform(env, "show", "-json", str(operation / "plan.tfplan")))
-                AwsGuard(self.config, self.private, frame["operation_id"]).admit_apply(env, plan)
+                count = AwsGuard(self.config, self.private, frame["operation_id"]).admit_apply(env, plan)
+                if self.config.get("aws_transport"):
+                    env = {**env, "PPR_AWS_LAUNCH_APPROVAL": {"plan_sha256": manifest["plan_sha256"],
+                           "host_count": count, "expires_at_ms": manifest["expires_at_ms"]}}
                 (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
             if manifest["expires_at_ms"] <= time.time() * 1000:
                 raise ValueError("approval expired during verification")
@@ -767,6 +768,8 @@ class Gate:
         exact = read(operation / "original-teardown.json")
         try:
             self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
+            if self.config.get("aws_transport"):
+                self.aws_transport({"AWS_PROFILE": "teardown"}).release_launch(read(receipt)["instance_id"])
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             return self.defer_completion(frame, operation, "teardown-complete", error, "host_revocation_unconfirmed")
         (operation / "teardown-complete-retry.json").unlink(missing_ok=True)
@@ -973,6 +976,11 @@ class Gate:
             self.emit(self.current, "recovery_required")
 
     def serve(self):
+        if self.config.get("aws_transport"):
+            from aws_guard import AwsGuard
+
+            audit = AwsGuard(self.config, self.private, "controller")
+            threading.Thread(target=audit.replay, daemon=True).start()
         if self.current and self.current["phase"] == "applying":
             self.resume_applying()
         elif self.current and self.current["phase"] in {"preparing", "destroying"}:

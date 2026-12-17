@@ -1,6 +1,6 @@
 """Use the AWS plugin for framing, with local control and data endpoints."""
 import contextlib
-from http.client import HTTPSConnection
+from http.client import HTTPException, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -71,13 +71,20 @@ def guarded_stream(guard, region, session):
             try:
                 target = url.path + ("?" + url.query if url.query else "")
                 try:
+                    event = guard.begin("ssmmessages:OpenDataChannel", [session_id], mutation=True)
+                except GuardDenied:
+                    self.send_error(503)
+                    return
+                try:
                     connection.request("GET", target, headers=headers)
                     response = connection.getresponse()
-                except OSError:
-                    guard.audit("ssmmessages:OpenDataChannel", "allow", resources=[session_id], result="transport_error")
+                except (OSError, HTTPException):
+                    guard.finish(event, None, "transport_error")
                     raise
-                guard.audit("ssmmessages:OpenDataChannel", "allow", resources=[session_id],
-                            result="response" if response.status == 101 else "error")
+                request_id = response.getheader("x-amzn-requestid") or response.getheader("x-amz-request-id")
+                if request_id and not re.fullmatch(r"[a-zA-Z0-9-]{12,64}", request_id):
+                    request_id = None
+                guard.finish(event, request_id, "response" if response.status == 101 else "error")
                 if response.status != 101:
                     self.send_error(502)
                     return

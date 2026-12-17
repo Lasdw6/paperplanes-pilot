@@ -1,10 +1,13 @@
 """Customer-owned deployment limits for the provisioner's approved apply."""
 from contextlib import contextmanager
+import fcntl
+from http.client import HTTPException
 from ipaddress import ip_network
 import json
 import re
 import subprocess
 import time
+from uuid import uuid4
 
 from fleet_gate import encoded, read, write
 
@@ -118,33 +121,65 @@ class AwsGuard:
             status, _, body = http_aws("logs", self.deployment["region"], instance_credentials(), "POST", "/", headers, payload)
             if status != 200 or json.loads(body or "{}").get("rejectedLogEventsInfo"):
                 raise ValueError("CloudWatch rejected events")
-        except (OSError, ValueError) as cause:
+        except (OSError, HTTPException, ValueError) as cause:
             raise GuardDenied("audit_unavailable", "The customer CloudWatch audit stream is unavailable.") from cause
 
-    def audit(self, operation, decision, **fields):
-        self.deliver([self.record(operation, decision, **fields)])
+    def enqueue(self, event):
+        outbox = self.private / "aws-audit-outbox"
+        outbox.mkdir(mode=0o700, exist_ok=True)
+        write(outbox / f"{event['event_id']}-{event['phase']}.json", event)
 
-    def audited_apply(self, command, env, cwd):
-        # Pin the diagnostic format with the Terraform/provider versions. Raw diagnostics
-        # stay in a process pipe; CloudWatch gets only the fields selected below.
-        process = subprocess.run(command, check=False, timeout=1800, capture_output=True, text=True,
-                                 cwd=cwd, env={**env, "TF_LOG": "JSON"})
-        records = []
-        for line in process.stderr.splitlines():
+    def flush(self):
+        outbox = self.private / "aws-audit-outbox"
+        if not outbox.is_dir():
+            return
+        with (outbox / "delivery.lock").open("a", encoding="ascii") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            now = int(time.time() * 1000)
+            for path in sorted(outbox.glob("*.json")):
+                event = read(path)
+                if event["result"] == "dispatch_pending":
+                    if event["time_ms"] > now - 120_000:
+                        continue
+                    event = {**event, "result": "response_unknown"}
+                    write(path, event)
+                self.deliver([event])
+                path.unlink()
+
+    def begin(self, operation, resources=(), *, mutation):
+        event = {**self.record(operation, "allow", resources=resources, result="dispatch_pending"),
+                 "event_id": str(uuid4()), "phase": "result"}
+        if mutation:
+            self.enqueue({**event, "phase": "intent", "result": "authorized"})
             try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            response = provider_response(event)
-            if response:
-                operation, request_id, resource_ids, result = response
-                records.append(self.record(operation, "allow", request_id=request_id, resources=resource_ids, result=result))
-        for offset in range(0, len(records), 100):
-            self.deliver(records[offset:offset + 100])
-        if not records:
-            self.audit("fleet.apply", "allow", result="provider_observations_unavailable")
-        process.check_returncode()
-        return process.stdout
+                self.flush()
+            except GuardDenied:
+                self.enqueue({**event, "result": "not_dispatched", "error_code": "audit_unavailable"})
+                raise
+            event["time_ms"] = int(time.time() * 1000)
+        self.enqueue(event)
+        return event
+
+    def replay(self):
+        while True:
+            try:
+                self.flush()
+            except GuardDenied:
+                pass
+            time.sleep(30)
+
+    def finish(self, event, request_id, result):
+        self.enqueue({**event, "time_ms": int(time.time() * 1000), "request_id": request_id, "result": result})
+        try:
+            self.flush()
+        except GuardDenied:
+            # The request already ran. Keep its result for replay and return the AWS response.
+            pass
+
+    def audit(self, operation, decision, **fields):
+        self.enqueue({**self.record(operation, decision, **fields), "event_id": str(uuid4()),
+                      "phase": "denial" if decision == "deny" else "result"})
+        self.flush()
 
     def ec2(self, env, operation, args, resources=()):
         if operation not in {"describe-images", "describe-instances"}:
@@ -155,7 +190,9 @@ class AwsGuard:
             raise GuardDenied("aws_unavailable", "The controller could not verify AWS capacity or AMI ownership.") from error
 
     def host_call(self, env, service, operation, args):
-        private_key_read = (self.config.get("aws_transport") and self.config.get("test_runtime_key_parameter")
+        if not self.config.get("aws_transport"):
+            raise GuardDenied("operation", "The guarded AWS transport is required for host operations.")
+        private_key_read = (self.config.get("test_runtime_key_parameter")
                             and (service, operation) == ("ssm", "get-parameter"))
         if (service, operation) not in HOST_OPERATIONS and not private_key_read:
             self.audit("fleet.host", "deny", error="operation")
@@ -231,20 +268,4 @@ class AwsGuard:
                 self.audit("fleet.apply", "deny", error=error.code)
             raise
         self.audit("fleet.apply", "allow", resources=[ami])
-
-
-def provider_response(event):
-    if not isinstance(event, dict) or event.get("@message") != "HTTP Response Received":
-        return None
-    service = event.get("rpc.service")
-    operation = event.get("rpc.method")
-    if (not isinstance(service, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9]{0,39}", service)
-            or not isinstance(operation, str) or not re.fullmatch(r"[A-Z][a-zA-Z0-9]{0,63}", operation)):
-        return None
-    request_id = next((event[key] for key in ("http.response.header.x_amzn_requestid", "http.response.header.x_amz_request_id",
-                                               "http.response.header.x_amz_requestid", "http.response.header.requestid")
-                       if isinstance(event.get(key), str) and re.fullmatch(r"[a-zA-Z0-9-]{12,64}", event[key])), None)
-    resource = event.get("tf_aws.resource_attribute.id", "")
-    resource_ids = [resource] if isinstance(resource, str) and EC2_RESOURCE.fullmatch(resource) else []
-    status = event.get("http.status_code")
-    return f"{service}:{operation}", request_id, resource_ids, "error" if isinstance(status, int) and status >= 400 else "response"
+        return creating
