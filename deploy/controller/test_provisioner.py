@@ -122,7 +122,10 @@ class ProvisionerTests(unittest.TestCase):
             self.assertEqual(deployment["endpoint"]["certificate_mode"], "customer-tls")
             policies = {key: {"Version": "2012-10-17", "Statement": []}
                         for key in ("provisioner", "public_endpoint", "runtime_boundary", "backend")}
-            policies["provisioner"]["Statement"].append({"Effect": "Allow", "Action": "route53:CreateHostedZone", "Resource": "*"})
+            policies["provisioner"]["Statement"].extend([
+                {"Effect": "Allow", "Action": "route53:CreateHostedZone", "Resource": "*"},
+                {"Effect": "Allow", "Action": "ec2:Describe*", "Resource": "*"},
+            ])
             return policies
 
         document = template(private_policies, PINS | {"test_private_endpoint": private},
@@ -140,6 +143,12 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("ec2:DescribeInstanceTypeOfferings", ec2_reads["Action"])
         self.assertIn("ec2:DescribeInstances", ec2_reads["Action"])
         self.assertEqual(ec2_reads["Condition"]["StringEquals"]["aws:RequestedRegion"], {"Fn::Sub": "${AWS::Region}"})
+        for role in ("Plan", "Apply"):
+            statements = [statement for name, resource in document["Resources"].items() if name.startswith(role + "Policy")
+                          for statement in resource["Properties"]["PolicyDocument"]["Statement"]]
+            actions = {action for row in statements for action in (row["Action"] if isinstance(row["Action"], list) else [row["Action"]])}
+            self.assertTrue({"ec2:DescribeAddressesAttribute", "ec2:DescribeNetworkAcls"}.issubset(actions))
+            self.assertNotIn("ec2:Describe*", actions)
 
     def test_pilot_release_is_verified_by_bytes_and_digest(self):
         payload = b"reviewed Pilot archive"

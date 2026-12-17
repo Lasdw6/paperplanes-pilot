@@ -29,11 +29,11 @@ HOST = "endpoint-name.invalid"
 OWNER = "local-owner-marker"
 AMI = "ami-aabcdef"
 INSTANCE_TYPE = "ppr-instance-type-marker"
-EC2_READS = ["DescribeAddresses", "DescribeAvailabilityZones", "DescribeImages", "DescribeInstances",
+EC2_READS = ["DescribeAddresses", "DescribeAddressesAttribute", "DescribeAvailabilityZones", "DescribeImages", "DescribeInstances",
              "DescribeInstanceAttribute", "DescribeInstanceCreditSpecifications", "DescribeInstanceStatus",
              "DescribeInstanceTypeOfferings", "DescribeInstanceTypes", "DescribeInternetGateways", "DescribeKeyPairs",
              "DescribeLaunchTemplates", "DescribeLaunchTemplateVersions", "DescribeNatGateways",
-             "DescribeNetworkInterfaces", "DescribeRouteTables", "DescribeSecurityGroupRules", "DescribeSecurityGroups",
+             "DescribeNetworkAcls", "DescribeNetworkInterfaces", "DescribeRouteTables", "DescribeSecurityGroupRules", "DescribeSecurityGroups",
              "DescribeSpotInstanceRequests", "DescribeSpotPriceHistory", "DescribeSubnets", "DescribeTags",
              "DescribeVolumes", "DescribeVpcAttribute", "DescribeVpcs"]
 ELB_READS = ["DescribeListeners", "DescribeListenerAttributes", "DescribeListenerCertificates", "DescribeLoadBalancers",
