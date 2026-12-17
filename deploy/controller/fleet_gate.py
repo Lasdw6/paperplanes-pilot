@@ -78,6 +78,18 @@ def run(*args, cwd=None, env=None, data=None, timeout=1800, stderr=subprocess.DE
                           stdout=subprocess.PIPE, stderr=stderr, check=True).stdout
 
 
+def terraform_apply_failure(stderr):
+    # Terraform can include resource data in its diagnostics. Retain only known failure categories.
+    diagnostic = (stderr or "").lower()
+    if any(text in diagnostic for text in ("context deadline exceeded", "i/o timeout", "timeout awaiting response headers")):
+        return "request_timeout"
+    if any(text in diagnostic for text in ("connection refused", "connection reset by peer", "unexpected eof", "broken pipe")):
+        return "connection_error"
+    if "plugin did not respond" in diagnostic or "plugin crashed" in diagnostic:
+        return "provider_unavailable"
+    return "apply_failed"
+
+
 def read_request(path, config):
     frame = read(path)
     operation = str(uuid.UUID(frame["operation_id"]))
@@ -271,7 +283,7 @@ class Gate:
         return "Scoped runner roles and EC2 VPC creation authorization verified"
 
     def runtime(self, env, *args):
-        output = {"stderr": subprocess.PIPE} if args[0] == "verify-empty" else {}
+        output = {"stderr": subprocess.PIPE} if args[0] in {"apply-approved", "verify-empty"} else {}
         script = Path(__file__).with_name("provisioner_summary.py") if (
             self.config.get("aws_guard") and args[0] == "summary") else "../deployment.py"
         if not self.config.get("aws_transport") and self.config.get("aws_guard") and args[0] == "apply-approved":
@@ -281,8 +293,14 @@ class Gate:
             command = [self.config.get("python", "python3"), "../deployment.py", "--profile", env["AWS_PROFILE"], *map(str, args)]
             return guard.audited_apply(command, env, self.root)
         with self.guarded_env(env) as scoped:
-            return run(*self.scoped_command(self.config.get("python", "python3"), script, "--profile", env["AWS_PROFILE"], *map(str, args)),
-                       cwd=self.root, env=scoped, **output)
+            try:
+                return run(*self.scoped_command(self.config.get("python", "python3"), script, "--profile", env["AWS_PROFILE"], *map(str, args)),
+                           cwd=self.root, env=scoped, **output)
+            except subprocess.CalledProcessError as error:
+                if args[0] == "apply-approved":
+                    print(encoded({"operation_id": self.current["operation_id"],
+                                   "terraform_failure": terraform_apply_failure(error.stderr)}), flush=True)
+                raise
 
     def terraform(self, env, *args):
         with self.guarded_env(env) as scoped:

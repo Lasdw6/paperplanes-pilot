@@ -17,6 +17,17 @@ import fleet_host_remote
 
 
 class GateTests(unittest.TestCase):
+    def test_apply_failure_reports_the_category_without_terraform_stderr(self):
+        gate = Gate.__new__(Gate)
+        gate.config = {}
+        gate.root = Path(".")
+        gate.current = {"operation_id": "approved-operation"}
+        failed = subprocess.CalledProcessError(1, ["terraform"], stderr="sensitive value\nError: context deadline exceeded")
+        with patch("fleet_gate.run", side_effect=failed), patch("builtins.print") as report:
+            with self.assertRaises(subprocess.CalledProcessError):
+                gate.runtime({"AWS_PROFILE": "apply"}, "apply-approved", "plan.tfplan")
+        report.assert_called_once_with('{"operation_id":"approved-operation","terraform_failure":"request_timeout"}', flush=True)
+
     def test_bundled_host_helper_uses_the_checksum_pinned_controller_environment(self):
         with tempfile.TemporaryDirectory() as scratch:
             base = Path(scratch)
