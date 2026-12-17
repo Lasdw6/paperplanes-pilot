@@ -80,12 +80,16 @@ def configure(config, bundle, user):
     write_json(aws_home / "release.json", pins["module_commit"])
     mirror = aws_home / "terraform-provider-mirror"
     if not mirror.exists():
+        terraform_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "TF_IN_AUTOMATION": "1",
+                         "AWS_EC2_METADATA_DISABLED": "true", "HOME": str(aws_home)}
+        # Resolve the bundled local child module before asking Terraform for its providers.
+        subprocess.run(["/usr/local/bin/terraform", "get", "-no-color"], cwd=ROOT, check=True,
+                       timeout=60, stdout=subprocess.DEVNULL, env=terraform_env)
         with tempfile.TemporaryDirectory(dir=aws_home) as scratch:
             target = Path(scratch) / "mirror"
             subprocess.run(["/usr/local/bin/terraform", "providers", "mirror", "-platform=linux_amd64", str(target)],
                            cwd=ROOT, check=True, timeout=300, stdout=subprocess.DEVNULL,
-                           env={"PATH": "/usr/local/bin:/usr/bin:/bin", "TF_IN_AUTOMATION": "1",
-                                "AWS_EC2_METADATA_DISABLED": "true", "HOME": str(aws_home)})
+                           env=terraform_env)
             os.rename(target, mirror)
     atomic_write(aws_home / "terraform.rc", f'provider_installation {{\n  filesystem_mirror {{ path = "{mirror}" }}\n}}\n'.encode())
     ssh = aws_home / "operator"
