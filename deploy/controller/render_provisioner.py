@@ -527,6 +527,9 @@ def main():
             or host_pilot["tag"] != "v" + PILOT_VERSION
             or host_pilot["archive_sha256"] != pins["pilot_artifact"]["sha256"]):
         parser.error("pin runtime alpha.17 and the exact reviewed Pilot archive for both controller and host")
+    for field in ("profile_revision", "build_digest"):
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", pins["deployment"].get(field, "")):
+            parser.error(f"{field} must be a lowercase SHA-256 pin")
     # A build cannot substitute authenticated draft assets or locally built binaries.
     pilot = download(pin_from(pins))
     module = external_module(args.runtime_tree, args.runtime_commit)
