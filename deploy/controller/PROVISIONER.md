@@ -1,6 +1,6 @@
 # AWS provisioner controller v2
 
-The connection stack installs Pilot v0.1.0-alpha.5, Terraform 1.14.3, the pinned
+The deployment stack installs Pilot v0.1.0-alpha.5, Terraform 1.14.3, the pinned
 runtime module and the fleet approval gate. It creates a customer-owned
 SSE-S3 bucket with versioning, public access blocking, a TLS-only policy and
 native S3 state locking. The controller has no inbound access.
@@ -62,6 +62,82 @@ Terraform plan. The customer approves the saved manifest with the enrolled
 passkey. The root gate verifies that assertion against its AWS-side trust pin
 and checks the state lineage, serial and saved plan hash before applying.
 
+### AWS guardrails and audit
+
+CloudFormation pins the operating region, one On-Demand or Spot host, the
+release-reviewed instance type and the AMI ID. `AllowedAmiOwners` is a
+comma-separated list of AWS account IDs. Its default is Canonical's commercial
+AWS account. `RuntimeVpcCidr` sets the private VPC. The saved plan must use the
+private host subnet and host security group created for that VPC. The guard checks
+the installation's `PaperplanesDeployment`, `Name` and `ppr.owner` tags, the
+regional tagged host inventory, and a persistent `MaxAppliesPerHour` limit. The
+default permits two approved apply attempts per hour. The default AWS mutation
+rate is 300 requests per minute, shared across processes by the controller.
+CFN updates to bootstrap
+pin values should be reviewed as controller replacements.
+
+The stack binds the IAM runner's launch permissions to the selected type, region,
+AMI and installation tags. The plan role reads state and writes or releases its
+lock. The bootstrap role can seed only an absent state object with an empty,
+conditional write. The apply role can launch resources, and the separate
+teardown role can destroy reviewed resources without launch permissions. Only
+the controller role can write to the `controller` audit stream. The Console
+links to `/paperplanes/<stack-name>/audit`.
+
+Terraform, its S3 backend, and the controller's AWS CLI use loopback SDK
+endpoints. The controller checks each operation against the applicable IAM
+role's action list before it signs and sends the request. It checks the exact
+S3 state and lock keys, the configured region, and the launch type, AMI,
+count, network and tags. The launch template must be a numbered version
+owned by the installation and may supply only the required resource tags.
+Immediately before dispatching a launch, the broker counts live tagged hosts
+and conditionally reserves the installation's host slot in its versioned S3
+state bucket. This ledger binds the launch to the approved manifest, the saved
+plan hash and the approved host count. The broker checks the expiry again just
+before dispatch and enforces the approved On-Demand or one-time Spot market.
+Teardown releases the slot only for a confirmed matching instance ID and
+preserves the consumed approval. If the launch outcome is unknown, check EC2
+inventory for the installation tags and use the approved abandoned-fleet
+cleanup path if the controller cannot confirm the launch. Public ACM requests
+can include the exact runtime hostname as their sole SAN and must apply
+installation tags at creation. The broker records the returned ARN in S3 and
+checks it before any later certificate tag or delete request.
+Terraform and the AWS CLI run with synthetic
+credentials in a systemd scope that can reach only loopback. Bootstrap verifies
+that the scope blocks access to EC2 metadata. Terraform providers are fetched
+into a local mirror before the scope starts. The runtime keeps the pinned
+Terraform lock file.
+
+Session Manager control requests use the same broker. Host bootstrap and
+host-key reads use the versioned stack SSM document with an enumerated
+`Operation` parameter. SSH sessions use the AWS SSH document on port 22.
+The plugin uses a
+single-use loopback WebSocket that forwards only the AWS-returned session at
+the regional `ssmmessages` endpoint. The SSH host key still authenticates the
+runtime. The broker retains the input, credentials and AWS responses in memory.
+The audit event contains `time_ms`, `op`, `request_id`, `resource_ids`,
+`guard_decision`, `caller`, `error_code`, and `result`. The caller is the Console
+fleet operation UUID when a fleet operation is active. SSM parameter names are
+represented by their SHA-256 digests. Before a mutation can reach AWS,
+CloudWatch must acknowledge its `intent` record. An audit delivery failure at
+that step refuses the mutation. The following `result` shares the `event_id`
+and records the AWS request ID when available. Reads emit one `result`, and
+rejected requests emit a `denial`. The controller writes results and denials
+to a local outbox and retries delivery after an interruption. Consumers
+deduplicate CloudWatch retries by `(event_id, phase)`. The controller records
+a pending result on disk before sending an intent. If the response is lost,
+the pending result ages into `response_unknown` once its request lease is no
+longer held. A slow request keeps the lease until it records a result or exits.
+
+The broker uses IMDSv2 to get its own identity. The audit stream writer has
+access to the one stream and its delivery calls end the audit chain. It cannot
+audit its own write recursively. AWS CloudFormation performs stack creation
+and AWS's SSM Agent on the runtime maintains its service channels using its
+dedicated IAM role. Those managed service calls occur outside the controller.
+During Connect, the Console sends the STS proof and describes the role-only
+stack before a controller or its CloudWatch stream exists. Setup verification
+and launch evidence reads from Console use the separate stack status role.
+
 The runtime Pilot policy advertises sandbox creation for the pinned profile.
 The hosted controller path checks the locally enrolled host and profile
 authority. Hosted data tokens and DPoP bind command access to one sandbox
@@ -77,7 +153,10 @@ exact reviewed manifest to the stack's `TeardownApprovalParameter` using your
 AWS identity. The controller can read that parameter. Only the customer's
 AWS identity can write it. Keep the controller enrolled while the gate acquires
 the runtime teardown fence, destroys the approved resources, verifies the
-original cleanup receipt, and revokes the runtime host certificate. Wait until
+original cleanup receipt, and revokes the runtime host certificate. If the
+Runtime reports tagged volumes or interfaces, Fleet confirms that each one is
+still attached to the CloudFormation controller and set to delete on
+termination before it can verify teardown. Wait until
 Fleet shows **Teardown verified** (`empty`), then select **Retire controller**
 in Settings. For a managed endpoint,
 verify public DNS no longer delegates to the Route 53 nameserver set (the
@@ -91,10 +170,65 @@ gone. Use the reviewed stack ARN with:
 python3 deploy/controller/delete_provisioner.py --profile customer --stack-arn "$stack_arn"
 ```
 
+Fleet publishes `empty` only after the runtime verifies the post-destroy state
+and the controller verifies live AWS inventory. Initial teardown and recovery
+use the same verification. A durable `empty` result is published after the
+progress snapshot and has a matching check ID in its per-check snapshot.
+A restart discards an `empty` result whose snapshot cannot be verified. The teardown role reads the exact CloudFormation
+stack and its S3 evidence versions through the guarded, audited AWS transport.
+Incomplete evidence, including a pending ACM request, blocks completion.
+
 The cleanup tool verifies empty Terraform state and tagged runtime inventory,
 asks for the exact ARN, stops the controller, clears state versions, deletes
 the stack and rechecks its tracked resources and the runtime tags. It writes
-`aws-cleanup-audit.json` only after those checks pass.
+`aws-cleanup-audit.json` only after those checks pass. The audit log group and
+stream survive stack deletion or replacement. Their events expire after
+`AuditRetentionDays` (30 days by default). Delete the retained group manually
+once you no longer need it.
+
+### Recover teardown during an audit outage
+
+Teardown mutations, including Terraform state and lock writes, pause whenever
+the controller cannot get a CloudWatch acknowledgement. Some resources may
+already have been removed when an outage starts. Restore access to the stack's
+`controller` stream and verify the controller's clock and IAM writer role.
+Once audit delivery resumes, use Fleet to reconcile the teardown against live
+inventory. Review and approve a fresh teardown manifest if Fleet requires one.
+
+CloudWatch can reject older events after its ingestion or retention window
+closes. The controller preserves those records in
+`/var/lib/paperplanes-fleet-ops/private/aws-audit-dead-letter/` and continues
+replaying the outbox. For another persistent rejection, inspect the matching
+historical JSON file in the root-only `aws-audit-outbox/` directory. If you
+confirm that CloudWatch cannot ingest it, record the reason in your incident
+notes and move that specific record to the dead-letter directory:
+
+```sh
+sudo python3 /usr/local/lib/pilot/fleet_gate.py --acknowledge-audit-event "$event_id" --audit-phase "$phase"
+```
+
+Use `intent`, `result` or `denial` for the phase. Preserve dead-letter records
+with your teardown evidence. Each new mutation still requires its own CloudWatch
+acknowledgement.
+
+For manual cleanup, use the Console's emergency revoke and approved
+abandoned-fleet flow below. In the AWS console, open the deployment's account
+and region. Compare the saved teardown manifest with Resource Groups Tag
+Editor and the individual service inventories. Match `PaperplanesDeployment`,
+`ppr.owner` and the recorded resource IDs before deleting resources. After
+reviewing sandbox data and retained disks, terminate the EC2 host, cancel its
+Spot request, and remove its EBS volumes and networking resources. Delete
+the installation's load balancer and target groups before deleting its
+ACM certificate, subnets or security groups. Remove its NAT gateway, release
+its Elastic IPs, detach the internet gateway, and clear its routes and VPC.
+Remove the installation's runtime IAM instance profile and role, and review
+any runtime logs and exact DNS records listed in the manifest. For a BYO DNS
+zone, remove the installation's records and leave the zone in place.
+
+After runtime inventory is empty, preserve the state and audit evidence you
+need and remove the provisioner stack using the approved cleanup command
+below. The stack owns the controller and its backend; the audit group and
+stream are retained.
 
 CloudFormation owns `StatusRole` and `ManagedRuntimeZone` in the provisioner
 stack. If someone deletes the stack directly while the controller is still
@@ -124,11 +258,45 @@ removing the provisioner stack. Once the tagged inventory is empty, use the
 same reviewed stack ARN and append `--abandoned-fleet` to the cleanup command.
 Pass `--console-origin` and an account access key via `--access-key`, or set
 `PPR_CONSOLE_ORIGIN` and `PPR_ACCESS_KEY`. The console must confirm approved
-abandonment for the exact stack. The tool checks tagged inventory, the exact
-runtime IAM role and instance profile, and the runtime records in configured
-BYO Route 53 zones. It reports remaining resources for manual removal and
-allows stale Terraform state after those checks pass. The existing managed
-DNS clearance and stack ARN confirmation still apply.
+abandonment for the exact stack. The tool checks tagged inventory and looks up
+recorded IDs directly using versioned Terraform state and the controller's
+launch and certificate ledgers. It also checks the exact runtime IAM role,
+instance profile and records in configured BYO Route 53 zones. The operator
+profile needs permission to list, read and delete S3 object versions and to
+inspect live EC2, ACM, CloudFormation, IAM, and Route 53 resources. The
+inventory checks the stack's physical VPCs and subnets and any live VPC that
+matches the runtime CIDR in CloudFormation. It checks instances, ENIs, attached
+EBS volumes, and associated Elastic IPs regardless of tags. Detached EBS volumes
+and unassociated Elastic IPs are checked through recorded IDs and deployment
+tags. The tool confirms EC2 tag matches by ID so a stale tag-index entry can
+clear only after EC2 confirms the resource is gone. An ambiguous VPC with the
+same CIDR needs manual review. The tool also
+checks ACM primary names and SANs, even when the certificate ledger has no ARN.
+
+Before stopping the controller, the tool durably records every discovered
+identity and the S3 version fingerprint in the versioned cleanup journal. On
+resume it rechecks every saved identity, including volumes and interfaces that
+have since detached. New controller volumes and interfaces are tagged at
+launch with the stack ARN and deployment name. Cleanup scans both tags
+independently across all Availability Zones in the stack's region.
+
+A surviving delete marker makes the S3 history incomplete. The sole exception
+is a marker on the exact `terraform.tfstate.tflock` object for the installation,
+and only when its `terraform.tfstate` object has no delete markers. Unresolved
+EC2 launches or ACM requests and unreadable sources also prevent certification.
+
+If cleanup stops before the purge, rerun it with the same output path. Cleanup
+can continue when the journal schema is supported, the S3 version history
+matches, and all saved identities pass live inventory. The journal digest
+binds the runtime, attachment, and stack identities to the backend version
+fingerprint. A missing journal requires manual review when the controller
+is no longer running or pending, or CloudFormation shows a deletion. An
+older or unknown schema or a digest mismatch also requires manual review. If the controller still exists, the
+tool runs live discovery again and reports what it finds. Preserve the
+original journal and surviving AWS evidence. Managed DNS mode, hostname and
+zone come from CloudFormation. The Console must confirm clearance and the
+authoritative parent must have no remaining delegation for that hostname,
+including on resume.
 
 ## Build a release
 
@@ -142,6 +310,12 @@ a release pins JSON document with these fields:
 - `pilot_artifact` with `version` set to `v0.1.0-alpha.5`, exact `bytes` and
   lowercase `sha256` from the reviewed release artifact.
 - `runtime_amis` mapping supported regions to reviewed Canonical Ubuntu AMI IDs.
+- Optional `instance_types` mapping reviewed instance types to `nested` or
+  `metal`. Include the default `deployment.instance_type` and verify each type
+  is priced by the pinned runtime module and the Console catalog.
+  The On-Demand C8i defaults include `c8i.2xlarge` and `c8i.4xlarge`. The
+  16 GiB instance uses the pinned agent profile with `start.pool_size=2` before
+  runtime installation. Its Ohio compute price is $0.37484 per hour.
 - `deployment` with the fixed runtime contract fields. Include contract version
   1, host count 1, instance type, virtualization, purchase, sandbox volume and
   capacity, VPC CIDR, management and guest egress, runtime and Pilot artifact
@@ -165,14 +339,29 @@ before uploading. The installer verifies the bundle, the inner Pilot
 archive and Terraform against their respective pins. The bundle includes
 the hash-pinned Linux Python wheels' contents for manifest validation.
 
-For a disposable acceptance run, render with `--test-origin` pointing to an
-isolated console's Pilot gateway with end-to-end mTLS. Use AWS profile
-`baselayer` in `us-east-2`, a dedicated installation tag and a separate
-`test.run.paperplanes.sh` or `run-test.paperplanes.sh` DNS namespace.
-Exercise readiness, preflight, passkey approval, hosted API create with the
-customer key and direct runtime exec. Record the time from stack launch to the
-first command. Verify Cloudflare has zero test delegation records and add
-that evidence to the generated AWS cleanup audit after the approved teardown.
+For a disposable acceptance run in the `pprplanes` profile and `us-east-2`,
+use a dedicated tagged `t3.small` for the Console and gateway. Allow inbound
+TCP 443 to the gateway and restrict the separate Console HTTPS port to the
+operator's IPv4 address. Set `--test-origin` to the instance's EC2 public DNS
+name and `--test-gateway-ca` to the public CA certificate that signed its TLS
+certificate. The controller and host still use their separate mTLS client
+identities.
+
+Use `--test-run ppr-accept-<eight-hex-digits>` and
+`--test-private-runtime-certificate` with a server certificate for
+`runtime.<run>.test` signed by the same CA. Store its key in the run's
+SecureString at `/paperplanes/acceptance/<run>/tls-key`. The controller's
+scoped HostRole reads the key through the guarded transport, and the runtime
+uses local name resolution inside its VPC. From an SSM session on that host,
+exercise sandbox create, exec, files and delete with the test CA. The private
+test template grants no Route 53 or ACM permissions. Public HTTPS and managed
+DNS are outside this run's scope.
+
+Record timings from Connect to the first sandbox. Tag test resources
+`ppr.test=<run>`. The 12 On-Demand vCPU limit covers the staging `t3.small`,
+one `t3.small` controller and one `c8i.2xlarge` runtime. Use trap-based cleanup
+and audit `us-east-2`, `us-east-1` and `us-west-2`, including the staging
+network, keys, certificates and parameter.
 
 See [FLEET.md](FLEET.md) for the manual controller and recovery procedures.
 

@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import pwd
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
@@ -56,17 +57,22 @@ def write_json(path, value):
     atomic_write(path, json.dumps(value, separators=(",", ":")).encode())
 
 
+def install_controller_files(bundle):
+    private_directory(LIB, 0o755)
+    for name in ("aws_guard.py", "aws_transport.py", "bootstrap.py", "cleanup_inventory.py", "fleet_gate.py", "fleet_diagnostics.py",
+                 "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py",
+                 "ssm_transport.py", "managed_dns.py"):
+        atomic_write(LIB / name, (bundle / name).read_bytes(), 0o755 if name == "fleet_host.py" else 0o644)
+    for name in ("pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot-controller-imds.service"):
+        atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
+
+
 def configure(config, bundle, user):
     private_directory(STATE, 0o750, gid=user.pw_gid)
     private_directory(STATE / "inbox", 0o700, user.pw_uid, user.pw_gid)
     private_directory(STATE / "private", 0o700)
     shutil.copytree(bundle / "python", STATE / "private/python", dirs_exist_ok=True)
-    private_directory(LIB, 0o755)
-    for name in ("fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh",
-                 "managed_dns.py"):
-        atomic_write(LIB / name, (bundle / name).read_bytes(), 0o755 if name == "fleet_host.py" else 0o644)
-    for name in ("pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot-controller-imds.service"):
-        atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
+    install_controller_files(bundle)
 
     pins = json.loads((bundle / "release.json").read_bytes())
     aws_home = STATE / "private"
@@ -77,6 +83,20 @@ def configure(config, bundle, user):
                 package.extractall(scratch, filter="data")
             os.rename(scratch, module)
     write_json(aws_home / "release.json", pins["module_commit"])
+    mirror = aws_home / "terraform-provider-mirror"
+    if not mirror.exists():
+        terraform_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "TF_IN_AUTOMATION": "1",
+                         "AWS_EC2_METADATA_DISABLED": "true", "HOME": str(aws_home)}
+        # Resolve the bundled local child module before asking Terraform for its providers.
+        subprocess.run(["/usr/local/bin/terraform", "get", "-no-color"], cwd=ROOT, check=True,
+                       timeout=60, stdout=subprocess.DEVNULL, env=terraform_env)
+        with tempfile.TemporaryDirectory(dir=aws_home) as scratch:
+            target = Path(scratch) / "mirror"
+            subprocess.run(["/usr/local/bin/terraform", "providers", "mirror", "-platform=linux_amd64", str(target)],
+                           cwd=ROOT, check=True, timeout=300, stdout=subprocess.DEVNULL,
+                           env=terraform_env)
+            os.rename(target, mirror)
+    atomic_write(aws_home / "terraform.rc", f'provider_installation {{\n  filesystem_mirror {{ path = "{mirror}" }}\n}}\n'.encode())
     ssh = aws_home / "operator"
     if not ssh.exists():
         run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(ssh))
@@ -100,16 +120,16 @@ def configure(config, bundle, user):
     private_directory(aws, 0o700)
     profile_config = []
     authority = {}
-    for phase in ("plan", "apply", "host"):
+    for phase in ("plan", "bootstrap", "apply", "teardown", "host"):
         role = config[phase + "_role"]
         profile_config.append(f"[profile {phase}]\nrole_arn = {role}\ncredential_source = Ec2InstanceMetadata\nregion = {region}\n")
-        authority[phase] = {"profile": phase,
+        authority[phase] = {"profile": phase, "role_arn": role,
                             "session_arn_prefix": f"arn:aws:sts::{account}:assumed-role/{role.rsplit('/', 1)[1]}"}
-    authority["teardown"] = authority["apply"]
     atomic_write(aws / "config", "\n".join(profile_config).encode())
 
     deployment = pins["deployment"] | {
         "name": name, "owner": config["console_account"], "account_id": account, "region": region,
+        "instance_type": config["instance_type"], "virtualization": config["virtualization"], "vpc_cidr": config["vpc_cidr"],
         "ami_id": pins["runtime_amis"][region], "ssh_public_key": ssh_public_key,
         "availability_zones": config["zones"].split(","),
         "runtime_permissions_boundary_arn": config["runtime_boundary"],
@@ -118,6 +138,11 @@ def configure(config, bundle, user):
         "state": {"bucket": config["state_bucket"], "key": f"installations/{name}/terraform.tfstate",
                   "region": region, "use_lockfile": True},
     }
+    private = pins.get("test_private_endpoint")
+    if config["endpoint_mode"] == "private":
+        if not private or private["hostname"] != config["hostname"] or config["zone_id"] or not config.get("gateway_ca"):
+            raise ValueError("private acceptance endpoint does not match the release bundle")
+        deployment["endpoint"] = {"mode": "private", "hostname": config["hostname"], "certificate_mode": "customer-tls"}
     managed_dns = config["endpoint_mode"] == "managed"
     if managed_dns:
         deployment["endpoint"]["managed_public_zone"] = True
@@ -128,25 +153,62 @@ def configure(config, bundle, user):
         "teardown_parameter": config["teardown_parameter"],
         "deployment": deployment, "authority": authority, "aws_home": str(aws_home), "passkeys": str(passkeys),
         "host_helper": str(LIB / "fleet_host.py"),
+        "host_document": config["host_document"],
+        "aws_transport": pins["aws_transport"],
+        "aws_guard": {
+            "regions": [region], "instance_types": [config["instance_type"]], "max_hosts": 1,
+            "vpc_cidr": config["vpc_cidr"], "ami_owners": config["ami_owners"].split(","),
+            "required_tags": {"PaperplanesDeployment": name, "Name": name, "ppr.owner": config["console_account"]},
+            "applies_per_hour": int(config["applies_per_hour"]), "mutations_per_minute": int(config["mutations_per_minute"]),
+            "log_group": config["audit_log"],
+        },
     }
-    write_json(CONF / "fleet-gate.json", document)
-    write_json(CONF / "fleet-host.json", {
+    host_config = {
         **authority["host"], "ssh_key": str(ssh), "gateway_url": config["origin"],
+        **({"gateway_ca": config["gateway_ca"]} if config.get("gateway_ca") else {}),
         "controller_cert": str(CONF / "pilot-client.pem"), "controller_key": str(CONF / "pilot-client.key"),
         "trust_file": str(link_trust), "trust_sha256": config["host_trust_sha256"],
         "spot_ceiling_hourly_usd": pins.get("spot_ceiling_hourly_usd"),
-    })
+    }
+    if private:
+        document["test_runtime_key_parameter"] = private["key_parameter"]
+        document["aws_guard"]["required_tags"]["ppr.test"] = private["tag"]
+        certificate, key = CONF / "runtime-certificate.pem", CONF / "runtime-tls.key"
+        atomic_write(certificate, (bundle / "runtime-certificate.pem").read_bytes())
+        host_config["private_tls"] = {"certificate": str(certificate), "key": str(key), "trust_ca": config["gateway_ca"]}
+    write_json(CONF / "fleet-gate.json", document)
+    write_json(CONF / "fleet-host.json", host_config)
     manifest = aws_home / "installation.json"
     write_json(manifest, {"deployment": deployment})
     sys.path.insert(0, str(LIB))
     from fleet_gate import Gate
     from fleet_host import Host
+    from aws_transport import isolated_command
+
+    # systemd can ignore IP filtering when the kernel cannot load the cgroup program.
+    # Probe the known-local metadata address from both sides before enrolling a runner.
+    with socket.create_connection(("169.254.169.254", 80), timeout=2):
+        pass
+    probe = ("import socket,sys; s=socket.socket(); s.settimeout(1); "
+             "sys.exit(1 if s.connect_ex(('169.254.169.254', 80)) == 0 else 0)")
+    subprocess.run(isolated_command([sys.executable, "-c", probe]), check=True, timeout=10)
 
     gate = Gate(document)
     env = gate.environment("plan")
     gate.runtime(env, "compile-manifest", manifest)
-    gate.runtime(env, "seed-state", manifest)
-    Host(document, json.loads((CONF / "fleet-host.json").read_bytes())).trust()
+    bootstrap_env = gate.environment("bootstrap")
+    gate.runtime(bootstrap_env, "seed-state", manifest)
+    gate.aws_transport(bootstrap_env).seed_control()
+    host = Host(document, host_config)
+    if private:
+        parameter = host.aws("ssm", "get-parameter", "--name", private["key_parameter"], "--with-decryption")["Parameter"]
+        if parameter.get("Type") != "SecureString" or parameter.get("Name") != private["key_parameter"]:
+            raise ValueError("the test runtime TLS key must be stored as a SecureString")
+        atomic_write(key, parameter["Value"].encode())
+        run("openssl", "verify", "-CAfile", config["gateway_ca"], "-verify_hostname", config["hostname"], str(certificate))
+        if run("openssl", "x509", "-in", str(certificate), "-noout", "-pubkey") != run("openssl", "pkey", "-in", str(key), "-pubout"):
+            raise ValueError("the test runtime certificate and TLS key do not match")
+    host.trust()
 
 
 def main():
@@ -160,6 +222,11 @@ def main():
     user = pwd.getpwnam("pilot")
     if not (CONF / "fleet-enabled").exists():
         private_directory(CONF, 0o750, gid=user.pw_gid)
+        bundled_ca = bundle / "gateway-ca.pem"
+        if bundled_ca.is_file():
+            ca_file = CONF / "gateway-ca.pem"
+            atomic_write(ca_file, bundled_ca.read_bytes(), 0o640, user.pw_gid)
+            config["gateway_ca"] = str(ca_file)
         install_release(bundle)
         configure(config, bundle, user)
         if not (CONF / "pilot.toml").exists():

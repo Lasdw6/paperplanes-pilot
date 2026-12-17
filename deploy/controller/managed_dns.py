@@ -128,7 +128,7 @@ def check_delegation(report, run):
     return "Public DNS delegates to the four customer Route 53 nameservers"
 
 
-def assert_parent_delegation_removed(hostname, expected, run, deadline_unix, parent_zone=None):
+def assert_parent_delegation_removed(hostname, run, deadline_unix, parent_zone=None):
     """Require parent NS removal at the zone apex authoritative nameservers."""
     if deadline_unix is None:
         raise ValueError("Parent delegation clear deadline is required")
@@ -137,9 +137,7 @@ def assert_parent_delegation_removed(hostname, expected, run, deadline_unix, par
     if parent_zone != ZONE_APEX:
         raise ValueError("Managed DNS parent zone does not match the configured apex")
     parent_ns = parent_zone_nameservers(parent_zone, run)
-    live = authoritative_delegation(hostname, parent_ns, run)
-    remaining = live.intersection({_normalize(item) for item in expected})
-    if remaining:
-        raise ValueError("Parent delegation still publishes Route 53 nameservers in public DNS.")
+    if authoritative_delegation(hostname, parent_ns, run):
+        raise ValueError("Parent delegation still publishes nameservers in public DNS.")
     if time.time() < deadline_unix:
         raise ValueError("Parent delegation removal is still inside its safety deadline.")

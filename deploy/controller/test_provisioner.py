@@ -1,18 +1,26 @@
 """Offline checks for the rendered v2 controller and its diagnostics."""
+import ast
+from contextlib import nullcontext
 from hashlib import sha256
 import io
 import json
 from pathlib import Path
+from random import Random
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
+from uuid import uuid4
 
-from fleet_diagnostics import candidate_for, checks, supported
-from delete_provisioner import cleanup
+from fleet_diagnostics import candidate_for, checks, state_backend, supported
+from cleanup_inventory import CONTROLLER_STACK_TAG, inspect_backend, live_inventory
+from delete_provisioner import JOURNAL_SCHEMA_VERSION, cleanup, journal_digest
+from fleet_gate import Gate, digest, encoded, write
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
-from render_provisioner import AMI, REGION, REVISION, template
+import provisioner_bootstrap
+from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, template
 
 
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
@@ -26,11 +34,266 @@ def policy_fixture(deployment):
                 for key in ("provisioner", "public_endpoint", "runtime_boundary", "backend")}
     policies["provisioner"]["Statement"] = [{
         "Effect": "Allow", "Action": ["ec2:RunInstances"], "Resource": [f"arn:aws:ec2:{REGION}::image/{AMI}"],
-    }]
+    }, {"Effect": "Allow", "Action": ["ec2:TerminateInstances", "ec2:ModifyInstanceAttribute"],
+        "Resource": f"arn:aws:ec2:{REGION}:{ACCOUNT}:instance/*",
+        "Condition": {"StringEquals": {"aws:ResourceTag/PaperplanesDeployment": NAME}}}]
+    state = f"arn:aws:s3:::{BUCKET}/{deployment['state']['key']}"
+    policies["backend"]["Statement"] = [
+        {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"], "Resource": state},
+        {"Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"], "Resource": state + ".tflock"},
+    ]
     return policies
 
 
+class CleanupAws:
+    account = "123456789012"
+    region = "us-east-2"
+    attempt = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+    arn = f"arn:aws:cloudformation:{region}:{account}:stack/ppr-onboard-{attempt}/{attempt}"
+    name = "ppr-" + attempt.replace("-", "")[:16]
+    bucket = "fixture-state"
+    controller, host = "i-0123456789abcdef0", "i-0123456789abcdef1"
+    vpc = "vpc-0123456789abcdef2"
+    management_vpc = "vpc-0123456789abcdef3"
+    management_subnet = "subnet-0123456789abcdef3"
+    cidr = "10.40.0.0/16"
+    cert = f"arn:aws:acm:{region}:{account}:certificate/01234567-89ab-4cde-8fab-0123456789ab"
+    state_key = f"installations/{name}/terraform.tfstate"
+    launch_key = f"installations/{name}/controller-launch.json"
+    cert_key = f"installations/{name}/controller-certificate.json"
+
+    def __init__(self, mode="byo"):
+        self.hostname = f"p-{'d' * 32}.run.paperplanes.sh" if mode == "managed" else "runtime.example"
+        self.outputs = {"ControllerBootstrapRevision": "pilot-controller-v2", "StateBucket": self.bucket,
+                        "Installation": self.name, "ControllerInstanceId": self.controller,
+                        "RuntimeVpcCidr": self.cidr, "RuntimeHostname": self.hostname}
+        self.parameters = {"RuntimeEndpointMode": mode, "RuntimeHostname": self.hostname, "SetupAttemptId": self.attempt,
+                           "RuntimeVpcCidr": self.cidr}
+        self.resources = {"Controller": ("AWS::EC2::Instance", self.controller),
+                          "StateBucket": ("AWS::S3::Bucket", self.bucket),
+                          "ManagementVpc": ("AWS::EC2::VPC", self.management_vpc),
+                          "ManagementSubnet": ("AWS::EC2::Subnet", self.management_subnet),
+                          "ControllerAuditLog": ("AWS::Logs::LogGroup", "/paperplanes/fixture/audit")}
+        if mode == "managed":
+            self.outputs["ManagedRuntimeZoneId"] = "ZFIXTURE"
+            self.resources["ManagedRuntimeZone"] = ("AWS::Route53::HostedZone", "ZFIXTURE")
+        elif mode == "byo":
+            self.parameters["PublicZoneId"] = "ZFIXTURE"
+        self.status = "CREATE_COMPLETE"
+        self.snapshots = {self.state_key: {"1": ""}, self.launch_key: {"1": {"active": None}},
+                          self.cert_key: {"1": {"arn": None}}}
+        self.marker = False
+        self.old_markers = set()
+        self.network = {}
+        self.controller_details = {}
+        self.controller_state = "running"
+        self.controller_absent = False
+        self.resource_status = {}
+        self.cert_summary = {}
+        self.cert_details = {}
+        self.unreadable = set()
+        self.bucket_exists = True
+        self.live = set()
+        self.named = set()
+        self.tagged = set()
+        self.records = []
+        self.events = []
+        self.checked = set()
+        self.outage = None
+        self.single_attempt_errors = False
+        self.clearance = True
+        self.after = {}
+
+    def record_runtime(self):
+        self.snapshots[self.state_key] = {
+            "1": {"version": 4, "resources": [
+                {"mode": "managed", "type": "aws_vpc", "instances": [{"attributes": {"id": self.vpc}}]},
+                {"mode": "data", "type": "aws_vpc", "instances": [{"attributes": {"id": "vpc-shared"}}]},
+            ]},
+            "2": {"version": 4, "resources": []},
+        }
+        self.snapshots[self.launch_key]["2"] = {"active": {"instance_id": self.host}}
+        self.snapshots[self.cert_key].update({"2": {"arn": self.cert}, "3": {"arn": None}})
+
+    def missing(self, code, operation):
+        diagnostic = f"({code}) when calling the {operation} operation"
+        if self.single_attempt_errors:
+            diagnostic = f"\naws: [ERROR]: An error occurred {diagnostic} (reached max retries: 0)"
+        return subprocess.CalledProcessError(254, ["aws"], stderr=f"{diagnostic}: fixture")
+
+    def console_clearance(self, _origin, _key, attempt, name):
+        self.events.append(("console", "teardown", attempt, name))
+        if not self.clearance:
+            raise ValueError("Console withheld DNS clearance")
+        return self.hostname, 10
+
+    def authoritative(self, hostname, _dig, deadline):
+        self.events.append(("dns", "clearance", hostname, deadline))
+
+    def __call__(self, _profile, _region, service, action, *args):
+        self.events.append((service, action, *args))
+        if action in self.unreadable:
+            raise self.missing("AccessDenied", action)
+        if action == "describe-stacks":
+            return {"Stacks": [{"StackId": self.arn, "StackStatus": self.status, "EnableTerminationProtection": True,
+                                "Outputs": [{"OutputKey": k, "OutputValue": v} for k, v in self.outputs.items()],
+                                "Parameters": [{"ParameterKey": k, "ParameterValue": v} for k, v in self.parameters.items()]}]}
+        if action == "list-stack-resources":
+            return {"StackResourceSummaries": [
+                {"LogicalResourceId": key, "ResourceType": kind, "PhysicalResourceId": physical,
+                 "ResourceStatus": self.resource_status.get(
+                     key, "DELETE_SKIPPED" if key == "ControllerAuditLog" and self.status == "DELETE_COMPLETE" else self.status)}
+                for key, (kind, physical) in self.resources.items()]}
+        if action == "list-object-versions":
+            if not self.bucket_exists:
+                raise self.missing("NoSuchBucket", "ListObjectVersions")
+            return {"Versions": [
+                {"Key": key, "VersionId": version, "IsLatest": version == max(rows) and not (self.marker and key == self.state_key)}
+                for key, rows in self.snapshots.items() for version in rows],
+                "DeleteMarkers": [{"Key": key, "VersionId": "old-marker", "IsLatest": False} for key in self.old_markers]
+                + ([{"Key": self.state_key, "VersionId": "marker", "IsLatest": True}] if self.marker else [])}
+        if action == "get-object":
+            key, version = args[args.index("--key") + 1], args[args.index("--version-id") + 1]
+            value = self.snapshots[key][version]
+            Path(args[-1]).write_text(json.dumps(value) if isinstance(value, dict) else value)
+            return {}
+        if action == "delete-object":
+            self.marker = "--version-id" not in args
+            if self.marker:
+                return {"DeleteMarker": True, "VersionId": "marker"}
+            return {}
+        if action == "delete-objects":
+            if action in self.after:
+                self.after[action]()
+            for item in json.loads(args[-1])["Objects"]:
+                if item["VersionId"] == "old-marker":
+                    self.old_markers.remove(item["Key"])
+                else:
+                    self.snapshots[item["Key"]].pop(item["VersionId"])
+            return {}
+        if action == "describe-instances":
+            if args[0] == "--instance-ids":
+                if args[1] == self.controller and self.controller_absent:
+                    raise self.missing("InvalidInstanceID.NotFound", "DescribeInstances")
+                instance_ids = [args[1]]
+                self.checked.add(args[1])
+                rows = []
+            elif args[1].startswith("Name=tag:Name,"):
+                instance_ids = [self.host] if self.host in self.named else []
+                rows = []
+            else:
+                instance_ids = [self.controller] if self.status != "DELETE_COMPLETE" and (
+                    self.management_vpc in args[1] or self.management_subnet in args[1]) else []
+                rows = self.network.get((action, args[1]), [])
+            return {"Reservations": [{"Instances": rows + [
+                {"InstanceId": instance, "State": {"Name": self.controller_state
+                    if instance == self.controller and self.status != "DELETE_COMPLETE"
+                    else "running" if instance in self.live else "terminated"}}
+                | (self.controller_details if instance == self.controller else {})
+                for instance in instance_ids]}]}
+        ec2_collections = {"describe-vpcs": ("Vpcs", "VpcId"), "describe-subnets": ("Subnets", "SubnetId"),
+                           "describe-security-groups": ("SecurityGroups", "GroupId"),
+                           "describe-security-group-rules": ("SecurityGroupRules", "SecurityGroupRuleId"),
+                           "describe-network-interfaces": ("NetworkInterfaces", "NetworkInterfaceId"),
+                           "describe-volumes": ("Volumes", "VolumeId"), "describe-addresses": ("Addresses", "AllocationId"),
+                           "describe-nat-gateways": ("NatGateways", "NatGatewayId")}
+        if action in ec2_collections:
+            collection, field = ec2_collections[action]
+            rows = list(self.network.get((action, args[1]), []))
+            if action == "describe-vpcs" and args[1] == f"Name=vpc-id,Values={self.vpc}":
+                self.checked.add(self.vpc)
+                if self.vpc in self.live:
+                    rows.append({field: self.vpc})
+            if action == "describe-subnets" and self.management_vpc in args[1] and self.status != "DELETE_COMPLETE":
+                rows.append({field: self.management_subnet})
+            if action == "describe-subnets" and args[1].startswith("Name=subnet-id,") and self.management_subnet in args[1] and (
+                    self.status != "DELETE_COMPLETE"):
+                rows.append({field: self.management_subnet})
+            return {collection: rows}
+        if action == "describe-certificate":
+            self.checked.add(args[1])
+            if args[1] not in self.live:
+                raise self.missing("ResourceNotFoundException", "DescribeCertificate")
+            return {"Certificate": {"CertificateArn": args[1], "DomainName": self.hostname,
+                                    "SubjectAlternativeNames": []} | self.cert_details}
+        if action == "list-certificates":
+            return {"CertificateSummaryList": [{"CertificateArn": self.cert, "DomainName": self.hostname,
+                                                 "SubjectAlternativeNameSummaries": []} | self.cert_summary]
+                    if self.cert in self.live else []}
+        if action in {"get-role", "get-instance-profile"}:
+            operation, field, kind = ("GetRole", "Role", "role") if action == "get-role" else (
+                "GetInstanceProfile", "InstanceProfile", "instance-profile")
+            if kind in self.live:
+                return {field: {"Arn": f"arn:aws:iam::{self.account}:{kind}/{args[1]}"}}
+            raise self.missing("AccessDenied" if self.outage == kind else "NoSuchEntity", operation)
+        if action == "list-resource-record-sets":
+            if self.outage in {"route53", "zone-missing"}:
+                raise self.missing("AccessDenied" if self.outage == "route53" else "NoSuchHostedZone", "ListResourceRecordSets")
+            return {"ResourceRecordSets": self.records}
+        if action == "get-hosted-zone":
+            raise self.missing("NoSuchHostedZone", "GetHostedZone")
+        if action == "stop-instances":
+            self.controller_state = "stopped"
+        if action == "delete-stack":
+            self.status = "DELETE_COMPLETE"
+        if action in self.after:
+            self.after[action]()
+        return {"get-caller-identity": {"Account": self.account}, "get-resources": {
+                    "ResourceTagMappingList": [{"ResourceARN": arn} for arn in sorted(self.tagged)]},
+                "stop-instances": {}, "wait": {}, "update-termination-protection": {}, "delete-stack": {}}[action]
+
+    def actions(self):
+        return [event[1] for event in self.events]
+
+
 class ProvisionerTests(unittest.TestCase):
+    def test_state_readiness_checks_the_fixed_backend_through_the_broker(self):
+        host = Mock()
+        host.gate = {"aws_transport": True}
+        host.config = {"profile": "host"}
+        host.deployment = {"account_id": "123456789012", "state": {"bucket": "fixed-state", "key": "fleet/terraform.tfstate",
+                                                               "use_lockfile": True}}
+        sec_fields = ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")
+        public = "<PublicAccessBlockConfiguration>" + "".join(f"<{key}>true</{key}>" for key in sec_fields) + "</PublicAccessBlockConfiguration>"
+        policy = {"Statement": [{"Effect": "Deny", "Principal": "*", "Action": "s3:*",
+                                  "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+                                  "Resource": ["arn:aws:s3:::fixed-state", "arn:aws:s3:::fixed-state/*"]}]}
+        broker = host.audit_guard.transport.return_value
+        broker.dispatch.side_effect = [(200, {}, body) for body in (
+            b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>',
+            b"<ServerSideEncryptionConfiguration><Rule/></ServerSideEncryptionConfiguration>",
+            public.encode(), json.dumps(policy).encode(), b"",
+        )]
+        self.assertIn("Versioned encrypted state", state_backend(host))
+        host.aws.assert_not_called()
+        self.assertEqual([call.args[:3] for call in broker.dispatch.call_args_list], [
+            ("s3", "GET", "/fixed-state?versioning"), ("s3", "GET", "/fixed-state?encryption"),
+            ("s3", "GET", "/fixed-state?publicAccessBlock"), ("s3", "GET", "/fixed-state?policy"),
+            ("s3", "HEAD", "/fixed-state/fleet/terraform.tfstate"),
+        ])
+        broker.dispatch.side_effect = [(403, {}, b"")]
+        with self.assertRaisesRegex(ValueError, "state backend"):
+            state_backend(host)
+
+    def test_installed_controller_imports_run_without_the_unpacked_bundle(self):
+        bundle = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            library = root / "lib"
+            units = root / "units"
+            units.mkdir()
+
+            def copy(path, data, _mode):
+                path.write_bytes(data)
+
+            with patch.multiple(provisioner_bootstrap, LIB=library, UNITS=units, atomic_write=copy), \
+                    patch.object(provisioner_bootstrap.os, "chown"):
+                provisioner_bootstrap.install_controller_files(bundle)
+
+            subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+                            "import fleet_diagnostics, aws_transport, ssm_transport", str(library)],
+                           cwd=root, check=True, timeout=10)
+
     def test_rendered_stack_uses_a_pinned_bundle_and_scoped_customer_roles(self):
         document = template(policy_fixture, PINS, "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
         result = document["Resources"]
@@ -40,10 +303,55 @@ class ProvisionerTests(unittest.TestCase):
         transport, = result["StateBucketPolicy"]["Properties"]["PolicyDocument"]["Statement"]
         self.assertEqual(transport["Effect"], "Deny")
         self.assertEqual(transport["Condition"], {"Bool": {"aws:SecureTransport": "false"}})
-        assume, = result["ControllerAssume"]["Properties"]["PolicyDocument"]["Statement"]
+        assume, audit, *records = result["ControllerAssume"]["Properties"]["PolicyDocument"]["Statement"]
         self.assertEqual(assume["Action"], "sts:AssumeRole")
-        self.assertEqual(set(arn["Fn::GetAtt"][0] for arn in assume["Resource"]), {"ApplyRole", "PlanRole", "HostRole"})
+        self.assertEqual(set(arn["Fn::GetAtt"][0] for arn in assume["Resource"]),
+                         {"ApplyRole", "PlanRole", "BootstrapRole", "TeardownRole", "HostRole"})
+        self.assertEqual([row["Action"] for row in records], ["s3:GetObject", "s3:PutObject", "s3:PutObject"])
+        self.assertEqual(audit["Action"], "logs:PutLogEvents")
+        self.assertTrue(audit["Resource"]["Fn::Sub"].endswith(":log-stream:controller"))
+        self.assertEqual(result["ControllerAuditLog"]["Properties"]["RetentionInDays"], {"Ref": "AuditRetentionDays"})
+        for logical in ("ControllerAuditLog", "ControllerAuditStream"):
+            self.assertEqual(result[logical]["DeletionPolicy"], "Retain")
+            self.assertEqual(result[logical]["UpdateReplacePolicy"], "Retain")
+        def statements(role):
+            return [item for logical, policy in result.items() if logical.startswith(role + "Policy")
+                    for item in policy["Properties"]["PolicyDocument"]["Statement"]]
+        def permits(role, action):
+            return [item for item in statements(role) if action in item["Action"]]
+        lock_write, = permits("Plan", "s3:PutObject")
+        self.assertIn("terraform.tfstate.tflock", json.dumps(lock_write["Resource"]))
+        seed, = permits("Bootstrap", "s3:PutObject")
+        self.assertEqual(seed["Condition"], {"StringEquals": {"s3:if-none-match": "*"}})
+        self.assertIn("terraform.tfstate", json.dumps(seed["Resource"]))
+        self.assertNotIn(".tflock", json.dumps(seed["Resource"]))
+        self.assertEqual(permits("Teardown", "ec2:RunInstances"), [])
+        stack_read, = permits("Teardown", "cloudformation:ListStackResources")
+        self.assertEqual(stack_read["Resource"], {"Ref": "AWS::StackId"})
+        history_list, = permits("Teardown", "s3:ListBucketVersions")
+        self.assertIn("s3:prefix", history_list["Condition"]["StringEquals"])
+        history_read, = permits("Teardown", "s3:GetObjectVersion")
+        resources = json.dumps(history_read["Resource"])
+        for key in ("terraform.tfstate", "controller-launch.json", "controller-certificate.json"):
+            self.assertIn(key, resources)
+        self.assertNotIn(".tflock", resources)
+        for role in ("Plan", "Apply", "Bootstrap", "Host"):
+            self.assertEqual(permits(role, "s3:GetObjectVersion"), [])
+            self.assertEqual(permits(role, "cloudformation:ListStackResources"), [])
+        self.assertEqual(permits("Teardown", "ec2:ModifyInstanceAttribute"), [])
+        self.assertEqual(permits("Apply", "ec2:ModifyInstanceAttribute"), [])
+        self.assertEqual(permits("Apply", "ec2:TerminateInstances"), [])
+        terminate, = permits("Teardown", "ec2:TerminateInstances")
+        self.assertIn("aws:ResourceTag/PaperplanesDeployment", terminate["Condition"]["StringEquals"])
+        self.assertNotIn("AWS-RunShellScript", json.dumps(statements("Host")))
+        ssm_document = result["RuntimeHostDocument"]["Properties"]["Content"]
+        self.assertEqual(ssm_document["parameters"]["Operation"]["allowedValues"], ["Bootstrap", "HostKey"])
         launch = result["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
+        tags = {spec["ResourceType"]: {tag["Key"]: tag["Value"] for tag in spec["Tags"]}
+                for spec in launch["TagSpecifications"]}
+        expected_tags = {CONTROLLER_STACK_TAG: {"Ref": "AWS::StackId"},
+                         "PaperplanesDeployment": document["Outputs"]["Installation"]["Value"]}
+        self.assertEqual(tags, {"volume": expected_tags, "network-interface": expected_tags})
         script, _ = launch["UserData"]["Fn::Base64"]["Fn::Sub"]
         self.assertIn("a" * 64, script)
         self.assertIn("--max-filesize 12345", script)
@@ -60,6 +368,55 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn({"Effect": "Allow", "Action": "route53:GetHostedZone",
                        "Resource": {"Fn::Sub": "arn:${AWS::Partition}:route53:::hostedzone/*"}}, status_policy)
         self.assertNotIn("pip install", script)
+
+    def test_private_acceptance_template_limits_acm_to_inventory_reads_and_has_no_dns(self):
+        private = {"hostname": "runtime.ppr-accept-12345678.test",
+                   "key_parameter": "/paperplanes/acceptance/ppr-accept-12345678/tls-key",
+                   "tag": "ppr-accept-12345678"}
+
+        def private_policies(deployment):
+            self.assertEqual(deployment["endpoint"]["certificate_mode"], "customer-tls")
+            policies = {key: {"Version": "2012-10-17", "Statement": []}
+                        for key in ("provisioner", "public_endpoint", "runtime_boundary", "backend")}
+            policies["provisioner"]["Statement"].extend([
+                {"Effect": "Allow", "Action": "route53:CreateHostedZone", "Resource": "*"},
+                {"Effect": "Allow", "Action": "ec2:Describe*", "Resource": "*"},
+            ])
+            return policies
+
+        document = template(private_policies, PINS | {"test_private_endpoint": private},
+                            "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
+        rendered = json.dumps(document)
+        self.assertNotIn("route53:", rendered)
+        acm_actions = {action for name, resource in document["Resources"].items() if name.startswith("TeardownPolicy")
+                       for statement in resource["Properties"]["PolicyDocument"]["Statement"]
+                       for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])
+                       if action.startswith("acm:")}
+        self.assertEqual(acm_actions, {"acm:ListCertificates", "acm:DescribeCertificate"})
+        self.assertNotIn("acm:RequestCertificate", rendered)
+        self.assertNotIn("acm:DeleteCertificate", rendered)
+        self.assertNotIn("AWS::Route53::HostedZone", rendered)
+        self.assertIn(private["key_parameter"], rendered)
+        self.assertEqual(document["Parameters"]["RuntimeHostname"]["AllowedValues"], [private["hostname"]])
+        self.assertEqual(document["Parameters"]["RuntimeInstanceType"]["AllowedValues"], ["c8i.2xlarge"])
+        host_statements = [statement for name, resource in document["Resources"].items() if name.startswith("HostPolicy")
+                           for statement in resource["Properties"]["PolicyDocument"]["Statement"]]
+        ec2_reads, = [statement for statement in host_statements if "ec2:DescribeInstanceTypes" in statement["Action"]]
+        self.assertIn("ec2:DescribeInstanceTypeOfferings", ec2_reads["Action"])
+        self.assertIn("ec2:DescribeInstances", ec2_reads["Action"])
+        self.assertEqual(ec2_reads["Condition"]["StringEquals"]["aws:RequestedRegion"], {"Fn::Sub": "${AWS::Region}"})
+        close_session, = [statement for statement in host_statements if "ssm:TerminateSession" in statement["Action"]]
+        self.assertEqual(close_session["Action"], ["ssm:TerminateSession", "ssmmessages:OpenDataChannel"])
+        self.assertEqual(close_session["Resource"], {"Fn::Sub": "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:session/*"})
+        self.assertEqual(close_session["Condition"], {
+            "StringEquals": {"ssm:resourceTag/aws:ssmmessages:session-id": "${aws:userid}"},
+        })
+        for role in ("Plan", "Apply"):
+            statements = [statement for name, resource in document["Resources"].items() if name.startswith(role + "Policy")
+                          for statement in resource["Properties"]["PolicyDocument"]["Statement"]]
+            actions = {action for row in statements for action in (row["Action"] if isinstance(row["Action"], list) else [row["Action"]])}
+            self.assertTrue({"ec2:DescribeAddressesAttribute", "ec2:DescribeNetworkAcls"}.issubset(actions))
+            self.assertNotIn("ec2:Describe*", actions)
 
     def test_pilot_release_is_verified_by_bytes_and_digest(self):
         payload = b"reviewed Pilot archive"
@@ -105,285 +462,868 @@ class ProvisionerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "did not match"):
             zone_report(host)
 
-    def test_stack_delete_rechecks_console_and_authoritative_dns_after_backend_cleanup(self):
-        account = "123456789012"
-        attempt = "a" * 8 + "-aaaa-4aaa-aaaa-" + "a" * 12
-        arn = f"arn:aws:cloudformation:us-east-2:{account}:stack/ppr-onboard-{attempt}/{attempt}"
-        hostname = f"p-{'d' * 32}.run.paperplanes.sh"
-        name = "ppr-" + "a" * 16
-        outputs = {"ControllerBootstrapRevision": "pilot-controller-v2", "StateBucket": "fixture-bucket",
-                   "Installation": name, "ControllerInstanceId": "i-0123456789abcdef0", "ManagedRuntimeZoneId": "ZFIXTURE"}
-        params = {"RuntimeEndpointMode": "managed", "SetupAttemptId": attempt, "RuntimeHostname": hostname}
-        stack = {"StackId": arn, "StackStatus": "CREATE_COMPLETE", "EnableTerminationProtection": True,
-                 "Outputs": [{"OutputKey": key, "OutputValue": value} for key, value in outputs.items()],
-                 "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in params.items()]}
-        events = []
-        tagged = []
-        stale_state = False
-        inventories = iter([{"Versions": [{"Key": f"installations/{name}/terraform.tfstate", "VersionId": "1"}]}, {}])
-        resources = [
-            ("Controller", "AWS::EC2::Instance", outputs["ControllerInstanceId"]),
-            ("StateBucket", "AWS::S3::Bucket", outputs["StateBucket"]),
-            ("ManagedRuntimeZone", "AWS::Route53::HostedZone", "ZFIXTURE"),
-        ]
-
-        def aws(_profile, _region, service, action, *args):
-            events.append(action)
-            if action in {'get-role', 'get-instance-profile'}:
-                operation = 'GetRole' if action == 'get-role' else 'GetInstanceProfile'
-                raise subprocess.CalledProcessError(254, ['aws'], stderr=f'(NoSuchEntity) when calling the {operation} operation: gone')
-            if action == "list-object-versions":
-                return next(inventories)
-            if action == "list-stack-resources":
-                status = "DELETE_COMPLETE" if "delete-stack" in events else "CREATE_COMPLETE"
-                return {"StackResourceSummaries": [
-                    {"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical, "ResourceStatus": status}
-                    for logical, kind, physical in resources]}
-            if action == "get-object":
-                Path(args[-1]).write_text('{"resources":[{"type":"aws_vpc","id":"vpc-old"}]}')
-                return {}
-            return {
-                "get-caller-identity": {"Account": account}, "describe-stacks": {"Stacks": [stack]},
-                "get-hosted-zone": {"DelegationSet": {"NameServers": ["ns.example"]},
-                                    "HostedZone": {"Name": hostname + ".", "Id": "ZFIXTURE", "Config": {"PrivateZone": False}}},
-                "describe-instances": {"Reservations": [{"Instances": [{"InstanceId": outputs["ControllerInstanceId"],
-                                                                         "State": {"Name": "running"}}]}]},
-                "list-objects-v2": {"KeyCount": int(stale_state)}, "get-resources": {"ResourceTagMappingList": tagged}, "delete-objects": {},
-                "stop-instances": {}, "wait": {}, "update-termination-protection": {}, "delete-stack": {},
-            }[action]
-
-        def console(*_args):
-            events.append("console")
-            return hostname, 10
-
-        def authoritative(*_args):
-            events.append("authoritative")
-
+    def run_cleanup(self, fixture, output, *, abandoned=True, authorization=None):
+        if authorization is None:
+            authorization = {"abandoned": True, "abandonment_approved": True, "stack_arn": fixture.arn}
         with (
-            tempfile.TemporaryDirectory() as scratch,
-            patch("builtins.input", return_value=arn),
-            patch("delete_provisioner.aws", side_effect=aws),
-            patch("delete_provisioner.console_teardown", side_effect=console),
-            patch("delete_provisioner.assert_parent_delegation_removed", side_effect=authoritative),
+            patch("builtins.input", return_value=fixture.arn),
+            patch("delete_provisioner.aws", side_effect=fixture),
+            patch("delete_provisioner.console_teardown_status", return_value=authorization),
+            patch("delete_provisioner.console_teardown", side_effect=fixture.console_clearance),
+            patch("delete_provisioner.assert_parent_delegation_removed", side_effect=fixture.authoritative),
         ):
-            cleanup("fixture", arn, Path(scratch) / "audit.json", "https://console.example", "fixture")
-        self.assertEqual(events, [
-            "get-caller-identity", "describe-stacks", "list-stack-resources", "get-hosted-zone", "console", "authoritative",
-            "list-objects-v2", "get-resources", "console", "authoritative", "describe-instances",
-            "stop-instances", "wait", "list-objects-v2", "get-resources", "list-object-versions",
-            "delete-objects", "list-object-versions", "update-termination-protection", "console",
-            "authoritative", "delete-stack", "wait", "list-stack-resources", "get-resources",
-        ])
+            cleanup("fixture", fixture.arn, output, "https://console.example", "fixture", abandoned_fleet=abandoned)
 
-        with (tempfile.TemporaryDirectory() as scratch, patch("builtins.input", return_value=arn),
-              patch("delete_provisioner.aws", side_effect=aws), patch("delete_provisioner.console_teardown", side_effect=console),
-              patch("delete_provisioner.console_teardown_status", return_value={
-                  "abandoned": True, "abandonment_approved": True, "stack_arn": arn}),
-              patch("delete_provisioner.assert_parent_delegation_removed", side_effect=authoritative)):
-            output = Path(scratch) / "abandoned.json"
-            stale_state = True
-            events.clear()
-            with self.assertRaisesRegex(ValueError, 'Terraform still records'):
-                cleanup("fixture", arn, output, "https://console.example", "fixture")
-            self.assertNotIn('stop-instances', events)
-            tagged.append({'ResourceARN': 'arn:aws:ec2:us-east-2:123456789012:vpc/vpc-live'})
-            events.clear()
-            with self.assertRaisesRegex(ValueError, 'still carry the installation tag'):
-                cleanup("fixture", arn, output, "https://console.example", "fixture", abandoned_fleet=True)
-            self.assertNotIn('stop-instances', events)
-            tagged.clear()
-            events.clear()
-            inventories = iter([{}, {}])
-            cleanup("fixture", arn, output, "https://console.example", "fixture", abandoned_fleet=True)
-            self.assertNotIn('get-object', events)
-            self.assertEqual(events.count('get-resources'), 3)
-            self.assertTrue(json.loads(output.read_text())['abandoned_fleet'])
+    def test_stack_delete_rechecks_console_and_authoritative_dns_after_backend_cleanup(self):
+        fixture = CleanupAws("managed")
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "audit.json"
+            fixture.snapshots[fixture.state_key]["2"] = {"version": 4, "resources": [
+                {"mode": "managed", "type": "aws_vpc", "instances": [{"attributes": {"id": fixture.vpc}}]},
+            ]}
+            with self.assertRaisesRegex(ValueError, "Terraform still records"):
+                self.run_cleanup(fixture, output, abandoned=False)
+            self.assertNotIn("stop-instances", fixture.actions())
+            fixture.snapshots[fixture.state_key].pop("2")
+            fixture.tagged.add("arn:aws:ec2:us-east-2:123456789012:vpc/vpc-live")
+            with self.assertRaisesRegex(ValueError, "still carries the installation tag"):
+                self.run_cleanup(fixture, output)
+            fixture.tagged.clear()
+            fixture.events.clear()
+            self.run_cleanup(fixture, output, abandoned=False)
+            self.assertEqual(json.loads(output.read_text())["retained_audit_resources"], ["/paperplanes/fixture/audit"])
+        actions = fixture.actions()
+        self.assertIn("clearance", actions[:actions.index("stop-instances")])
+        self.assertIn("clearance", actions[actions.index("delete-objects"):actions.index("delete-stack")])
+        self.assertIn("clearance", actions[actions.index("delete-stack") + 1:])
+        self.assertEqual(actions.count("get-resources"), 4)
 
     def test_abandoned_byo_checks_console_and_reports_exact_iam_and_route53_resources(self):
-        account = '123456789012'
-        attempt = 'aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa'
-        arn = f'arn:aws:cloudformation:us-east-2:{account}:stack/ppr-onboard-{attempt}/{attempt}'
-        name = 'ppr-' + attempt.replace('-', '')[:16]
-        runtime = name + '-runtime'
-        instance = 'i-0123456789abcdef0'
-        hostname = 'runtime.example'
-        zone = 'ZPRIVATE1'
-        bucket = 'fixture-bucket'
-        outputs = {'ControllerBootstrapRevision': 'pilot-controller-v2', 'StateBucket': bucket,
-                   'Installation': name, 'ControllerInstanceId': instance}
-        params = {'RuntimeEndpointMode': 'byo', 'RuntimeHostname': hostname, 'PrivateZoneId': zone}
-        stack = {'StackId': arn, 'StackStatus': 'CREATE_COMPLETE',
-                 'Outputs': [{'OutputKey': key, 'OutputValue': value} for key, value in outputs.items()],
-                 'Parameters': [{'ParameterKey': key, 'ParameterValue': value} for key, value in params.items()]}
-        authorization = {'stack_arn': arn, 'abandoned': True, 'abandonment_approved': True}
-        changes = []
-        live = set()
-        outage = None
-        late = None
-
-        def aws(_profile, _region, service, action, *args):
-            if action in {'get-role', 'get-instance-profile'}:
-                field, kind = ('Role', 'role') if action == 'get-role' else ('InstanceProfile', 'instance-profile')
-                self.assertEqual(args, ('--' + kind + '-name', runtime))
-                if kind in live:
-                    return {field: {'Arn': f'arn:aws:iam::{account}:{kind}/{runtime}'}}
-                operation = 'GetRole' if kind == 'role' else 'GetInstanceProfile'
-                code = 'AccessDenied' if outage == kind else 'NoSuchEntity'
-                raise subprocess.CalledProcessError(254, ['aws'], stderr=f'({code}) when calling the {operation} operation: fixture')
-            if action == 'list-resource-record-sets':
-                self.assertEqual(args, ('--hosted-zone-id', zone))
-                if outage in {'route53', 'zone-missing'}:
-                    code = 'AccessDenied' if outage == 'route53' else 'NoSuchHostedZone'
-                    raise subprocess.CalledProcessError(254, ['aws'],
-                        stderr=f'({code}) when calling the ListResourceRecordSets operation: fixture')
-                records = [{'Name': 'unrelated.example.', 'Type': 'A'}]
-                if 'record' in live:
-                    records.append({'Name': hostname + '.', 'Type': 'A'})
-                if 'validation' in live:
-                    records.append({'Name': f'_{"b" * 32}.{hostname}.', 'Type': 'CNAME'})
-                return {'ResourceRecordSets': records}
-            if action == 'list-stack-resources':
-                phase = 'DELETE_COMPLETE' if 'delete-stack' in changes else 'CREATE_COMPLETE'
-                return {'StackResourceSummaries': [{'LogicalResourceId': key, 'ResourceType': kind,
-                    'PhysicalResourceId': physical, 'ResourceStatus': phase} for key, kind, physical in (
-                        ('Controller', 'AWS::EC2::Instance', instance), ('StateBucket', 'AWS::S3::Bucket', bucket))]}
-            if action in {'stop-instances', 'delete-stack'}:
-                changes.append(action)
-                if late and action == late[0]:
-                    live.add(late[1])
-            return {'get-caller-identity': {'Account': account}, 'describe-stacks': {'Stacks': [stack]},
-                    'get-resources': {'ResourceTagMappingList': []}, 'list-object-versions': {},
-                    'describe-instances': {'Reservations': [{'Instances': [{'InstanceId': instance, 'State': {'Name': 'running'}}]}]},
-                    'wait': {}, 'stop-instances': {}, 'delete-stack': {}}[action]
-
-        with (tempfile.TemporaryDirectory() as scratch, patch('builtins.input', return_value=arn),
-              patch('delete_provisioner.aws', side_effect=aws),
-              patch('delete_provisioner.console_teardown_status', side_effect=lambda *_: authorization) as status):
-            output = Path(scratch) / 'audit.json'
-
-            def run():
-                cleanup('fixture', arn, output, 'https://console.example', 'fixture', abandoned_fleet=True)
-
-            for field, wrong in [('abandoned', False), ('abandonment_approved', False), ('stack_arn', 'wrong')]:
-                old = authorization[field]
-                authorization[field] = wrong
-                with self.assertRaisesRegex(ValueError, 'Approve fleet abandonment'):
-                    run()
-                authorization[field] = old
-            status.assert_called_with('https://console.example', 'fixture', attempt, name)
-            for resource, expected in [('role', 'iam::123456789012:role/'),
-                                       ('instance-profile', 'iam::123456789012:instance-profile/'),
-                                       ('record', f'Route 53 {zone} A {hostname}'), ('validation', f'Route 53 {zone} CNAME')]:
-                with self.subTest(resource=resource):
-                    live.add(resource)
-                    with self.assertRaisesRegex(ValueError, expected):
-                        run()
-                    live.clear()
-            for outage in ('role', 'route53'):
-                with self.assertRaises(subprocess.CalledProcessError):
-                    run()
-            self.assertEqual(changes, [])
-            outage = None
-            late = ('stop-instances', 'record')
-            with self.assertRaisesRegex(ValueError, f'Route 53 {zone} A {hostname}'):
-                run()
-            self.assertEqual(changes, ['stop-instances'])
-            live.clear()
-            changes.clear()
-            late = ('delete-stack', 'instance-profile')
-            with self.assertRaisesRegex(ValueError, 'iam::123456789012:instance-profile/'):
-                run()
-            self.assertEqual(changes, ['stop-instances', 'delete-stack'])
-            self.assertFalse(output.exists())
-            with patch.dict(authorization, {'abandoned': False}), self.assertRaisesRegex(ValueError, 'Approve fleet abandonment'):
-                run()
-            live.clear()
-            changes.clear()
-            late = None
-            outage = 'zone-missing'
-            run()
-            self.assertEqual(changes, ['stop-instances', 'delete-stack'])
-            self.assertTrue(output.exists())
-
-    def test_resumes_partial_stack_deletion_with_missing_zone_instance_and_bucket(self):
-        account = "123456789012"
-        attempt = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
-        arn = f"arn:aws:cloudformation:us-east-2:{account}:stack/ppr-onboard-{attempt}/{attempt}"
-        hostname = f"p-{'d' * 32}.run.paperplanes.sh"
-        name, bucket, instance = "ppr-" + "a" * 16, "fixture-bucket", "i-0123456789abcdef0"
-        outputs = {"ControllerBootstrapRevision": "pilot-controller-v2", "StateBucket": bucket,
-                   "Installation": name, "ControllerInstanceId": instance, "ManagedRuntimeZoneId": "ZFIXTURE"}
-        params = {"RuntimeEndpointMode": "managed", "SetupAttemptId": attempt, "RuntimeHostname": hostname}
-        stack = {"StackId": arn, "StackStatus": "CREATE_COMPLETE",
-                 "Outputs": [{"OutputKey": key, "OutputValue": value} for key, value in outputs.items()],
-                 "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in params.items()]}
-        resources = {"Controller": ("AWS::EC2::Instance", instance), "StateBucket": ("AWS::S3::Bucket", bucket),
-                     "ManagedRuntimeZone": ("AWS::Route53::HostedZone", "ZFIXTURE")}
-        events = []
-        deletes = 0
-        outage = True
-
-        def missing(code, operation):
-            return subprocess.CalledProcessError(254, ["aws"], stderr=f"An error occurred ({code}) when calling the {operation} operation: fixture")
-
-        def aws(_profile, _region, service, action, *args):
-            nonlocal deletes
-            events.append((service, action))
-            if action == "list-stack-resources":
-                return {"StackResourceSummaries": [
-                    {"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical,
-                     "ResourceStatus": stack["StackStatus"]}
-                    for logical, (kind, physical) in resources.items()]}
-            if action == "delete-stack":
-                self.assertEqual(json.loads(journal.read_text())["dns"]["deadline"], 10)
-                deletes += 1
-                if deletes == 1:
-                    stack["StackStatus"] = "DELETE_FAILED"
-                else:
-                    stack["StackStatus"] = "DELETE_COMPLETE"
-                return {}
-            if action == "wait" and service == "cloudformation" and deletes == 1:
-                raise subprocess.CalledProcessError(255, ["aws", "wait"])
-            if deletes:
-                if action == "get-hosted-zone":
-                    raise missing("AccessDenied" if outage else "NoSuchHostedZone", "GetHostedZone")
-                if action == "describe-instances":
-                    raise missing("InvalidInstanceID.NotFound", "DescribeInstances")
-                if action == "list-objects-v2":
-                    raise missing("NoSuchBucket", "ListObjectsV2")
-            return {
-                "get-caller-identity": {"Account": account}, "describe-stacks": {"Stacks": [stack]},
-                "get-hosted-zone": {"DelegationSet": {"NameServers": ["ns.example"]},
-                                    "HostedZone": {"Name": hostname + ".", "Id": "ZFIXTURE", "Config": {"PrivateZone": False}}},
-                "describe-instances": {"Reservations": [{"Instances": [{"InstanceId": instance, "State": {"Name": "stopped"}}]}]},
-                "list-objects-v2": {}, "list-object-versions": {}, "get-resources": {"ResourceTagMappingList": []}, "wait": {},
-            }[action]
-
-        with (
-            tempfile.TemporaryDirectory() as scratch,
-            patch("builtins.input", return_value=arn),
-            patch("delete_provisioner.aws", side_effect=aws),
-            patch("delete_provisioner.console_teardown", return_value=(hostname, 10)),
-            patch("delete_provisioner.assert_parent_delegation_removed") as authoritative,
-        ):
+        fixture = CleanupAws()
+        with tempfile.TemporaryDirectory() as scratch:
             output = Path(scratch) / "audit.json"
-            journal = output.with_name(output.name + ".pending")
-            with self.assertRaises(subprocess.CalledProcessError):
-                cleanup("fixture", arn, output, "https://console.example", "fixture")
-            self.assertTrue(journal.is_file())
+            approval = {"abandoned": True, "abandonment_approved": True, "stack_arn": fixture.arn}
+            for field, wrong in [("abandoned", False), ("abandonment_approved", False), ("stack_arn", "wrong")]:
+                with self.assertRaisesRegex(ValueError, "Approve fleet abandonment"):
+                    self.run_cleanup(fixture, output, authorization=approval | {field: wrong})
+            fixture.live.update({"role", "instance-profile"})
+            fixture.records = [{"Name": fixture.hostname + ".", "Type": "A"},
+                               {"Name": f'_{"b" * 32}.{fixture.hostname}.', "Type": "CNAME"}]
+            with self.assertRaises(ValueError) as failed:
+                self.run_cleanup(fixture, output)
+            for resource in ("iam::123456789012:role/", "iam::123456789012:instance-profile/",
+                             f"Route 53 ZFIXTURE A {fixture.hostname}", "Route 53 ZFIXTURE CNAME"):
+                self.assertIn(resource, str(failed.exception))
+            fixture.live.clear()
+            fixture.records = [{"Name": "unrelated.example.", "Type": "A"}]
+            for fixture.outage in ("role", "route53"):
+                with self.assertRaisesRegex(ValueError, "Inventory checks unavailable"):
+                    self.run_cleanup(fixture, output)
+            self.assertNotIn("stop-instances", fixture.actions())
+            fixture.outage = None
+            fixture.after["stop-instances"] = lambda: fixture.records.append({"Name": fixture.hostname + ".", "Type": "A"})
+            with self.assertRaisesRegex(ValueError, f"Route 53 ZFIXTURE A {fixture.hostname}"):
+                self.run_cleanup(fixture, output)
+            del fixture.after["stop-instances"]
+            fixture.records.pop()
+            fixture.after["delete-stack"] = lambda: fixture.live.add("instance-profile")
+            with self.assertRaisesRegex(ValueError, "iam::123456789012:instance-profile/"):
+                self.run_cleanup(fixture, output)
             self.assertFalse(output.exists())
-            with self.assertRaisesRegex(subprocess.CalledProcessError, "254"):
-                cleanup("fixture", arn, output, "https://console.example", "fixture")
-            self.assertEqual(deletes, 1)
-            outage = False
-            events.clear()
-            cleanup("fixture", arn, output, "https://console.example", "fixture")
-            self.assertEqual(deletes, 2)
+
+    def test_abandoned_cleanup_checks_recorded_ids_before_and_after_purging_s3(self):
+        fixture = CleanupAws()
+        fixture.record_runtime()
+        fixture.live = {fixture.host, fixture.cert, fixture.vpc}
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "audit.json"
+            journal = output.with_suffix(".json.pending")
+            with self.assertRaises(ValueError) as refused:
+                self.run_cleanup(fixture, output)
+            for resource in fixture.live:
+                self.assertIn(resource, str(refused.exception))
+            self.assertEqual(fixture.checked - {fixture.controller}, fixture.live)
+            self.assertNotIn("stop-instances", fixture.actions())
             self.assertFalse(journal.exists())
+            fixture.live.clear()
+
+            def assert_checkpoint():
+                self.assertTrue(fixture.marker)
+                self.assertEqual({row[1] for row in json.loads(journal.read_text())["runtime_identities"]},
+                                 {fixture.host, fixture.cert, fixture.vpc})
+
+            fixture.after["delete-objects"] = assert_checkpoint
+            fixture.after["delete-stack"] = lambda: fixture.live.add(fixture.host)
+            with self.assertRaisesRegex(ValueError, fixture.host):
+                self.run_cleanup(fixture, output)
+            self.assertFalse(output.exists())
+            fixture.live.clear()
+            with self.assertRaisesRegex(ValueError, "Cannot certify zero"):
+                self.run_cleanup(fixture, output)
+            self.assertFalse(output.exists())
+
+    def test_abandoned_cleanup_resume_needs_complete_live_history(self):
+        rng = Random(527)
+        scenarios = [(point, evidence, visibility, has_bucket)
+                     for point in ("before-marker", "partly-purged", "purged")
+                     for evidence in ("retained", "empty")
+                     for visibility in ("named", "untagged")
+                     for has_bucket in (True, False) if has_bucket or point == "purged"]
+        rng.shuffle(scenarios)
+        for point, evidence, visibility, has_bucket in scenarios:
+            with (self.subTest(point=point, evidence=evidence, visibility=visibility, has_bucket=has_bucket),
+                  tempfile.TemporaryDirectory() as scratch):
+                fixture = CleanupAws()
+                fixture.record_runtime()
+                output = Path(scratch) / "audit.json"
+                journal = output.with_suffix(".json.pending")
+                if point == "before-marker":
+                    # Interrupt after the checkpoint, before even the first deletion.
+                    with patch("delete_provisioner.empty_backend", side_effect=OSError("interrupted")):
+                        with self.assertRaisesRegex(OSError, "interrupted"):
+                            self.run_cleanup(fixture, output)
+                elif point == "partly-purged":
+                    def partial_purge():
+                        fixture.snapshots[fixture.launch_key].pop("2")
+                        raise OSError("interrupted")
+
+                    fixture.after["delete-objects"] = partial_purge
+                    with self.assertRaisesRegex(OSError, "interrupted"):
+                        self.run_cleanup(fixture, output)
+                    del fixture.after["delete-objects"]
+                else:
+                    fixture.after["delete-stack"] = lambda: fixture.live.add(fixture.host)
+                    with self.assertRaisesRegex(ValueError, fixture.host):
+                        self.run_cleanup(fixture, output)
+                saved = json.loads(journal.read_text())
+                if evidence == "empty":
+                    saved["runtime_identities"] = []
+                    saved["evidence_sha256"] = journal_digest(saved)
+                journal.write_text(json.dumps(saved))
+                fixture.bucket_exists = has_bucket
+                fixture.live.add(fixture.host)
+                if visibility == "named":
+                    fixture.named.add(fixture.host)
+                fixture.events.clear()
+                with self.assertRaises(ValueError) as failed:
+                    self.run_cleanup(fixture, output)
+                self.assertNotIn("delete-stack", fixture.actions())
+                self.assertFalse(output.exists())
+                if point == "before-marker":
+                    self.assertIn(fixture.host, str(failed.exception))
+                    fixture.live.clear()
+                    self.run_cleanup(fixture, output)
+                    audit = json.loads(output.read_text())
+                    self.assertEqual(audit["remaining_resources"], 0)
+                    self.assertIn(["aws_instance", fixture.host], audit["verified_runtime_identities"])
+                else:
+                    self.assertIn("Cannot certify zero", str(failed.exception))
+                    self.assertTrue(any(event[:3] == ("ec2", "describe-instances", "--filters") for event in fixture.events))
+                    self.assertIn("list-certificates", fixture.actions())
+                    self.assertIn("get-resources", fixture.actions())
+                    self.assertIn("list-stack-resources", fixture.actions())
+                    self.assertEqual(fixture.host in str(failed.exception), visibility == "named" or evidence == "retained")
+                    if point == "partly-purged":
+                        with self.assertRaisesRegex(ValueError, "Manual review required"):
+                            self.run_cleanup(fixture, output.with_name("different-output.json"))
+
+    def test_reseeded_backend_with_a_surviving_purge_marker_cannot_be_certified(self):
+        for label in ("state_key", "launch_key", "cert_key"):
+            with self.subTest(record=label), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                output = Path(scratch) / "new-output-path.json"
+                # The partial purge lost the original launch ID. All three
+                # current objects exist above the marker and appear empty.
+                fixture.old_markers.add(getattr(fixture, label))
+                fixture.snapshots[fixture.state_key] = {"3": ""}
+                fixture.snapshots[fixture.launch_key] = {"3": {"active": None}}
+                fixture.network[("describe-vpcs", f"Name=cidr,Values={fixture.cidr}")] = [{"VpcId": fixture.vpc}]
+                scope = f"Name=vpc-id,Values={fixture.vpc},{fixture.management_vpc}"
+                fixture.network[("describe-instances", scope)] = [{"InstanceId": fixture.host, "State": {"Name": "running"}}]
+                with self.assertRaisesRegex(ValueError, "surviving delete marker") as error:
+                    self.run_cleanup(fixture, output)
+                self.assertIn(fixture.host, str(error.exception))
+                fixture.network.clear()
+                with self.assertRaisesRegex(ValueError, "surviving delete marker"):
+                    self.run_cleanup(fixture, output)
+                self.assertNotIn("stop-instances", fixture.actions())
+                self.assertFalse(output.exists())
+
+    def test_pending_acm_request_blocks_cleanup_even_without_a_matching_certificate(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = CleanupAws()
+            fixture.snapshots[fixture.cert_key]["2"] = {"arn": None, "requesting": "fixture-event"}
+            output = Path(scratch) / "audit.json"
+            fixture.live.add(fixture.cert)
+            with self.assertRaisesRegex(ValueError, "unresolved ACM certificate request") as error:
+                self.run_cleanup(fixture, output)
+            self.assertIn(fixture.cert, str(error.exception))
+            fixture.live.clear()
+            with self.assertRaisesRegex(ValueError, "unresolved ACM certificate request"):
+                self.run_cleanup(fixture, output)
+            self.assertNotIn("stop-instances", fixture.actions())
+            self.assertFalse(output.exists())
+            # Historical pending records are expected after a resolved request.
+            fixture.snapshots[fixture.cert_key]["3"] = {"arn": None}
+            self.run_cleanup(fixture, output)
             self.assertEqual(json.loads(output.read_text())["remaining_resources"], 0)
-            self.assertNotIn(("ec2", "stop-instances"), events)
-            self.assertNotIn(("s3api", "delete-objects"), events)
-            self.assertEqual(authoritative.call_args.args[:2], (hostname, ["ns.example"]))
+
+    def test_unresolved_launch_blocks_cleanup_and_historical_lock_markers_are_allowed(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = CleanupAws()
+            output = Path(scratch) / "audit.json"
+            fixture.snapshots[fixture.launch_key]["2"] = {"active": {"client_token_sha256": "a" * 64}}
+            fixture.old_markers.add(fixture.state_key + ".tflock")
+            with self.assertRaisesRegex(ValueError, "unresolved EC2 launch reservation"):
+                self.run_cleanup(fixture, output)
+            fixture.snapshots[fixture.launch_key]["3"] = {"active": None}
+            self.run_cleanup(fixture, output)
+            self.assertEqual(json.loads(output.read_text())["remaining_resources"], 0)
+
+    def test_acm_inventory_covers_name_summary_and_truncated_sans_without_ledger(self):
+        for source in ("domain", "summary SAN", "extended SAN"):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                fixture.live.add(fixture.cert)
+                if source != "domain":
+                    fixture.cert_summary["DomainName"] = "other.example"
+                if source == "summary SAN":
+                    fixture.cert_summary["SubjectAlternativeNameSummaries"] = [fixture.hostname.upper() + "."]
+                elif source == "extended SAN":
+                    fixture.cert_summary["HasAdditionalSubjectAlternativeNames"] = True
+                    fixture.cert_details = {"DomainName": "other.example", "SubjectAlternativeNames": [fixture.hostname]}
+                output = Path(scratch) / "audit.json"
+                with self.assertRaisesRegex(ValueError, fixture.cert):
+                    self.run_cleanup(fixture, output)
+                self.assertNotIn("stop-instances", fixture.actions())
+                self.assertFalse(output.exists())
+
+    def test_independent_ec2_inventory_finds_untagged_and_mistagged_resources(self):
+        attached = "eni-0123456789abcdef0"
+        volume = "vol-0123456789abcdef0"
+        address = "eipalloc-0123456789abcdef0"
+        gateway = "nat-0123456789abcdef0"
+        extra_subnet = "subnet-0123456789abcdef4"
+        for kind in ("VPC instance", "subnet instance", "subnet", "interface", "volume", "ENI address", "NAT address"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                network = f"Name=vpc-id,Values={fixture.management_vpc}"
+                subnet = f"Name=subnet-id,Values={fixture.management_subnet}"
+                tags = [{"Key": "PaperplanesDeployment", "Value": "some-other-installation"}]
+                host = {"InstanceId": fixture.host, "State": {"Name": "running"}, "Tags": tags}
+                interface = {"NetworkInterfaceId": attached}
+                if kind == "VPC instance":
+                    fixture.network[("describe-instances", network)] = [host]
+                    expected = fixture.host
+                elif kind == "subnet instance":
+                    fixture.network[("describe-instances", subnet)] = [host]
+                    expected = fixture.host
+                elif kind == "subnet":
+                    fixture.network[("describe-subnets", network)] = [{"SubnetId": extra_subnet}]
+                    selector = f"Name=subnet-id,Values={fixture.management_subnet},{extra_subnet}"
+                    fixture.network[("describe-subnets", selector)] = [{"SubnetId": extra_subnet}]
+                    expected = extra_subnet
+                elif kind == "interface":
+                    fixture.network[("describe-network-interfaces", network)] = [interface]
+                    expected = attached
+                elif kind == "volume":
+                    fixture.network[("describe-volumes", f"Name=attachment.instance-id,Values={fixture.controller}")] = [
+                        {"VolumeId": volume, "Attachments": [{"InstanceId": fixture.controller}]}]
+                    expected = volume
+                elif kind == "ENI address":
+                    fixture.network[("describe-network-interfaces", network)] = [interface]
+                    fixture.network[("describe-addresses", f"Name=network-interface-id,Values={attached}")] = [{"AllocationId": address}]
+                    expected = address
+                else:
+                    fixture.network[("describe-nat-gateways", network)] = [
+                        {"NatGatewayId": gateway, "State": "available", "NatGatewayAddresses": [{"AllocationId": address}]}]
+                    expected = address
+                output = Path(scratch) / "audit.json"
+                with self.assertRaisesRegex(ValueError, expected):
+                    self.run_cleanup(fixture, output)
+                self.assertFalse(output.exists())
+                self.assertNotIn("stop-instances", fixture.actions())
+
+    def test_ec2_tag_index_matches_require_live_identity_checks(self):
+        gateway = "nat-0123456789abcdef0"
+        rule = "sgr-0123456789abcdef0"
+        for state in ("deleted", "live", "unavailable"):
+            with self.subTest(state=state):
+                fixture = CleanupAws()
+                prefix = f"arn:aws:ec2:{fixture.region}:{fixture.account}:"
+                fixture.tagged.update({prefix + f"instance/{fixture.host}", prefix + f"natgateway/{gateway}",
+                                       prefix + f"security-group-rule/{rule}"})
+                fixture.network[("describe-nat-gateways", f"Name=nat-gateway-id,Values={gateway}")] = [
+                    {"NatGatewayId": gateway, "State": "available" if state == "live" else "deleted"},
+                ]
+                if state == "live":
+                    fixture.live.add(fixture.host)
+                    fixture.network[("describe-security-group-rules", f"Name=security-group-rule-id,Values={rule}")] = [
+                        {"SecurityGroupRuleId": rule},
+                    ]
+                elif state == "unavailable":
+                    fixture.unreadable.add("describe-security-group-rules")
+
+                def call(*args):
+                    return fixture("test", fixture.region, *args)
+
+                remaining, unavailable, _ = live_inventory(call, fixture.name, fixture.hostname, fixture.cidr,
+                    fixture.resources, set(), None, stack_arn=fixture.arn, before_stack_removal=True)
+                self.assertIn(("ec2", "describe-instances", "--instance-ids", fixture.host), fixture.events)
+                self.assertIn(("ec2", "describe-nat-gateways", "--filter", f"Name=nat-gateway-id,Values={gateway}"), fixture.events)
+                self.assertIn(("ec2", "describe-security-group-rules", "--filters", f"Name=security-group-rule-id,Values={rule}"),
+                              fixture.events)
+                self.assertCountEqual(remaining, [fixture.host, gateway, rule] if state == "live" else [])
+                self.assertEqual(unavailable, [f"recorded identity aws_security_group_rule {rule}"] if state == "unavailable" else [])
+
+    def test_aws_cli_single_attempt_absence_is_distinct_from_unavailable_inventory(self):
+        for readable in (True, False):
+            with self.subTest(readable=readable), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws(mode="private")
+                fixture.single_attempt_errors = True
+                report = Path(scratch) / "audit.json"
+                if readable:
+                    self.run_cleanup(fixture, report)
+                    self.assertEqual(json.loads(report.read_text())["remaining_resources"], 0)
+                    self.assertIn("get-instance-profile", fixture.actions())
+                else:
+                    fixture.unreadable.add("get-role")
+                    with self.assertRaisesRegex(ValueError, "runtime IAM names"):
+                        self.run_cleanup(fixture, report)
+                    self.assertFalse(report.exists())
+                    self.assertNotIn("stop-instances", fixture.actions())
+
+    def test_final_inventory_rechecks_stack_resources_and_journal_identity(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = CleanupAws()
+            output = Path(scratch) / "audit.json"
+            journal = output.with_suffix(".json.pending")
+            with patch("delete_provisioner.empty_backend", side_effect=OSError("interrupted")):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    self.run_cleanup(fixture, output)
+            snapshot = json.loads(journal.read_text())
+            snapshot["runtime_identities"].append(["aws_instance", fixture.host])
+            snapshot["evidence_sha256"] = journal_digest(snapshot)
+            journal.write_text(json.dumps(snapshot))
+            fixture.live.add(fixture.host)
+            with self.assertRaisesRegex(ValueError, fixture.host):
+                self.run_cleanup(fixture, output)
+            fixture.live.clear()
+
+            def unexpected_after_stack_removal():
+                fixture.network[("describe-vpcs", f"Name=vpc-id,Values={fixture.management_vpc}")] = [
+                    {"VpcId": fixture.management_vpc}]
+
+            fixture.after["delete-stack"] = unexpected_after_stack_removal
+            with self.assertRaisesRegex(ValueError, fixture.management_vpc):
+                self.run_cleanup(fixture, output)
+            self.assertFalse(output.exists())
+
+    def test_resumed_cleanup_checks_detached_controller_volumes_from_the_journal(self):
+        for abandoned in (False, True):
+            with self.subTest(abandoned=abandoned), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                volume = "vol-0123456789abcdef0"
+                fixture.controller_details["BlockDeviceMappings"] = [
+                    {"Ebs": {"VolumeId": volume, "DeleteOnTermination": True}}]
+                attachment = ("describe-volumes", f"Name=attachment.instance-id,Values={fixture.controller}")
+                fixture.network[attachment] = [{"VolumeId": volume, "Attachments": [{"InstanceId": fixture.controller}]}]
+                output = Path(scratch) / "audit.json"
+                journal = output.with_suffix(".json.pending")
+                with patch("delete_provisioner.empty_backend", side_effect=OSError("crash before purge")):
+                    with self.assertRaisesRegex(OSError, "crash before purge"):
+                        self.run_cleanup(fixture, output, abandoned=abandoned)
+                saved = json.loads(journal.read_text())
+                self.assertIn(["aws_ebs_volume", volume], saved["attachment_identities"])
+                self.assertIn(["aws_vpc", fixture.management_vpc], saved["stack_identities"])
+                fixture.controller_details.clear()
+                del fixture.network[attachment]
+                fixture.network[("describe-volumes", f"Name=volume-id,Values={volume}")] = [
+                    {"VolumeId": volume, "Attachments": []}]
+                fixture.events.clear()
+                with self.assertRaisesRegex(ValueError, volume):
+                    self.run_cleanup(fixture, output, abandoned=abandoned)
+                self.assertNotIn("stop-instances", fixture.actions())
+                self.assertNotIn("delete-objects", fixture.actions())
+                self.assertFalse(output.exists())
+
+    def test_cleanup_checkpoint_survives_a_crash_immediately_after_stopping_controller(self):
+        for abandoned in (False, True):
+            with self.subTest(abandoned=abandoned), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                volume = "vol-0123456789abcdef0"
+                fixture.controller_details["BlockDeviceMappings"] = [
+                    {"Ebs": {"VolumeId": volume, "DeleteOnTermination": True}}]
+                attachment = ("describe-volumes", f"Name=attachment.instance-id,Values={fixture.controller}")
+                fixture.network[attachment] = [{"VolumeId": volume, "Attachments": [{"InstanceId": fixture.controller}]}]
+                output = Path(scratch) / "audit.json"
+                journal = output.with_suffix(".json.pending")
+
+                def already_checkpointed():
+                    saved = json.loads(journal.read_text())
+                    self.assertEqual(saved["schema_version"], JOURNAL_SCHEMA_VERSION)
+                    self.assertIn(["aws_ebs_volume", volume], saved["attachment_identities"])
+
+                def crash_after_stop():
+                    self.assertEqual(fixture.controller_state, "stopped")
+                    raise OSError("crash after the controller was stopped")
+
+                fixture.after["stop-instances"] = already_checkpointed
+                fixture.after["wait"] = crash_after_stop
+                with self.assertRaisesRegex(OSError, "crash after the controller was stopped"):
+                    self.run_cleanup(fixture, output, abandoned=abandoned)
+                self.assertNotIn("delete-object", fixture.actions())
+                fixture.after.clear()
+                fixture.controller_details.clear()
+                del fixture.network[attachment]
+                fixture.network[("describe-volumes", f"Name=volume-id,Values={volume}")] = [
+                    {"VolumeId": volume, "Attachments": [], "Tags": []}]
+                fixture.events.clear()
+                with self.assertRaisesRegex(ValueError, volume):
+                    self.run_cleanup(fixture, output, abandoned=abandoned)
+                self.assertIn(("ec2", "describe-volumes", "--filters", f"Name=volume-id,Values={volume}"), fixture.events)
+                self.assertNotIn("delete-stack", fixture.actions())
+                self.assertFalse(output.exists())
+
+    def test_missing_journal_after_interrupted_stop_cannot_be_bypassed_with_another_output(self):
+        for abandoned in (False, True):
+            with self.subTest(abandoned=abandoned), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                volume = "vol-0123456789abcdef0"
+                fixture.controller_details["BlockDeviceMappings"] = [
+                    {"Ebs": {"VolumeId": volume, "DeleteOnTermination": True}}]
+                attachment = ("describe-volumes", f"Name=attachment.instance-id,Values={fixture.controller}")
+                fixture.network[attachment] = [{"VolumeId": volume, "Attachments": [{"InstanceId": fixture.controller}]}]
+                output = Path(scratch) / "audit.json"
+
+                def crash():
+                    self.assertEqual(fixture.controller_state, "stopped")
+                    raise OSError("interrupted after stop")
+
+                fixture.after["wait"] = crash
+                with self.assertRaisesRegex(OSError, "interrupted after stop"):
+                    self.run_cleanup(fixture, output, abandoned=abandoned)
+                fixture.after.clear()
+                fixture.controller_details.clear()
+                del fixture.network[attachment]
+                fixture.network[("describe-volumes", f"Name=volume-id,Values={volume}")] = [
+                    {"VolumeId": volume, "Attachments": [], "Tags": []}]
+
+                alternate = output.with_name("different-output.json")
+                fixture.events.clear()
+                with self.assertRaisesRegex(ValueError, "Manual review required.*controller is stopped"):
+                    self.run_cleanup(fixture, alternate, abandoned=abandoned)
+                output.with_suffix(".json.pending").unlink()
+                with self.assertRaisesRegex(ValueError, "Manual review required.*controller is stopped"):
+                    self.run_cleanup(fixture, output, abandoned=abandoned)
+                self.assertNotIn("delete-object", fixture.actions())
+                self.assertNotIn("delete-stack", fixture.actions())
+                self.assertFalse(output.exists())
+                self.assertFalse(alternate.exists())
+
+    def test_absent_journal_blocks_other_evidence_of_prior_cleanup(self):
+        for reason in ("stopping", "terminated", "absent", "resource deleted", "deletion failed"):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                if reason == "resource deleted":
+                    fixture.resource_status["ManagementSubnet"] = "DELETE_COMPLETE"
+                elif reason == "deletion failed":
+                    fixture.status = "DELETE_FAILED"
+                elif reason == "absent":
+                    fixture.controller_absent = True
+                else:
+                    fixture.controller_state = reason
+                output = Path(scratch) / "audit.json"
+                with self.assertRaisesRegex(ValueError, "Manual review required"):
+                    self.run_cleanup(fixture, output)
+                self.assertNotIn("stop-instances", fixture.actions())
+                self.assertNotIn("delete-stack", fixture.actions())
+                self.assertFalse(output.exists())
+
+    def test_cleanup_journal_digest_binds_runtime_and_attachments_to_backend_history(self):
+        fixture = CleanupAws()
+        fixture.record_runtime()
+        volume = "vol-0123456789abcdef0"
+        fixture.controller_details["BlockDeviceMappings"] = [
+            {"Ebs": {"VolumeId": volume, "DeleteOnTermination": True}}]
+        fixture.network[("describe-volumes", f"Name=attachment.instance-id,Values={fixture.controller}")] = [
+            {"VolumeId": volume, "Attachments": [{"InstanceId": fixture.controller}]}]
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "audit.json"
+            journal = output.with_suffix(".json.pending")
+            with patch("delete_provisioner.empty_backend", side_effect=OSError("interrupted before purge")):
+                with self.assertRaisesRegex(OSError, "interrupted before purge"):
+                    self.run_cleanup(fixture, output)
+            saved = json.loads(journal.read_text())
+            self.assertIn(["aws_ebs_volume", volume], saved["attachment_identities"])
+            self.assertIn(["aws_instance", fixture.host], saved["runtime_identities"])
+            self.assertEqual(saved["evidence_sha256"], journal_digest(saved))
+            for field, value in (("runtime_identities", []), ("attachment_identities", []),
+                                 ("stack_identities", []), ("backend_fingerprint", "0" * 64),
+                                 ("evidence_sha256", None)):
+                with self.subTest(field=field):
+                    changed = json.dumps(saved | {field: value})
+                    journal.write_text(changed)
+                    fixture.events.clear()
+                    with self.assertRaisesRegex(ValueError, "Manual review required.*evidence digest"):
+                        self.run_cleanup(fixture, output)
+                    self.assertEqual(journal.read_text(), changed)
+                    self.assertNotIn("delete-object", fixture.actions())
+                    self.assertFalse(output.exists())
+
+    def test_legacy_pre_purge_journal_without_attachment_coverage_never_certifies(self):
+        for abandoned in (False, True):
+            for controller_state, version in (("stopped", None), ("stopped", 9000), ("terminated", None)):
+                with (self.subTest(abandoned=abandoned, controller=controller_state, version=version),
+                      tempfile.TemporaryDirectory() as scratch):
+                    fixture = CleanupAws()
+                    fixture.controller_state = controller_state
+                    output = Path(scratch) / "audit.json"
+                    journal = output.with_suffix(".json.pending")
+                    volume = "vol-0123456789abcdef0"
+                    fixture.network[("describe-volumes", f"Name=volume-id,Values={volume}")] = [
+                        {"VolumeId": volume, "Attachments": [], "Tags": []}]
+
+                    def call(*args):
+                        return fixture("fixture", fixture.region, *args)
+
+                    versions = call("s3api", "list-object-versions")
+                    _, fingerprint = inspect_backend(call, fixture.bucket, fixture.account, fixture.name, versions, set())
+                    # This is the pre-purge checkpoint from 766a991. It knows
+                    # the S3 versions and misses the now detached EBS volume.
+                    saved = {"stack_arn": fixture.arn, "region": fixture.region, "account_id": fixture.account,
+                             "abandoned_fleet": abandoned, "backend_fingerprint": fingerprint, "runtime_identities": []}
+                    if version is not None:
+                        saved["schema_version"] = version
+                    original = json.dumps(saved)
+                    journal.write_text(original)
+                    fixture.events.clear()
+                    for _ in range(2):
+                        with self.assertRaisesRegex(ValueError, "Manual review required") as error:
+                            self.run_cleanup(fixture, output, abandoned=abandoned)
+                        self.assertEqual(journal.read_text(), original)
+                        self.assertFalse(output.exists())
+                    if controller_state == "stopped":
+                        self.assertIn("list-certificates", fixture.actions())
+                        self.assertIn(("ec2", "describe-volumes", "--filters",
+                                       f"Name=tag:{CONTROLLER_STACK_TAG},Values={fixture.arn}"), fixture.events)
+                    else:
+                        self.assertIn("controller instance no longer exists", str(error.exception))
+                    self.assertNotIn("stop-instances", fixture.actions())
+                    self.assertNotIn("delete-object", fixture.actions())
+                    self.assertNotIn("delete-stack", fixture.actions())
+
+    def test_detached_controller_volumes_and_interfaces_are_found_by_either_creation_tag(self):
+        for collection, operation, field, identifier in (
+                ("Volumes", "describe-volumes", "VolumeId", "vol-0123456789abcdef0"),
+                ("NetworkInterfaces", "describe-network-interfaces", "NetworkInterfaceId", "eni-0123456789abcdef0")):
+            for tag in (CONTROLLER_STACK_TAG, "PaperplanesDeployment"):
+                with self.subTest(resource=collection, tag=tag), tempfile.TemporaryDirectory() as scratch:
+                    fixture = CleanupAws()
+                    value = fixture.arn if tag == CONTROLLER_STACK_TAG else fixture.name
+                    fixture.network[(operation, f"Name=tag:{tag},Values={value}")] = [
+                        {field: identifier, "AvailabilityZone": "us-east-2b", "Tags": [{"Key": tag, "Value": value}]}]
+                    output = Path(scratch) / "audit.json"
+                    with self.assertRaisesRegex(ValueError, identifier):
+                        self.run_cleanup(fixture, output)
+                    self.assertNotIn("stop-instances", fixture.actions())
+                    self.assertFalse(output.exists())
+
+    def test_only_the_exact_lock_marker_is_allowed_and_only_with_marker_free_state(self):
+        for extra_key in ("terraform.tfstate", "terraform.tfstate.tflock.bak", "other.tflock",
+                          "nested/terraform.tfstate.tflock", "controller-launch.json", "controller-certificate.json"):
+            with self.subTest(key=extra_key), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                fixture.old_markers.add(fixture.state_key + ".tflock")
+                fixture.old_markers.add(fixture.state_key.rsplit("/", 1)[0] + "/" + extra_key)
+                output = Path(scratch) / "audit.json"
+                with self.assertRaisesRegex(ValueError, "Cannot certify zero"):
+                    self.run_cleanup(fixture, output)
+                self.assertNotIn("stop-instances", fixture.actions())
+                self.assertFalse(output.exists())
+
+    def test_cleanup_requires_a_complete_inventory_before_recording_zero_resources(self):
+        for abandoned in (False, True):
+            with self.subTest(abandoned=abandoned), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                output = Path(scratch) / "audit.json"
+
+                def spy(*args, **kwargs):
+                    if not kwargs["before_stack_removal"]:
+                        return [], [], set()  # Looks empty, but skipped all mandated AWS reads.
+                    return live_inventory(*args, **kwargs)
+
+                with patch("cleanup_inventory.live_inventory", side_effect=spy) as inventory:
+                    with self.assertRaisesRegex(ValueError, "Required live AWS reads did not complete"):
+                        self.run_cleanup(fixture, output, abandoned=abandoned)
+                self.assertTrue(any(not call.kwargs["before_stack_removal"] for call in inventory.call_args_list))
+                self.assertIn("delete-stack", fixture.actions())
+                self.assertFalse(output.exists())
+
+    def test_fleet_teardown_checks_live_inventory_before_reporting_empty(self):
+        for attempt in ("initial", "recovery", "durable-reconcile"):
+            for problem in ("pending-acm", "unreadable-acm", "timed-out-acm", "early-return"):
+                with self.subTest(attempt=attempt, problem=problem), tempfile.TemporaryDirectory() as scratch:
+                    fixture = CleanupAws()
+                    env = {"AWS_PROFILE": "teardown"}
+                    if problem == "pending-acm":
+                        fixture.snapshots[fixture.cert_key]["2"] = {"arn": None, "requesting": "fixture-event"}
+                    elif problem != "early-return":
+                        fixture.unreadable.add("list-certificates")
+                    gate = Gate.__new__(Gate)
+                    gate.config = {"stack_arn": fixture.arn, "aws_transport": True, "deployment": {
+                        "account_id": fixture.account, "region": fixture.region, "name": fixture.name,
+                        "vpc_cidr": fixture.cidr, "state": {"bucket": fixture.bucket, "key": fixture.state_key},
+                        "endpoint": {"mode": "public", "hostname": fixture.hostname, "public_zone_id": "ZFIXTURE"},
+                    }}
+                    gate.current = None
+                    gate.private = Path(scratch)
+                    gate.results = gate.private / "results"
+                    gate.results.mkdir()
+                    gate.runtime, gate.hook, gate.emit = Mock(return_value="{}"), Mock(), Mock()
+                    gate.runtime_with_fence_renew, gate.aws_transport = Mock(), Mock()
+                    gate.environment = Mock(return_value=env)
+                    gate.guarded_env = nullcontext
+                    gate.scoped_command = lambda *args: args
+                    operation_id = str(uuid4())
+                    operation = Path(scratch) / operation_id
+                    operation.mkdir()
+                    receipt = operation / "receipt.json"
+                    write(receipt, {"instance_id": None})
+                    frame = {"operation_id": operation_id, "revision_sha256": "a" * 64,
+                             "command": {"kind": "reconcile", "check_id": str(uuid4()), "durable_result": True}}
+                    if attempt == "durable-reconcile":
+                        gate.current = {**frame, "phase": "empty"}
+                    manifest = {**frame, "receipt_sha256": digest(receipt.read_bytes()), "plan_sha256": "b" * 64}
+                    write(operation / "original-teardown.json", encoded(manifest))
+
+                    def cli(*argv, **options):
+                        self.assertIs(options["env"], env)
+                        self.assertEqual(argv[:7], ("aws", "--profile", "teardown", "--region", fixture.region, "--output", "json"))
+                        try:
+                            return encoded(fixture("test", fixture.region, *argv[7:]))
+                        except subprocess.CalledProcessError:
+                            if problem == "timed-out-acm" and argv[7:9] == ("acm", "list-certificates"):
+                                raise subprocess.TimeoutExpired(argv, 45) from None
+                            raise
+
+                    def observed_inventory(*args, **kwargs):
+                        if problem == "early-return" and not fixture.snapshots[fixture.cert_key].get("3"):
+                            return [], [], set()
+                        return live_inventory(*args, **kwargs)
+
+                    with (patch("fleet_gate.run", side_effect=cli),
+                          patch("fleet_gate.time.time", return_value=100) as clock,
+                          patch("cleanup_inventory.live_inventory", side_effect=observed_inventory) as inventory):
+                        if attempt == "initial":
+                            gate.finish_teardown(frame, operation, manifest, env, host_gone=True)
+                        elif attempt == "durable-reconcile":
+                            self.assertFalse(gate.step(frame))
+                        else:
+                            self.assertFalse(gate.complete_approved_teardown(frame, operation))
+                        gate.runtime.assert_called_once_with(env, "verify-empty", receipt)
+                        inventory.assert_called_once()
+                        gate.hook.assert_not_called()
+                        self.assertNotIn("empty", [event.args[1] for event in gate.emit.call_args_list])
+                        self.assertEqual("list-certificates" in fixture.actions(), problem != "early-return")
+                        self.assertTrue(any(event[:2] == ("s3api", "list-object-versions") and "--prefix" in event
+                                            for event in fixture.events))
+                        fixture.snapshots[fixture.cert_key]["3"] = {"arn": None}
+                        fixture.unreadable.clear()
+                        clock.return_value = 115
+                        if attempt == "durable-reconcile":
+                            self.assertTrue(gate.step(frame))
+                            gate.hook.assert_not_called()
+                        else:
+                            self.assertTrue(gate.complete_approved_teardown(frame, operation))
+                        self.assertEqual(inventory.call_count, 2)
+                        self.assertEqual(gate.runtime.call_count, 2)
+                        gate.emit.assert_called_with(frame, "empty", inventory_verified=True)
+
+    def test_runtime_inventory_accepts_only_live_controller_attachments(self):
+        volume = "vol-0123456789abcdef0"
+        interface = "eni-0123456789abcdef0"
+        for attachment in ("verified", "persistent-interface", "missing-volume"):
+            with self.subTest(attachment=attachment), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                fixture.controller_details = {
+                    "NetworkInterfaces": [{"NetworkInterfaceId": interface}],
+                }
+                if attachment != "missing-volume":
+                    fixture.controller_details["BlockDeviceMappings"] = [
+                        {"Ebs": {"VolumeId": volume, "DeleteOnTermination": True}},
+                    ]
+                    fixture.network[("describe-volumes", f"Name=attachment.instance-id,Values={fixture.controller}")] = [
+                        {"VolumeId": volume, "Attachments": [{"InstanceId": fixture.controller}]},
+                    ]
+                fixture.network[("describe-network-interfaces", f"Name=vpc-id,Values={fixture.management_vpc}")] = [
+                    {"NetworkInterfaceId": interface, "Attachment": {
+                        "InstanceId": fixture.controller, "DeleteOnTermination": attachment != "persistent-interface",
+                    }},
+                ]
+                env = {"AWS_PROFILE": "teardown"}
+                gate = Gate.__new__(Gate)
+                gate.config = {"stack_arn": fixture.arn, "deployment": {
+                    "account_id": fixture.account, "region": fixture.region, "name": fixture.name,
+                    "vpc_cidr": fixture.cidr, "state": {"bucket": fixture.bucket, "key": fixture.state_key},
+                    "endpoint": {"mode": "public", "hostname": fixture.hostname, "public_zone_id": "ZFIXTURE"},
+                }}
+                gate.current = None
+                gate.guarded_env = nullcontext
+                gate.scoped_command = lambda *args: args
+                gate.hook, gate.emit = Mock(), Mock()
+                gate.runtime = Mock(side_effect=subprocess.CalledProcessError(
+                    1, ["verify-empty"], output=encoded({
+                        "deployment": fixture.name, "empty": False, "remaining": [interface, volume],
+                    }),
+                ))
+                operation = Path(scratch)
+                frame = {"operation_id": operation.name, "revision_sha256": "a" * 64}
+                receipt = operation / "receipt.json"
+                write(receipt, {"instance_id": None})
+                write(operation / "original-teardown.json", encoded({
+                    **frame, "receipt_sha256": digest(receipt.read_bytes()),
+                }))
+
+                def cli(*argv, **_options):
+                    return encoded(fixture("test", fixture.region, *argv[7:]))
+
+                with (patch("fleet_gate.run", side_effect=cli),
+                      patch("cleanup_inventory.live_inventory", wraps=live_inventory) as inventory):
+                    self.assertEqual(gate.complete_approved_teardown(frame, operation, env), attachment == "verified")
+                gate.runtime.assert_called_once_with(env, "verify-empty", receipt)
+                inventory.assert_called_once()
+                if attachment == "verified":
+                    gate.emit.assert_called_once_with(frame, "empty", inventory_verified=True)
+                else:
+                    gate.emit.assert_not_called()
+                    gate.hook.assert_not_called()
+
+    def test_zero_resource_emitters_use_live_inventory_in_the_same_invocation(self):
+        directory = Path(__file__).resolve().parent
+        with self.assertRaisesRegex(ValueError, "live inventory verification"):
+            Gate.__new__(Gate).emit({}, "empty")
+
+        def literal(node, value):
+            return isinstance(node, ast.Constant) and type(node.value) is type(value) and node.value == value
+
+        def name(node):
+            return getattr(node, "attr", getattr(node, "id", None))
+
+        def emits_certificate(node):
+            if isinstance(node, ast.Call) and name(node.func) == "emit":
+                phases = node.args[1:2] + [field.value for field in node.keywords if field.arg == "phase"]
+                return (any(any(literal(phase, value) for value in ("empty", "certified", "zero")) for phase in phases)
+                        or any(field.arg == "inventory_verified" for field in node.keywords))
+            if isinstance(node, ast.Dict):
+                return any((literal(key, "remaining_resources") and literal(value, 0))
+                           or (any(literal(key, field) for field in ("empty", "certified")) and literal(value, True))
+                           or (literal(key, "phase") and any(literal(value, field) for field in ("empty", "certified", "zero")))
+                           for key, value in zip(node.keys, node.values))
+            return False
+
+        emitters = []
+        trees = {}
+        for path in directory.glob("*.py"):
+            if path.name.startswith("test_"):
+                continue
+            tree = trees[path.name] = ast.parse(path.read_text(encoding="utf-8"))
+            functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+            for node in ast.walk(tree):
+                if emits_certificate(node):
+                    enclosing = [function for function in functions if function.lineno <= node.lineno <= function.end_lineno]
+                    function = max(enclosing, key=lambda fn: fn.lineno)
+                    emitters.append((path.name, function.name, node.lineno, function))
+        self.assertCountEqual([(path, function) for path, function, _, _ in emitters], [
+            ("delete_provisioner.py", "cleanup"), ("fleet_gate.py", "complete_approved_teardown")])
+        for path, _, line, function in emitters:
+            if path == "delete_provisioner.py":
+                self.assertTrue(any(isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call)
+                    and name(statement.value.func) == "check_inventory" and statement.lineno < line
+                    and any(field.arg == "before_stack_removal" and literal(field.value, False)
+                            for field in statement.value.keywords) for statement in function.body))
+            else:
+                for required in ("runtime", "verify_teardown_inventory"):
+                    self.assertTrue(any(isinstance(statement, ast.Try) and statement.lineno < line
+                        and isinstance(statement.body[0], (ast.Expr, ast.Assign)) and isinstance(statement.body[0].value, ast.Call)
+                        and name(statement.body[0].value.func) == required for statement in function.body))
+        for file, caller, required in (
+            ("delete_provisioner.py", "check_inventory", "assert_inventory_empty"),
+            ("fleet_gate.py", "verify_teardown_inventory", "assert_inventory_empty"),
+            ("cleanup_inventory.py", "assert_inventory_empty", "live_inventory"),
+        ):
+            function, = [node for node in ast.walk(trees[file]) if isinstance(node, ast.FunctionDef) and node.name == caller]
+            self.assertTrue(any(isinstance(node, ast.Call) and name(node.func) == required for node in ast.walk(function)))
+
+    def test_controller_attachments_are_verified_after_cloudformation_deletion(self):
+        for leaked_resource in ("volume", "interface"):
+            with self.subTest(leaked_resource=leaked_resource), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                volume = "vol-0123456789abcdef0"
+                interface = "eni-0123456789abcdef0"
+                fixture.controller_details["BlockDeviceMappings"] = [
+                    {"Ebs": {"VolumeId": volume, "DeleteOnTermination": True}}]
+                volume_attachment = ("describe-volumes", f"Name=attachment.instance-id,Values={fixture.controller}")
+                interface_scope = ("describe-network-interfaces", f"Name=vpc-id,Values={fixture.management_vpc}")
+                fixture.network[volume_attachment] = [{"VolumeId": volume, "Attachments": [{"InstanceId": fixture.controller}]}]
+                fixture.network[interface_scope] = [{"NetworkInterfaceId": interface, "Attachment": {
+                    "InstanceId": fixture.controller, "DeleteOnTermination": True}}]
+
+                fixture.network[("describe-volumes", f"Name=tag:{CONTROLLER_STACK_TAG},Values={fixture.arn}")] = [
+                    {"VolumeId": volume}]
+                fixture.network[("describe-network-interfaces", f"Name=tag:PaperplanesDeployment,Values={fixture.name}")] = [
+                    {"NetworkInterfaceId": interface}]
+                fixture.tagged.update({f"arn:aws:ec2:{fixture.region}:{fixture.account}:volume/{volume}",
+                                       f"arn:aws:ec2:{fixture.region}:{fixture.account}:network-interface/{interface}"})
+
+                def orphan_after_delete():
+                    fixture.network.clear()
+                    if leaked_resource == "volume":
+                        fixture.network[("describe-volumes", f"Name=volume-id,Values={volume}")] = [{"VolumeId": volume}]
+                    else:
+                        fixture.network[("describe-network-interfaces", f"Name=network-interface-id,Values={interface}")] = [
+                            {"NetworkInterfaceId": interface}]
+
+                fixture.after["delete-stack"] = orphan_after_delete
+                output = Path(scratch) / "audit.json"
+                with self.assertRaisesRegex(ValueError, volume if leaked_resource == "volume" else interface):
+                    self.run_cleanup(fixture, output)
+                self.assertIn("delete-stack", fixture.actions())
+                self.assertFalse(output.exists())
+
+    def test_unreadable_inventory_blocks_certification(self):
+        for action in ("get-object", "list-stack-resources", "describe-vpcs", "describe-instances", "list-certificates"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                fixture.unreadable.add(action)
+                output = Path(scratch) / "audit.json"
+                reason = "Manual review required" if action == "describe-instances" else "Cannot certify zero"
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.run_cleanup(fixture, output)
+                self.assertFalse(output.exists())
+                self.assertNotIn("stop-instances", fixture.actions())
+
+    def test_resumed_managed_cleanup_derives_dns_even_if_the_journal_has_none(self):
+        fixture = CleanupAws("managed")
+        fixture.status = "DELETE_FAILED"
+        fixture.bucket_exists = False
+        fixture.clearance = False
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "audit.json"
+            journal = output.with_suffix(".json.pending")
+            journal.write_text(json.dumps({"stack_arn": fixture.arn, "region": fixture.region,
+                                           "account_id": fixture.account, "abandoned_fleet": True, "dns": None}))
+            with self.assertRaisesRegex(ValueError, "Console withheld DNS clearance"):
+                self.run_cleanup(fixture, output)
+            self.assertNotIn("list-object-versions", fixture.actions())
+            self.assertNotIn("delete-stack", fixture.actions())
+            self.assertIn(("console", "teardown", fixture.attempt, fixture.name), fixture.events)
+            fixture.clearance = True
+            with self.assertRaisesRegex(ValueError, "Cannot certify zero"):
+                self.run_cleanup(fixture, output)
+            self.assertIn(("dns", "clearance", fixture.hostname, 10), fixture.events)
+            self.assertNotIn("delete-stack", fixture.actions())
+            self.assertFalse(output.exists())
 
     def test_managed_teardown_requires_public_delegation_removal(self):
         hostname = f"p-{'d' * 32}.run.paperplanes.sh"
@@ -400,7 +1340,7 @@ class ProvisionerTests(unittest.TestCase):
                 return header + "\n".join(f"{hostname}. 60 IN NS {server}." for server in servers) + "\n"
             return header
         with self.assertRaisesRegex(ValueError, "Parent delegation still"):
-            assert_parent_delegation_removed(hostname, servers, resolver, 0)
+            assert_parent_delegation_removed(hostname, resolver, 0)
 
         def cleared(*cmd, **kwargs):
             if apex(cmd):
@@ -408,7 +1348,15 @@ class ProvisionerTests(unittest.TestCase):
             if any(arg.startswith("@") for arg in cmd):
                 return header
             return header
-        assert_parent_delegation_removed(hostname, servers, cleared, 0)
+        assert_parent_delegation_removed(hostname, cleared, 0)
+
+        def redelegated(*cmd, **kwargs):
+            if any(arg.startswith("@") for arg in cmd):
+                return header + f"{hostname}. 60 IN NS replacement.example.net.\n"
+            return cleared(*cmd, **kwargs)
+
+        with self.assertRaisesRegex(ValueError, "Parent delegation still"):
+            assert_parent_delegation_removed(hostname, redelegated, 0)
 
     def test_mismatched_preflight_candidate_has_no_aws_side_effects(self):
         config = {"deployment": {"instance_type": "c8i.4xlarge", "purchase": "on-demand",

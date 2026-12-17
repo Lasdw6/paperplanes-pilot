@@ -18,29 +18,12 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from fleet_gate import CONFIG, PILOT, STATE, digest, read, run, write
+from aws_guard import AwsGuard
 from managed_dns import check_delegation, zone_report
 
 HOST_CONFIG = Path('/etc/pilot/fleet-host.json')
 REMOTE = Path(__file__).with_name('fleet_host_remote.py')
-BOOTSTRAP = Path(__file__).with_name('fleet_host_bootstrap.sh')
 INSTANCE_ID = re.compile(r'i-[a-f0-9]{8,17}\Z')
-HOST_KEYS = '/var/lib/paperplanes-bootstrap/fleet-handoff'
-PUBLIC_KEYS = f'''set -eu
-umask 077
-install -d -m 0700 {HOST_KEYS}
-cd {HOST_KEYS}
-if [ ! -s client.key ]; then
-  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out client.key
-fi
-if [ ! -s client.csr ]; then
-  openssl req -new -key client.key -subj '/CN=Paperplanes managed runtime' -out client.csr
-fi
-if [ ! -s authority.der ]; then
-  openssl genpkey -algorithm Ed25519 -outform DER -out authority.der
-fi
-cat client.csr
-cat /etc/ssh/ssh_host_ed25519_key.pub
-'''
 
 
 class NoRedirects(HTTPRedirectHandler):
@@ -74,11 +57,18 @@ class Host:
         self.env = {'HOME': str(aws_files.parent), 'AWS_MAX_ATTEMPTS': '2', 'PATH': '/usr/local/bin:/usr/bin:/bin', 'AWS_CONFIG_FILE': str(aws_files / 'config'),
                     'AWS_SHARED_CREDENTIALS_FILE': str(aws_files / 'credentials'), 'AWS_PAGER': ''}
         self.cache = STATE / 'private/host-enrollment.json'
-        identity = self.aws('sts', 'get-caller-identity')
+        self.audit_guard = (AwsGuard(gate, STATE / 'private', os.environ.get('PPR_FLEET_CALLER', 'controller'))
+                            if gate.get('aws_guard') else None)
+        if self.audit_guard and gate.get('aws_transport'):
+            identity = self.audit_guard.transport(config['profile']).identity()
+        else:
+            identity = self.aws('sts', 'get-caller-identity')
         if identity['Account'] != self.account or not identity['Arn'].startswith(config['session_arn_prefix'] + '/'):
             raise ValueError('incorrect customer host runner')
 
     def aws(self, *args):
+        if self.audit_guard:
+            return self.audit_guard.host_call({**self.env, 'AWS_PROFILE': self.config['profile']}, *args[:2], args[2:])
         return json.loads(run(*self.aws_args, *args, '--output', 'json', env=self.env, timeout=8))
 
     def instance(self, instance_id):
@@ -188,9 +178,10 @@ class Host:
         with opener.open(request, timeout=8) as response:
             return json.loads(response.read(16_385))
 
-    def ssm(self, instance_id, script, seconds=120):
-        parameters = json.dumps({'commands': [script], 'executionTimeout': [str(seconds)]})
-        command = self.aws('ssm', 'send-command', '--instance-ids', instance_id, '--document-name', 'AWS-RunShellScript',
+    def ssm(self, instance_id, operation, seconds=120):
+        parameters = json.dumps({'Operation': [operation]})
+        command = self.aws('ssm', 'send-command', '--instance-ids', instance_id,
+                           '--document-name', self.gate['host_document'], '--document-version', '1',
                            '--parameters', parameters)['Command']['CommandId']
         started = time.monotonic()
         while time.monotonic() - started < seconds + 10:
@@ -211,8 +202,9 @@ class Host:
     def remote(self, instance_id, action, host_key, payload=None):
         if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/=]{40,120}', host_key):
             raise ValueError('invalid host SSH key')
-        proxy = shlex.join([*self.aws_args, 'ssm', 'start-session', '--target', '%h', '--document-name',
-                           'AWS-StartSSHSession', '--parameters', 'portNumber=%p'])
+        proxy = shlex.join([self.gate['python'], str(Path(__file__).with_name('ssm_transport.py')), '%h']
+                           if self.gate.get('aws_transport') else [*self.aws_args, 'ssm', 'start-session', '--target', '%h',
+                           '--document-name', 'AWS-StartSSHSession', '--parameters', 'portNumber=%p'])
         remote = shlex.join(['sudo', '-n', '/usr/bin/python3', '-c', protected(str(REMOTE)), action])
         with tempfile.NamedTemporaryFile(mode='w', dir=STATE / 'private') as known:
             known.write(instance_id + ' ' + host_key + '\n')
@@ -221,7 +213,8 @@ class Host:
                                   '-o', 'IdentitiesOnly=yes', '-o', 'HostKeyAlgorithms=ssh-ed25519',
                                   '-o', 'UserKnownHostsFile=' + known.name, '-o', 'ProxyCommand=' + proxy,
                                   '-i', self.config['ssh_key'], 'ubuntu@' + instance_id, remote,
-                                  env=self.env, data=json.dumps(payload or {}), timeout=300))
+                                  env={**self.env, 'PPR_FLEET_CALLER': os.environ.get('PPR_FLEET_CALLER', 'controller')},
+                                  data=json.dumps(payload or {}), timeout=300))
 
     def activation_message(self, context, challenge):
         revision = context['revision']
@@ -315,10 +308,7 @@ class Host:
                    for field in ('operation_id', 'manifest_sha256', 'instance_id')):
                 raise ValueError('no matching host installation to verify')
         else:
-            if not re.fullmatch(r'[a-z]{2}-[a-z]+-[0-9]+', self.region):
-                raise ValueError('invalid commercial AWS region')
-            bootstrap = shlex.join(['sh', '-c', protected(str(BOOTSTRAP)), 'fleet-bootstrap', self.region])
-            output = self.retry(lambda: self.ssm(instance_id, 'set -e\n' + bootstrap + '\n' + PUBLIC_KEYS, 400), seconds=600)
+            output = self.retry(lambda: self.ssm(instance_id, 'Bootstrap', 400), seconds=600)
             csr, footer, ssh_key = output.partition('-----END CERTIFICATE REQUEST-----\n')
             if not footer:
                 raise ValueError('host bootstrap did not return a CSR')
@@ -395,7 +385,7 @@ requests_per_minute = 60
         return context if context['instance_id'] == instance_id else None
 
     def instance_host_key(self, instance_id):
-        return ' '.join(self.ssm(instance_id, 'cat /etc/ssh/ssh_host_ed25519_key.pub').split()[:2])
+        return ' '.join(self.ssm(instance_id, 'HostKey').split()[:2])
 
     def drain(self, receipt_path):
         receipt = read(Path(receipt_path))
@@ -455,18 +445,17 @@ def main():
     os.umask(0o077)
     action, path = sys.argv[1:]
     host = Host(json.loads(protected(str(CONFIG))), json.loads(protected(str(HOST_CONFIG))))
-    document = read(Path(path))
     timings = None
     if action == 'preflight':
-        host.preflight(document)
+        host.preflight(read(Path(path)))
     elif action in {'enroll-and-verify', 'verify-enrollment'}:
-        timings = host.enroll(document, verify_only=action == 'verify-enrollment')
+        timings = host.enroll(path, verify_only=action == 'verify-enrollment')
     elif action == 'drain-check':
         host.drain(path)
     elif action in {'teardown-fence-renew', 'teardown-fence-release', 'teardown-fence-begin'}:
         host.teardown_fence(action, path)
     elif action in {'teardown-complete', 'verify-revoked'}:
-        host.complete_teardown(document, revoke=action == 'teardown-complete')
+        host.complete_teardown(read(Path(path)), revoke=action == 'teardown-complete')
     else:
         raise ValueError('unknown host operation')
     print(json.dumps({'verified': True, **({'timings': timings} if timings else {})}))

@@ -1,0 +1,767 @@
+import hashlib
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+from random import Random
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+from urllib.parse import parse_qs, urlencode
+from uuid import UUID
+from xml.etree import ElementTree
+
+from aws_guard import AuditExpired, AwsGuard
+from aws_transport import GuardDenied, GuardedTransport
+from fleet_gate import write
+
+
+class GuardedTransportTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.private = Path(scratch.name)
+        self.upstream = Mock(return_value=(200, {"x-amzn-requestid": "test-request-0001"}, b"{}"))
+        deployment = {"account_id": "123456789012", "region": "us-east-2", "instance_type": "c8i.2xlarge",
+                      "virtualization": "nested", "host_count": 1, "vpc_cidr": "10.40.0.0/16",
+                      "ami_id": "ami-1234567890abcdef0", "purchase": "on-demand",
+                      "state": {"bucket": "test-customer-state", "key": "installations/test/terraform.tfstate"}}
+        limits = {"regions": ["us-east-2"], "instance_types": ["c8i.2xlarge"], "max_hosts": 1,
+                  "vpc_cidr": deployment["vpc_cidr"], "required_tags": {"PaperplanesDeployment": "test"},
+                  "log_group": "/paperplanes/test/audit"}
+        config = {"deployment": deployment, "aws_guard": limits,
+                  "aws_transport": {"apply": ["ec2:DescribeInstances", "ec2:CreateVpc", "s3:GetObject", "ssm:StartSession"]}}
+        self.transport = GuardedTransport(config, self.private, "apply", "test-console-id", "fixture", upstream=self.upstream)
+        self.transport.role_credentials = Mock(return_value={"SessionToken": "temporary-test-value"})
+        self.transport.guard.audit = Mock()
+        self.transport.guard.deliver = Mock()
+
+    def test_denied_query_and_s3_operations_never_reach_aws(self):
+        for service, method, target, body in (
+            ("ec2", "POST", "/", b"Action=TerminateInstances&InstanceId.1=i-1234567890abcdef0"),
+            ("ec2", "POST", "/", b"Action=CreateVpc&CidrBlock=10.0.0.0%2F8"),
+            ("s3", "GET", "/another-bucket/installations/test/terraform.tfstate", b""),
+            ("ssm", "POST", "/", json.dumps({"Target": "i-1234567890abcdef0", "DocumentName": "AWS-StartPortForwardingSession"}).encode()),
+        ):
+            with self.subTest(service=service, body=body):
+                self.transport.guard.audit.reset_mock()
+                with self.assertRaises(GuardDenied):
+                    self.transport.dispatch(service, method, target, {"x-amz-target": "AmazonSSM.StartSession"}, body)
+                self.transport.guard.audit.assert_called_once()
+                self.assertEqual(self.transport.guard.audit.call_args.args[1], "deny")
+        self.upstream.assert_not_called()
+        self.transport.role_credentials.assert_not_called()
+
+    def test_each_permitted_request_emits_one_audit_record(self):
+        for service, method, target, body, operation, ids in (
+            ("ec2", "POST", "/", b"Action=DescribeInstances", "ec2:DescribeInstances", []),
+            ("s3", "GET", "/test-customer-state/installations/test/terraform.tfstate", b"", "s3:GetObject",
+             ["arn:aws:s3:::test-customer-state/installations/test/terraform.tfstate"]),
+        ):
+            with self.subTest(operation=operation):
+                self.transport.guard.deliver.reset_mock()
+                self.upstream.reset_mock()
+                self.transport.dispatch(service, method, target, {}, body)
+                self.upstream.assert_called_once()
+                self.transport.guard.deliver.assert_called_once()
+                event, = self.transport.guard.deliver.call_args.args[0]
+                self.assertEqual((event["op"], event["guard_decision"], event["request_id"], event["result"]),
+                    (operation, "allow", "test-request-0001", "response"))
+                self.assertEqual(event["resource_ids"], ids)
+                self.assertFalse(list((self.private / "aws-audit-outbox").glob("*.json")))
+
+    def test_teardown_inventory_reads_are_scoped_and_audited(self):
+        transport = self.transport
+        stack = "arn:aws:cloudformation:us-east-2:123456789012:stack/ppr-onboard-test/id"
+        transport.config["stack_arn"] = stack
+        transport.deployment["name"] = "test"
+        transport.phase = "teardown"
+        permissions = ["s3:ListBucketVersions", "s3:GetObjectVersion", "s3:DeleteObject",
+                       "cloudformation:DescribeStacks", "cloudformation:ListStackResources"]
+        transport.config["aws_transport"]["teardown"] = permissions
+        transport.config["aws_transport"]["apply"] += permissions
+        headers = {"x-amz-expected-bucket-owner": "123456789012"}
+        bucket = "/test-customer-state"
+        prefix = bucket + "/installations/test/"
+        stack_query = urlencode({"Action": "ListStackResources", "StackName": stack}).encode()
+        cases = [
+            ("s3", "GET", bucket + "?versions&prefix=installations%2Ftest%2F", headers, b"", "s3:ListBucketVersions"),
+            ("s3", "GET", prefix + "controller-launch.json?versionId=old", headers, b"", "s3:GetObjectVersion"),
+            ("s3", "GET", prefix + "controller-certificate.json?versionId=old", headers, b"", "s3:GetObjectVersion"),
+            ("s3", "GET", prefix + "terraform.tfstate?versionId=old", headers, b"", "s3:GetObjectVersion"),
+            ("cloudformation", "POST", "/", {}, stack_query, "cloudformation:ListStackResources"),
+        ]
+        for service, method, target, context, body, op in cases:
+            with self.subTest(op=op, target=target):
+                self.upstream.reset_mock()
+                transport.guard.deliver.reset_mock()
+                transport.dispatch(service, method, target, context, body)
+                self.upstream.assert_called_once()
+                transport.guard.deliver.assert_called_once()
+                event, = transport.guard.deliver.call_args.args[0]
+                self.assertEqual(event["op"], op)
+                self.assertEqual(event["guard_decision"], "allow")
+
+        self.upstream.reset_mock()
+        for service, method, target, context, body in (
+            ("s3", "GET", bucket + "?versions", headers, b""),
+            ("s3", "GET", bucket + "?versions&prefix=installations%2Fother%2F", headers, b""),
+            ("s3", "GET", bucket + "?versions&prefix=installations%2Ftest%2F&delimiter=%2F", headers, b""),
+            ("s3", "GET", prefix + "controller-launch.json?versionId=old", {}, b""),
+            ("s3", "GET", prefix + "other.json?versionId=old", headers, b""),
+            ("s3", "DELETE", prefix + "terraform.tfstate.tflock?versionId=old", headers, b""),
+            ("cloudformation", "POST", "/", {}, stack_query + b"other"),
+        ):
+            with self.subTest(service=service, target=target):
+                with self.assertRaises(GuardDenied):
+                    transport.dispatch(service, method, target, context, body)
+        transport.phase = "apply"
+        with self.assertRaises(GuardDenied):
+            transport.dispatch("s3", "GET", prefix + "controller-launch.json?versionId=old", headers, b"")
+        self.upstream.assert_not_called()
+
+    def test_session_termination_audits_only_the_session_started_by_the_proxy(self):
+        transport = self.transport
+        transport.config["aws_transport"]["host"] = ["ssm:TerminateSession"]
+        transport.phase = "host"
+        transport.ssm_session = "ppr-ssh-owned-session"
+        headers = {"x-amz-target": "AmazonSSM.TerminateSession"}
+        with self.assertRaises(GuardDenied):
+            transport.dispatch("ssm", "POST", "/", headers, b'{"SessionId":"ppr-ssh-another-session"}')
+        self.upstream.assert_not_called()
+        transport.dispatch("ssm", "POST", "/", headers, b'{"SessionId":"ppr-ssh-owned-session"}')
+        self.upstream.assert_called_once()
+        self.assertEqual(transport.guard.deliver.call_count, 2)
+        event, = transport.guard.deliver.call_args.args[0]
+        self.assertEqual(event["op"], "ssm:TerminateSession")
+        self.assertEqual(event["resource_ids"], [transport.ssm_session])
+
+    def test_private_runtime_key_is_scoped_to_decrypted_read_by_host_role(self):
+        transport = self.transport
+        name = "/paperplanes/acceptance/ppr-accept-12345678/tls-key"
+        transport.config["test_runtime_key_parameter"] = name
+        transport.config["teardown_parameter"] = "/paperplanes/test/teardown"
+        transport.config["aws_transport"]["host"] = ["ssm:GetParameter"]
+        transport.config["aws_transport"]["apply"].append("ssm:GetParameter")
+        headers = {"x-amz-target": "AmazonSSM.GetParameter"}
+        for phase, requested, decrypt in (("apply", name, True), ("host", name, False), ("host", name + "x", True)):
+            transport.phase = phase
+            with self.assertRaises(GuardDenied):
+                transport.dispatch("ssm", "POST", "/", headers,
+                                   json.dumps({"Name": requested, "WithDecryption": decrypt}).encode())
+        self.upstream.assert_not_called()
+        transport.phase = "host"
+        transport.dispatch("ssm", "POST", "/", headers, json.dumps({"Name": name, "WithDecryption": True}).encode())
+        self.upstream.assert_called_once()
+        event, = transport.guard.deliver.call_args.args[0]
+        self.assertEqual(event["op"], "ssm:GetParameter")
+        self.assertEqual(event["resource_ids"], ["ssm-parameter-sha256:" + hashlib.sha256(name.encode()).hexdigest()])
+        self.assertNotIn(name, json.dumps(event))
+
+    def test_ec2_audit_records_returned_resource_ids_without_arbitrary_xml_fields(self):
+        self.upstream.return_value = (200, {"x-amzn-requestid": "test-request-0001"},
+                                      b"<response><vpcId>vpc-1234567890abcdef0</vpcId><value>i-1234567890abcdef0</value></response>")
+        self.transport.dispatch("ec2", "POST", "/", {}, b"Action=CreateVpc&CidrBlock=10.40.0.0%2F16")
+        self.upstream.assert_called_once()
+        self.assertEqual(self.transport.guard.deliver.call_count, 2)
+        event, = self.transport.guard.deliver.call_args.args[0]
+        self.assertEqual(event["resource_ids"], ["vpc-1234567890abcdef0"])
+
+    def test_aws_error_records_safe_code_and_omits_message(self):
+        self.upstream.return_value = (412, {"x-amzn-requestid": "test-request-0001"},
+                                      b"<Response><Errors><Error><Code>DryRunOperation</Code>"
+                                      b"<Message>private details</Message></Error></Errors></Response>")
+        self.transport.dispatch("ec2", "POST", "/", {}, b"Action=CreateVpc&CidrBlock=10.40.0.0%2F16&DryRun=true")
+        self.transport.guard.deliver.assert_called_once()
+        event, = self.transport.guard.deliver.call_args.args[0]
+        self.assertEqual(event["error_code"], "DryRunOperation")
+        self.assertNotIn("private details", json.dumps(event))
+
+    def test_dry_run_cannot_exempt_an_acm_delete_or_another_ec2_action(self):
+        transport = self.transport
+        transport.phase = "teardown"
+        transport.config["aws_transport"]["teardown"] = ["acm:DeleteCertificate", "ec2:TerminateInstances"]
+        certificate = "arn:aws:acm:us-east-2:123456789012:certificate/01234567-89ab-4cde-8fab-0123456789ab"
+        transport.deployment["endpoint"] = {"mode": "public", "hostname": "runtime.example.com"}
+        transport.read_control = Mock(return_value=({"arn": certificate}, '"etag"'))
+        with self.assertRaisesRegex(GuardDenied, "EC2 permission probe"):
+            transport.dispatch("acm", "POST", "/", {"x-amz-target": "CertificateManager.DeleteCertificate"},
+                               json.dumps({"CertificateArn": certificate, "DryRun": "true"}).encode())
+        with self.assertRaisesRegex(GuardDenied, "EC2 permission probe"):
+            transport.dispatch("ec2", "POST", "/", {}, b"Action=TerminateInstances&DryRun=true")
+        with self.assertRaisesRegex(GuardDenied, "Invalid AWS Query"):
+            transport.dispatch("ec2", "GET", "/?Action=CreateVpc&DryRun=true", {}, b"Action=TerminateInstances")
+        self.upstream.assert_not_called()
+        transport.read_control.assert_not_called()
+        self.assertEqual([call.args[:2] for call in transport.guard.audit.call_args_list],
+                         [("acm:DeleteCertificate", "deny"), ("ec2:TerminateInstances", "deny"), ("ec2:Unrecognized", "deny")])
+
+    def test_scoped_identity_is_read_through_the_guard(self):
+        arn = "arn:aws:sts::123456789012:assumed-role/test/ppr-controller"
+        reply = (f'<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
+                 f'<GetCallerIdentityResult><Account>123456789012</Account><Arn>{arn}</Arn>'
+                 '</GetCallerIdentityResult></GetCallerIdentityResponse>').encode()
+        self.upstream.return_value = (200, {"x-amzn-requestid": "test-request-0001"}, reply)
+        self.assertEqual(self.transport.identity(), {"Account": "123456789012", "Arn": arn})
+        self.upstream.assert_called_once()
+        event, = self.transport.guard.deliver.call_args.args[0]
+        self.assertEqual(event["op"], "sts:GetCallerIdentity")
+
+    def test_regional_quota_inventory_does_not_log_unrelated_instance_ids(self):
+        self.upstream.return_value = (200, {"x-amzn-requestid": "test-request-0001"},
+                                      b"<response><instanceId>i-1234567890abcdef0</instanceId></response>")
+        self.transport.dispatch("ec2", "POST", "/", {}, b"Action=DescribeInstances&Filter.1.Name=instance-state-name")
+        event, = self.transport.guard.deliver.call_args.args[0]
+        self.assertEqual(event["resource_ids"], [])
+
+    def test_run_instances_accepts_only_the_tag_template_for_the_installation(self):
+        transport = self.transport
+        transport.deployment.update(name="test", contract_version=1)
+        transport.config["aws_transport"]["apply"].extend(("ec2:RunInstances", "ec2:DescribeLaunchTemplates",
+                                                          "ec2:DescribeLaunchTemplateVersions"))
+        transport.validate_launch_network = Mock()
+        transport.session = "b" * 64
+        transport.launch_approval = {"plan_sha256": "a" * 64, "expires_at_ms": 9_999_999_999_999, "host_count": 1}
+        template = "lt-0123456789abcdef0"
+        arn_tags = "<tagSet><item><key>PaperplanesDeployment</key><value>test</value></item></tagSet>"
+        descriptor = (f"<DescribeLaunchTemplatesResponse><launchTemplates><item><launchTemplateId>{template}</launchTemplateId>"
+                      f"<launchTemplateName>test-network</launchTemplateName>{arn_tags}</item></launchTemplates></DescribeLaunchTemplatesResponse>")
+        version = (f"<DescribeLaunchTemplateVersionsResponse><launchTemplateVersionSet><item><launchTemplateId>{template}</launchTemplateId>"
+                   f"<versionNumber>1</versionNumber><launchTemplateData><userData/><tagSpecificationSet><item>"
+                   f"<resourceType>network-interface</resourceType>{arn_tags}</item></tagSpecificationSet>"
+                   "</launchTemplateData></item></launchTemplateVersionSet></DescribeLaunchTemplateVersionsResponse>")
+        parameters = {"Action": "RunInstances", "InstanceType": "c8i.2xlarge", "ImageId": transport.deployment["ami_id"],
+                      "MinCount": 1, "MaxCount": 1, "CpuOptions.NestedVirtualization": "enabled",
+                      "LaunchTemplate.LaunchTemplateId": template, "LaunchTemplate.Version": "1",
+                      "NetworkInterface.1.SubnetId": "subnet-0123456789abcdef0",
+                      "NetworkInterface.1.SecurityGroupId.1": "sg-0123456789abcdef0",
+                      "NetworkInterface.1.AssociatePublicIpAddress": "false", "ClientToken": "approved-launch",
+                      "TagSpecification.1.ResourceType": "instance", "TagSpecification.1.Tag.1.Key": "PaperplanesDeployment",
+                      "TagSpecification.1.Tag.1.Value": "test"}
+
+        def call_ec2(**changes):
+            return transport.dispatch("ec2", "POST", "/", {}, urlencode(parameters | changes).encode())
+
+        with self.assertRaisesRegex(GuardDenied, "numeric version"):
+            call_ec2(**{"LaunchTemplate.Version": "$Latest"})
+        self.upstream.assert_not_called()
+        self.upstream.side_effect = [(200, {}, xml.encode()) for xml in (descriptor,
+            version.replace("<userData/>", "<userData>unexpected</userData>"))]
+        with self.assertRaisesRegex(GuardDenied, "only resource tags"):
+            call_ec2()
+        self.assertEqual([parse_qs(call.args[6].decode())["Action"][0] for call in self.upstream.call_args_list],
+                         ["DescribeLaunchTemplates", "DescribeLaunchTemplateVersions"])
+
+        stored = {"active": None, "approvals": {}}
+
+        def mock_write(_name, value, _etag):
+            stored.update(deepcopy(value))
+
+        transport.read_control = Mock(side_effect=lambda _name: (deepcopy(stored), '"etag"'))
+        transport.write_control = Mock(side_effect=mock_write)
+        launch = ("<RunInstancesResponse><instancesSet><item><instanceId>i-0123456789abcdef0</instanceId>"
+                  "</item></instancesSet></RunInstancesResponse>")
+        inventory = "<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>"
+        self.upstream.side_effect = [(200, {}, xml.encode()) for xml in (descriptor, version, inventory, launch)]
+        status, _, _ = call_ec2()
+        self.assertEqual(status, 200)
+        self.assertEqual(parse_qs(self.upstream.call_args.args[6].decode())["Action"], ["RunInstances"])
+        self.assertEqual(stored["active"]["instance_id"], "i-0123456789abcdef0")
+        # A new process and a new client token cannot reuse the consumed approval, even after teardown.
+        transport.release_launch("i-0123456789abcdef0")
+        replacement = GuardedTransport(transport.config, self.private, "apply", "test-console-id", transport.session,
+                                       launch_approval=transport.launch_approval, upstream=self.upstream)
+        replacement.role_credentials = transport.role_credentials
+        replacement.read_control = transport.read_control
+        replacement.write_control = transport.write_control
+        replacement.validate_launch_network = Mock()
+        replacement.guard.deliver = Mock()
+        self.upstream.reset_mock()
+        self.upstream.side_effect = [(200, {}, xml.encode()) for xml in (descriptor, version, inventory)]
+        with self.assertRaisesRegex(GuardDenied, "already has a launch reservation"):
+            replacement.dispatch("ec2", "POST", "/", {}, urlencode(parameters | {"ClientToken": "different"}).encode())
+        self.assertNotIn("RunInstances", [parse_qs(call.args[6].decode())["Action"][0] for call in self.upstream.call_args_list])
+
+    def test_dispatch_checks_live_tagged_inventory_and_approval(self):
+        transport = self.transport
+        transport.config["aws_transport"]["apply"].append("ec2:RunInstances")
+        transport.deployment.update(name="test")
+        params = {"Action": "RunInstances", "InstanceType": "c8i.2xlarge", "ImageId": transport.deployment["ami_id"],
+                  "MinCount": 1, "MaxCount": 1, "CpuOptions.NestedVirtualization": "enabled",
+                  "SubnetId": "subnet-0123456789abcdef0", "SecurityGroupId.1": "sg-0123456789abcdef0",
+                  "ClientToken": "probe", "TagSpecification.1.ResourceType": "instance",
+                  "TagSpecification.1.Tag.1.Key": "PaperplanesDeployment", "TagSpecification.1.Tag.1.Value": "test"}
+        with self.assertRaisesRegex(GuardDenied, "owner-approved"):
+            transport.dispatch("ec2", "POST", "/", {}, urlencode(params).encode())
+        self.upstream.assert_not_called()
+        transport.session = "b" * 64
+        transport.launch_approval = {"plan_sha256": "a" * 64, "expires_at_ms": 9_999_999_999_999, "host_count": 1}
+        transport.validate_launch_network = Mock()
+        self.upstream.return_value = (200, {}, b"<DescribeInstancesResponse><reservationSet><item><instancesSet>"
+                                      b"<item/></instancesSet></item></reservationSet></DescribeInstancesResponse>")
+        with self.assertRaisesRegex(GuardDenied, "live tagged AWS inventory"):
+            transport.dispatch("ec2", "POST", "/", {}, urlencode(params).encode())
+        self.upstream.assert_called_once()
+        filters = parse_qs(self.upstream.call_args.args[6].decode())
+        self.assertEqual(filters["Action"], ["DescribeInstances"])
+        self.assertEqual(filters["Filter.1.Value.1"], ["test"])
+
+    def launch_request(self):
+        transport = self.transport
+        transport.config["aws_transport"]["apply"].append("ec2:RunInstances")
+        transport.deployment.update(name="test")
+        transport.session = "b" * 64
+        transport.launch_approval = {"plan_sha256": "a" * 64, "expires_at_ms": 9_999_999_999_999, "host_count": 1}
+        transport.validate_launch_network = Mock()
+        return {"Action": "RunInstances", "InstanceType": "c8i.2xlarge", "ImageId": transport.deployment["ami_id"],
+                "MinCount": 1, "MaxCount": 1, "CpuOptions.NestedVirtualization": "enabled",
+                "SubnetId": "subnet-0123456789abcdef0", "SecurityGroupId.1": "sg-0123456789abcdef0",
+                "ClientToken": "probe", "TagSpecification.1.ResourceType": "instance",
+                "TagSpecification.1.Tag.1.Key": "PaperplanesDeployment", "TagSpecification.1.Tag.1.Value": "test"}
+
+    def test_hostless_teardown_keeps_an_unconfirmed_launch_reservation(self):
+        transport = self.transport
+        transport.read_control = Mock(return_value=({"active": {"approval_sha256": "b" * 64}}, '"etag"'))
+        transport.write_control = Mock()
+        for receipt in (None, "i-0123456789abcdef0"):
+            with self.assertRaisesRegex(GuardDenied, "does not match"):
+                transport.release_launch(receipt)
+        transport.write_control.assert_not_called()
+
+    def test_lost_launch_reservation_response_preserves_the_approval_and_releases_the_slot(self):
+        transport = self.transport
+        request = self.launch_request()
+        consumed = transport.session
+        saved = {"active": None, "approvals": {}}
+        lost = True
+
+        def write_reservation(_name, value, _etag):
+            nonlocal lost
+            saved.update(deepcopy(value))
+            if saved["active"] and lost:
+                lost = False
+                raise OSError("S3 committed without replying")
+
+        def upstream(_service, _region, _credentials, _method, _target, _headers, body):
+            if parse_qs(body.decode())["Action"] == ["DescribeInstances"]:
+                return 200, {}, b"<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>"
+            return 200, {}, (b"<RunInstancesResponse><instancesSet><item><instanceId>i-0123456789abcdef0</instanceId>"
+                             b"</item></instancesSet></RunInstancesResponse>")
+
+        transport.read_control = Mock(side_effect=lambda _name: (deepcopy(saved), '"reserved"' if saved["active"] else '"empty"'))
+        transport.write_control = Mock(side_effect=write_reservation)
+        self.upstream.side_effect = upstream
+        with self.assertRaisesRegex(OSError, "S3 committed"):
+            transport.dispatch("ec2", "POST", "/", {}, urlencode(request).encode())
+        self.assertIsNone(saved["active"])
+        self.assertIn(consumed, saved["approvals"])
+        transport.write_control.assert_called_with("launch", saved, '"reserved"')
+        with self.assertRaisesRegex(GuardDenied, "already has a launch reservation"):
+            transport.dispatch("ec2", "POST", "/", {}, urlencode(request).encode())
+        self.assertEqual([parse_qs(call.args[6].decode())["Action"][0] for call in self.upstream.call_args_list],
+                         ["DescribeInstances", "DescribeInstances"])
+        transport.session = "c" * 64
+        status, _, _ = transport.dispatch("ec2", "POST", "/", {}, urlencode(request | {"ClientToken": "fresh"}).encode())
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["active"]["instance_id"], "i-0123456789abcdef0")
+        self.assertIn(consumed, saved["approvals"])
+
+    def test_competing_launch_cannot_roll_back_the_dispatched_event(self):
+        transport = self.transport
+        request = {key: str(value) for key, value in self.launch_request().items()}
+        transport.query = Mock(return_value=(200, ElementTree.fromstring("<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>")))
+        transport.consume_mutation = Mock()
+        host = "i-0123456789abcdef0"
+        response = (200, {}, f"<RunInstancesResponse><instancesSet><item><instanceId>{host}</instanceId>"
+                             "</item></instancesSet></RunInstancesResponse>".encode())
+        rng = Random(747)
+        schedules = [(loses_at, hostless_first) for loses_at in ("dispatch", "confirmation", "teardown")
+                     for hostless_first in (True, False)] * 3
+        rng.shuffle(schedules)
+
+        for loses_at, hostless_first in schedules:
+            with self.subTest(loses_at=loses_at, hostless_first=hostless_first):
+                saved, revision = {"active": None, "approvals": {}}, 0
+                writes = []
+
+                def write_reservation(_name, replacement, etag):
+                    nonlocal saved, revision
+                    if etag != str(revision):
+                        raise GuardDenied("resource", "the reservation changed")
+                    saved = deepcopy(replacement)
+                    revision += 1
+                    writes.append(saved)
+
+                transport.read_control = Mock(side_effect=lambda _name: (deepcopy(saved), str(revision)))
+                transport.write_control = Mock(side_effect=write_reservation)
+                contenders = [transport.authorize_launch(request), transport.authorize_launch(request)]
+                rng.shuffle(contenders)
+                (winning_reserve, confirm), (losing_reserve, _) = contenders
+                transport.guard.deliver.reset_mock()
+                self.upstream.reset_mock()
+
+                def submit(reserve):
+                    return transport.forward("ec2", "RunInstances", {}, "POST", "/", {}, urlencode(request).encode(),
+                                             before_dispatch=reserve)
+
+                def lose():
+                    original = deepcopy(saved)
+                    with self.assertRaisesRegex(GuardDenied, "reservation changed"):
+                        submit(losing_reserve)
+                    self.assertEqual(saved, original)
+
+                def dispatched(*_args):
+                    self.assertIsNotNone(saved["active"])
+                    if hostless_first:
+                        with self.assertRaisesRegex(GuardDenied, "does not match"):
+                            transport.release_launch(None)
+                    if loses_at == "dispatch":
+                        lose()  # The AWS call has started, but S3 still has no instance ID.
+                    return response
+
+                self.upstream.side_effect = dispatched
+                status, _, body = submit(winning_reserve)
+                winning_id = saved["active"]["event_id"]
+                self.assertEqual(UUID(winning_id).version, 4)
+                confirm(status, body)
+                if loses_at == "confirmation":
+                    lose()
+                self.assertEqual(saved["active"]["instance_id"], host)
+                transport.release_launch(host)
+                if loses_at == "teardown":
+                    lose()
+                self.assertIsNone(saved["active"])
+                self.assertEqual(saved["approvals"][transport.session]["event_id"], winning_id)
+                self.assertEqual(len(writes), 3)
+                self.upstream.assert_called_once()
+                intents = [event["event_id"] for sent in transport.guard.deliver.call_args_list
+                           for event in sent.args[0] if event["phase"] == "intent"]
+                self.assertEqual(len(set(intents)), 2)
+                self.assertIn(winning_id, intents)
+
+    def test_launch_expiring_after_reservation_and_intent_never_reaches_ec2(self):
+        transport = self.transport
+        request = self.launch_request()
+        transport.launch_approval["expires_at_ms"] = 2000
+        now = 1.0
+        saved = {"active": None, "approvals": {}}
+
+        def reserve(_name, value, _etag):
+            nonlocal now
+            saved.update(deepcopy(value))
+            if saved["active"]:
+                self.assertEqual(transport.guard.deliver.call_args.args[0][0]["phase"], "intent")
+                now = 3.0
+
+        transport.read_control = Mock(side_effect=lambda _name: (deepcopy(saved), '"etag"'))
+        transport.write_control = Mock(side_effect=reserve)
+        self.upstream.return_value = (200, {}, b"<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>")
+        with patch("aws_transport.time.time", side_effect=lambda: now):
+            with self.assertRaisesRegex(GuardDenied, "expired before EC2 dispatch"):
+                transport.dispatch("ec2", "POST", "/", {}, urlencode(request).encode())
+        self.assertEqual([parse_qs(call.args[6].decode())["Action"][0] for call in self.upstream.call_args_list], ["DescribeInstances"])
+        self.assertIsNone(saved["active"])
+        self.assertIn(transport.session, saved["approvals"])
+        event, = transport.guard.deliver.call_args.args[0]
+        self.assertEqual((event["op"], event["result"]), ("ec2:RunInstances", "not_dispatched"))
+
+    def test_approved_market_enforces_spot_type_and_interruption_behavior(self):
+        transport = self.transport
+        request = self.launch_request()
+        market = {"InstanceMarketOptions.MarketType": "spot",
+                  "InstanceMarketOptions.SpotOptions.InstanceInterruptionBehavior": "terminate",
+                  "InstanceMarketOptions.SpotOptions.SpotInstanceType": "one-time"}
+
+        def launch(fields):
+            return transport.dispatch("ec2", "POST", "/", {}, urlencode(fields).encode())
+
+        with self.assertRaisesRegex(GuardDenied, "approved market"):
+            launch(request | market)
+        transport.deployment["purchase"] = "spot"
+        for fields in ({}, {"InstanceMarketOptions.MarketType": "spot"},
+                       market | {"InstanceMarketOptions.SpotOptions.SpotInstanceType": "persistent"},
+                       market | {"InstanceMarketOptions.SpotOptions.InstanceInterruptionBehavior": "stop"},
+                       market | {"InstanceMarketOptions.SpotOptions.MaxPrice": "10"}):
+            with self.assertRaisesRegex(GuardDenied, "approved market"):
+                launch(request | fields)
+        self.upstream.assert_not_called()
+        transport.read_control = Mock(return_value=({"active": None, "approvals": {}}, '"etag"'))
+        transport.write_control = Mock()
+        self.upstream.side_effect = [(200, {}, b"<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>"),
+                                     (503, {}, b"<Response/>")]
+        self.assertEqual(launch(request | market)[0], 503)
+        self.assertEqual(parse_qs(self.upstream.call_args.args[6].decode())["InstanceMarketOptions.MarketType"], ["spot"])
+
+    def test_planning_cannot_put_state_and_bootstrap_can_only_seed_once(self):
+        transport = self.transport
+        key = "/test-customer-state/installations/test/terraform.tfstate"
+        for phase in ("plan", "bootstrap"):
+            transport.config["aws_transport"][phase] = ["s3:PutObject"]
+        transport.phase = "plan"
+        with self.assertRaisesRegex(GuardDenied, "Planning can only write"):
+            transport.dispatch("s3", "PUT", key, {}, b"replacement")
+        self.upstream.assert_not_called()
+        transport.phase = "bootstrap"
+        for headers, content in (({}, b""), ({"if-none-match": "*"}, b"replacement")):
+            with self.assertRaisesRegex(GuardDenied, "only initialize missing"):
+                transport.dispatch("s3", "PUT", key, headers, content)
+        with self.assertRaisesRegex(GuardDenied, "only initialize missing"):
+            transport.dispatch("s3", "PUT", key + ".tflock", {"if-none-match": "*"}, b"")
+        self.upstream.assert_not_called()
+        transport.dispatch("s3", "PUT", key, {"if-none-match": "*"}, b"")
+        self.upstream.assert_called_once()
+
+    def test_ledger_compare_and_swap_is_only_available_to_the_controller_role(self):
+        transport = self.transport
+        controller_credentials = {"AccessKeyId": "controller-fixture"}
+        transport.credential_source = Mock(return_value=controller_credentials)
+        target = "/test-customer-state/installations/test/controller-launch.json"
+        with self.assertRaisesRegex(GuardDenied, "different Terraform state"):
+            transport.dispatch("s3", "GET", target, {}, b"")
+        self.upstream.assert_not_called()
+        self.upstream.side_effect = [
+            (200, {"etag": '"0123456789abcdef"'}, b'{"active":null,"approvals":{}}'),
+            (412, {}, b""),
+        ]
+        ledger, etag = transport.read_control("launch")
+        with self.assertRaisesRegex(GuardDenied, "record changed"):
+            transport.write_control("launch", {**ledger, "active": {"approval_sha256": "a" * 64}}, etag)
+        self.assertEqual([call.args[2:5] for call in self.upstream.call_args_list], [
+            (controller_credentials, "GET", target), (controller_credentials, "PUT", target),
+        ])
+        self.assertEqual(self.upstream.call_args.args[5]["if-match"], '"0123456789abcdef"')
+
+    def test_failed_intent_delivery_refuses_the_mutation(self):
+        self.transport.guard.deliver.side_effect = GuardDenied("audit_unavailable", "CloudWatch is unavailable")
+        with self.assertRaisesRegex(GuardDenied, "CloudWatch"):
+            self.transport.dispatch("ec2", "POST", "/", {}, b"Action=CreateVpc&CidrBlock=10.40.0.0%2F16")
+        self.upstream.assert_not_called()
+
+    def test_result_delivery_recovers_from_the_outbox_with_the_same_event_id(self):
+        order = []
+
+        def deliver(records):
+            event = records[0]
+            order.append(event)
+            if event["phase"] == "result":
+                raise GuardDenied("audit_unavailable", "CloudWatch is unavailable")
+
+        self.transport.guard.deliver.side_effect = deliver
+        self.upstream.side_effect = lambda *_: (order.append("AWS") or (200, {"x-amzn-requestid": "test-request-0001"}, b"{}"))
+        self.transport.dispatch("ec2", "POST", "/", {}, b"Action=CreateVpc&CidrBlock=10.40.0.0%2F16")
+        intent, dispatched, failed_result = order
+        self.assertEqual((intent["phase"], dispatched, failed_result["phase"]), ("intent", "AWS", "result"))
+        self.assertEqual(intent["event_id"], failed_result["event_id"])
+        self.transport.guard.deliver.side_effect = None
+        self.transport.guard.flush()
+        self.assertEqual(self.transport.guard.deliver.call_args.args[0], [failed_result])
+        self.assertEqual(failed_result["request_id"], "test-request-0001")
+        self.upstream.assert_called_once()
+        self.assertFalse(list((self.private / "aws-audit-outbox").glob("*.json")))
+
+    def test_denial_survives_an_unavailable_audit_sink(self):
+        del self.transport.guard.audit
+        self.transport.guard.deliver.side_effect = GuardDenied("audit_unavailable", "CloudWatch is unavailable")
+        with self.assertRaises(GuardDenied):
+            self.transport.dispatch("ec2", "POST", "/", {}, b"Action=TerminateInstances")
+        self.upstream.assert_not_called()
+        self.transport.guard.deliver.side_effect = None
+        self.transport.guard.flush()
+        event, = self.transport.guard.deliver.call_args.args[0]
+        self.assertEqual((event["phase"], event["guard_decision"], event["op"]), ("denial", "deny", "ec2:TerminateInstances"))
+
+    def test_expired_audit_history_is_quarantined_but_a_new_intent_must_be_acknowledged(self):
+        guard = self.transport.guard
+        event = guard.record("ec2:CreateVpc", "allow", result="response")
+        event.update(event_id="00000000-0000-4000-8000-000000000001", phase="result", time_ms=1)
+        with guard.audit_lock() as outbox:
+            path = outbox / f"{event['event_id']}-result.json"
+            write(path, event)
+        guard.deliver.side_effect = [AuditExpired(), AuditExpired()]
+        with self.assertRaisesRegex(GuardDenied, "retention window"):
+            self.transport.dispatch("ec2", "POST", "/", {}, b"Action=CreateVpc&CidrBlock=10.40.0.0%2F16")
+        self.upstream.assert_not_called()
+        self.assertEqual(json.loads((self.private / "aws-audit-dead-letter" / path.name).read_text()), event)
+        pending_intent, = outbox.glob("*-intent.json")
+        event_id = UUID(pending_intent.name.removesuffix("-intent.json"))
+        with self.assertRaisesRegex(ValueError, "Only historical"):
+            guard.acknowledge_audit(event_id, "intent")
+        os.utime(pending_intent, times=(1, 1))
+        self.assertTrue(guard.acknowledge_audit(event_id, "intent").is_file())
+        guard.deliver.side_effect = None
+        self.transport.dispatch("ec2", "POST", "/", {}, b"Action=CreateVpc&CidrBlock=10.40.0.0%2F16")
+        self.upstream.assert_called_once()
+
+    def test_crash_after_intent_acknowledgement_leaves_a_pending_result(self):
+        guard = self.transport.guard
+
+        def crash_after_intent_removal(path, event):
+            if event["phase"] == "result" and not (path.parent / f"{event['event_id']}-intent.json").exists():
+                raise SystemExit("simulated crash after the intent left the outbox")
+            write(path, event)
+
+        with patch("aws_guard.write", side_effect=crash_after_intent_removal):
+            with self.assertRaises(SystemExit):
+                self.transport.dispatch("ec2", "POST", "/", {}, b"Action=CreateVpc&CidrBlock=10.40.0.0%2F16")
+        self.upstream.assert_not_called()
+        intent, = guard.deliver.call_args.args[0]
+        result_path, = (self.private / "aws-audit-outbox").glob("*.json")
+        pending = json.loads(result_path.read_text())
+        self.assertEqual((pending["event_id"], pending["result"]), (intent["event_id"], "dispatch_pending"))
+        with patch("aws_guard.time.time", return_value=(pending["time_ms"] + 120_001) / 1000):
+            guard.flush()
+        result, = guard.deliver.call_args.args[0]
+        self.assertEqual((result["event_id"], result["result"]), (intent["event_id"], "response_unknown"))
+
+    def test_slow_certificate_reservation_cannot_replay_a_live_event_as_abandoned(self):
+        transport = self.transport
+        transport.config["aws_transport"]["apply"].append("acm:RequestCertificate")
+        transport.deployment["endpoint"] = {"mode": "public", "hostname": "runtime.example.com"}
+        saved = {"arn": None}
+        now = 1000.0
+        reader = AwsGuard(transport.config, self.private, "replay")
+        reader.deliver = transport.guard.deliver
+
+        def write_record(_name, value, _etag):
+            nonlocal now
+            saved.clear()
+            saved.update(value)
+            if "requesting" in value:
+                now += 121
+                reader.flush()
+                pending, = (self.private / "aws-audit-outbox").glob("*-result.json")
+                self.assertEqual(json.loads(pending.read_text())["result"], "dispatch_pending")
+
+        transport.read_control = Mock(side_effect=lambda _name: (saved.copy(), '"etag"'))
+        transport.write_control = Mock(side_effect=write_record)
+        certificate = "arn:aws:acm:us-east-2:123456789012:certificate/01234567-89ab-4cde-8fab-0123456789ab"
+        self.upstream.return_value = (200, {"x-amzn-requestid": "test-request-0001"},
+                                      json.dumps({"CertificateArn": certificate}).encode())
+        request = {"DomainName": "runtime.example.com", "ValidationMethod": "DNS",
+                   "Tags": [{"Key": "PaperplanesDeployment", "Value": "test"}]}
+        with patch("aws_guard.time.time", side_effect=lambda: now):
+            transport.dispatch("acm", "POST", "/", {"x-amz-target": "CertificateManager.RequestCertificate"},
+                               json.dumps(request).encode())
+        intent, result = [call.args[0][0] for call in reader.deliver.call_args_list]
+        self.assertEqual([intent["phase"], result["phase"]], ["intent", "result"])
+        self.assertEqual(intent["event_id"], result["event_id"])
+        self.assertEqual(result["result"], "response")
+        self.assertEqual(saved, {"arn": certificate})
+
+    def test_acm_intent_failure_leaves_no_pending_issuance(self):
+        transport = self.transport
+        transport.config["aws_transport"]["apply"].append("acm:RequestCertificate")
+        transport.deployment["endpoint"] = {"mode": "public", "hostname": "runtime.example.com"}
+        transport.read_control = Mock(return_value=({"arn": None}, '"etag"'))
+        transport.write_control = Mock()
+        transport.guard.deliver.side_effect = GuardDenied("audit_unavailable", "CloudWatch is unavailable")
+        request = {"DomainName": "runtime.example.com", "ValidationMethod": "DNS",
+                   "Tags": [{"Key": "PaperplanesDeployment", "Value": "test"}]}
+        with self.assertRaisesRegex(GuardDenied, "CloudWatch"):
+            transport.dispatch("acm", "POST", "/", {"x-amz-target": "CertificateManager.RequestCertificate"},
+                               json.dumps(request).encode())
+        self.upstream.assert_not_called()
+        transport.read_control.assert_not_called()
+        transport.write_control.assert_not_called()
+
+    def test_acm_reservation_with_a_lost_s3_response_is_cleared_by_matching_etag(self):
+        transport = self.transport
+        transport.config["aws_transport"]["apply"].append("acm:RequestCertificate")
+        transport.deployment["endpoint"] = {"mode": "public", "hostname": "runtime.example.com"}
+        saved = {"arn": None}
+
+        def write_record(_name, value, _etag):
+            saved.clear()
+            saved.update(value)
+            if "requesting" in value:
+                raise OSError("lost S3 response")
+
+        transport.read_control = Mock(side_effect=lambda _name: (saved.copy(), '"pending"' if "requesting" in saved else '"empty"'))
+        transport.write_control = Mock(side_effect=write_record)
+        request = {"DomainName": "runtime.example.com", "ValidationMethod": "DNS",
+                   "Tags": [{"Key": "PaperplanesDeployment", "Value": "test"}]}
+        with self.assertRaisesRegex(OSError, "lost S3"):
+            transport.dispatch("acm", "POST", "/", {"x-amz-target": "CertificateManager.RequestCertificate"},
+                               json.dumps(request).encode())
+        self.upstream.assert_not_called()
+        transport.write_control.assert_called_with("certificate", {"arn": None}, '"pending"')
+        self.assertEqual(saved, {"arn": None})
+
+    def test_provider_request_allows_the_primary_san_and_pins_the_returned_certificate(self):
+        transport = self.transport
+        transport.deployment["endpoint"] = {"mode": "public", "hostname": "runtime.example.com"}
+        transport.config["aws_transport"]["apply"].extend(("acm:RequestCertificate", "acm:AddTagsToCertificate"))
+        transport.config["aws_transport"]["teardown"] = ["acm:DeleteCertificate"]
+        certificate = "arn:aws:acm:us-east-2:123456789012:certificate/01234567-89ab-4cde-8fab-0123456789ab"
+        another = certificate[:-1] + "c"
+        # AWS provider v6.33.0 sends the primary name in the SAN array when the planned set contains it.
+        request = {"DomainName": "runtime.example.com", "SubjectAlternativeNames": ["runtime.example.com"],
+                   "ValidationMethod": "DNS", "IdempotencyToken": "terraformfixture",
+                   "Tags": [{"Key": "PaperplanesDeployment", "Value": "test"}]}
+        record = {"arn": None}
+
+        def change_record(_name, value, _etag):
+            record.clear()
+            record.update(value)
+
+        transport.read_control = Mock(side_effect=lambda _name: (record.copy(), '"etag"'))
+        transport.write_control = Mock(side_effect=change_record)
+        self.upstream.return_value = (200, {"x-amzn-requestid": "test-request-0001"},
+                                      json.dumps({"CertificateArn": certificate}).encode())
+
+        def acm(operation, body):
+            return transport.dispatch("acm", "POST", "/", {"x-amz-target": "CertificateManager." + operation},
+                                      json.dumps(body).encode())
+
+        for sans in (["somewhere.example.com"], ["runtime.example.com", "somewhere.example.com"]):
+            with self.assertRaisesRegex(GuardDenied, "reviewed runtime hostname"):
+                acm("RequestCertificate", request | {"SubjectAlternativeNames": sans})
+        with self.assertRaisesRegex(GuardDenied, "did not issue"):
+            acm("AddTagsToCertificate", {"CertificateArn": another, "Tags": request["Tags"]})
+        self.upstream.assert_not_called()
+        self.assertEqual(acm("RequestCertificate", request)[0], 200)
+        self.assertEqual(record, {"arn": certificate})
+        with self.assertRaisesRegex(GuardDenied, "did not issue"):
+            acm("AddTagsToCertificate", {"CertificateArn": another, "Tags": request["Tags"]})
+        transport.phase = "teardown"
+        with self.assertRaisesRegex(GuardDenied, "did not issue"):
+            acm("DeleteCertificate", {"CertificateArn": another})
+        self.upstream.assert_called_once()
+        self.assertEqual(acm("DeleteCertificate", {"CertificateArn": certificate})[0], 200)
+        self.assertEqual(record, {"arn": None})
+
+    def test_fixed_ssm_document_rejects_free_form_commands_and_unissued_invocations(self):
+        transport = self.transport
+        transport.phase = "host"
+        transport.config["aws_transport"]["host"] = ["ssm:SendCommand", "ssm:GetCommandInvocation"]
+        transport.config["host_document"] = "fixture-runtime-host"
+        transport.validate_ssm_instance = Mock()
+        instance = "i-0123456789abcdef0"
+        headers = {"x-amz-target": "AmazonSSM.SendCommand"}
+        request = {"InstanceIds": [instance], "DocumentName": "fixture-runtime-host", "DocumentVersion": "1",
+                   "Parameters": {"Operation": ["Bootstrap"]}}
+        for bad in (request | {"DocumentName": "AWS-RunShellScript"}, request | {"DocumentVersion": "$LATEST"},
+                    request | {"Parameters": {"Operation": ["Bootstrap"], "commands": ["unexpected"]}},
+                    request | {"Parameters": {"Operation": ["not-an-operation"]}}):
+            with self.assertRaises(GuardDenied):
+                transport.dispatch("ssm", "POST", "/", headers, json.dumps(bad).encode())
+        duplicate = b'{"Parameters":{"commands":["unexpected"]},' + json.dumps(request).encode()[1:]
+        with self.assertRaises(GuardDenied):
+            transport.dispatch("ssm", "POST", "/", headers, duplicate)
+        self.upstream.assert_not_called()
+        invocation = {"x-amz-target": "AmazonSSM.GetCommandInvocation"}
+        body = json.dumps({"CommandId": "test-command", "InstanceId": instance}).encode()
+        with self.assertRaises(GuardDenied):
+            transport.dispatch("ssm", "POST", "/", invocation, body)
+        self.upstream.assert_not_called()
+        self.upstream.return_value = (200, {}, b'{"Command":{"CommandId":"test-command"}}')
+        transport.dispatch("ssm", "POST", "/", headers, json.dumps(request).encode())
+        transport.dispatch("ssm", "POST", "/", invocation, body)
+        self.assertEqual(self.upstream.call_count, 2)
+
+    def test_modify_instance_attribute_is_rejected_even_if_configured(self):
+        self.transport.config["aws_transport"]["apply"].append("ec2:ModifyInstanceAttribute")
+        with self.assertRaisesRegex(GuardDenied, "cannot change instance attributes"):
+            self.transport.dispatch("ec2", "POST", "/", {},
+                                    b"Action=ModifyInstanceAttribute&InstanceId=i-0123456789abcdef0&InstanceType.Value=c8i.4xlarge")
+        self.upstream.assert_not_called()

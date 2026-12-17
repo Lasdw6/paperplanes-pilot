@@ -1,6 +1,7 @@
 """Customer-side gate for the pinned Paperplanes Terraform contract."""
 import argparse
 import configparser
+from contextlib import nullcontext
 import errno
 import fcntl
 import hashlib
@@ -16,6 +17,10 @@ import tempfile
 import threading
 import time
 import uuid
+
+from cleanup_inventory import (
+    INVENTORY_ERRORS, assert_inventory_empty, backend_versions, inspect_backend, resource_ids, stack_resources,
+)
 
 STATE = Path("/var/lib/paperplanes-fleet-ops")
 CONFIG = Path("/etc/pilot/fleet-gate.json")
@@ -77,6 +82,18 @@ def run(*args, cwd=None, env=None, data=None, timeout=1800, stderr=subprocess.DE
                           stdout=subprocess.PIPE, stderr=stderr, check=True).stdout
 
 
+def terraform_apply_failure(stderr):
+    # Terraform can include resource data in its diagnostics. Retain only known failure categories.
+    diagnostic = (stderr or "").lower()
+    if any(text in diagnostic for text in ("context deadline exceeded", "i/o timeout", "timeout awaiting response headers")):
+        return "request_timeout"
+    if any(text in diagnostic for text in ("connection refused", "connection reset by peer", "unexpected eof", "broken pipe")):
+        return "connection_error"
+    if "plugin did not respond" in diagnostic or "plugin crashed" in diagnostic:
+        return "provider_unavailable"
+    return "apply_failed"
+
+
 def read_request(path, config):
     frame = read(path)
     operation = str(uuid.UUID(frame["operation_id"]))
@@ -114,9 +131,10 @@ def deployment_for(revision, config):
     if (network["mode"] != NETWORK_MODE or network["egress"] != "nat"
             or network["vpcCidr"] != local.get("vpc_cidr") or local.get("existing_network")):
         raise ValueError("this gate supports a new VPC with NAT")
-    if endpoint["mode"] == "public" and (endpoint["domain"] != local["endpoint"]["hostname"]
+    if (endpoint["mode"] == "public" or config.get("test_runtime_key_parameter")) and (
+            endpoint["domain"] != local["endpoint"]["hostname"]
             or endpoint.get("certificateArn") != local["endpoint"].get("public_certificate_arn")):
-        raise ValueError("public endpoint differs")
+        raise ValueError("endpoint differs")
     return {"deployment": local}
 
 
@@ -144,19 +162,36 @@ class Gate:
             mode = path.stat()
             if not path.is_absolute() or mode.st_uid != 0 or mode.st_mode & 0o022:
                 raise ValueError("the local gate trust and helper must be protected by the customer")
-        # A crash after committing the outbox entry can leave the shared snapshot one sequence behind.
+        # Other reconciliation results may commit before the shared snapshot.
+        # An empty result must already have a matching, durable snapshot.
         for path in self.results.glob("*.json"):
             result = read(path)
+            if result["phase"] == "empty":
+                if not self.empty_result_snapshotted(path, result):
+                    path.unlink(missing_ok=True)
+                continue
             if (self.current and result["operation_id"] == self.current["operation_id"]
                     and result["revision_sha256"] == self.current["revision_sha256"]
                     and result["sequence"] > self.current["sequence"]):
                 self.save_progress({key: value for key, value in result.items() if key != "check_id"})
 
+    def empty_result_snapshotted(self, path, result):
+        if result.get("check_id") != path.stem:
+            return False
+        if self.current == result:
+            return True
+        try:
+            return read(path.with_suffix(".snapshot")) == result
+        except (OSError, ValueError):
+            return False
+
     def save_progress(self, progress):
         write(self.progress, progress, mode=0o640, group=self.group)
         self.current = progress
 
-    def emit(self, frame, phase, manifest=None, *, reason=None, reconcile_manifest=None):
+    def emit(self, frame, phase, manifest=None, *, reason=None, reconcile_manifest=None, inventory_verified=False):
+        if phase == "empty" and not inventory_verified:
+            raise ValueError("A fleet can report empty only after live inventory verification.")
         prior = self.current
         seq = prior["sequence"] + 1 if prior and prior["operation_id"] == frame["operation_id"] else 1
         progress = {"operation_id": frame["operation_id"], "revision_sha256": frame["revision_sha256"],
@@ -169,12 +204,21 @@ class Gate:
             progress["reconcile_id"] = frame["command"]["check_id"]
             progress["manifest_sha256"] = digest(reconcile_manifest)
         command = frame.get("command", {})
+        pending = None
         if command.get("kind") == "reconcile" and command.get("durable_result") is True and phase != "verifying":
             check = str(uuid.UUID(command["check_id"]))
-            write(self.results / f"{check}.json", {**progress, "check_id": check}, mode=0o640, group=self.group)
+            pending = self.results / f"{check}.json"
+            if phase == "empty":
+                progress["check_id"] = check
+            else:
+                write(pending, {**progress, "check_id": check}, mode=0o640, group=self.group)
         if phase in {"applying", "destroying", "verifying"}:
             write(self.base / f"{phase}.json", progress, mode=0o640, group=self.group)
         self.save_progress(progress)
+        if pending and phase == "empty":
+            # Preserve per-check proof even when a later check advances progress.
+            write(pending.with_suffix(".snapshot"), progress, mode=0o640, group=self.group)
+            write(pending, progress, mode=0o640, group=self.group)
         print(encoded({"operation_id": progress["operation_id"], "phase": phase, "time_ms": int(time.time() * 1000)}), flush=True)
 
     def environment(self, phase):
@@ -185,19 +229,24 @@ class Gate:
                "AWS_PAGER": "", "TF_IN_AUTOMATION": "1"}
         if self.config.get("bundled_module"):
             env["PYTHONPATH"] = str(aws_files.parent / "python")
-        identity = json.loads(run("aws", "--profile", role["profile"], "--region", self.config["deployment"]["region"],
-                                  "sts", "get-caller-identity", env=env, timeout=8))
+        identity = self.runner_identity(env)
         if identity["Account"] != self.config["deployment"]["account_id"] or not identity["Arn"].startswith(role["session_arn_prefix"] + "/"):
             raise ValueError("incorrect customer runner role")
         return env
 
     def approved_apply_environment(self, env, operation, exact):
         # Terraform and its AWS CLI helpers must use the same manifest-named STS session.
+        session = digest(exact)
+        if self.config.get("aws_transport"):
+            bound = {**env, "PPR_AWS_SESSION": session}
+            prefix = self.config["authority"]["apply"]["session_arn_prefix"]
+            if self.runner_identity(bound)["Arn"] != f"{prefix}/{session}":
+                raise ValueError("apply credentials did not use the approved manifest session")
+            return bound
         profile = env["AWS_PROFILE"]
         settings = configparser.ConfigParser(interpolation=None)
         with open(env["AWS_CONFIG_FILE"], encoding="utf-8") as source:
             settings.read_file(source)
-        session = digest(exact)
         settings[f"profile {profile}"]["role_session_name"] = session
         config = operation / "apply-aws-config"
         with config.open("w", encoding="utf-8") as destination:
@@ -211,27 +260,79 @@ class Gate:
             raise ValueError("apply credentials did not use the approved manifest session")
         return bound
 
+    def guarded_env(self, env):
+        if not self.config.get("aws_transport"):
+            if self.config.get("aws_guard"):
+                from aws_guard import GuardDenied
+
+                raise GuardDenied("operation", "The guarded AWS transport is required.")
+            return nullcontext(env)
+        from aws_transport import guarded_environment
+
+        caller = self.current["operation_id"] if self.current else "controller"
+        return guarded_environment(self.config, self.private, env, caller)
+
+    def aws(self, env, *args, **options):
+        with self.guarded_env(env) as scoped:
+            return subprocess.run(self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region",
+                                  self.config["deployment"]["region"], *args), env=scoped, capture_output=True, text=True, **options)
+
+    def scoped_command(self, *command):
+        if not self.config.get("aws_transport"):
+            return list(command)
+        from aws_transport import isolated_command
+
+        return isolated_command(command)
+
+    def runner_identity(self, env):
+        if self.config.get("aws_transport"):
+            return self.aws_transport(env).identity()
+        return json.loads(run("aws", "--profile", env["AWS_PROFILE"], "--region", self.config["deployment"]["region"],
+                              "sts", "get-caller-identity", env=env, timeout=8))
+
+    def aws_transport(self, env):
+        from aws_transport import GuardedTransport
+
+        caller = self.current["operation_id"] if self.current else "controller"
+        return GuardedTransport(self.config, self.private, env["AWS_PROFILE"], caller,
+                                env.get("PPR_AWS_SESSION", "ppr-controller"))
+
     def check_iam(self):
         self.environment("plan")
         env = self.environment("apply")
         deployment = self.config["deployment"]
-        tags = [{"ResourceType": "vpc", "Tags": [{"Key": "PaperplanesDeployment", "Value": deployment["name"]}]}]
-        answer = subprocess.run(
-            ["aws", "--profile", env["AWS_PROFILE"], "--region", deployment["region"], "ec2", "create-vpc",
-             "--cidr-block", deployment["vpc_cidr"], "--tag-specifications", json.dumps(tags), "--dry-run"],
-            env=env, capture_output=True, text=True, timeout=8, check=False,
-        )
-        if answer.returncode == 0 or "(DryRunOperation)" not in answer.stderr:
+        if self.config.get("aws_transport"):
+            status, document = self.aws_transport(env).query("ec2", "CreateVpc", "2016-11-15", **{
+                "DryRun": "true", "CidrBlock": deployment["vpc_cidr"], "TagSpecification.1.ResourceType": "vpc",
+                "TagSpecification.1.Tag.1.Key": "PaperplanesDeployment", "TagSpecification.1.Tag.1.Value": deployment["name"],
+            })
+            authorized = status >= 400 and document.findtext(".//{*}Code") == "DryRunOperation"
+        else:
+            tags = [{"ResourceType": "vpc", "Tags": [{"Key": "PaperplanesDeployment", "Value": deployment["name"]}]}]
+            answer = self.aws(env, "ec2", "create-vpc", "--cidr-block", deployment["vpc_cidr"],
+                              "--tag-specifications", json.dumps(tags), "--dry-run", timeout=30, check=False)
+            authorized = answer.returncode != 0 and "(DryRunOperation)" in answer.stderr
+        if not authorized:
             raise ValueError("IAM did not authorize the deployment-tagged EC2 dry run")
         return "Scoped runner roles and EC2 VPC creation authorization verified"
 
     def runtime(self, env, *args):
-        output = {"stderr": subprocess.PIPE} if args[0] == "verify-empty" else {}
-        return run(self.config.get("python", "python3"), "../deployment.py", "--profile", env["AWS_PROFILE"], *map(str, args),
-                   cwd=self.root, env=env, **output)
+        output = {"stderr": subprocess.PIPE} if args[0] in {"apply-approved", "verify-empty"} else {}
+        script = Path(__file__).with_name("provisioner_summary.py") if (
+            self.config.get("aws_guard") and args[0] == "summary") else "../deployment.py"
+        with self.guarded_env(env) as scoped:
+            try:
+                return run(*self.scoped_command(self.config.get("python", "python3"), script, "--profile", env["AWS_PROFILE"], *map(str, args)),
+                           cwd=self.root, env=scoped, **output)
+            except subprocess.CalledProcessError as error:
+                if args[0] == "apply-approved":
+                    print(encoded({"operation_id": self.current["operation_id"],
+                                   "terraform_failure": terraform_apply_failure(error.stderr)}), flush=True)
+                raise
 
     def terraform(self, env, *args):
-        return run("terraform", *args, cwd=self.root, env=env)
+        with self.guarded_env(env) as scoped:
+            return run(*self.scoped_command("terraform", *args), cwd=self.root, env=scoped)
 
     def state_version(self, env):
         raw = self.terraform(env, "state", "pull").strip()
@@ -293,7 +394,13 @@ class Gate:
 
     def hook(self, action, path):
         """The independently installed helper owns private host access and protection checks."""
-        result = json.loads(run(self.config["host_helper"], action, str(path),
+        environment = ({**os.environ, "PPR_FLEET_CALLER": self.current["operation_id"]}
+                       if self.config.get("aws_guard") and self.current else None)
+        command = [self.config["host_helper"], action, str(path)]
+        if self.config.get("bundled_module"):
+            command.insert(0, self.config["python"])
+        result = json.loads(run(*command,
+                                **({"env": environment} if environment else {}),
                                 timeout=1800 if action in {"enroll-and-verify", "verify-enrollment"} else 900))
         if result.get("verified") is not True:
             raise ValueError("host verification did not succeed")
@@ -319,9 +426,7 @@ class Gate:
         if not profile or not region:
             return False
         try:
-            response = subprocess.run(["aws", "--profile", profile, "--region", region,
-                                       "ec2", "describe-instances", "--instance-ids", instance_id, "--output", "json"],
-                                      env=env, capture_output=True, text=True, timeout=30)
+            response = self.aws(env, "ec2", "describe-instances", "--instance-ids", instance_id, "--output", "json", timeout=30)
         except subprocess.SubprocessError:
             return False
         if response.returncode != 0:
@@ -376,6 +481,8 @@ class Gate:
         action = command["action"]
         if action not in {"apply", "teardown"}:
             raise ValueError("unknown fleet action")
+        if self.config.get("aws_guard"):
+            (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
         fence_acquired = False
         host_gone = False
         try:
@@ -392,7 +499,8 @@ class Gate:
                 self.hook("preflight", raw)
             write(tfvars, json.loads(self.runtime(env, "compile-manifest", raw)))
             backend = operation / "backend.hcl"
-            backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner"))
+            backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner") +
+                               ("\nuse_path_style = true\n" if self.config.get("aws_transport") else ""))
             self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
             lineage, serial = self.state_version(env)
 
@@ -468,8 +576,7 @@ class Gate:
             return read(local) if local.exists() else None
         try:
             env = self.environment("plan")
-            result = run("aws", "--profile", env["AWS_PROFILE"], "--region", self.config["deployment"]["region"],
-                         "ssm", "get-parameter", "--name", parameter, "--output", "json", env=env, timeout=10)
+            result = self.aws(env, "ssm", "get-parameter", "--name", parameter, "--output", "json", timeout=30, check=True).stdout
             return json.loads(result)["Parameter"]["Value"]
         except subprocess.SubprocessError:
             return None
@@ -487,8 +594,7 @@ class Gate:
         except subprocess.CalledProcessError:
             if not self.finish_detached_address(env, plan_receipt, manifest):
                 raise
-        self.runtime(env, "verify-empty", receipt)
-        if not self.revoke_completed_host(frame, operation, receipt):
+        if not self.complete_approved_teardown(frame, operation, env):
             # The destroy plan already ran. Only the completion path may retry.
             self.emit(frame, "recovery_required")
         return True
@@ -570,6 +676,15 @@ class Gate:
                 raise ValueError("state changed after the saved plan was prepared")
             if action == "apply" and self.config.get("bundled_module"):
                 env = self.approved_apply_environment(env, operation, exact)
+            if action == "apply" and self.config.get("aws_guard"):
+                from aws_guard import AwsGuard
+
+                plan = json.loads(self.terraform(env, "show", "-json", str(operation / "plan.tfplan")))
+                count = AwsGuard(self.config, self.private, frame["operation_id"]).admit_apply(env, plan)
+                if self.config.get("aws_transport"):
+                    env = {**env, "PPR_AWS_LAUNCH_APPROVAL": {"plan_sha256": manifest["plan_sha256"],
+                           "host_count": count, "expires_at_ms": manifest["expires_at_ms"]}}
+                (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
             if manifest["expires_at_ms"] <= time.time() * 1000:
                 raise ValueError("approval expired during verification")
             if action == "teardown" and not original:
@@ -623,8 +738,9 @@ class Gate:
             if any(tags.get(key) != value for key, value in expected.items()):
                 return False
             if not address.get("AssociationId"):
-                run("aws", "--profile", env["AWS_PROFILE"], "--region", manifest["region"], "ec2", "release-address",
-                    "--allocation-id", allocation, env=env, timeout=30)
+                with self.guarded_env(env) as scoped:
+                    run(*self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", manifest["region"],
+                                             "ec2", "release-address", "--allocation-id", allocation), env=scoped, timeout=30)
                 break
             time.sleep(5)
         if self.describe_address(env, allocation) is not None or self.state_version(env) != version:
@@ -633,9 +749,7 @@ class Gate:
         return True
 
     def describe_address(self, env, allocation):
-        response = subprocess.run(["aws", "--profile", env["AWS_PROFILE"], "--region", self.config["deployment"]["region"],
-                                   "ec2", "describe-addresses", "--allocation-ids", allocation, "--output", "json"],
-                                  env=env, capture_output=True, text=True, timeout=30)
+        response = self.aws(env, "ec2", "describe-addresses", "--allocation-ids", allocation, "--output", "json", timeout=30)
         if response.returncode != 0 and "(InvalidAllocationID.NotFound)" in response.stderr:
             return None
         response.check_returncode()
@@ -679,17 +793,64 @@ class Gate:
             self.emit({key: frame[key] for key in ("operation_id", "revision_sha256")}, "recovery_required", reason=reason)
         return False
 
-    def revoke_completed_host(self, frame, operation, receipt):
-        exact = read(operation / "original-teardown.json")
-        try:
-            self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
-        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
-            return self.defer_completion(frame, operation, "teardown-complete", error, "host_revocation_unconfirmed")
-        (operation / "teardown-complete-retry.json").unlink(missing_ok=True)
-        self.emit(frame, "empty")
-        return True
+    def verify_teardown_inventory(self, env, receipt):
+        deployment = self.config["deployment"]
+        stack_arn = self.config["stack_arn"]
+        account, region, name = (deployment[key] for key in ("account_id", "region", "name"))
+        endpoint, state = deployment["endpoint"], deployment["state"]
+        with self.guarded_env(env) as scoped:
+            def call(*args):
+                command = self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", region,
+                                              "--output", "json", *args)
+                response = json.loads(run(*command, env=scoped, timeout=45, stderr=subprocess.PIPE))
+                if not isinstance(response, dict):
+                    raise ValueError("AWS returned an invalid inventory response.")
+                return response
 
-    def complete_approved_teardown(self, frame, operation):
+            answer = call("cloudformation", "describe-stacks", "--stack-name", stack_arn)
+            stack, = answer["Stacks"]
+            tracked = resource_ids(stack_resources(call, stack_arn))
+            parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack["Parameters"]}
+            outputs = {row["OutputKey"]: row["OutputValue"] for row in stack["Outputs"]}
+            hostname, cidr = parameters.get("RuntimeHostname"), parameters.get("RuntimeVpcCidr")
+            mode = parameters.get("RuntimeEndpointMode")
+            expected_mode = ("private" if endpoint["mode"] == "private" else
+                             "managed" if endpoint.get("managed_public_zone") else "byo")
+            if (stack["StackId"] != stack_arn or answer.get("NextToken") or stack["StackStatus"] not in {
+                    "CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE"}
+                    or outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2"
+                    or outputs.get("Installation") != name or not hostname or hostname != endpoint["hostname"]
+                    or outputs.get("RuntimeHostname") != hostname
+                    or not cidr or cidr != deployment["vpc_cidr"] or outputs.get("RuntimeVpcCidr") != cidr
+                    or mode != expected_mode
+                    or tracked.get("Controller") != ["AWS::EC2::Instance", outputs.get("ControllerInstanceId")]
+                    or tracked.get("StateBucket") != ["AWS::S3::Bucket", state["bucket"]]
+                    or outputs.get("StateBucket") != state["bucket"]
+                    or not tracked.get("ManagementVpc") or not tracked.get("ManagementSubnet")):
+                raise ValueError("CloudFormation could not verify the inventory scope for this deployment.")
+            zone = outputs.get("ManagedRuntimeZoneId") if mode == "managed" else parameters.get("PublicZoneId")
+            if mode != "private" and (not zone or zone != endpoint["public_zone_id"] or (
+                    mode == "managed" and tracked.get("ManagedRuntimeZone") != ["AWS::Route53::HostedZone", zone])):
+                raise ValueError("CloudFormation could not verify the runtime hosted zone.")
+            dns = {"hostname": hostname, "zones": [zone]} if zone else None
+            recorded = set()
+            instance_id = read(receipt)["instance_id"]
+            if instance_id is not None:
+                recorded.add(("aws_instance", instance_id))
+            prefix = state["key"].rsplit("/", 1)[0] + "/"
+            incomplete = None
+            try:
+                versions = backend_versions(call, state["bucket"], account, prefix=prefix)
+                inspect_backend(call, state["bucket"], account, name, versions, recorded)
+            except INVENTORY_ERRORS as error:
+                incomplete = str(error) if type(error) is ValueError else "AWS backend versions could not be verified."
+            attachments = assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,
+                                                 stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete)
+            if backend_versions(call, state["bucket"], account, prefix=prefix) != versions:
+                raise ValueError("The S3 backend changed during live fleet inventory.")
+            return attachments
+
+    def complete_approved_teardown(self, frame, operation, env=None):
         original = self.approved_teardown(operation)
         if not original:
             return None
@@ -703,8 +864,10 @@ class Gate:
             return self.defer_completion(frame, operation, "verify-empty", error, "verify_empty_inconclusive")
 
         receipt = operation / "receipt.json"
+        runtime_attachments = set()
         try:
-            env = self.environment("teardown")
+            if env is None:
+                env = self.environment("teardown")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return inconclusive(error)
         try:
@@ -731,13 +894,40 @@ class Gate:
                     inventory = None
                 if (isinstance(inventory, dict) and inventory.get("empty") is False
                         and isinstance(inventory.get("remaining"), list) and inventory["remaining"]):
-                    retry_path.unlink(missing_ok=True)
-                    return None
-            return inconclusive(error)
+                    remaining = inventory["remaining"]
+                    if (inventory.get("deployment") == self.config["deployment"]["name"]
+                            and all(isinstance(item, str) and re.fullmatch(r"(?:vol|eni)-[a-f0-9]{8,17}", item)
+                                    for item in remaining)):
+                        # The Runtime counts tagged controller attachments too. The
+                        # live check must identify each one as delete-on-termination.
+                        runtime_attachments = set(remaining)
+                    else:
+                        retry_path.unlink(missing_ok=True)
+                        return None
+            if not runtime_attachments:
+                return inconclusive(error)
         except (OSError, subprocess.SubprocessError) as error:
             return inconclusive(error)
+        try:
+            attachments = self.verify_teardown_inventory(env, receipt)
+            if runtime_attachments and not runtime_attachments <= {identifier for _, identifier in attachments}:
+                raise ValueError("Runtime reported a volume or interface that live inventory could not verify as a controller attachment.")
+        except INVENTORY_ERRORS as error:
+            return inconclusive(error)
         retry_path.unlink(missing_ok=True)
-        return self.revoke_completed_host(frame, operation, receipt)
+        prior = self.current or {}
+        if (prior.get("phase"), prior.get("operation_id"), prior.get("revision_sha256")) != (
+                "empty", frame["operation_id"], frame["revision_sha256"]):
+            exact = read(operation / "original-teardown.json")
+            try:
+                self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
+                if self.config.get("aws_transport"):
+                    self.aws_transport({"AWS_PROFILE": "teardown"}).release_launch(read(receipt)["instance_id"])
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                return self.defer_completion(frame, operation, "teardown-complete", error, "host_revocation_unconfirmed")
+        (operation / "teardown-complete-retry.json").unlink(missing_ok=True)
+        self.emit(frame, "empty", inventory_verified=True)
+        return True
 
     def reconcile(self, frame, operation):
         exact = read(operation / "prepared.json")
@@ -789,9 +979,22 @@ class Gate:
             elif kind == "reconcile" and (durable_result or prior["phase"] in ACTIVE | {"prepared", "quarantined", "recovery_required"}):
                 check = str(uuid.UUID(command["check_id"]))
                 done = operation / f"checked-{check}"
-                if durable_result and ((self.results / f"{check}.json").exists() or (operation / f"ack-{check}").exists()):
-                    return True
+                if durable_result:
+                    if (operation / f"ack-{check}").exists():
+                        return True
+                    pending = self.results / f"{check}.json"
+                    if pending.exists():
+                        result = read(pending)
+                        if result["phase"] != "empty" or self.empty_result_snapshotted(pending, result):
+                            return True
+                        pending.unlink(missing_ok=True)
                 if not durable_result and done.exists():
+                    return True
+                if prior["phase"] == "empty":
+                    complete = self.complete_approved_teardown(frame, operation)
+                    if complete is not None:
+                        return complete
+                    self.emit(frame, "recovery_required", reason="verify_empty_inconclusive")
                     return True
                 if prior["phase"] in {"prepared", "applying", "verifying", "quarantined", "recovery_required"} and self.reconcile(frame, operation) is False:
                     return False
@@ -804,6 +1007,12 @@ class Gate:
                 # Restart from the already committed result if saving its snapshot failed.
                 raise
             tool = Path(error.cmd[0]).name if isinstance(error, subprocess.CalledProcessError) else None
+            if self.config.get("aws_guard"):
+                from aws_guard import GuardDenied
+
+                if isinstance(error, GuardDenied):
+                    write(self.private / "aws-guard-denial.json", {"code": error.code, "message": str(error),
+                                                                 "operation_id": frame["operation_id"]})
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
                            "failure": type(error).__name__, "tool": tool}), flush=True)
             self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required")
@@ -824,6 +1033,7 @@ class Gate:
             raise ValueError("acknowledgment does not match the committed result")
         write(self.private / operation / f"ack-{check}", True)
         pending.unlink(missing_ok=True)
+        pending.with_suffix(".snapshot").unlink(missing_ok=True)
 
     def process_inbox(self, path):
         try:
@@ -883,6 +1093,11 @@ class Gate:
             self.emit(self.current, "recovery_required")
 
     def serve(self):
+        if self.config.get("aws_transport"):
+            from aws_guard import AwsGuard
+
+            audit = AwsGuard(self.config, self.private, "controller")
+            threading.Thread(target=audit.replay, daemon=True).start()
         if self.current and self.current["phase"] == "applying":
             self.resume_applying()
         elif self.current and self.current["phase"] in {"preparing", "destroying"}:
@@ -904,8 +1119,21 @@ if __name__ == "__main__":
     parser.add_argument("--review-teardown", type=uuid.UUID)
     parser.add_argument("--confirm-teardown", type=uuid.UUID)
     parser.add_argument("--manifest-sha256")
+    parser.add_argument("--acknowledge-audit-event", type=uuid.UUID)
+    parser.add_argument("--audit-phase", choices=("intent", "result", "denial"))
     args = parser.parse_args()
     os.umask(0o077)
+    if args.acknowledge_audit_event or args.audit_phase:
+        if not args.acknowledge_audit_event or not args.audit_phase or args.review_teardown or args.confirm_teardown:
+            parser.error("supply the audit event UUID and phase independently of teardown commands")
+        from aws_guard import AwsGuard
+
+        try:
+            audit = AwsGuard(read(args.config), STATE / "private", "controller")
+            print(audit.acknowledge_audit(args.acknowledge_audit_event, args.audit_phase))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        raise SystemExit(0)
     if args.review_teardown or args.confirm_teardown:
         operation = STATE / "private" / str(args.review_teardown or args.confirm_teardown)
         manifest = read(operation / "prepared.json")

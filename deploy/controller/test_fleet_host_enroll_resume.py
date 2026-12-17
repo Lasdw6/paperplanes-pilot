@@ -5,7 +5,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from fleet_gate import read, write
-from fleet_host import Host
+from fleet_host import Host, main
 
 
 class EnrollResumeTests(unittest.TestCase):
@@ -66,6 +66,16 @@ class EnrollResumeTests(unittest.TestCase):
         host.confirm_activation = Mock()
         host.install_options = Mock(return_value={'gateway': 'wss://fixture/pilot', 'pilot_toml': ''})
         return host, handoff
+
+    def test_enrollment_commands_read_the_handoff_from_the_operation_directory(self):
+        for action in ('enroll-and-verify', 'verify-enrollment'):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as scratch:
+                host, handoff = self._host(scratch, {'enrollment': True, 'install': True, 'activation': True})
+                with patch('fleet_host.Host', return_value=host), patch('fleet_host.protected', return_value='{}'), \
+                        patch('fleet_host.os.umask'), patch('sys.argv', ['fleet_host.py', action, str(handoff)]), \
+                        patch('builtins.print'):
+                    main()
+                self.assertTrue(read(handoff.parent / 'verify-progress.json')['smoke'])
 
     def test_resume_at_install_skips_enrollment(self):
         with tempfile.TemporaryDirectory() as scratch:

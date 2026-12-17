@@ -4,6 +4,8 @@ import json
 import os
 import socketserver
 import subprocess
+from urllib.parse import quote
+from xml.etree import ElementTree
 
 from fleet_gate import CONFIG, NETWORK_MODE, PILOT, STATE, Gate, encoded, read, run, strict_object
 from fleet_host import HOST_CONFIG, Host, protected
@@ -17,7 +19,7 @@ def check(check_id, action, detail, remediation):
     try:
         message = action()
         return {"id": check_id, "ok": True, "detail": message or detail, "remediation": ""}
-    except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+    except (OSError, KeyError, TypeError, ValueError, ElementTree.ParseError, subprocess.SubprocessError):
         return {"id": check_id, "ok": False, "detail": detail + " check failed", "remediation": remediation}
 
 
@@ -51,20 +53,39 @@ def terraform():
 def state_backend(host):
     deployment = host.deployment
     state = deployment["state"]
-    args = ("--bucket", state["bucket"], "--expected-bucket-owner", deployment["account_id"])
-    versioning = host.aws("s3api", "get-bucket-versioning", *args)
-    encryption = host.aws("s3api", "get-bucket-encryption", *args)["ServerSideEncryptionConfiguration"]["Rules"]
-    block = host.aws("s3api", "get-public-access-block", *args)["PublicAccessBlockConfiguration"]
-    policy = json.loads(host.aws("s3api", "get-bucket-policy", *args)["Policy"])
+    block_fields = ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")
+    if host.gate.get("aws_transport"):
+        transport = host.audit_guard.transport(host.config["profile"])
+        path = "/" + state["bucket"]
+        headers = {"x-amz-expected-bucket-owner": deployment["account_id"]}
+
+        def s3(method, suffix):
+            status, _, body = transport.dispatch("s3", method, path + suffix, headers, b"")
+            if status != 200:
+                raise ValueError("AWS could not verify the state backend")
+            return body
+
+        enabled = ElementTree.fromstring(s3("GET", "?versioning")).findtext("{*}Status") == "Enabled"
+        encryption = ElementTree.fromstring(s3("GET", "?encryption")).findall("{*}Rule")
+        public_access = ElementTree.fromstring(s3("GET", "?publicAccessBlock"))
+        blocked = all(public_access.findtext("{*}" + field) == "true" for field in block_fields)
+        policy = json.loads(s3("GET", "?policy"))
+        s3("HEAD", "/" + quote(state["key"], safe="/"))
+    else:
+        args = ("--bucket", state["bucket"], "--expected-bucket-owner", deployment["account_id"])
+        enabled = host.aws("s3api", "get-bucket-versioning", *args).get("Status") == "Enabled"
+        encryption = host.aws("s3api", "get-bucket-encryption", *args)["ServerSideEncryptionConfiguration"]["Rules"]
+        block = host.aws("s3api", "get-public-access-block", *args)["PublicAccessBlockConfiguration"]
+        blocked = all(block.get(field) is True for field in block_fields)
+        policy = json.loads(host.aws("s3api", "get-bucket-policy", *args)["Policy"])
+        host.aws("s3api", "head-object", *args, "--key", state["key"])
     tls_denied = any(statement.get("Effect") == "Deny" and statement.get("Principal") == "*"
                      and statement.get("Action") == "s3:*"
                      and statement.get("Condition", {}).get("Bool", {}).get("aws:SecureTransport") == "false"
                      and set(statement["Resource"]) == {f"arn:aws:s3:::{state['bucket']}", f"arn:aws:s3:::{state['bucket']}/*"}
                      for statement in policy["Statement"])
-    if (versioning.get("Status") != "Enabled" or not all(block.values()) or not tls_denied
-            or not state.get("use_lockfile") or not encryption):
+    if not (enabled and blocked and tls_denied and state.get("use_lockfile") and encryption):
         raise ValueError("unsafe backend configuration")
-    host.aws("s3api", "head-object", *args, "--key", state["key"])
     return "Versioned encrypted state with TLS enforcement and an S3 lockfile"
 
 
@@ -120,6 +141,11 @@ def checks(config, host_config, candidate=None):
                         "Use a supported zone or retry once the offering is available."))
     with ThreadPoolExecutor() as pool:
         readiness = list(pool.map(lambda args: check(*args), pending))
+    denial = STATE / "private/aws-guard-denial.json"
+    if candidate is None and config.get("aws_guard") and denial.exists():
+        last = read(denial)
+        readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": last["message"],
+                          "remediation": "Review the stack limits and the customer CloudWatch audit log."})
     if candidate is not None:
         return {"ready": all(entry["ok"] for entry in readiness), "readiness": readiness}
     result = {"readiness": readiness, "supported": supported(config)}
