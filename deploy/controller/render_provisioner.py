@@ -16,6 +16,7 @@ from zipfile import ZipFile
 
 from aws_guard import supported_instance
 from bootstrap import request
+from cleanup_inventory import CONTROLLER_STACK_TAG
 from provisioner_artifact import ARCHIVE, PILOT_VERSION, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
 
@@ -544,6 +545,10 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     script = script.replace("@SHA@", bundle_sha).replace("@SIZE@", str(bundle_size))
     launch = resources["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
     launch["InstanceType"] = "t3.small"
+    tags = [{"Key": CONTROLLER_STACK_TAG, "Value": ref("AWS::StackId")},
+            {"Key": "PaperplanesDeployment", "Value": installation}]
+    launch["TagSpecifications"] = [{"ResourceType": kind, "Tags": tags}
+                                   for kind in ("volume", "network-interface")]
     launch["BlockDeviceMappings"][0]["Ebs"]["VolumeSize"] = 16
     launch["UserData"] = {"Fn::Base64": {"Fn::Sub": [script, {
         "Installation": installation,

@@ -10,6 +10,7 @@ import tempfile
 
 INVENTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
+CONTROLLER_STACK_TAG = "PaperplanesControllerStack"
 CONTROL_DEFAULTS = {"launch": {"active": None, "approvals": {}}, "certificate": {"arn": None}}
 
 
@@ -242,6 +243,10 @@ def network_inventory(call, vpcs, subnets, controller):
         interfaces.update((row["NetworkInterfaceId"], row) for row in
                           ec2_rows(call, "describe-network-interfaces", "NetworkInterfaces", key, values))
     remaining.update(("aws_instance", identifier) for identifier in hosts)
+    controller_host = hosts.get(controller, {})
+    advertised_interfaces = {row["NetworkInterfaceId"] for row in controller_host.get("NetworkInterfaces", [])}
+    if advertised_interfaces - interfaces.keys():
+        raise ValueError("EC2 did not return every interface reported by the controller instance.")
     if subnets:
         rows = ec2_rows(call, "describe-subnets", "Subnets", "subnet-id", subnets)
         remaining.update(("aws_subnet", row["SubnetId"]) for row in rows)
@@ -252,9 +257,11 @@ def network_inventory(call, vpcs, subnets, controller):
         else:
             remaining.add(("aws_network_interface", identifier))
     if hosts:
-        controller_volumes = {device["Ebs"]["VolumeId"] for device in hosts.get(controller, {}).get("BlockDeviceMappings", [])
+        controller_volumes = {device["Ebs"]["VolumeId"] for device in controller_host.get("BlockDeviceMappings", [])
                               if device.get("Ebs", {}).get("DeleteOnTermination") is True}
         volumes = ec2_rows(call, "describe-volumes", "Volumes", "attachment.instance-id", hosts)
+        if controller_volumes - {volume["VolumeId"] for volume in volumes}:
+            raise ValueError("EC2 did not return every volume reported by the controller instance.")
         for volume in volumes:
             identifier = volume["VolumeId"]
             if identifier in controller_volumes and {row["InstanceId"] for row in volume["Attachments"]} == {controller}:
@@ -317,7 +324,7 @@ def byo_records(call, hostname, zone):
                 yield f"Route 53 {zone} {kind} {fqdn}"
 
 
-def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, before_stack_removal):
+def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, stack_arn, before_stack_removal):
     """Collect independent AWS findings and any checks that could not be completed."""
     remaining = set()
     unavailable = []
@@ -331,12 +338,12 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
 
     physical = stack_identity_candidates(tracked)
     expected = physical if before_stack_removal else set()
+
     def tagged(call, name):
         result = call("resourcegroupstaggingapi", "get-resources", "--tag-filters", f"Key=PaperplanesDeployment,Values={name}")
-        return [f"{row['ResourceARN']} (still carries the installation tag)"
-                for row in inventory_rows(result, "ResourceTagMappingList")]
+        return [row["ResourceARN"] for row in inventory_rows(result, "ResourceTagMappingList")]
 
-    remaining.update(inspect("deployment tags", tagged, name))
+    tagged_arns = inspect("deployment tags", tagged, name)
     remaining.update(inspect("EC2 instance names", ec2_named_instances, name))
     for operation, collection, field in (("describe-vpcs", "Vpcs", "VpcId"),
                                          ("describe-subnets", "Subnets", "SubnetId"),
@@ -371,7 +378,28 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
         remaining.update(identifier for kind, identifier in discovered - expected)
     except INVENTORY_ERRORS:
         unavailable.append("instances, subnets, interfaces, volumes or addresses in the deployment network")
-    for row in (identities | physical) - expected - attached:
+    # Search the whole region by each tag independently, across every AZ.
+    # A detached volume has no VPC association and either tag can be changed.
+    native_tag_kinds = {"volume": "aws_ebs_volume", "network-interface": "aws_network_interface"}
+    permitted = expected | attached
+    tagged_attachments = set()
+    for arn in tagged_arns:
+        parts = arn.split(":", 5)
+        kind, _, identifier = parts[5].partition("/") if len(parts) == 6 and parts[2] == "ec2" else ("", "", "")
+        if kind in native_tag_kinds and identifier:
+            tagged_attachments.add((native_tag_kinds[kind], identifier))
+        else:
+            remaining.add(f"{arn} (still carries the installation tag)")
+    for kind in native_tag_kinds.values():
+        operation, collection, id_key, _ = EC2_INVENTORY[kind]
+        for tag, value in ((CONTROLLER_STACK_TAG, stack_arn), ("PaperplanesDeployment", name)):
+            try:
+                rows = ec2_rows(call, operation, collection, f"tag:{tag}", {value})
+                remaining.update(row[id_key] for row in rows if (kind, row[id_key]) not in permitted
+                                 and row.get("State") != "deleted")
+            except INVENTORY_ERRORS:
+                unavailable.append(f"{operation} by {tag}")
+    for row in (identities | physical | tagged_attachments) - permitted:
         remaining.update(inspect("recorded identity " + " ".join(map(str, row)), remaining_identities, {row}))
     return sorted(remaining), sorted(unavailable), attached
 
@@ -417,7 +445,9 @@ def read_backend_version(call, bucket, account, key, version, path, state_key, r
 
 def inspect_backend(call, bucket, account, name, page, identities):
     state_key, records = backend_keys(name)
-    allowed = {state_key, state_key + ".tflock"} | records.keys()
+    lock_key = state_key + ".tflock"
+    allowed = {state_key, lock_key} | records.keys()
+    state_has_marker = any(row["Key"] == state_key for row in page.get("DeleteMarkers", []))
     current = {}
     fingerprint = []
     errors = []
@@ -434,11 +464,11 @@ def inspect_backend(call, bucket, account, name, page, identities):
                     # Terraform routinely releases .tflock with DeleteObject.
                     # Any marker on evidence can hide a previous partial purge,
                     # even when a newer object was written above it.
-                    if key != state_key + ".tflock":
+                    if key != lock_key or state_has_marker:
                         errors.append(f"A surviving delete marker for {key} makes the backend history incomplete.")
                     continue
                 try:
-                    document = True if key == state_key + ".tflock" else read_backend_version(
+                    document = True if key == lock_key else read_backend_version(
                         call, bucket, account, key, version, path, state_key, records, identities)
                 except INVENTORY_ERRORS:
                     errors.append(f"An S3 version of {key} could not be verified.")
@@ -447,7 +477,7 @@ def inspect_backend(call, bucket, account, name, page, identities):
                     current[key] = document
     if not ({state_key} | records.keys()) <= current.keys():
         errors.append("The current Terraform state or controller ledgers are missing from S3.")
-    if state_key + ".tflock" in current:
+    if lock_key in current:
         errors.append("The state bucket still has a lockfile.")
     for key, record in records.items():
         if key not in current:
@@ -480,16 +510,36 @@ def resource_ids(resources):
     return ids
 
 
+REQUIRED_INVENTORY_READS = {
+    ("ec2", "describe-vpcs"), ("ec2", "describe-instances"), ("ec2", "describe-volumes"),
+    ("ec2", "describe-network-interfaces"), ("acm", "list-certificates"),
+    ("resourcegroupstaggingapi", "get-resources"),
+}
+
+
 def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_dns, *,
-                           before_stack_removal, incomplete=None):
-    remaining, unavailable, attachments = live_inventory(
-        call, name, hostname, cidr, tracked, identities, byo_dns, before_stack_removal=before_stack_removal)
-    if incomplete or unavailable:
+                           stack_arn, before_stack_removal, incomplete=None):
+    completed = set()
+
+    def observe(service, operation, *args):
+        response = call(service, operation, *args)
+        completed.add((service, operation))
+        return response
+
+    result = live_inventory(observe, name, hostname, cidr, tracked, identities, byo_dns,
+                            stack_arn=stack_arn, before_stack_removal=before_stack_removal)
+    if not isinstance(result, tuple) or len(result) != 3:
+        raise ValueError("Cannot certify zero remaining resources. Live AWS inventory returned no evidence.")
+    remaining, unavailable, attachments = result
+    if incomplete or unavailable or not REQUIRED_INVENTORY_READS <= completed:
         detail = [incomplete] if incomplete else []
         if remaining:
             detail.append("Live resources found: " + ", ".join(remaining))
         if unavailable:
             detail.append("Inventory checks unavailable: " + ", ".join(unavailable))
+        if not REQUIRED_INVENTORY_READS <= completed:
+            missing_reads = sorted(f"{service}:{operation}" for service, operation in REQUIRED_INVENTORY_READS - completed)
+            detail.append("Required live AWS reads did not complete: " + ", ".join(missing_reads))
         raise ValueError("Cannot certify zero remaining resources without complete AWS evidence. " + "\n".join(detail))
     if remaining:
         raise ValueError("Review and remove these remaining runtime resources before cleanup:\n" + "\n".join(remaining))

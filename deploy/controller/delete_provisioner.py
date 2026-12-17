@@ -19,6 +19,9 @@ from cleanup_inventory import (
 from managed_dns import assert_parent_delegation_removed
 
 
+JOURNAL_SCHEMA_VERSION = 1
+
+
 def aws(profile, region, *command):
     result = subprocess.run(["aws", "--profile", profile, "--region", region, "--no-cli-pager",
                              "--output", "json", *command], check=True, capture_output=True, text=True)
@@ -111,19 +114,26 @@ def byo_dns_evidence(parameters):
     return {"hostname": hostname, "zones": zones}
 
 
-def stop_controller(call, controller):
+def controller_instance(call, controller):
     try:
         reservations = call("ec2", "describe-instances", "--instance-ids", controller)["Reservations"]
     except subprocess.CalledProcessError as error:
         if not missing(error, "InvalidInstanceID.NotFound", "DescribeInstances"):
             raise
-        return
+        return None
     instances = [instance for row in reservations for instance in row["Instances"]]
     if not instances:
-        return
+        return None
     instance, = instances
     if instance["InstanceId"] != controller:
         raise ValueError("EC2 returned a different controller instance.")
+    return instance
+
+
+def stop_controller(call, controller):
+    instance = controller_instance(call, controller)
+    if instance is None:
+        return
     state = instance["State"]["Name"]
     if state == "terminated":
         return
@@ -149,13 +159,15 @@ def managed_dns_identity(parameters, outputs, tracked, attempt_id):
     return hostname
 
 
-def journal_identities(reviewed, field):
-    cached = (reviewed or {}).get(field, [])
-    if not isinstance(cached, list) or any(
-            not isinstance(row, list) or len(row) < 2 or any(not isinstance(value, str) or not value for value in row)
+def journal_identities(reviewed, field, *, required):
+    cached = reviewed.get(field)
+    if isinstance(cached, list) and all(
+            isinstance(row, list) and len(row) >= 2 and all(isinstance(value, str) and value for value in row)
             for row in cached):
-        raise ValueError("The cleanup journal has unreadable runtime resource identities.")
-    return {tuple(row) for row in cached}
+        return {tuple(row) for row in cached}
+    if required:
+        raise ValueError("Manual review required. The cleanup journal has unreadable resource identities.")
+    return set()
 
 
 def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *, abandoned_fleet=False):
@@ -173,19 +185,29 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     if call("sts", "get-caller-identity")["Account"] != account:
         raise ValueError("The AWS profile does not match the selected stack account.")
     journal = output.with_name(output.name + ".pending")
-    reviewed = read(journal) if journal.exists() else None
+    reviewed = None
+    if journal.exists():
+        try:
+            reviewed = read(journal)
+        except (OSError, ValueError) as error:
+            raise ValueError("Manual review required. The saved cleanup journal is unreadable.") from error
+        if not isinstance(reviewed, dict):
+            raise ValueError("Manual review required. The saved cleanup journal is unreadable.")
     identity = {"stack_arn": stack_arn, "region": region, "account_id": account}
     if reviewed is not None and any(reviewed.get(key) != value for key, value in identity.items()):
         raise ValueError("The saved cleanup review is for a different stack.")
     if reviewed is not None and reviewed.get("abandoned_fleet", False) != abandoned_fleet:
         raise ValueError("Resume with the same fleet cleanup mode as the saved review.")
-    cached = journal_identities(reviewed, "runtime_identities")
-    prior_stack_ids = journal_identities(reviewed, "stack_identities")
+    version = (reviewed or {}).get("schema_version")
+    unsupported = reviewed is not None and (type(version) is not int or version != JOURNAL_SCHEMA_VERSION)
+    required = reviewed is not None and not unsupported
+    cached = journal_identities(reviewed or {}, "runtime_identities", required=required)
+    prior_stack_ids = journal_identities(reviewed or {}, "stack_identities", required=required)
     tracked, hostname, cidr, byo_dns = {}, None, None, None
 
     def check_inventory(recorded, reason=None, *, before_stack_removal=True):
         return assert_inventory_empty(call, name, hostname, cidr, tracked, recorded | cached | prior_stack_ids, byo_dns,
-                                      before_stack_removal=before_stack_removal, incomplete=reason)
+                                      stack_arn=stack_arn, before_stack_removal=before_stack_removal, incomplete=reason)
 
     try:
         tracked = resource_ids(stack_resources(call, stack_arn))
@@ -231,7 +253,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
 
             assert_parent_delegation_removed(hostname, dig, deadline)
 
-    def verified_backend(expected_fingerprint):
+    def verified_backend(expected_fingerprint, incomplete=None):
         recorded = set()
         try:
             page = backend_versions(call, bucket, account)
@@ -241,7 +263,9 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         except INVENTORY_ERRORS as error:
             reason = str(error) if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) else (
                 "AWS backend versions could not be read and verified.")
-            check_inventory(recorded, reason)
+            check_inventory(recorded, f"{incomplete} {reason}" if incomplete else reason)
+        if incomplete:
+            check_inventory(recorded, incomplete)
         if not abandoned_fleet:
             assert_terraform_empty(name, current)
         return page, recorded, fingerprint
@@ -251,8 +275,19 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             or tracked.get("StateBucket") != ["AWS::S3::Bucket", bucket]
             or managed_hostname and not tracked.get("ManagedRuntimeZone")):
         check_inventory(set(), "CloudFormation resources are unavailable or do not match the stack outputs.")
-    # A legacy journal has no trustworthy baseline for detecting a partial purge.
-    expected_fingerprint = None if reviewed is None else reviewed.get("backend_fingerprint", "")
+    if unsupported:
+        reason = "Manual review required. The saved cleanup journal does not establish write-ahead attachment coverage."
+        try:
+            instance = controller_instance(call, controller)
+        except INVENTORY_ERRORS as error:
+            raise ValueError(reason + " The controller's existence could not be verified.") from error
+        if instance is None or instance["State"]["Name"] == "terminated":
+            raise ValueError(reason + " The controller instance no longer exists.")
+        # Discover evidence for the operator while preserving the original journal.
+        verified_backend(None, incomplete=reason)
+    expected_fingerprint = (reviewed or {}).get("backend_fingerprint")
+    if required and (not isinstance(expected_fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_fingerprint)):
+        check_inventory(set(), "Manual review required. The cleanup journal has no valid backend fingerprint.")
     _, recorded, fingerprint = verified_backend(expected_fingerprint)
     if stack.get("StackStatus") in {"DELETE_IN_PROGRESS", "DELETE_COMPLETE"}:
         check_inventory(recorded, "Stack deletion already started.", before_stack_removal=False)
@@ -260,13 +295,23 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     if input("Enter the full reviewed stack ARN to stop and delete the controller and its state: ").strip() != stack_arn:
         raise ValueError("Stack ARN confirmation did not match.")
     assert_managed_clearance()
+    stack_ids = prior_stack_ids | stack_identity_candidates(tracked)
+
+    def checkpoint(identities):
+        write(journal, {**identity, "schema_version": JOURNAL_SCHEMA_VERSION,
+                        "abandoned_fleet": abandoned_fleet, "backend_fingerprint": fingerprint,
+                        "runtime_identities": sorted(identities), "stack_identities": sorted(stack_ids)})
+
+    # Confirm the previously reviewed evidence is intact and durably record
+    # every observed identity before the first AWS mutation.
+    _, recorded, fingerprint = verified_backend(fingerprint)
+    attachments.update(check_inventory(recorded | attachments))
+    checkpoint(recorded | cached | attachments)
     stop_controller(call, controller)
     page, identities, fingerprint = verified_backend(fingerprint)
     attachments.update(check_inventory(identities | attachments))
     identities |= cached | attachments
-    stack_ids = prior_stack_ids | stack_identity_candidates(tracked)
-    write(journal, {**identity, "abandoned_fleet": abandoned_fleet, "backend_fingerprint": fingerprint,
-                    "runtime_identities": sorted(identities), "stack_identities": sorted(stack_ids)})
+    checkpoint(identities)
     empty_backend(call, bucket, account, name, page)
     if stack.get("EnableTerminationProtection"):
         call("cloudformation", "update-termination-protection", "--no-enable-termination-protection", "--stack-name", stack_arn)

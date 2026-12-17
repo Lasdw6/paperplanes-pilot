@@ -821,7 +821,7 @@ class Gate:
             except INVENTORY_ERRORS as error:
                 incomplete = str(error) if type(error) is ValueError else "AWS backend versions could not be verified."
             assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,
-                                   before_stack_removal=True, incomplete=incomplete)
+                                   stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete)
             if backend_versions(call, state["bucket"], account, prefix=prefix) != versions:
                 raise ValueError("The S3 backend changed during live fleet inventory.")
 

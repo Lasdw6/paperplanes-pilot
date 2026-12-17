@@ -266,22 +266,27 @@ and unassociated Elastic IPs are checked through recorded IDs and deployment
 tags. An ambiguous VPC with the same CIDR needs manual review. The tool also
 checks ACM primary names and SANs, even when the certificate ledger has no ARN.
 
-The tool records the discovered identities and an S3 version fingerprint and
-checks the live inventory again before writing the final audit. It places a
-delete marker on the Terraform state while purging versions. A surviving state
-or ledger delete marker, an unresolved EC2 launch or ACM request, or an
-unreadable source prevents a zero-resource audit. Terraform's normal lockfile
-delete markers are excluded.
+Before stopping the controller, the tool durably records every discovered
+identity and the S3 version fingerprint in the versioned cleanup journal. On
+resume it rechecks every saved identity, including volumes and interfaces that
+have since detached. New controller volumes and interfaces are tagged at
+launch with the stack ARN and deployment name. Cleanup scans both tags
+independently across all Availability Zones in the stack's region.
 
-If cleanup stops before the purge, rerun it with the same output path. The
-tool can continue when the AWS version history still matches the review and
-all journaled identities pass a fresh inventory. The journal includes controller
-volumes and interfaces discovered during inventory. A detached attachment still
-has to pass lookup by ID. If the history is incomplete, it reports the resources it can still find.
-Preserve the pending file and surviving AWS evidence for manual verification.
-Managed DNS mode, hostname and zone come from CloudFormation. The Console must
-confirm clearance and the authoritative parent must have no remaining
-delegation for that hostname, including on resume.
+A surviving delete marker makes the S3 history incomplete. The sole exception
+is a marker on the exact `terraform.tfstate.tflock` object for the installation,
+and only when its `terraform.tfstate` object has no delete markers. Unresolved
+EC2 launches or ACM requests and unreadable sources also prevent certification.
+
+If cleanup stops before the purge, rerun it with the same output path. Cleanup
+can continue when the journal schema is supported, the S3 version history
+matches, and all saved identities pass live inventory. An older or unknown
+journal schema requires manual review. If the controller still exists, the
+tool runs live discovery again and reports what it finds. Preserve the
+original journal and surviving AWS evidence. Managed DNS mode, hostname and
+zone come from CloudFormation. The Console must confirm clearance and the
+authoritative parent must have no remaining delegation for that hostname,
+including on resume.
 
 ## Build a release
 
