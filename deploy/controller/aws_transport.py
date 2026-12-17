@@ -476,6 +476,8 @@ class GuardedTransport:
         elif service == "ssm" and operation == "GetParameter":
             name_hash = hashlib.sha256(parameters["Name"].encode()).hexdigest()
             ids.append("ssm-parameter-sha256:" + name_hash)
+        elif service == "ssm" and operation == "TerminateSession":
+            ids.append(parameters["SessionId"])
         # Quota checks read the account-wide inventory to count usage. They do not need to log those IDs.
         include_returned = operation != "DescribeInstances" or bool(ids) or any(
             key.startswith("Filter.") and key.endswith(".Name") and value == "tag:PaperplanesDeployment"

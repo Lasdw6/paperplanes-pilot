@@ -63,6 +63,22 @@ class GuardedTransportTests(unittest.TestCase):
                 self.assertEqual(event["resource_ids"], ids)
                 self.assertFalse(list((self.private / "aws-audit-outbox").glob("*.json")))
 
+    def test_session_termination_audits_only_the_session_started_by_the_proxy(self):
+        transport = self.transport
+        transport.config["aws_transport"]["host"] = ["ssm:TerminateSession"]
+        transport.phase = "host"
+        transport.ssm_session = "ppr-ssh-owned-session"
+        headers = {"x-amz-target": "AmazonSSM.TerminateSession"}
+        with self.assertRaises(GuardDenied):
+            transport.dispatch("ssm", "POST", "/", headers, b'{"SessionId":"ppr-ssh-another-session"}')
+        self.upstream.assert_not_called()
+        transport.dispatch("ssm", "POST", "/", headers, b'{"SessionId":"ppr-ssh-owned-session"}')
+        self.upstream.assert_called_once()
+        transport.guard.deliver.assert_called_once()
+        event, = transport.guard.deliver.call_args.args[0]
+        self.assertEqual(event["op"], "ssm:TerminateSession")
+        self.assertEqual(event["resource_ids"], [transport.ssm_session])
+
     def test_private_runtime_key_is_scoped_to_decrypted_read_by_host_role(self):
         transport = self.transport
         name = "/paperplanes/acceptance/ppr-accept-12345678/tls-key"
