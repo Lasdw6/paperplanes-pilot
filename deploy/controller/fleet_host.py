@@ -465,18 +465,17 @@ def main():
     os.umask(0o077)
     action, path = sys.argv[1:]
     host = Host(json.loads(protected(str(CONFIG))), json.loads(protected(str(HOST_CONFIG))))
-    document = read(Path(path))
     timings = None
     if action == 'preflight':
-        host.preflight(document)
+        host.preflight(read(Path(path)))
     elif action in {'enroll-and-verify', 'verify-enrollment'}:
-        timings = host.enroll(document, verify_only=action == 'verify-enrollment')
+        timings = host.enroll(path, verify_only=action == 'verify-enrollment')
     elif action == 'drain-check':
         host.drain(path)
     elif action in {'teardown-fence-renew', 'teardown-fence-release', 'teardown-fence-begin'}:
         host.teardown_fence(action, path)
     elif action in {'teardown-complete', 'verify-revoked'}:
-        host.complete_teardown(document, revoke=action == 'teardown-complete')
+        host.complete_teardown(read(Path(path)), revoke=action == 'teardown-complete')
     else:
         raise ValueError('unknown host operation')
     print(json.dumps({'verified': True, **({'timings': timings} if timings else {})}))
