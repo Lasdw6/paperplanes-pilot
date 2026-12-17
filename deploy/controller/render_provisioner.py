@@ -530,6 +530,10 @@ def main():
     for field in ("profile_revision", "build_digest"):
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", pins["deployment"].get(field, "")):
             parser.error(f"{field} must be a lowercase SHA-256 pin")
+    resources = pins.get("starter_profile", {}).get("resources", {})
+    if (set(resources) != {"slots", "cpu_millis", "memory_bytes", "disk_bytes"}
+            or any(type(value) is not int or not 0 <= value <= (1 << 53) - 1 for value in resources.values())):
+        parser.error("starter profile resources require integer slots, CPU, memory and disk")
     # A build cannot substitute authenticated draft assets or locally built binaries.
     pilot = download(pin_from(pins))
     module = external_module(args.runtime_tree, args.runtime_commit)
