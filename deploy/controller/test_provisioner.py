@@ -147,7 +147,7 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual(close_session["Action"], ["ssm:TerminateSession", "ssmmessages:OpenDataChannel"])
         self.assertEqual(close_session["Resource"], {"Fn::Sub": "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:session/*"})
         self.assertEqual(close_session["Condition"], {
-            "StringEquals": {"ssm:resourceTag/aws:ssmmessages:session-id": {"Fn::Sub": "${!aws:userid}"}},
+            "StringEquals": {"ssm:resourceTag/aws:ssmmessages:session-id": "${aws:userid}"},
         })
         for role in ("Plan", "Apply"):
             statements = [statement for name, resource in document["Resources"].items() if name.startswith(role + "Policy")

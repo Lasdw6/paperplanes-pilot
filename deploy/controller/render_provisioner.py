@@ -265,11 +265,14 @@ def role_policies(runtime_policies, pins):
             BUCKET: "${StateBucket}", ZONE: "${RuntimePublicZoneId}", HOST: "${RuntimeHostname}",
             OWNER: "${ConsoleAccountId}", AMI: "${RuntimeAmi}",
         }
-        rendered = value.replace("${aws:userid}", "${!aws:userid}")
+        rendered = value
         for sample, variable in replacements.items():
             rendered = rendered.replace(sample, variable)
+        if rendered == value:
+            return value
+        rendered = rendered.replace("${aws:userid}", "${!aws:userid}")
         if not any("${" + name + "}" in rendered for name in ("Installation", "RuntimeAmi", "RuntimePublicZoneId")):
-            return sub(rendered) if rendered != value else rendered
+            return sub(rendered)
         names = {
             "Installation": installation_name(),
             "RuntimeAmi": {"Fn::FindInMap": ["RuntimeImages", ref("AWS::Region"), "ImageId"]},
