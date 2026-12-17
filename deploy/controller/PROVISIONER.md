@@ -97,7 +97,8 @@ the regional `ssmmessages` endpoint. The SSH host key still authenticates the
 runtime. The broker retains the input, credentials and AWS responses in memory.
 The audit event contains `time_ms`, `op`, `request_id`, `resource_ids`,
 `guard_decision`, `caller`, `error_code`, and `result`. The caller is the Console
-fleet operation UUID when a fleet operation is active. Brokered requests also
+fleet operation UUID when a fleet operation is active. SSM parameter names are
+represented by their SHA-256 digests. Brokered requests also
 have an `event_id` and a local outbox entry so the audit event survives an
 interrupted response or CloudWatch delivery. CloudWatch consumers can deduplicate
 delivery retries by `event_id`.

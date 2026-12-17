@@ -100,6 +100,7 @@ class AwsGuard:
         self.deployment = config["deployment"]
         self.private = private
         self.caller = caller
+        self.transports = {}
 
     def record(self, operation, decision, *, resources=(), request_id=None, error=None, result=None):
         now = int(time.time() * 1000)
@@ -164,9 +165,14 @@ class AwsGuard:
 
     def aws(self, env, service, operation, args, *, resources):
         if self.config.get("aws_transport"):
-            from aws_transport import guarded_environment, isolated_command
+            from aws_transport import GuardedTransport, guarded_environment, isolated_command
 
-            with guarded_environment(self.config, self.private, env, self.caller) as scoped:
+            key = (env["AWS_PROFILE"], env.get("PPR_AWS_SESSION", "ppr-controller"))
+            transport = self.transports.get(key)
+            if transport is None:
+                transport = GuardedTransport(self.config, self.private, key[0], self.caller, key[1])
+                self.transports[key] = transport
+            with guarded_environment(self.config, self.private, env, self.caller, transport=transport) as scoped:
                 command = isolated_command(["aws", "--region", self.deployment["region"], service, operation, *args, "--output", "json"])
                 result = subprocess.run(command, env=scoped, check=False, capture_output=True,
                                         text=True, timeout=45)

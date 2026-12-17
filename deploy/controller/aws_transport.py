@@ -185,7 +185,7 @@ class GuardedTransport:
             body = urlencode({"Action": "AssumeRole", "Version": "2011-06-15", "RoleArn": role,
                               "RoleSessionName": self.session}).encode()
             response = self.forward("sts", "AssumeRole", self.credential_source(), "POST", "/",
-                                    {"content-type": "application/x-www-form-urlencoded"}, body)
+                                    {"content-type": "application/x-www-form-urlencoded"}, body, [role])
             if response[0] != 200:
                 raise GuardDenied("role", "AWS did not issue the scoped controller session.")
             root = ElementTree.fromstring(response[2])
@@ -403,6 +403,13 @@ class GuardedTransport:
             write(self.guard.private / "aws-guard-denial.json", {"code": code, "message": message, "operation_id": self.guard.caller})
             self.guard.audit(f"{service}:{operation}", "deny", resources=ids, error=code)
             raise
+        if service == "s3":
+            target_id = "arn:aws:s3:::" + parameters["bucket"]
+            key = parameters["key"]
+            ids.append(target_id + "/" + key if key else target_id)
+        elif service == "ssm" and operation == "GetParameter":
+            name_hash = hashlib.sha256(parameters["Name"].encode()).hexdigest()
+            ids.append("ssm-parameter-sha256:" + name_hash)
         self.flush_audit()
         return self.forward(service, operation, self.role_credentials(), method, target, headers, body, ids)
 

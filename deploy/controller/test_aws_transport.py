@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -44,9 +45,10 @@ class GuardedTransportTests(unittest.TestCase):
         self.transport.role_credentials.assert_not_called()
 
     def test_each_permitted_request_emits_one_audit_record(self):
-        for service, method, target, body, operation in (
-            ("ec2", "POST", "/", b"Action=DescribeInstances", "ec2:DescribeInstances"),
-            ("s3", "GET", "/test-customer-state/installations/test/terraform.tfstate", b"", "s3:GetObject"),
+        for service, method, target, body, operation, ids in (
+            ("ec2", "POST", "/", b"Action=DescribeInstances", "ec2:DescribeInstances", []),
+            ("s3", "GET", "/test-customer-state/installations/test/terraform.tfstate", b"", "s3:GetObject",
+             ["arn:aws:s3:::test-customer-state/installations/test/terraform.tfstate"]),
         ):
             with self.subTest(operation=operation):
                 self.transport.guard.deliver.reset_mock()
@@ -57,6 +59,7 @@ class GuardedTransportTests(unittest.TestCase):
                 event, = self.transport.guard.deliver.call_args.args[0]
                 self.assertEqual((event["op"], event["guard_decision"], event["request_id"], event["result"]),
                     (operation, "allow", "test-request-0001", "response"))
+                self.assertEqual(event["resource_ids"], ids)
                 self.assertFalse(list((self.private / "aws-audit-outbox").glob("*.json")))
 
     def test_private_runtime_key_is_scoped_to_decrypted_read_by_host_role(self):
@@ -78,6 +81,7 @@ class GuardedTransportTests(unittest.TestCase):
         self.upstream.assert_called_once()
         event, = transport.guard.deliver.call_args.args[0]
         self.assertEqual(event["op"], "ssm:GetParameter")
+        self.assertEqual(event["resource_ids"], ["ssm-parameter-sha256:" + hashlib.sha256(name.encode()).hexdigest()])
         self.assertNotIn(name, json.dumps(event))
 
     def test_ec2_audit_records_returned_resource_ids_without_arbitrary_xml_fields(self):
