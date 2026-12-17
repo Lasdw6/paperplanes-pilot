@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from fleet_diagnostics import candidate_for, checks, state_backend, supported
 from cleanup_inventory import CONTROLLER_STACK_TAG, inspect_backend, live_inventory
-from delete_provisioner import JOURNAL_SCHEMA_VERSION, cleanup
+from delete_provisioner import JOURNAL_SCHEMA_VERSION, cleanup, journal_digest
 from fleet_gate import Gate, digest, encoded, write
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
@@ -87,6 +87,8 @@ class CleanupAws:
         self.network = {}
         self.controller_details = {}
         self.controller_state = "running"
+        self.controller_absent = False
+        self.resource_status = {}
         self.cert_summary = {}
         self.cert_details = {}
         self.unreadable = set()
@@ -136,7 +138,8 @@ class CleanupAws:
         if action == "list-stack-resources":
             return {"StackResourceSummaries": [
                 {"LogicalResourceId": key, "ResourceType": kind, "PhysicalResourceId": physical,
-                 "ResourceStatus": "DELETE_SKIPPED" if key == "ControllerAuditLog" and self.status == "DELETE_COMPLETE" else self.status}
+                 "ResourceStatus": self.resource_status.get(
+                     key, "DELETE_SKIPPED" if key == "ControllerAuditLog" and self.status == "DELETE_COMPLETE" else self.status)}
                 for key, (kind, physical) in self.resources.items()]}
         if action == "list-object-versions":
             if not self.bucket_exists:
@@ -167,6 +170,8 @@ class CleanupAws:
             return {}
         if action == "describe-instances":
             if args[0] == "--instance-ids":
+                if args[1] == self.controller and self.controller_absent:
+                    raise self.missing("InvalidInstanceID.NotFound", "DescribeInstances")
                 instance_ids = [args[1]]
                 self.checked.add(args[1])
                 rows = []
@@ -533,7 +538,7 @@ class ProvisionerTests(unittest.TestCase):
                 self.run_cleanup(fixture, output)
             for resource in fixture.live:
                 self.assertIn(resource, str(refused.exception))
-            self.assertEqual(fixture.checked, fixture.live)
+            self.assertEqual(fixture.checked - {fixture.controller}, fixture.live)
             self.assertNotIn("stop-instances", fixture.actions())
             self.assertFalse(journal.exists())
             fixture.live.clear()
@@ -589,6 +594,7 @@ class ProvisionerTests(unittest.TestCase):
                 saved = json.loads(journal.read_text())
                 if evidence == "empty":
                     saved["runtime_identities"] = []
+                    saved["evidence_sha256"] = journal_digest(saved)
                 journal.write_text(json.dumps(saved))
                 fixture.bucket_exists = has_bucket
                 fixture.live.add(fixture.host)
@@ -614,7 +620,7 @@ class ProvisionerTests(unittest.TestCase):
                     self.assertIn("list-stack-resources", fixture.actions())
                     self.assertEqual(fixture.host in str(failed.exception), visibility == "named" or evidence == "retained")
                     if point == "partly-purged":
-                        with self.assertRaisesRegex(ValueError, "current Terraform state"):
+                        with self.assertRaisesRegex(ValueError, "Manual review required"):
                             self.run_cleanup(fixture, output.with_name("different-output.json"))
 
     def test_reseeded_backend_with_a_surviving_purge_marker_cannot_be_certified(self):
@@ -744,6 +750,7 @@ class ProvisionerTests(unittest.TestCase):
                     self.run_cleanup(fixture, output)
             snapshot = json.loads(journal.read_text())
             snapshot["runtime_identities"].append(["aws_instance", fixture.host])
+            snapshot["evidence_sha256"] = journal_digest(snapshot)
             journal.write_text(json.dumps(snapshot))
             fixture.live.add(fixture.host)
             with self.assertRaisesRegex(ValueError, fixture.host):
@@ -774,7 +781,7 @@ class ProvisionerTests(unittest.TestCase):
                     with self.assertRaisesRegex(OSError, "crash before purge"):
                         self.run_cleanup(fixture, output, abandoned=abandoned)
                 saved = json.loads(journal.read_text())
-                self.assertIn(["aws_ebs_volume", volume], saved["runtime_identities"])
+                self.assertIn(["aws_ebs_volume", volume], saved["attachment_identities"])
                 self.assertIn(["aws_vpc", fixture.management_vpc], saved["stack_identities"])
                 fixture.controller_details.clear()
                 del fixture.network[attachment]
@@ -802,7 +809,7 @@ class ProvisionerTests(unittest.TestCase):
                 def already_checkpointed():
                     saved = json.loads(journal.read_text())
                     self.assertEqual(saved["schema_version"], JOURNAL_SCHEMA_VERSION)
-                    self.assertIn(["aws_ebs_volume", volume], saved["runtime_identities"])
+                    self.assertIn(["aws_ebs_volume", volume], saved["attachment_identities"])
 
                 def crash_after_stop():
                     self.assertEqual(fixture.controller_state, "stopped")
@@ -824,6 +831,92 @@ class ProvisionerTests(unittest.TestCase):
                 self.assertIn(("ec2", "describe-volumes", "--filters", f"Name=volume-id,Values={volume}"), fixture.events)
                 self.assertNotIn("delete-stack", fixture.actions())
                 self.assertFalse(output.exists())
+
+    def test_missing_journal_after_interrupted_stop_cannot_be_bypassed_with_another_output(self):
+        for abandoned in (False, True):
+            with self.subTest(abandoned=abandoned), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                volume = "vol-0123456789abcdef0"
+                fixture.controller_details["BlockDeviceMappings"] = [
+                    {"Ebs": {"VolumeId": volume, "DeleteOnTermination": True}}]
+                attachment = ("describe-volumes", f"Name=attachment.instance-id,Values={fixture.controller}")
+                fixture.network[attachment] = [{"VolumeId": volume, "Attachments": [{"InstanceId": fixture.controller}]}]
+                output = Path(scratch) / "audit.json"
+
+                def crash():
+                    self.assertEqual(fixture.controller_state, "stopped")
+                    raise OSError("interrupted after stop")
+
+                fixture.after["wait"] = crash
+                with self.assertRaisesRegex(OSError, "interrupted after stop"):
+                    self.run_cleanup(fixture, output, abandoned=abandoned)
+                fixture.after.clear()
+                fixture.controller_details.clear()
+                del fixture.network[attachment]
+                fixture.network[("describe-volumes", f"Name=volume-id,Values={volume}")] = [
+                    {"VolumeId": volume, "Attachments": [], "Tags": []}]
+
+                alternate = output.with_name("different-output.json")
+                fixture.events.clear()
+                with self.assertRaisesRegex(ValueError, "Manual review required.*controller is stopped"):
+                    self.run_cleanup(fixture, alternate, abandoned=abandoned)
+                output.with_suffix(".json.pending").unlink()
+                with self.assertRaisesRegex(ValueError, "Manual review required.*controller is stopped"):
+                    self.run_cleanup(fixture, output, abandoned=abandoned)
+                self.assertNotIn("delete-object", fixture.actions())
+                self.assertNotIn("delete-stack", fixture.actions())
+                self.assertFalse(output.exists())
+                self.assertFalse(alternate.exists())
+
+    def test_absent_journal_blocks_other_evidence_of_prior_cleanup(self):
+        for reason in ("stopping", "terminated", "absent", "resource deleted", "deletion failed"):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                if reason == "resource deleted":
+                    fixture.resource_status["ManagementSubnet"] = "DELETE_COMPLETE"
+                elif reason == "deletion failed":
+                    fixture.status = "DELETE_FAILED"
+                elif reason == "absent":
+                    fixture.controller_absent = True
+                else:
+                    fixture.controller_state = reason
+                output = Path(scratch) / "audit.json"
+                with self.assertRaisesRegex(ValueError, "Manual review required"):
+                    self.run_cleanup(fixture, output)
+                self.assertNotIn("stop-instances", fixture.actions())
+                self.assertNotIn("delete-stack", fixture.actions())
+                self.assertFalse(output.exists())
+
+    def test_cleanup_journal_digest_binds_runtime_and_attachments_to_backend_history(self):
+        fixture = CleanupAws()
+        fixture.record_runtime()
+        volume = "vol-0123456789abcdef0"
+        fixture.controller_details["BlockDeviceMappings"] = [
+            {"Ebs": {"VolumeId": volume, "DeleteOnTermination": True}}]
+        fixture.network[("describe-volumes", f"Name=attachment.instance-id,Values={fixture.controller}")] = [
+            {"VolumeId": volume, "Attachments": [{"InstanceId": fixture.controller}]}]
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "audit.json"
+            journal = output.with_suffix(".json.pending")
+            with patch("delete_provisioner.empty_backend", side_effect=OSError("interrupted before purge")):
+                with self.assertRaisesRegex(OSError, "interrupted before purge"):
+                    self.run_cleanup(fixture, output)
+            saved = json.loads(journal.read_text())
+            self.assertIn(["aws_ebs_volume", volume], saved["attachment_identities"])
+            self.assertIn(["aws_instance", fixture.host], saved["runtime_identities"])
+            self.assertEqual(saved["evidence_sha256"], journal_digest(saved))
+            for field, value in (("runtime_identities", []), ("attachment_identities", []),
+                                 ("stack_identities", []), ("backend_fingerprint", "0" * 64),
+                                 ("evidence_sha256", None)):
+                with self.subTest(field=field):
+                    changed = json.dumps(saved | {field: value})
+                    journal.write_text(changed)
+                    fixture.events.clear()
+                    with self.assertRaisesRegex(ValueError, "Manual review required.*evidence digest"):
+                        self.run_cleanup(fixture, output)
+                    self.assertEqual(journal.read_text(), changed)
+                    self.assertNotIn("delete-object", fixture.actions())
+                    self.assertFalse(output.exists())
 
     def test_legacy_pre_purge_journal_without_attachment_coverage_never_certifies(self):
         for abandoned in (False, True):
@@ -1092,7 +1185,8 @@ class ProvisionerTests(unittest.TestCase):
                 fixture = CleanupAws()
                 fixture.unreadable.add(action)
                 output = Path(scratch) / "audit.json"
-                with self.assertRaisesRegex(ValueError, "Cannot certify zero"):
+                reason = "Manual review required" if action == "describe-instances" else "Cannot certify zero"
+                with self.assertRaisesRegex(ValueError, reason):
                     self.run_cleanup(fixture, output)
                 self.assertFalse(output.exists())
                 self.assertNotIn("stop-instances", fixture.actions())

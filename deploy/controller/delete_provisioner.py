@@ -11,7 +11,7 @@ from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
-from fleet_gate import read, write
+from fleet_gate import digest, encoded, read, write
 from cleanup_inventory import (
     INVENTORY_ERRORS, assert_inventory_empty, backend_keys, backend_versions, inspect_backend,
     missing, resource_ids, stack_identity_candidates, stack_resources,
@@ -19,7 +19,7 @@ from cleanup_inventory import (
 from managed_dns import assert_parent_delegation_removed
 
 
-JOURNAL_SCHEMA_VERSION = 1
+JOURNAL_SCHEMA_VERSION = 2
 
 
 def aws(profile, region, *command):
@@ -159,6 +159,10 @@ def managed_dns_identity(parameters, outputs, tracked, attempt_id):
     return hostname
 
 
+def journal_digest(document):
+    return digest(encoded({key: value for key, value in document.items() if key != "evidence_sha256"}))
+
+
 def journal_identities(reviewed, field, *, required):
     cached = reviewed.get(field)
     if isinstance(cached, list) and all(
@@ -201,7 +205,11 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     version = (reviewed or {}).get("schema_version")
     unsupported = reviewed is not None and (type(version) is not int or version != JOURNAL_SCHEMA_VERSION)
     required = reviewed is not None and not unsupported
-    cached = journal_identities(reviewed or {}, "runtime_identities", required=required)
+    if required and reviewed.get("evidence_sha256") != journal_digest(reviewed):
+        raise ValueError("Manual review required. The cleanup journal's evidence digest does not match.")
+    cached_runtime = journal_identities(reviewed or {}, "runtime_identities", required=required)
+    cached_attachments = journal_identities(reviewed or {}, "attachment_identities", required=required)
+    cached = cached_runtime | cached_attachments
     prior_stack_ids = journal_identities(reviewed or {}, "stack_identities", required=required)
     tracked, hostname, cidr, byo_dns = {}, None, None, None
 
@@ -210,9 +218,10 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
                                       stack_arn=stack_arn, before_stack_removal=before_stack_removal, incomplete=reason)
 
     try:
-        tracked = resource_ids(stack_resources(call, stack_arn))
+        resources = stack_resources(call, stack_arn)
+        tracked = resource_ids(resources)
     except INVENTORY_ERRORS:
-        tracked = {}
+        resources = []
     try:
         stack, = call("cloudformation", "describe-stacks", "--stack-name", stack_arn)["Stacks"]
     except INVENTORY_ERRORS:
@@ -224,6 +233,17 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     bucket, controller = outputs.get("StateBucket"), outputs.get("ControllerInstanceId")
     if outputs.get("Installation") != name or not bucket or not re.fullmatch(r"i-[a-f0-9]{8,17}", controller or ""):
         check_inventory(set(), "CloudFormation stack outputs are incomplete.")
+    if reviewed is None:
+        reason = "Manual review required. Cleanup has no journal"
+        if stack["StackStatus"].startswith("DELETE_") or any(row["ResourceStatus"].startswith("DELETE_") for row in resources):
+            raise ValueError(reason + " and CloudFormation shows prior deletion.")
+        try:
+            instance = controller_instance(call, controller)
+            state = instance["State"]["Name"] if instance else None
+        except INVENTORY_ERRORS as error:
+            raise ValueError(reason + " and the controller's state could not be verified.") from error
+        if state not in {"running", "pending"}:
+            raise ValueError(reason + f" and the controller is {state or 'absent'}.")
     managed_hostname = managed_dns_identity(parameters, outputs, tracked, attempt_id)
     byo_dns = byo_dns_evidence(parameters)
     hostname = parameters.get("RuntimeHostname")
@@ -291,27 +311,30 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     _, recorded, fingerprint = verified_backend(expected_fingerprint)
     if stack.get("StackStatus") in {"DELETE_IN_PROGRESS", "DELETE_COMPLETE"}:
         check_inventory(recorded, "Stack deletion already started.", before_stack_removal=False)
-    attachments = check_inventory(recorded)
+    attachments = cached_attachments | check_inventory(recorded)
     if input("Enter the full reviewed stack ARN to stop and delete the controller and its state: ").strip() != stack_arn:
         raise ValueError("Stack ARN confirmation did not match.")
     assert_managed_clearance()
     stack_ids = prior_stack_ids | stack_identity_candidates(tracked)
 
     def checkpoint(identities):
-        write(journal, {**identity, "schema_version": JOURNAL_SCHEMA_VERSION,
-                        "abandoned_fleet": abandoned_fleet, "backend_fingerprint": fingerprint,
-                        "runtime_identities": sorted(identities), "stack_identities": sorted(stack_ids)})
+        document = {**identity, "schema_version": JOURNAL_SCHEMA_VERSION,
+                    "abandoned_fleet": abandoned_fleet, "backend_fingerprint": fingerprint,
+                    "runtime_identities": sorted(identities), "attachment_identities": sorted(attachments),
+                    "stack_identities": sorted(stack_ids)}
+        write(journal, {**document, "evidence_sha256": journal_digest(document)})
 
     # Confirm the previously reviewed evidence is intact and durably record
     # every observed identity before the first AWS mutation.
     _, recorded, fingerprint = verified_backend(fingerprint)
     attachments.update(check_inventory(recorded | attachments))
-    checkpoint(recorded | cached | attachments)
+    checkpoint(recorded | cached_runtime)
     stop_controller(call, controller)
     page, identities, fingerprint = verified_backend(fingerprint)
     attachments.update(check_inventory(identities | attachments))
-    identities |= cached | attachments
+    identities |= cached_runtime
     checkpoint(identities)
+    identities |= attachments
     empty_backend(call, bucket, account, name, page)
     if stack.get("EnableTerminationProtection"):
         call("cloudformation", "update-termination-protection", "--no-enable-termination-protection", "--stack-name", stack_arn)

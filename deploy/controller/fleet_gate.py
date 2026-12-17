@@ -162,13 +162,28 @@ class Gate:
             mode = path.stat()
             if not path.is_absolute() or mode.st_uid != 0 or mode.st_mode & 0o022:
                 raise ValueError("the local gate trust and helper must be protected by the customer")
-        # A crash after committing the outbox entry can leave the shared snapshot one sequence behind.
+        # Other reconciliation results may commit before the shared snapshot.
+        # An empty result must already have a matching, durable snapshot.
         for path in self.results.glob("*.json"):
             result = read(path)
+            if result["phase"] == "empty":
+                if not self.empty_result_snapshotted(path, result):
+                    path.unlink(missing_ok=True)
+                continue
             if (self.current and result["operation_id"] == self.current["operation_id"]
                     and result["revision_sha256"] == self.current["revision_sha256"]
                     and result["sequence"] > self.current["sequence"]):
                 self.save_progress({key: value for key, value in result.items() if key != "check_id"})
+
+    def empty_result_snapshotted(self, path, result):
+        if result.get("check_id") != path.stem:
+            return False
+        if self.current == result:
+            return True
+        try:
+            return read(path.with_suffix(".snapshot")) == result
+        except (OSError, ValueError):
+            return False
 
     def save_progress(self, progress):
         write(self.progress, progress, mode=0o640, group=self.group)
@@ -189,12 +204,21 @@ class Gate:
             progress["reconcile_id"] = frame["command"]["check_id"]
             progress["manifest_sha256"] = digest(reconcile_manifest)
         command = frame.get("command", {})
+        pending = None
         if command.get("kind") == "reconcile" and command.get("durable_result") is True and phase != "verifying":
             check = str(uuid.UUID(command["check_id"]))
-            write(self.results / f"{check}.json", {**progress, "check_id": check}, mode=0o640, group=self.group)
+            pending = self.results / f"{check}.json"
+            if phase == "empty":
+                progress["check_id"] = check
+            else:
+                write(pending, {**progress, "check_id": check}, mode=0o640, group=self.group)
         if phase in {"applying", "destroying", "verifying"}:
             write(self.base / f"{phase}.json", progress, mode=0o640, group=self.group)
         self.save_progress(progress)
+        if pending and phase == "empty":
+            # Preserve per-check proof even when a later check advances progress.
+            write(pending.with_suffix(".snapshot"), progress, mode=0o640, group=self.group)
+            write(pending, progress, mode=0o640, group=self.group)
         print(encoded({"operation_id": progress["operation_id"], "phase": phase, "time_ms": int(time.time() * 1000)}), flush=True)
 
     def environment(self, phase):
@@ -942,8 +966,15 @@ class Gate:
             elif kind == "reconcile" and (durable_result or prior["phase"] in ACTIVE | {"prepared", "quarantined", "recovery_required"}):
                 check = str(uuid.UUID(command["check_id"]))
                 done = operation / f"checked-{check}"
-                if durable_result and ((self.results / f"{check}.json").exists() or (operation / f"ack-{check}").exists()):
-                    return True
+                if durable_result:
+                    if (operation / f"ack-{check}").exists():
+                        return True
+                    pending = self.results / f"{check}.json"
+                    if pending.exists():
+                        result = read(pending)
+                        if result["phase"] != "empty" or self.empty_result_snapshotted(pending, result):
+                            return True
+                        pending.unlink(missing_ok=True)
                 if not durable_result and done.exists():
                     return True
                 if prior["phase"] == "empty":
@@ -989,6 +1020,7 @@ class Gate:
             raise ValueError("acknowledgment does not match the committed result")
         write(self.private / operation / f"ack-{check}", True)
         pending.unlink(missing_ok=True)
+        pending.with_suffix(".snapshot").unlink(missing_ok=True)
 
     def process_inbox(self, path):
         try:

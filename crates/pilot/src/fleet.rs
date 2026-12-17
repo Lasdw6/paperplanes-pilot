@@ -299,6 +299,14 @@ pub fn progress(durable_results: bool) -> Vec<Value> {
     progress_in(Path::new(STATE), durable_results)
 }
 
+fn matches_empty_snapshot(snapshot: &Progress, result: &Progress) -> bool {
+    matches!(snapshot.phase, Phase::Empty)
+        && snapshot.check_id == result.check_id
+        && snapshot.operation_id == result.operation_id
+        && snapshot.revision_sha256 == result.revision_sha256
+        && snapshot.sequence == result.sequence
+}
+
 fn progress_in(state: &Path, durable_results: bool) -> Vec<Value> {
     let current = read_progress(&state.join("progress.json"));
     let mut results = Vec::new();
@@ -310,6 +318,12 @@ fn progress_in(state: &Path, durable_results: bool) -> Vec<Value> {
                 && path
                     .file_name()
                     .is_some_and(|name| name == format!("{check}.json").as_str())
+                && (!matches!(result.phase, Phase::Empty)
+                    || current
+                        .as_ref()
+                        .is_some_and(|snapshot| matches_empty_snapshot(snapshot, &result))
+                    || read_progress(&path.with_extension("snapshot"))
+                        .is_some_and(|snapshot| matches_empty_snapshot(&snapshot, &result)))
             {
                 results.push(result);
             }
@@ -363,7 +377,10 @@ fn progress_in(state: &Path, durable_results: bool) -> Vec<Value> {
     for result in results.into_iter().take(8) {
         frames.push(json!({"type": "fleet.operation.reconcile.result", "progress": result}));
     }
-    if !snapshot_pending && let Some(current) = current {
+    if !snapshot_pending
+        && let Some(current) = current
+        && current.check_id.is_none()
+    {
         frames.push(json!({"type": "fleet.operation.progress", "progress": current}));
     }
     frames
@@ -528,6 +545,45 @@ mod tests {
         event["operation_id"] = json!(Uuid::new_v4());
         fs::write(snapshot, event.to_string()).unwrap();
         assert_eq!(progress_in(state.path(), false).len(), 1);
+    }
+
+    #[test]
+    fn publishes_empty_durable_results_only_with_the_matching_snapshot() {
+        let state = tempfile::tempdir().unwrap();
+        let results = state.path().join("reconcile-results");
+        fs::create_dir(&results).unwrap();
+        let check = Uuid::new_v4();
+        let pending = results.join(format!("{check}.json"));
+        let progress = state.path().join("progress.json");
+        let event = json!({"operation_id": Uuid::new_v4(), "revision_sha256": "a".repeat(64),
+            "sequence": 5, "phase": "empty", "check_id": check});
+        let mut prior = event.clone();
+        prior["phase"] = json!("recovery_required");
+        prior["sequence"] = json!(4);
+        prior.as_object_mut().unwrap().remove("check_id");
+        fs::write(&pending, event.to_string()).unwrap();
+        fs::write(&progress, prior.to_string()).unwrap();
+        assert_eq!(
+            progress_in(state.path(), true),
+            vec![json!({"type": "fleet.operation.progress", "progress": prior})]
+        );
+
+        let mut wrong_check = event.clone();
+        wrong_check["check_id"] = json!(Uuid::new_v4());
+        fs::write(&progress, wrong_check.to_string()).unwrap();
+        fs::write(pending.with_extension("snapshot"), wrong_check.to_string()).unwrap();
+        assert!(progress_in(state.path(), true).is_empty());
+
+        fs::write(&progress, event.to_string()).unwrap();
+        let published = json!({"type": "fleet.operation.reconcile.result", "progress": event});
+        assert_eq!(progress_in(state.path(), true), vec![published.clone()]);
+
+        // A later check can advance progress while an earlier, snapshotted
+        // result is still waiting for acknowledgement.
+        fs::write(pending.with_extension("snapshot"), event.to_string()).unwrap();
+        wrong_check["sequence"] = json!(6);
+        fs::write(progress, wrong_check.to_string()).unwrap();
+        assert_eq!(progress_in(state.path(), true), vec![published]);
     }
 
     #[test]

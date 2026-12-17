@@ -323,6 +323,68 @@ class GateTests(unittest.TestCase):
                 self.assertFalse(pending.exists())
                 self.assertFalse(request.exists())
 
+    def test_unsnapshotted_empty_result_is_rechecked_on_restart_and_before_replay(self):
+        for boundary in ("restart", "unreadable snapshot", "inbox replay"):
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as scratch:
+                base = Path(scratch)
+                for directory in ("private", "inbox"):
+                    (base / directory).mkdir()
+                config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40,
+                          "host_id": "fixture-host"}
+                gate = Gate(config, base, verify_paths=False)
+                operation_id, check_id = str(uuid.uuid4()), str(uuid.uuid4())
+                operation = gate.private / operation_id
+                operation.mkdir()
+                receipt = operation / "receipt.json"
+                write(receipt, {"instance_id": None})
+                frame = {"type": "fleet.operation.request", "account_id": config["account_id"], "pilot_id": config["pilot_id"],
+                         "operation_id": operation_id, "revision_sha256": "b" * 64,
+                         "command": {"kind": "reconcile", "check_id": check_id, "durable_result": True}}
+                exact = encoded({"operation_id": operation_id, "revision_sha256": frame["revision_sha256"], "action": "teardown",
+                                 "receipt_sha256": digest(receipt.read_bytes())})
+                write(operation / "prepared.json", exact)
+                write(operation / "original-teardown.json", exact)
+                request = gate.inbox / f"{operation_id}.reconcile-{check_id}.json"
+                write(request, frame)
+                prior = {"operation_id": operation_id, "revision_sha256": frame["revision_sha256"],
+                         "sequence": 4, "phase": "recovery_required"}
+                gate.save_progress(prior)
+                pending = gate.results / f"{check_id}.json"
+                interrupted_result = {**prior, "sequence": 5, "phase": "empty", "check_id": check_id}
+                if boundary != "inbox replay":
+                    write(pending, interrupted_result)
+                    if boundary == "unreadable snapshot":
+                        pending.with_suffix(".snapshot").write_text("{")
+                    gate = Gate(config, base, verify_paths=False)
+                    self.assertFalse(pending.exists())
+                else:
+                    write(pending, interrupted_result)
+                self.assertEqual(read(gate.progress), prior)
+                gate.environment = Mock(return_value={})
+                gate.runtime = Mock(return_value="{}")
+                gate.verify_teardown_inventory = Mock(side_effect=[ValueError("AWS inventory unavailable"), None])
+                gate.hook = Mock()
+                with patch("fleet_gate.time.time", return_value=100) as clock:
+                    gate.process_inbox(request)
+                    self.assertTrue(request.exists())
+                    self.assertFalse(pending.exists())
+                    self.assertEqual(read(gate.progress), prior)
+                    gate.hook.assert_not_called()
+                    gate.verify_teardown_inventory.assert_called_once_with({}, receipt)
+                    clock.return_value = 115
+                    gate.process_inbox(request)
+                self.assertFalse(request.exists())
+                self.assertEqual(gate.verify_teardown_inventory.call_count, 2)
+                self.assertEqual(read(pending), interrupted_result)
+                self.assertEqual(read(pending.with_suffix(".snapshot")), interrupted_result)
+                self.assertEqual(read(gate.progress), interrupted_result)
+                gate = Gate(config, base, verify_paths=False)
+                gate.verify_teardown_inventory = Mock(side_effect=AssertionError("a committed result was rechecked"))
+                write(request, frame)
+                gate.process_inbox(request)
+                self.assertFalse(request.exists())
+                self.assertEqual(read(pending), interrupted_result)
+
     def test_invalid_frames_are_retained_in_private_quarantine(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

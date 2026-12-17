@@ -169,7 +169,9 @@ python3 deploy/controller/delete_provisioner.py --profile customer --stack-arn "
 
 Fleet publishes `empty` only after the runtime verifies the post-destroy state
 and the controller verifies live AWS inventory. Initial teardown and recovery
-use the same verification. The teardown role reads the exact CloudFormation
+use the same verification. A durable `empty` result is published after the
+progress snapshot and has a matching check ID in its per-check snapshot.
+A restart discards an `empty` result whose snapshot cannot be verified. The teardown role reads the exact CloudFormation
 stack and its S3 evidence versions through the guarded, audited AWS transport.
 Incomplete evidence, including a pending ACM request, blocks completion.
 
@@ -280,8 +282,11 @@ EC2 launches or ACM requests and unreadable sources also prevent certification.
 
 If cleanup stops before the purge, rerun it with the same output path. Cleanup
 can continue when the journal schema is supported, the S3 version history
-matches, and all saved identities pass live inventory. An older or unknown
-journal schema requires manual review. If the controller still exists, the
+matches, and all saved identities pass live inventory. The journal digest
+binds the runtime, attachment, and stack identities to the backend version
+fingerprint. A missing journal requires manual review when the controller
+is no longer running or pending, or CloudFormation shows a deletion. An
+older or unknown schema or a digest mismatch also requires manual review. If the controller still exists, the
 tool runs live discovery again and reports what it finds. Preserve the
 original journal and surviving AWS evidence. Managed DNS mode, hostname and
 zone come from CloudFormation. The Console must confirm clearance and the
