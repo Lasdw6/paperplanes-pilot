@@ -440,7 +440,15 @@ class GuardedTransport:
             key.startswith("Filter.") and key.endswith(".Name") and value == "tag:PaperplanesDeployment"
             for key, value in parameters.items())
         self.flush_audit()
-        return self.forward(service, operation, self.role_credentials(), method, target, headers, body, ids, include_returned)
+        credentials = self.role_credentials()
+        reply = self.forward(service, operation, credentials, method, target, headers, body, ids, include_returned)
+        # Terraform's first ranged read of the existing zero-byte state seed gets HTTP 416 from S3.
+        # The same authorized object can still be read whole. Keep both AWS requests in the audit log.
+        if (service == "s3" and operation == "GetObject" and parameters["key"] == self.deployment["state"]["key"]
+                and reply[0] == 416 and re.fullmatch(r"bytes=0-\d*", headers.get("range", ""))):
+            whole = {key: value for key, value in headers.items() if key != "range"}
+            return self.forward(service, operation, credentials, method, target, whole, body, ids)
+        return reply
 
 
 def tags_by_type(parameters):

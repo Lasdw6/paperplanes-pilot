@@ -84,6 +84,24 @@ class GuardedTransportTests(unittest.TestCase):
         self.assertEqual(event["resource_ids"], ["ssm-parameter-sha256:" + hashlib.sha256(name.encode()).hexdigest()])
         self.assertNotIn(name, json.dumps(event))
 
+    def test_empty_s3_state_seed_retries_the_first_range_as_an_audited_whole_read(self):
+        self.upstream.side_effect = [
+            (416, {"x-amz-request-id": "range-request-0001"}, b"<Error><Code>InvalidRange</Code></Error>"),
+            (200, {"x-amz-request-id": "whole-request-0001"}, b""),
+        ]
+        path = "/test-customer-state/installations/test/terraform.tfstate"
+        status, _, body = self.transport.dispatch("s3", "GET", path,
+            {"range": "bytes=0-5242879", "x-amz-expected-bucket-owner": "123456789012"}, b"")
+        self.assertEqual((status, body), (200, b""))
+        self.assertEqual(self.upstream.call_count, 2)
+        self.assertIn("range", self.upstream.call_args_list[0].args[5])
+        self.assertEqual(self.upstream.call_args_list[1].args[5], {"x-amz-expected-bucket-owner": "123456789012"})
+        self.assertEqual(self.transport.guard.deliver.call_count, 2)
+        events = [call.args[0][0] for call in self.transport.guard.deliver.call_args_list]
+        self.assertEqual([(event["op"], event["request_id"], event["error_code"]) for event in events], [
+            ("s3:GetObject", "range-request-0001", "InvalidRange"), ("s3:GetObject", "whole-request-0001", None),
+        ])
+
     def test_ec2_audit_records_returned_resource_ids_without_arbitrary_xml_fields(self):
         self.upstream.return_value = (200, {"x-amzn-requestid": "test-request-0001"},
                                       b"<response><vpcId>vpc-1234567890abcdef0</vpcId><value>i-1234567890abcdef0</value></response>")
