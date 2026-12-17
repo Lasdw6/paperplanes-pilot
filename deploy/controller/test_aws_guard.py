@@ -24,7 +24,8 @@ class AwsGuardTests(unittest.TestCase):
             change("aws_subnet.host[0]", "aws_subnet", {"cidr_block": "10.40.0.0/18", "map_public_ip_on_launch": False}),
             change("aws_security_group.host", "aws_security_group", {}),
             change("aws_instance.host", "aws_instance", {"ami": self.deployment["ami_id"],
-                   "instance_type": "c8i.4xlarge", "associate_public_ip_address": False}),
+                   "instance_type": "c8i.4xlarge", "associate_public_ip_address": False,
+                   "cpu_options": [{"nested_virtualization": "enabled"}]}),
         ]
         module = {"resources": [
             {"address": "aws_subnet.host", "expressions": {"vpc_id": {"references": ["local.vpc_id"]}}},

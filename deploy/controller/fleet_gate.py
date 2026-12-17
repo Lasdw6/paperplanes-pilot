@@ -385,6 +385,8 @@ class Gate:
         action = command["action"]
         if action not in {"apply", "teardown"}:
             raise ValueError("unknown fleet action")
+        if self.config.get("aws_guard"):
+            (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
         fence_acquired = False
         host_gone = False
         try:
@@ -584,6 +586,7 @@ class Gate:
 
                 plan = json.loads(self.terraform(env, "show", "-json", str(operation / "plan.tfplan")))
                 AwsGuard(self.config, self.private, frame["operation_id"]).admit_apply(env, plan)
+                (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
             if manifest["expires_at_ms"] <= time.time() * 1000:
                 raise ValueError("approval expired during verification")
             if action == "teardown" and not original:

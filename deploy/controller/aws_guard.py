@@ -86,6 +86,9 @@ def check_plan(plan, deployment, limits):
             raise GuardDenied("ami_owner", "The saved plan does not use the checksum-pinned release's AMI.")
         if value["instance_type"] != deployment["instance_type"]:
             raise GuardDenied("instance_type", "The saved plan changes the approved instance type.")
+        if deployment["virtualization"] == "nested" and not any(
+                option.get("nested_virtualization") == "enabled" for option in value.get("cpu_options", [])):
+            raise GuardDenied("instance_type", "The saved plan does not enable nested virtualization.")
         if value["associate_public_ip_address"] is not False:
             raise GuardDenied("network", "The sandbox host must have a private address only.")
 
