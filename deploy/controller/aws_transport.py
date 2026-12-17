@@ -570,19 +570,21 @@ class GuardedTransport:
         ledger, etag = self.read_control("launch")
         if ledger["active"] is not None or self.session in ledger["approvals"]:
             raise GuardDenied("host_count", "This installation or approval already has a launch reservation.")
-        reservation = {"approval_sha256": self.session, "plan_sha256": approval["plan_sha256"],
-                       "host_count": approval["host_count"], "client_token_sha256": hashlib.sha256(token.encode()).hexdigest()}
-        ledger["approvals"][self.session] = {"plan_sha256": approval["plan_sha256"], "host_count": approval["host_count"]}
-        ledger["active"] = reservation
+        reservation = None
 
-        def reserve_launch(_event):
+        def reserve_launch(event):
+            nonlocal reservation
+            reservation = {"event_id": event["event_id"], "approval_sha256": self.session, "plan_sha256": approval["plan_sha256"],
+                           "host_count": approval["host_count"], "client_token_sha256": hashlib.sha256(token.encode()).hexdigest()}
+            ledger["approvals"][self.session] = {key: reservation[key] for key in ("event_id", "plan_sha256", "host_count")}
+            ledger["active"] = reservation
             try:
                 self.write_control("launch", ledger, etag)
                 if approval["expires_at_ms"] <= int(time.time() * 1000):
                     raise GuardDenied("host_count", "The owner-approved launch expired before EC2 dispatch.")
             except (GuardDenied, OSError, HTTPException):
                 # S3 may have committed before losing the response. EC2 has not
-                # received the request, so clear only this unconfirmed reservation.
+                # received the request, so clear only this event's unconfirmed reservation.
                 with contextlib.suppress(GuardDenied, OSError, HTTPException):
                     current, current_etag = self.read_control("launch")
                     if current["active"] == reservation:

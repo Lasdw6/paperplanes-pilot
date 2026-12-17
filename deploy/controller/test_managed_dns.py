@@ -62,7 +62,7 @@ class ManagedDnsTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "deadline is required"):
             assert_parent_delegation_removed(
-                "p-" + "c" * 32 + ".run.paperplanes.sh", [], run, None)
+                "p-" + "c" * 32 + ".run.paperplanes.sh", run, None)
 
 
 if __name__ == "__main__":

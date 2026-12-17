@@ -3,11 +3,13 @@ from copy import deepcopy
 import json
 import os
 from pathlib import Path
+from random import Random
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode
 from uuid import UUID
+from xml.etree import ElementTree
 
 from aws_guard import AuditExpired, AwsGuard
 from aws_transport import GuardDenied, GuardedTransport
@@ -313,6 +315,79 @@ class GuardedTransportTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(saved["active"]["instance_id"], "i-0123456789abcdef0")
         self.assertIn(consumed, saved["approvals"])
+
+    def test_competing_launch_cannot_roll_back_the_dispatched_event(self):
+        transport = self.transport
+        request = {key: str(value) for key, value in self.launch_request().items()}
+        transport.query = Mock(return_value=(200, ElementTree.fromstring("<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>")))
+        transport.consume_mutation = Mock()
+        host = "i-0123456789abcdef0"
+        response = (200, {}, f"<RunInstancesResponse><instancesSet><item><instanceId>{host}</instanceId>"
+                             "</item></instancesSet></RunInstancesResponse>".encode())
+        rng = Random(747)
+        schedules = [(loses_at, hostless_first) for loses_at in ("dispatch", "confirmation", "teardown")
+                     for hostless_first in (True, False)] * 3
+        rng.shuffle(schedules)
+
+        for loses_at, hostless_first in schedules:
+            with self.subTest(loses_at=loses_at, hostless_first=hostless_first):
+                saved, revision = {"active": None, "approvals": {}}, 0
+                writes = []
+
+                def write_reservation(_name, replacement, etag):
+                    nonlocal saved, revision
+                    if etag != str(revision):
+                        raise GuardDenied("resource", "the reservation changed")
+                    saved = deepcopy(replacement)
+                    revision += 1
+                    writes.append(saved)
+
+                transport.read_control = Mock(side_effect=lambda _name: (deepcopy(saved), str(revision)))
+                transport.write_control = Mock(side_effect=write_reservation)
+                contenders = [transport.authorize_launch(request), transport.authorize_launch(request)]
+                rng.shuffle(contenders)
+                (winning_reserve, confirm), (losing_reserve, _) = contenders
+                transport.guard.deliver.reset_mock()
+                self.upstream.reset_mock()
+
+                def submit(reserve):
+                    return transport.forward("ec2", "RunInstances", {}, "POST", "/", {}, urlencode(request).encode(),
+                                             before_dispatch=reserve)
+
+                def lose():
+                    original = deepcopy(saved)
+                    with self.assertRaisesRegex(GuardDenied, "reservation changed"):
+                        submit(losing_reserve)
+                    self.assertEqual(saved, original)
+
+                def dispatched(*_args):
+                    self.assertIsNotNone(saved["active"])
+                    if hostless_first:
+                        with self.assertRaisesRegex(GuardDenied, "does not match"):
+                            transport.release_launch(None)
+                    if loses_at == "dispatch":
+                        lose()  # The AWS call has started, but S3 still has no instance ID.
+                    return response
+
+                self.upstream.side_effect = dispatched
+                status, _, body = submit(winning_reserve)
+                winning_id = saved["active"]["event_id"]
+                self.assertEqual(UUID(winning_id).version, 4)
+                confirm(status, body)
+                if loses_at == "confirmation":
+                    lose()
+                self.assertEqual(saved["active"]["instance_id"], host)
+                transport.release_launch(host)
+                if loses_at == "teardown":
+                    lose()
+                self.assertIsNone(saved["active"])
+                self.assertEqual(saved["approvals"][transport.session]["event_id"], winning_id)
+                self.assertEqual(len(writes), 3)
+                self.upstream.assert_called_once()
+                intents = [event["event_id"] for sent in transport.guard.deliver.call_args_list
+                           for event in sent.args[0] if event["phase"] == "intent"]
+                self.assertEqual(len(set(intents)), 2)
+                self.assertIn(winning_id, intents)
 
     def test_launch_expiring_after_reservation_and_intent_never_reaches_ec2(self):
         transport = self.transport

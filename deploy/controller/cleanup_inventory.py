@@ -160,3 +160,47 @@ def remaining_identities(call, identities):
             if token and sha256(token.encode()).hexdigest() in launch_tokens:
                 remaining.add(row["InstanceId"])
     return sorted(remaining)
+
+
+STACK_IDENTITY_TYPES = {
+    "AWS::EC2::EIP": "aws_eip",
+    "AWS::EC2::Instance": "aws_instance",
+    "AWS::EC2::InternetGateway": "aws_internet_gateway",
+    "AWS::EC2::LaunchTemplate": "aws_launch_template",
+    "AWS::EC2::NatGateway": "aws_nat_gateway",
+    "AWS::EC2::NetworkInterface": "aws_network_interface",
+    "AWS::EC2::RouteTable": "aws_route_table",
+    "AWS::EC2::SecurityGroup": "aws_security_group",
+    "AWS::EC2::Subnet": "aws_subnet",
+    "AWS::EC2::Volume": "aws_ebs_volume",
+    "AWS::EC2::VPC": "aws_vpc",
+    "AWS::CertificateManager::Certificate": "aws_acm_certificate",
+    "AWS::ElasticLoadBalancingV2::Listener": "aws_lb_listener",
+    "AWS::ElasticLoadBalancingV2::ListenerRule": "aws_lb_listener_rule",
+    "AWS::ElasticLoadBalancingV2::LoadBalancer": "aws_lb",
+    "AWS::ElasticLoadBalancingV2::TargetGroup": "aws_lb_target_group",
+    "AWS::IAM::InstanceProfile": "aws_iam_instance_profile",
+    "AWS::IAM::Role": "aws_iam_role",
+    "AWS::Route53::HostedZone": "aws_route53_zone",
+}
+
+
+def stack_identity_candidates(resources):
+    return {(STACK_IDENTITY_TYPES[kind], identifier) for kind, identifier in resources.values()
+            if identifier and kind in STACK_IDENTITY_TYPES}
+
+
+def ec2_named_instances(call, name):
+    rows = instances(call("ec2", "describe-instances", "--filters", f"Name=tag:Name,Values={name}"))
+    return {row["InstanceId"] for row in rows if row["State"]["Name"] != "terminated"}
+
+
+def ec2_named_resources(call, name, operation, collection, id_key):
+    return {row[id_key] for row in call("ec2", operation, "--filters", f"Name=tag:Name,Values={name}")[collection]}
+
+
+def acm_certificates_for_hostname(call, hostname):
+    reply = call("acm", "list-certificates", "--includes",
+                 "keyTypes=RSA_1024,RSA_2048,RSA_3072,RSA_4096,EC_prime256v1,EC_secp384r1,EC_secp521r1")
+    return {row["CertificateArn"] for row in reply["CertificateSummaryList"]
+            if row["DomainName"].lower().rstrip(".") == hostname.lower().rstrip(".")}
