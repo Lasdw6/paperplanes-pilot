@@ -350,7 +350,10 @@ class Gate:
         """The independently installed helper owns private host access and protection checks."""
         environment = ({**os.environ, "PPR_FLEET_CALLER": self.current["operation_id"]}
                        if self.config.get("aws_guard") and self.current else None)
-        result = json.loads(run(self.config["host_helper"], action, str(path),
+        command = [self.config["host_helper"], action, str(path)]
+        if self.config.get("bundled_module"):
+            command.insert(0, self.config["python"])
+        result = json.loads(run(*command,
                                 **({"env": environment} if environment else {}),
                                 timeout=1800 if action in {"enroll-and-verify", "verify-enrollment"} else 900))
         if result.get("verified") is not True:

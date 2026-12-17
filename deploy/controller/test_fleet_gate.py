@@ -17,6 +17,20 @@ import fleet_host_remote
 
 
 class GateTests(unittest.TestCase):
+    def test_bundled_host_helper_uses_the_checksum_pinned_controller_environment(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for name in ("private", "inbox"):
+                (base / name).mkdir()
+            config = {"module_commit": "a" * 40, "host_id": "host", "host_helper": "/controller/fleet_host.py",
+                      "bundled_module": True, "python": "/usr/bin/python3.12"}
+            gate = Gate(config, base, verify_paths=False)
+            manifest = base / "deployment.json"
+            with patch("fleet_gate.run", return_value='{"verified":true}') as run:
+                gate.hook("preflight", manifest)
+            run.assert_called_once_with("/usr/bin/python3.12", "/controller/fleet_host.py", "preflight",
+                                        str(manifest), timeout=900)
+
     def test_replacement_before_enrollment_uses_its_own_ssh_key_through_teardown(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
