@@ -268,7 +268,9 @@ inventory checks the stack's physical VPCs and subnets and any live VPC that
 matches the runtime CIDR in CloudFormation. It checks instances, ENIs, attached
 EBS volumes, and associated Elastic IPs regardless of tags. Detached EBS volumes
 and unassociated Elastic IPs are checked through recorded IDs and deployment
-tags. An ambiguous VPC with the same CIDR needs manual review. The tool also
+tags. The tool confirms EC2 tag matches by ID so a stale tag-index entry can
+clear only after EC2 confirms the resource is gone. An ambiguous VPC with the
+same CIDR needs manual review. The tool also
 checks ACM primary names and SANs, even when the certificate ledger has no ARN.
 
 Before stopping the controller, the tool durably records every discovered

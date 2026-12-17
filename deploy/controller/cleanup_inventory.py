@@ -29,6 +29,22 @@ EC2_INVENTORY = {
     "aws_subnet": ("describe-subnets", "Subnets", "SubnetId", "subnet-id"),
     "aws_vpc": ("describe-vpcs", "Vpcs", "VpcId", "vpc-id"),
 }
+EC2_TAGGED_IDENTITIES = {
+    "elastic-ip": "aws_eip",
+    "instance": "aws_instance",
+    "internet-gateway": "aws_internet_gateway",
+    "key-pair": "aws_key_pair",
+    "launch-template": "aws_launch_template",
+    "natgateway": "aws_nat_gateway",
+    "network-interface": "aws_network_interface",
+    "route-table": "aws_route_table",
+    "security-group": "aws_security_group",
+    "security-group-rule": "aws_security_group_rule",
+    "spot-instances-request": "aws_spot_instance_request",
+    "subnet": "aws_subnet",
+    "volume": "aws_ebs_volume",
+    "vpc": "aws_vpc",
+}
 DIRECT_LOOKUPS = {
     "aws_acm_certificate": ("acm", "describe-certificate", "DescribeCertificate", "ResourceNotFoundException", "--certificate-arn"),
     "aws_iam_role": ("iam", "get-role", "GetRole", "NoSuchEntity", "--role-name"),
@@ -380,17 +396,20 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
         unavailable.append("instances, subnets, interfaces, volumes or addresses in the deployment network")
     # Search the whole region by each tag independently, across every AZ.
     # A detached volume has no VPC association and either tag can be changed.
-    native_tag_kinds = {"volume": "aws_ebs_volume", "network-interface": "aws_network_interface"}
     permitted = expected | attached
-    tagged_attachments = set()
+    tagged_identities = set()
+    stack_scope = stack_arn.split(":")[3:5]
     for arn in tagged_arns:
         parts = arn.split(":", 5)
-        kind, _, identifier = parts[5].partition("/") if len(parts) == 6 and parts[2] == "ec2" else ("", "", "")
-        if kind in native_tag_kinds and identifier:
-            tagged_attachments.add((native_tag_kinds[kind], identifier))
-        else:
-            remaining.add(f"{arn} (still carries the installation tag)")
-    for kind in native_tag_kinds.values():
+        if len(parts) == 6 and parts[2] == "ec2" and parts[3:5] == stack_scope:
+            kind, _, identifier = parts[5].partition("/")
+            if kind in EC2_TAGGED_IDENTITIES and re.fullmatch(r"[a-z]+-[a-f0-9]{8,17}", identifier):
+                # The tag index can still return resources after EC2 deletes them.
+                # A direct read by ID must resolve each candidate.
+                tagged_identities.add((EC2_TAGGED_IDENTITIES[kind], identifier))
+                continue
+        remaining.add(f"{arn} (still carries the installation tag)")
+    for kind in ("aws_ebs_volume", "aws_network_interface"):
         operation, collection, id_key, _ = EC2_INVENTORY[kind]
         for tag, value in ((CONTROLLER_STACK_TAG, stack_arn), ("PaperplanesDeployment", name)):
             try:
@@ -399,7 +418,7 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
                                  and row.get("State") != "deleted")
             except INVENTORY_ERRORS:
                 unavailable.append(f"{operation} by {tag}")
-    for row in (identities | physical | tagged_attachments) - permitted:
+    for row in (identities | physical | tagged_identities) - permitted:
         remaining.update(inspect("recorded identity " + " ".join(map(str, row)), remaining_identities, {row}))
     return sorted(remaining), sorted(unavailable), attached
 

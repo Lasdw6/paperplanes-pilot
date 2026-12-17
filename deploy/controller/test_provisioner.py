@@ -190,6 +190,7 @@ class CleanupAws:
                 for instance in instance_ids]}]}
         ec2_collections = {"describe-vpcs": ("Vpcs", "VpcId"), "describe-subnets": ("Subnets", "SubnetId"),
                            "describe-security-groups": ("SecurityGroups", "GroupId"),
+                           "describe-security-group-rules": ("SecurityGroupRules", "SecurityGroupRuleId"),
                            "describe-network-interfaces": ("NetworkInterfaces", "NetworkInterfaceId"),
                            "describe-volumes": ("Volumes", "VolumeId"), "describe-addresses": ("Addresses", "AllocationId"),
                            "describe-nat-gateways": ("NatGateways", "NatGatewayId")}
@@ -739,6 +740,38 @@ class ProvisionerTests(unittest.TestCase):
                     self.run_cleanup(fixture, output)
                 self.assertFalse(output.exists())
                 self.assertNotIn("stop-instances", fixture.actions())
+
+    def test_ec2_tag_index_matches_require_live_identity_checks(self):
+        gateway = "nat-0123456789abcdef0"
+        rule = "sgr-0123456789abcdef0"
+        for state in ("deleted", "live", "unavailable"):
+            with self.subTest(state=state):
+                fixture = CleanupAws()
+                prefix = f"arn:aws:ec2:{fixture.region}:{fixture.account}:"
+                fixture.tagged.update({prefix + f"instance/{fixture.host}", prefix + f"natgateway/{gateway}",
+                                       prefix + f"security-group-rule/{rule}"})
+                fixture.network[("describe-nat-gateways", f"Name=nat-gateway-id,Values={gateway}")] = [
+                    {"NatGatewayId": gateway, "State": "available" if state == "live" else "deleted"},
+                ]
+                if state == "live":
+                    fixture.live.add(fixture.host)
+                    fixture.network[("describe-security-group-rules", f"Name=security-group-rule-id,Values={rule}")] = [
+                        {"SecurityGroupRuleId": rule},
+                    ]
+                elif state == "unavailable":
+                    fixture.unreadable.add("describe-security-group-rules")
+
+                def call(*args):
+                    return fixture("test", fixture.region, *args)
+
+                remaining, unavailable, _ = live_inventory(call, fixture.name, fixture.hostname, fixture.cidr,
+                    fixture.resources, set(), None, stack_arn=fixture.arn, before_stack_removal=True)
+                self.assertIn(("ec2", "describe-instances", "--instance-ids", fixture.host), fixture.events)
+                self.assertIn(("ec2", "describe-nat-gateways", "--filter", f"Name=nat-gateway-id,Values={gateway}"), fixture.events)
+                self.assertIn(("ec2", "describe-security-group-rules", "--filters", f"Name=security-group-rule-id,Values={rule}"),
+                              fixture.events)
+                self.assertCountEqual(remaining, [fixture.host, gateway, rule] if state == "live" else [])
+                self.assertEqual(unavailable, [f"recorded identity aws_security_group_rule {rule}"] if state == "unavailable" else [])
 
     def test_final_inventory_rechecks_stack_resources_and_journal_identity(self):
         with tempfile.TemporaryDirectory() as scratch:
