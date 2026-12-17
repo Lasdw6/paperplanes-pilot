@@ -226,7 +226,7 @@ def bundle(output, module_tar, pins, pilot, plugin, gateway_ca=None, runtime_cer
         files["runtime-certificate.pem"] = runtime_certificate
     with tempfile.TemporaryDirectory() as scratch:
         files.update(vendor_python(Path(scratch)))
-    with output.open("wb") as destination, gzip.GzipFile(fileobj=destination, filename="", mtime=0) as archive:
+    with output.open("wb") as destination, gzip.GzipFile(fileobj=destination, filename="", mode="wb", mtime=0) as archive:
         with tarfile.open(fileobj=archive, mode="w") as package:
             for name, data in sorted(files.items()):
                 item = tarfile.TarInfo(name)
@@ -483,7 +483,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         result["Parameters"]["RuntimeHostname"] = {"Type": "String", "AllowedValues": [private["hostname"]]}
         result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "private", "AllowedValues": ["private"]}
         result["Parameters"]["RuntimeZones"]["AllowedPattern"] = "us-east-2[a-z]"
-        result["Parameters"]["PublicZoneId"]["AllowedPattern"] = "^$"
+        del result["Parameters"]["PublicZoneId"]
         result["Parameters"]["RuntimeInstanceType"]["AllowedValues"] = ["c8i.2xlarge"]
         del result["Rules"]["Endpoint"], result["Conditions"], resources["ManagedRuntimeZone"]
         del result["Outputs"]["ManagedRuntimeZoneId"]
