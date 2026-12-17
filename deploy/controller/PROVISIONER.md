@@ -1,6 +1,6 @@
 # AWS provisioner controller v2
 
-The connection stack installs Pilot v0.1.0-alpha.5, Terraform 1.14.3, the pinned
+The deployment stack installs Pilot v0.1.0-alpha.5, Terraform 1.14.3, the pinned
 runtime module and the fleet approval gate. It creates a customer-owned
 SSE-S3 bucket with versioning, public access blocking, a TLS-only policy and
 native S3 state locking. The controller has no inbound access.
@@ -61,6 +61,33 @@ Preparation still compiles the locally pinned inputs and saves an exact
 Terraform plan. The customer approves the saved manifest with the enrolled
 passkey. The root gate verifies that assertion against its AWS-side trust pin
 and checks the state lineage, serial and saved plan hash before applying.
+
+### AWS guardrails and audit
+
+CloudFormation pins the operating region, one On-Demand or Spot host, the
+release-reviewed instance type and the AMI ID. `AllowedAmiOwners` is a
+comma-separated list of AWS account IDs. Its default is Canonical's commercial
+AWS account. `RuntimeVpcCidr` sets the private VPC. The saved plan must use the
+private host subnet and host security group created for that VPC. The guard checks
+the installation's `PaperplanesDeployment`, `Name` and `ppr.owner` tags, the
+regional tagged host inventory, and a persistent `MaxAppliesPerHour` limit. The
+default permits two approved apply attempts per hour. CFN updates to bootstrap
+pin values should be reviewed as controller replacements.
+
+The stack binds the IAM runner's launch permissions to the selected type, region,
+AMI and installation tags. Terraform uses separate plan and apply roles. The
+controller role alone can write to the `controller` audit stream. The Console
+links to `/paperplanes/<stack-name>/audit`. `AuditRetentionDays` defaults to 30.
+
+Audit records contain `time_ms`, `op`, `request_id`, `resource_ids`,
+`guard_decision`, `caller`, `error_code` and `result`. The caller is the Console
+fleet operation UUID. A rejected request has a guard code and no AWS request ID.
+The stream records guard checks and AWS responses observed in the pinned
+Terraform provider's apply diagnostics. The controller extracts allowlisted
+metadata in memory and discards the diagnostic text. Provider observations do
+not cover every Terraform backend request, host handoff request, or interrupted
+provider process. The runtime API and AWS-side guard coverage for those calls
+remains separate from the apply check.
 
 The runtime Pilot policy advertises sandbox creation for the pinned profile.
 The hosted controller path checks the locally enrolled host and profile
@@ -142,6 +169,9 @@ a release pins JSON document with these fields:
 - `pilot_artifact` with `version` set to `v0.1.0-alpha.5`, exact `bytes` and
   lowercase `sha256` from the reviewed release artifact.
 - `runtime_amis` mapping supported regions to reviewed Canonical Ubuntu AMI IDs.
+- Optional `instance_types` mapping reviewed instance types to `nested` or
+  `metal`. Include the default `deployment.instance_type` and verify each type
+  is priced by the pinned runtime module and the Console catalog.
 - `deployment` with the fixed runtime contract fields. Include contract version
   1, host count 1, instance type, virtualization, purchase, sandbox volume and
   capacity, VPC CIDR, management and guest egress, runtime and Pilot artifact
@@ -167,11 +197,12 @@ the hash-pinned Linux Python wheels' contents for manifest validation.
 
 For a disposable acceptance run, render with `--test-origin` pointing to an
 isolated console's Pilot gateway with end-to-end mTLS. Use AWS profile
-`baselayer` in `us-east-2`, a dedicated installation tag and a separate
+`pprplanes` in `us-east-2`, a run-specific `ppr.test` tag and a separate
 `test.run.paperplanes.sh` or `run-test.paperplanes.sh` DNS namespace.
 Exercise readiness, preflight, passkey approval, hosted API create with the
 customer key and direct runtime exec. Record the time from stack launch to the
-first command. Verify Cloudflare has zero test delegation records and add
+first command. Use trap-based cleanup and include the controller in the
+16 On-Demand vCPU budget. Verify Cloudflare has zero test delegation records and add
 that evidence to the generated AWS cleanup audit after the approved teardown.
 
 See [FLEET.md](FLEET.md) for the manual controller and recovery procedures.

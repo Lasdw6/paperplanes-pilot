@@ -120,6 +120,11 @@ def checks(config, host_config, candidate=None):
                         "Use a supported zone or retry once the offering is available."))
     with ThreadPoolExecutor() as pool:
         readiness = list(pool.map(lambda args: check(*args), pending))
+    denial = STATE / "private/aws-guard-denial.json"
+    if candidate is None and config.get("aws_guard") and denial.exists():
+        last = read(denial)
+        readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": last["message"],
+                          "remediation": "Review the stack limits and the customer CloudWatch audit log."})
     if candidate is not None:
         return {"ready": all(entry["ok"] for entry in readiness), "readiness": readiness}
     result = {"readiness": readiness, "supported": supported(config)}

@@ -40,9 +40,12 @@ class ProvisionerTests(unittest.TestCase):
         transport, = result["StateBucketPolicy"]["Properties"]["PolicyDocument"]["Statement"]
         self.assertEqual(transport["Effect"], "Deny")
         self.assertEqual(transport["Condition"], {"Bool": {"aws:SecureTransport": "false"}})
-        assume, = result["ControllerAssume"]["Properties"]["PolicyDocument"]["Statement"]
+        assume, audit = result["ControllerAssume"]["Properties"]["PolicyDocument"]["Statement"]
         self.assertEqual(assume["Action"], "sts:AssumeRole")
         self.assertEqual(set(arn["Fn::GetAtt"][0] for arn in assume["Resource"]), {"ApplyRole", "PlanRole", "HostRole"})
+        self.assertEqual(audit["Action"], "logs:PutLogEvents")
+        self.assertTrue(audit["Resource"]["Fn::Sub"].endswith(":log-stream:controller"))
+        self.assertEqual(result["ControllerAuditLog"]["Properties"]["RetentionInDays"], {"Ref": "AuditRetentionDays"})
         launch = result["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
         script, _ = launch["UserData"]["Fn::Base64"]["Fn::Sub"]
         self.assertIn("a" * 64, script)

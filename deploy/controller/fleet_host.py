@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from fleet_gate import CONFIG, PILOT, STATE, digest, read, run, write
+from aws_guard import AwsGuard
 from managed_dns import check_delegation, zone_report
 
 HOST_CONFIG = Path('/etc/pilot/fleet-host.json')
@@ -74,11 +75,15 @@ class Host:
         self.env = {'HOME': str(aws_files.parent), 'AWS_MAX_ATTEMPTS': '2', 'PATH': '/usr/local/bin:/usr/bin:/bin', 'AWS_CONFIG_FILE': str(aws_files / 'config'),
                     'AWS_SHARED_CREDENTIALS_FILE': str(aws_files / 'credentials'), 'AWS_PAGER': ''}
         self.cache = STATE / 'private/host-enrollment.json'
+        self.audit_guard = (AwsGuard(gate, STATE / 'private', os.environ.get('PPR_FLEET_CALLER', 'controller'))
+                            if gate.get('aws_guard') else None)
         identity = self.aws('sts', 'get-caller-identity')
         if identity['Account'] != self.account or not identity['Arn'].startswith(config['session_arn_prefix'] + '/'):
             raise ValueError('incorrect customer host runner')
 
     def aws(self, *args):
+        if self.audit_guard:
+            return self.audit_guard.host_call({**self.env, 'AWS_PROFILE': self.config['profile']}, *args[:2], args[2:])
         return json.loads(run(*self.aws_args, *args, '--output', 'json', env=self.env, timeout=8))
 
     def instance(self, instance_id):

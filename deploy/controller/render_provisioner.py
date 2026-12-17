@@ -14,8 +14,9 @@ import tempfile
 from urllib.parse import urlsplit
 from zipfile import ZipFile
 
+from aws_guard import supported_instance
 from bootstrap import request
-from provisioner_artifact import ARCHIVE, download, pin_from
+from provisioner_artifact import ARCHIVE, PILOT_VERSION, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
 
 REVISION = "pilot-controller-v2"
@@ -27,8 +28,19 @@ ZONE = "ZPUBLICZONEMARKER"
 HOST = "endpoint-name.invalid"
 OWNER = "local-owner-marker"
 AMI = "ami-aabcdef"
+INSTANCE_TYPE = "ppr-instance-type-marker"
+EC2_READS = ["DescribeAddresses", "DescribeAvailabilityZones", "DescribeImages", "DescribeInstances",
+             "DescribeInstanceAttribute", "DescribeInstanceCreditSpecifications", "DescribeInstanceStatus",
+             "DescribeInstanceTypeOfferings", "DescribeInstanceTypes", "DescribeInternetGateways", "DescribeKeyPairs",
+             "DescribeLaunchTemplates", "DescribeLaunchTemplateVersions", "DescribeNatGateways",
+             "DescribeNetworkInterfaces", "DescribeRouteTables", "DescribeSecurityGroupRules", "DescribeSecurityGroups",
+             "DescribeSpotInstanceRequests", "DescribeSpotPriceHistory", "DescribeSubnets", "DescribeTags",
+             "DescribeVolumes", "DescribeVpcAttribute", "DescribeVpcs"]
+ELB_READS = ["DescribeListeners", "DescribeListenerAttributes", "DescribeListenerCertificates", "DescribeLoadBalancers",
+             "DescribeLoadBalancerAttributes", "DescribeRules", "DescribeSSLPolicies", "DescribeTags",
+             "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth"]
 FILES = (
-    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_artifact.py", "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
+    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_artifact.py", "aws_guard.py", "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
     "fleet_host_remote.py", "fleet_host_bootstrap.sh", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
 )
@@ -172,6 +184,8 @@ def role_policies(runtime_policies, pins):
             return {key: substitute(item) for key, item in value.items()}
         if not isinstance(value, str):
             return value
+        if value == INSTANCE_TYPE:
+            return ref("RuntimeInstanceType")
         replacements = {
             NAME: "${Installation}", ACCOUNT: "${AWS::AccountId}", REGION: "${AWS::Region}",
             BUCKET: "${StateBucket}", ZONE: "${RuntimePublicZoneId}", HOST: "${RuntimeHostname}",
@@ -194,8 +208,10 @@ def role_policies(runtime_policies, pins):
         return [value] if isinstance(value, str) else value
 
     def subset(statements, predicate):
-        return [dict(statement, Action=selected) for statement in statements
-                if (selected := [action for action in actions(statement) if predicate(action)])]
+        expansions = {"ec2:Describe*": ["ec2:" + op for op in EC2_READS],
+                      "elasticloadbalancing:Describe*": ["elasticloadbalancing:" + op for op in ELB_READS]}
+        return [dict(statement, Action=[op for action in selected for op in expansions.get(action, [action])])
+                for statement in statements if (selected := [action for action in actions(statement) if predicate(action)])]
 
     def compact(statements, max_chars=5300):
         # Account/region substitution expands some identifiers. Leave headroom
@@ -246,7 +262,9 @@ def role_policies(runtime_policies, pins):
             instance_arn, volume_arn = statement["Resource"]
             statement["Resource"] = [volume_arn]
             tags = statement["Condition"]["StringEquals"]
-            apply.append(allow("ec2:RunInstances", instance_arn, {"StringEquals": {**tags, "ec2:InstanceType": deployment["instance_type"]}}))
+            apply.append(allow("ec2:RunInstances", instance_arn, {"StringEquals": {
+                **tags, "aws:RequestTag/ppr.owner": OWNER, "aws:RequestTag/Name": NAME,
+                "aws:RequestedRegion": REGION, "ec2:InstanceType": INSTANCE_TYPE}}))
     return {"Plan": list(compact(plan)), "Apply": list(compact(apply)), "Host": list(compact(host_access)),
             "Boundary": substitute(rendered["runtime_boundary"])}
 
@@ -268,6 +286,18 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "PublicZoneId": "(Z[A-Z0-9]+)?", "RuntimeZones": "us-east-[12][a-z],us-east-[12][a-z]",
     }
     result["Parameters"].update({name: {"Type": "String", "AllowedPattern": rule} for name, rule in params.items()})
+    baseline = pins["deployment"]["instance_type"]
+    instance_types = pins.get("instance_types", {baseline: pins["deployment"].get("virtualization", "nested")})
+    if baseline not in instance_types or any(not supported_instance(kind, mode) for kind, mode in instance_types.items()):
+        raise ValueError("configure reviewed nested c8i/m8i/r8i or metal instance types")
+    result["Parameters"].update({
+        "RuntimeInstanceType": {"Type": "String", "Default": baseline, "AllowedValues": sorted(instance_types)},
+        "AllowedAmiOwners": {"Type": "CommaDelimitedList", "Default": "099720109477", "AllowedPattern": "[0-9]{12}"},
+        "MaxAppliesPerHour": {"Type": "Number", "Default": 2, "MinValue": 1, "MaxValue": 10},
+        "AuditRetentionDays": {"Type": "Number", "Default": 30, "AllowedValues": [14, 30, 90, 180, 365]},
+        "RuntimeVpcCidr": {"Type": "String", "Default": pins["deployment"].get("vpc_cidr", "10.40.0.0/16"),
+                           "AllowedPattern": r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}/(?:1[6-9]|2[0-8])"},
+    })
     result["Parameters"]["PublicZoneId"].update(
         Default="", Description="Leave empty for a managed endpoint. For BYO, enter the public Route 53 zone ID.")
     result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "managed",
@@ -282,7 +312,11 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "AssertDescription": "Supply a Route 53 public zone ID only for the BYO endpoint.",
     }]}
     result["Mappings"]["RuntimeImages"] = {region: {"ImageId": ami} for region, ami in pins["runtime_amis"].items()}
+    result["Mappings"]["RuntimeTypes"] = {kind: {"Virtualization": mode} for kind, mode in instance_types.items()}
     resources = result["Resources"]
+    resources["ControllerAuditLog"] = resource("Logs::LogGroup", LogGroupName=sub("/paperplanes/${AWS::StackName}/audit"),
+                                                RetentionInDays=ref("AuditRetentionDays"))
+    resources["ControllerAuditStream"] = resource("Logs::LogStream", LogGroupName=ref("ControllerAuditLog"), LogStreamName="controller")
     resources["ManagedRuntimeZone"] = dict(resource("Route53::HostedZone",
         Name=ref("RuntimeHostname"), HostedZoneTags=[{"Key": "PaperplanesSetup", "Value": ref("SetupAttemptId")}]),
         Condition="ManagedDns")
@@ -309,7 +343,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
                                    AssumeRolePolicyDocument=policy([allow_trust(getatt("ControllerRole", "Arn"))]))
     # Attach after role creation to avoid a cycle in the trust dependency graph.
     resources["ControllerAssume"] = resource("IAM::Policy", PolicyName="AssumeFleetRoles", Roles=[ref("ControllerRole")],
-                                            PolicyDocument=policy([allow("sts:AssumeRole", role_arns)]))
+                                            PolicyDocument=policy([allow("sts:AssumeRole", role_arns),
+                                                allow("logs:PutLogEvents", sub("arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ControllerAuditLog}:log-stream:controller"))]))
     resources["StateBucket"] = resource("S3::Bucket", BucketEncryption={
         "ServerSideEncryptionConfiguration": [{"ServerSideEncryptionByDefault": {"SSEAlgorithm": "AES256"}}],
     }, PublicAccessBlockConfiguration={
@@ -330,6 +365,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "runtime_boundary": "${RuntimeBoundary}", "teardown_parameter": "${TeardownApproval}", "approval_passkey": "${ApprovalPasskey}",
         "host_trust": "${HostedTrust}", "host_trust_sha256": "${HostedTrustSha256}", "hostname": "${RuntimeHostname}",
         "zone_id": "${RuntimePublicZoneId}", "zones": "${RuntimeZones}", "endpoint_mode": "${RuntimeEndpointMode}",
+        "instance_type": "${RuntimeInstanceType}", "virtualization": "${RuntimeVirtualization}", "audit_log": "${ControllerAuditLog}",
+        "ami_owners": "${AmiOwners}", "applies_per_hour": "${MaxAppliesPerHour}", "vpc_cidr": "${RuntimeVpcCidr}",
     }
     script = LOADER.replace("@CONFIG@", json.dumps(config)).replace("@URL@", bundle_url)
     script = script.replace("@SHA@", bundle_sha).replace("@SIZE@", str(bundle_size))
@@ -339,12 +376,18 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     launch["UserData"] = {"Fn::Base64": {"Fn::Sub": [script, {
         "Installation": installation,
         "RuntimePublicZoneId": {"Fn::If": ["ManagedDns", ref("ManagedRuntimeZone"), ref("PublicZoneId")]},
+        "RuntimeVirtualization": {"Fn::FindInMap": ["RuntimeTypes", ref("RuntimeInstanceType"), "Virtualization"]},
+        "AmiOwners": {"Fn::Join": [",", ref("AllowedAmiOwners")]},
     }]}}
-    resources["Controller"]["DependsOn"] += ["ControllerAssume", "StateBucketPolicy", "RuntimeBoundary", "TeardownApproval"]
+    resources["Controller"]["DependsOn"] += ["ControllerAssume", "StateBucketPolicy", "RuntimeBoundary", "TeardownApproval", "ControllerAuditStream"]
     result["Outputs"].update({
         "ControllerBootstrapRevision": {"Value": REVISION}, "StateBucket": {"Value": ref("StateBucket")},
         "Installation": {"Value": installation}, "TeardownApprovalParameter": {"Value": ref("TeardownApproval")},
         "RuntimeHostname": {"Value": ref("RuntimeHostname")},
+        "RuntimeInstanceType": {"Value": ref("RuntimeInstanceType")},
+        "RuntimeVpcCidr": {"Value": ref("RuntimeVpcCidr")},
+        "RuntimeSandboxVolumeGiB": {"Value": str(pins["deployment"].get("sandbox_volume_gib", 128))},
+        "ControllerAuditLogGroup": {"Value": ref("ControllerAuditLog")},
         "RuntimeAmiId": {"Value": {"Fn::FindInMap": ["RuntimeImages", ref("AWS::Region"), "ImageId"]}},
         "ManagedRuntimeZoneId": {"Condition": "ManagedDns", "Value": ref("ManagedRuntimeZone")},
     })
@@ -367,6 +410,12 @@ def main():
     parser.add_argument("--publish-template", metavar="s3://BUCKET/KEY")
     args = parser.parse_args()
     pins = json.loads(args.release_pins.read_bytes()) | {"module_commit": args.runtime_commit}
+    runtime = pins["deployment"]["runtime"]
+    host_pilot = pins["deployment"]["pilot"]
+    if (runtime["tag"] != "v0.1.0-alpha.17" or not re.fullmatch(r"[0-9a-f]{64}", runtime["checksums_sha256"])
+            or host_pilot["tag"] != "v" + PILOT_VERSION
+            or host_pilot["archive_sha256"] != pins["pilot_artifact"]["sha256"]):
+        parser.error("pin runtime alpha.17 and the exact reviewed Pilot archive for both controller and host")
     # A build cannot substitute authenticated draft assets or locally built binaries.
     pilot = download(pin_from(pins))
     module = external_module(args.runtime_tree, args.runtime_commit)

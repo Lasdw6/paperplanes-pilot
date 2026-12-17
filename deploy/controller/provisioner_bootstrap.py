@@ -62,7 +62,7 @@ def configure(config, bundle, user):
     private_directory(STATE / "private", 0o700)
     shutil.copytree(bundle / "python", STATE / "private/python", dirs_exist_ok=True)
     private_directory(LIB, 0o755)
-    for name in ("fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh",
+    for name in ("aws_guard.py", "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh",
                  "managed_dns.py"):
         atomic_write(LIB / name, (bundle / name).read_bytes(), 0o755 if name == "fleet_host.py" else 0o644)
     for name in ("pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot-controller-imds.service"):
@@ -110,6 +110,7 @@ def configure(config, bundle, user):
 
     deployment = pins["deployment"] | {
         "name": name, "owner": config["console_account"], "account_id": account, "region": region,
+        "instance_type": config["instance_type"], "virtualization": config["virtualization"], "vpc_cidr": config["vpc_cidr"],
         "ami_id": pins["runtime_amis"][region], "ssh_public_key": ssh_public_key,
         "availability_zones": config["zones"].split(","),
         "runtime_permissions_boundary_arn": config["runtime_boundary"],
@@ -128,6 +129,12 @@ def configure(config, bundle, user):
         "teardown_parameter": config["teardown_parameter"],
         "deployment": deployment, "authority": authority, "aws_home": str(aws_home), "passkeys": str(passkeys),
         "host_helper": str(LIB / "fleet_host.py"),
+        "aws_guard": {
+            "regions": [region], "instance_types": [config["instance_type"]], "max_hosts": 1,
+            "vpc_cidr": config["vpc_cidr"], "ami_owners": config["ami_owners"].split(","),
+            "required_tags": {"PaperplanesDeployment": name, "Name": name, "ppr.owner": config["console_account"]},
+            "applies_per_hour": int(config["applies_per_hour"]), "log_group": config["audit_log"],
+        },
     }
     write_json(CONF / "fleet-gate.json", document)
     write_json(CONF / "fleet-host.json", {

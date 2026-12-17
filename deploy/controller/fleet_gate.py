@@ -227,6 +227,12 @@ class Gate:
 
     def runtime(self, env, *args):
         output = {"stderr": subprocess.PIPE} if args[0] == "verify-empty" else {}
+        if self.config.get("aws_guard") and args[0] == "apply-approved":
+            from aws_guard import AwsGuard
+
+            guard = AwsGuard(self.config, self.private, self.current["operation_id"])
+            command = [self.config.get("python", "python3"), "../deployment.py", "--profile", env["AWS_PROFILE"], *map(str, args)]
+            return guard.audited_apply(command, env, self.root)
         return run(self.config.get("python", "python3"), "../deployment.py", "--profile", env["AWS_PROFILE"], *map(str, args),
                    cwd=self.root, env=env, **output)
 
@@ -293,7 +299,10 @@ class Gate:
 
     def hook(self, action, path):
         """The independently installed helper owns private host access and protection checks."""
+        environment = ({**os.environ, "PPR_FLEET_CALLER": self.current["operation_id"]}
+                       if self.config.get("aws_guard") and self.current else None)
         result = json.loads(run(self.config["host_helper"], action, str(path),
+                                **({"env": environment} if environment else {}),
                                 timeout=1800 if action in {"enroll-and-verify", "verify-enrollment"} else 900))
         if result.get("verified") is not True:
             raise ValueError("host verification did not succeed")
@@ -570,6 +579,11 @@ class Gate:
                 raise ValueError("state changed after the saved plan was prepared")
             if action == "apply" and self.config.get("bundled_module"):
                 env = self.approved_apply_environment(env, operation, exact)
+            if action == "apply" and self.config.get("aws_guard"):
+                from aws_guard import AwsGuard
+
+                plan = json.loads(self.terraform(env, "show", "-json", str(operation / "plan.tfplan")))
+                AwsGuard(self.config, self.private, frame["operation_id"]).admit_apply(env, plan)
             if manifest["expires_at_ms"] <= time.time() * 1000:
                 raise ValueError("approval expired during verification")
             if action == "teardown" and not original:
@@ -804,6 +818,12 @@ class Gate:
                 # Restart from the already committed result if saving its snapshot failed.
                 raise
             tool = Path(error.cmd[0]).name if isinstance(error, subprocess.CalledProcessError) else None
+            if self.config.get("aws_guard"):
+                from aws_guard import GuardDenied
+
+                if isinstance(error, GuardDenied):
+                    write(self.private / "aws-guard-denial.json", {"code": error.code, "message": str(error),
+                                                                 "operation_id": frame["operation_id"]})
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
                            "failure": type(error).__name__, "tool": tool}), flush=True)
             self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required")
