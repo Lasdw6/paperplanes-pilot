@@ -57,17 +57,22 @@ def write_json(path, value):
     atomic_write(path, json.dumps(value, separators=(",", ":")).encode())
 
 
+def install_controller_files(bundle):
+    private_directory(LIB, 0o755)
+    for name in ("aws_guard.py", "aws_transport.py", "bootstrap.py", "fleet_gate.py", "fleet_diagnostics.py",
+                 "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py",
+                 "ssm_transport.py", "managed_dns.py"):
+        atomic_write(LIB / name, (bundle / name).read_bytes(), 0o755 if name == "fleet_host.py" else 0o644)
+    for name in ("pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot-controller-imds.service"):
+        atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
+
+
 def configure(config, bundle, user):
     private_directory(STATE, 0o750, gid=user.pw_gid)
     private_directory(STATE / "inbox", 0o700, user.pw_uid, user.pw_gid)
     private_directory(STATE / "private", 0o700)
     shutil.copytree(bundle / "python", STATE / "private/python", dirs_exist_ok=True)
-    private_directory(LIB, 0o755)
-    for name in ("aws_guard.py", "aws_transport.py", "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py",
-                 "managed_dns.py"):
-        atomic_write(LIB / name, (bundle / name).read_bytes(), 0o755 if name == "fleet_host.py" else 0o644)
-    for name in ("pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot-controller-imds.service"):
-        atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
+    install_controller_files(bundle)
 
     pins = json.loads((bundle / "release.json").read_bytes())
     aws_home = STATE / "private"

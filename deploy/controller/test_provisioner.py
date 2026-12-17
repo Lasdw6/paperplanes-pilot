@@ -4,6 +4,7 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -12,6 +13,7 @@ from fleet_diagnostics import candidate_for, checks, supported
 from delete_provisioner import cleanup
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
+import provisioner_bootstrap
 from render_provisioner import AMI, REGION, REVISION, template
 
 
@@ -31,6 +33,25 @@ def policy_fixture(deployment):
 
 
 class ProvisionerTests(unittest.TestCase):
+    def test_installed_controller_imports_run_without_the_unpacked_bundle(self):
+        bundle = Path(__file__).resolve().parent
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            library = root / "lib"
+            units = root / "units"
+            units.mkdir()
+
+            def copy(path, data, _mode):
+                path.write_bytes(data)
+
+            with patch.multiple(provisioner_bootstrap, LIB=library, UNITS=units, atomic_write=copy), \
+                    patch.object(provisioner_bootstrap.os, "chown"):
+                provisioner_bootstrap.install_controller_files(bundle)
+
+            subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
+                            "import fleet_diagnostics, aws_transport, ssm_transport", str(library)],
+                           cwd=root, check=True, timeout=10)
+
     def test_rendered_stack_uses_a_pinned_bundle_and_scoped_customer_roles(self):
         document = template(policy_fixture, PINS, "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
         result = document["Resources"]
