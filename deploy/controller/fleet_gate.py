@@ -240,18 +240,33 @@ class Gate:
 
     def runner_identity(self, env):
         if self.config.get("aws_transport"):
-            return json.loads(self.aws(env, "sts", "get-caller-identity", "--output", "json", check=True, timeout=30).stdout)
+            return self.aws_transport(env).identity()
         return json.loads(run("aws", "--profile", env["AWS_PROFILE"], "--region", self.config["deployment"]["region"],
                               "sts", "get-caller-identity", env=env, timeout=8))
+
+    def aws_transport(self, env):
+        from aws_transport import GuardedTransport
+
+        caller = self.current["operation_id"] if self.current else "controller"
+        return GuardedTransport(self.config, self.private, env["AWS_PROFILE"], caller,
+                                env.get("PPR_AWS_SESSION", "ppr-controller"))
 
     def check_iam(self):
         self.environment("plan")
         env = self.environment("apply")
         deployment = self.config["deployment"]
-        tags = [{"ResourceType": "vpc", "Tags": [{"Key": "PaperplanesDeployment", "Value": deployment["name"]}]}]
-        answer = self.aws(env, "ec2", "create-vpc", "--cidr-block", deployment["vpc_cidr"],
-                          "--tag-specifications", json.dumps(tags), "--dry-run", timeout=30, check=False)
-        if answer.returncode == 0 or "(DryRunOperation)" not in answer.stderr:
+        if self.config.get("aws_transport"):
+            status, document = self.aws_transport(env).query("ec2", "CreateVpc", "2016-11-15", **{
+                "DryRun": "true", "CidrBlock": deployment["vpc_cidr"], "TagSpecification.1.ResourceType": "vpc",
+                "TagSpecification.1.Tag.1.Key": "PaperplanesDeployment", "TagSpecification.1.Tag.1.Value": deployment["name"],
+            })
+            authorized = status >= 400 and document.findtext(".//{*}Code") == "DryRunOperation"
+        else:
+            tags = [{"ResourceType": "vpc", "Tags": [{"Key": "PaperplanesDeployment", "Value": deployment["name"]}]}]
+            answer = self.aws(env, "ec2", "create-vpc", "--cidr-block", deployment["vpc_cidr"],
+                              "--tag-specifications", json.dumps(tags), "--dry-run", timeout=30, check=False)
+            authorized = answer.returncode != 0 and "(DryRunOperation)" in answer.stderr
+        if not authorized:
             raise ValueError("IAM did not authorize the deployment-tagged EC2 dry run")
         return "Scoped runner roles and EC2 VPC creation authorization verified"
 

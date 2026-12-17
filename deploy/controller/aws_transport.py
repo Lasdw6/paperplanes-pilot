@@ -172,6 +172,21 @@ class GuardedTransport:
         self.launch_token = None
         self.ssm_session = None
 
+    def query(self, service, operation, version, **parameters):
+        body = urlencode({"Action": operation, "Version": version, **parameters}).encode()
+        status, _, reply = self.dispatch(service, "POST", "/", {"content-type": "application/x-www-form-urlencoded"}, body)
+        try:
+            return status, ElementTree.fromstring(reply)
+        except ElementTree.ParseError as error:
+            raise GuardDenied("aws_unavailable", "AWS returned an invalid response to the controller.") from error
+
+    def identity(self):
+        status, document = self.query("sts", "GetCallerIdentity", "2011-06-15")
+        caller = document.find("{*}GetCallerIdentityResult")
+        if status != 200 or caller is None:
+            raise GuardDenied("role", "AWS could not verify the scoped customer session.")
+        return {key: caller.findtext("{*}" + key, "") for key in ("Account", "Arn")}
+
     def role_credentials(self):
         with self.lock:
             if self.credentials is not None and self.credentials["Expiration"] > datetime.datetime.now(datetime.timezone.utc):

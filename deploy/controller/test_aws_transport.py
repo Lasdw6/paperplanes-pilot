@@ -103,6 +103,17 @@ class GuardedTransportTests(unittest.TestCase):
         self.assertEqual(event["error_code"], "DryRunOperation")
         self.assertNotIn("private details", json.dumps(event))
 
+    def test_scoped_identity_is_read_through_the_guard(self):
+        arn = "arn:aws:sts::123456789012:assumed-role/test/ppr-controller"
+        reply = (f'<GetCallerIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
+                 f'<GetCallerIdentityResult><Account>123456789012</Account><Arn>{arn}</Arn>'
+                 '</GetCallerIdentityResult></GetCallerIdentityResponse>').encode()
+        self.upstream.return_value = (200, {"x-amzn-requestid": "test-request-0001"}, reply)
+        self.assertEqual(self.transport.identity(), {"Account": "123456789012", "Arn": arn})
+        self.upstream.assert_called_once()
+        event, = self.transport.guard.deliver.call_args.args[0]
+        self.assertEqual(event["op"], "sts:GetCallerIdentity")
+
     def test_regional_quota_inventory_does_not_log_unrelated_instance_ids(self):
         self.upstream.return_value = (200, {"x-amzn-requestid": "test-request-0001"},
                                       b"<response><instanceId>i-1234567890abcdef0</instanceId></response>")

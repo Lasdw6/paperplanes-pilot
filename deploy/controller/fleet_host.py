@@ -77,7 +77,10 @@ class Host:
         self.cache = STATE / 'private/host-enrollment.json'
         self.audit_guard = (AwsGuard(gate, STATE / 'private', os.environ.get('PPR_FLEET_CALLER', 'controller'))
                             if gate.get('aws_guard') else None)
-        identity = self.aws('sts', 'get-caller-identity')
+        if self.audit_guard and gate.get('aws_transport'):
+            identity = self.audit_guard.transport(config['profile']).identity()
+        else:
+            identity = self.aws('sts', 'get-caller-identity')
         if identity['Account'] != self.account or not identity['Arn'].startswith(config['session_arn_prefix'] + '/'):
             raise ValueError('incorrect customer host runner')
 
