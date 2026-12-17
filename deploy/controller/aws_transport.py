@@ -221,6 +221,16 @@ class GuardedTransport:
                 returned = {item.text for item in root.iter()
                             if item.tag.split("}")[-1] in fields and item.text and EC2_RESOURCE.fullmatch(item.text)}
                 event["resource_ids"] = sorted(set(resources) | returned)[:100]
+        if status >= 400:
+            code = response_headers.get("x-amzn-errortype", "").split(":", 1)[0]
+            if not code and service in QUERY_SERVICES | {"s3", "route53"}:
+                try:
+                    root = ElementTree.fromstring(response_body)
+                    code = next((item.text for item in root.iter() if item.tag.split("}")[-1] == "Code"), "")
+                except ElementTree.ParseError:
+                    pass
+            if code and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,63}", code):
+                event["error_code"] = code
         self.complete_audit(pending, event, request_id, "response" if status < 400 else "error")
         return response
 

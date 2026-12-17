@@ -92,3 +92,13 @@ class GuardedTransportTests(unittest.TestCase):
         self.transport.guard.deliver.assert_called_once()
         event, = self.transport.guard.deliver.call_args.args[0]
         self.assertEqual(event["resource_ids"], ["vpc-1234567890abcdef0"])
+
+    def test_aws_error_records_safe_code_and_omits_message(self):
+        self.upstream.return_value = (412, {"x-amzn-requestid": "test-request-0001"},
+                                      b"<Response><Errors><Error><Code>DryRunOperation</Code>"
+                                      b"<Message>private details</Message></Error></Errors></Response>")
+        self.transport.dispatch("ec2", "POST", "/", {}, b"Action=CreateVpc&CidrBlock=10.40.0.0%2F16&DryRun=true")
+        self.transport.guard.deliver.assert_called_once()
+        event, = self.transport.guard.deliver.call_args.args[0]
+        self.assertEqual(event["error_code"], "DryRunOperation")
+        self.assertNotIn("private details", json.dumps(event))

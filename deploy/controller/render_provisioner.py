@@ -308,7 +308,10 @@ def role_policies(runtime_policies, pins):
         runner = subset(runner, lambda action: not action.startswith("route53:"))
     endpoint = rendered["public_endpoint"]["Statement"]
     backend = rendered["backend"]["Statement"]
-    host_access = [allow("servicequotas:GetServiceQuota", "*", {"StringEquals": {"aws:RequestedRegion": REGION}}),
+    regional_reads = {"StringEquals": {"aws:RequestedRegion": REGION}}
+    host_access = [allow(["ec2:DescribeAvailabilityZones", "ec2:DescribeInstances", "ec2:DescribeInstanceTypeOfferings",
+                          "ec2:DescribeInstanceTypes", "ec2:DescribeSpotPriceHistory"], "*", regional_reads),
+                   allow("servicequotas:GetServiceQuota", "*", regional_reads),
                    allow(["s3:GetBucketVersioning", "s3:GetEncryptionConfiguration", "s3:GetBucketPublicAccessBlock",
                           "s3:GetBucketPolicy"], f"arn:aws:s3:::{BUCKET}"),
                    allow("s3:GetObject", f"arn:aws:s3:::{BUCKET}/{deployment['state']['key']}"),
@@ -316,7 +319,7 @@ def role_policies(runtime_policies, pins):
                          {"StringEquals": {"ssm:resourceTag/PaperplanesDeployment": NAME}}),
                    allow("ssm:SendCommand", f"arn:aws:ssm:{REGION}::document/AWS-RunShellScript"),
                    allow("ssm:GetCommandInvocation", "*", {"StringEquals": {"aws:RequestedRegion": REGION}})]
-    host_access += subset(runner, lambda action: action == "ec2:Describe*" or action.startswith(("ssm:", "ssmmessages:")))
+    host_access += subset(runner, lambda action: action.startswith(("ssm:", "ssmmessages:")))
     if private:
         host_access.append(allow("ssm:GetParameter", f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter{private['key_parameter']}"))
     else:

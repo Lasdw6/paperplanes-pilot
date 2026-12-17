@@ -1,7 +1,8 @@
+import json
 import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from aws_guard import AwsGuard, GuardDenied, provider_response
 
@@ -52,6 +53,28 @@ class AwsGuardTests(unittest.TestCase):
                 with self.assertRaises(GuardDenied) as limited:
                     guard.admit_apply({}, self.plan)
                 self.assertEqual(limited.exception.code, "rate_limit")
+
+    def test_writes_only_the_sanitized_event_to_the_fixed_audit_stream(self):
+        config = {"deployment": self.deployment, "aws_guard": self.limits}
+        guard = AwsGuard(config, Path("."), "console-operation")
+        event = guard.record("ec2:DescribeInstances", "allow", request_id="aws-request-id")
+        with patch("aws_transport.instance_credentials", return_value=Mock()) as identity, \
+                patch("aws_transport.http_aws", return_value=(200, {}, b"{}")) as request:
+            guard.deliver([event])
+            identity.assert_called_once_with()
+            request.assert_called_once()
+            service, region, credentials, method, target, headers, body = request.call_args.args
+            self.assertEqual((service, region, method, target), ("logs", "us-east-2", "POST", "/"))
+            self.assertIs(credentials, identity.return_value)
+            self.assertEqual(headers["x-amz-target"], "Logs_20140328.PutLogEvents")
+            payload = json.loads(body)
+            self.assertEqual(payload["logGroupName"], self.limits["log_group"])
+            self.assertEqual(payload["logStreamName"], "controller")
+            self.assertEqual(json.loads(payload["logEvents"][0]["message"]), event)
+
+            request.return_value = (200, {}, b'{"rejectedLogEventsInfo":{"tooNewLogEventStartIndex":0}}')
+            with self.assertRaises(GuardDenied):
+                guard.deliver([event])
 
     def test_terraform_event_reports_only_known_metadata(self):
         result = provider_response({"@message": "HTTP Response Received", "rpc.service": "EC2", "rpc.method": "RunInstances",

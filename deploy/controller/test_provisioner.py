@@ -106,6 +106,12 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn(private["key_parameter"], rendered)
         self.assertEqual(document["Parameters"]["RuntimeHostname"]["AllowedValues"], [private["hostname"]])
         self.assertEqual(document["Parameters"]["RuntimeInstanceType"]["AllowedValues"], ["c8i.2xlarge"])
+        host_statements = [statement for name, resource in document["Resources"].items() if name.startswith("HostPolicy")
+                           for statement in resource["Properties"]["PolicyDocument"]["Statement"]]
+        ec2_reads, = [statement for statement in host_statements if "ec2:DescribeInstanceTypes" in statement["Action"]]
+        self.assertIn("ec2:DescribeInstanceTypeOfferings", ec2_reads["Action"])
+        self.assertIn("ec2:DescribeInstances", ec2_reads["Action"])
+        self.assertEqual(ec2_reads["Condition"]["StringEquals"]["aws:RequestedRegion"], {"Fn::Sub": "${AWS::Region}"})
 
     def test_pilot_release_is_verified_by_bytes_and_digest(self):
         payload = b"reviewed Pilot archive"

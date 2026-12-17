@@ -110,16 +110,15 @@ class AwsGuard:
     def deliver(self, records):
         events = [{"timestamp": item["time_ms"], "message": encoded(item)} for item in records]
         # Use the instance role. The Terraform roles cannot write the audit stream.
-        command = ["aws", "--region", self.deployment["region"], "logs", "put-log-events",
-                   "--log-group-name", self.limits["log_group"], "--log-stream-name", "controller",
-                   "--log-events", "file:///dev/stdin", "--output", "json"]
+        from aws_transport import http_aws, instance_credentials
+
+        payload = encoded({"logGroupName": self.limits["log_group"], "logStreamName": "controller", "logEvents": events}).encode()
+        headers = {"content-type": "application/x-amz-json-1.1", "x-amz-target": "Logs_20140328.PutLogEvents"}
         try:
-            response = subprocess.run(command, check=True, timeout=15, capture_output=True, text=True,
-                                      input=encoded(events), env={"PATH": "/usr/local/bin:/usr/bin:/bin",
-                                                                  "AWS_PAGER": "", "AWS_MAX_ATTEMPTS": "2"})
-            if json.loads(response.stdout or "{}").get("rejectedLogEventsInfo"):
+            status, _, body = http_aws("logs", self.deployment["region"], instance_credentials(), "POST", "/", headers, payload)
+            if status != 200 or json.loads(body or "{}").get("rejectedLogEventsInfo"):
                 raise ValueError("CloudWatch rejected events")
-        except (OSError, ValueError, subprocess.SubprocessError) as cause:
+        except (OSError, ValueError) as cause:
             raise GuardDenied("audit_unavailable", "The customer CloudWatch audit stream is unavailable.") from cause
 
     def audit(self, operation, decision, **fields):
