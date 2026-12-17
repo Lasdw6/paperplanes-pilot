@@ -207,9 +207,20 @@ class GuardedTransport:
         except OSError:
             self.complete_audit(pending, event, None, "transport_error")
             raise
-        status, response_headers, _ = response
+        status, response_headers, response_body = response
         request_id = next((value for key, value in response_headers.items() if key in RESPONSE_ID
                            and re.fullmatch(r"[a-zA-Z0-9-]{12,64}", value)), None)
+        if service == "ec2" and status < 400:
+            try:
+                root = ElementTree.fromstring(response_body)
+            except ElementTree.ParseError:
+                pass
+            else:
+                fields = {"instanceId", "imageId", "vpcId", "subnetId", "groupId", "internetGatewayId", "natGatewayId",
+                          "routeTableId", "allocationId", "volumeId", "networkInterfaceId", "keyPairId", "securityGroupRuleId"}
+                returned = {item.text for item in root.iter()
+                            if item.tag.split("}")[-1] in fields and item.text and EC2_RESOURCE.fullmatch(item.text)}
+                event["resource_ids"] = sorted(set(resources) | returned)[:100]
         self.complete_audit(pending, event, request_id, "response" if status < 400 else "error")
         return response
 

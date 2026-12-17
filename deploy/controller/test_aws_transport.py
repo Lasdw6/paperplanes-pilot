@@ -79,3 +79,12 @@ class GuardedTransportTests(unittest.TestCase):
         event, = transport.guard.deliver.call_args.args[0]
         self.assertEqual(event["op"], "ssm:GetParameter")
         self.assertNotIn(name, json.dumps(event))
+
+    def test_ec2_audit_records_returned_resource_ids_without_arbitrary_xml_fields(self):
+        self.upstream.return_value = (200, {"x-amzn-requestid": "test-request-0001"},
+                                      b"<response><vpcId>vpc-1234567890abcdef0</vpcId><value>i-1234567890abcdef0</value></response>")
+        self.transport.dispatch("ec2", "POST", "/", {}, b"Action=CreateVpc&CidrBlock=10.40.0.0%2F16")
+        self.upstream.assert_called_once()
+        self.transport.guard.deliver.assert_called_once()
+        event, = self.transport.guard.deliver.call_args.args[0]
+        self.assertEqual(event["resource_ids"], ["vpc-1234567890abcdef0"])
