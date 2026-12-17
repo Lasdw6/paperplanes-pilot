@@ -252,20 +252,28 @@ recorded IDs directly using versioned Terraform state and the controller's
 launch and certificate ledgers. It also checks the exact runtime IAM role,
 instance profile and records in configured BYO Route 53 zones. The operator
 profile needs permission to list, read and delete S3 object versions and to
-inspect the recorded AWS resources. The tool records the discovered identities
-and an S3 version fingerprint, then rechecks the identities before writing the
-final audit. It places a delete marker on the Terraform state while purging the
-versions so an interrupted purge cannot look like intact history on resume.
+inspect live EC2, ACM, CloudFormation, IAM, and Route 53 resources. The
+inventory checks the stack's physical VPCs and subnets and any live VPC that
+matches the runtime CIDR in CloudFormation. It checks instances, ENIs, attached
+EBS volumes, and associated Elastic IPs regardless of tags. Detached EBS volumes
+and unassociated Elastic IPs are checked through recorded IDs and deployment
+tags. An ambiguous VPC with the same CIDR needs manual review. The tool also
+checks ACM primary names and SANs, even when the certificate ledger has no ARN.
+
+The tool records the discovered identities and an S3 version fingerprint and
+checks the live inventory again before writing the final audit. It places a
+delete marker on the Terraform state while purging versions. A surviving state
+or ledger delete marker, an unresolved EC2 launch or ACM request, or an
+unreadable source prevents a zero-resource audit. Terraform's normal lockfile
+delete markers are excluded.
 
 If cleanup stops before the purge, rerun it with the same output path. The
-tool can continue when the AWS version history still matches the review. If the
-history is missing or incomplete, it checks available IDs, deployment tags,
-EC2 names, the runtime's ACM hostname and CloudFormation resources. It reports
-remaining resources and withholds the zero-resource audit. Preserve the
-pending file and surviving AWS evidence for manual verification. Managed DNS
-mode, hostname and zone come from CloudFormation. The Console must confirm
-clearance and the authoritative parent must have no remaining delegation for
-that hostname, including on resume.
+tool can continue when the AWS version history still matches the review. If
+that history is incomplete, it reports the resources it can still find.
+Preserve the pending file and surviving AWS evidence for manual verification.
+Managed DNS mode, hostname and zone come from CloudFormation. The Console must
+confirm clearance and the authoritative parent must have no remaining
+delegation for that hostname, including on resume.
 
 ## Build a release
 

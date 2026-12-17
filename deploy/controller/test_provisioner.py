@@ -49,6 +49,9 @@ class CleanupAws:
     bucket = "fixture-state"
     controller, host = "i-0123456789abcdef0", "i-0123456789abcdef1"
     vpc = "vpc-0123456789abcdef2"
+    management_vpc = "vpc-0123456789abcdef3"
+    management_subnet = "subnet-0123456789abcdef3"
+    cidr = "10.40.0.0/16"
     cert = f"arn:aws:acm:{region}:{account}:certificate/01234567-89ab-4cde-8fab-0123456789ab"
     state_key = f"installations/{name}/terraform.tfstate"
     launch_key = f"installations/{name}/controller-launch.json"
@@ -57,10 +60,14 @@ class CleanupAws:
     def __init__(self, mode="byo"):
         self.hostname = f"p-{'d' * 32}.run.paperplanes.sh" if mode == "managed" else "runtime.example"
         self.outputs = {"ControllerBootstrapRevision": "pilot-controller-v2", "StateBucket": self.bucket,
-                        "Installation": self.name, "ControllerInstanceId": self.controller}
-        self.parameters = {"RuntimeEndpointMode": mode, "RuntimeHostname": self.hostname, "SetupAttemptId": self.attempt}
+                        "Installation": self.name, "ControllerInstanceId": self.controller,
+                        "RuntimeVpcCidr": self.cidr}
+        self.parameters = {"RuntimeEndpointMode": mode, "RuntimeHostname": self.hostname, "SetupAttemptId": self.attempt,
+                           "RuntimeVpcCidr": self.cidr}
         self.resources = {"Controller": ("AWS::EC2::Instance", self.controller),
                           "StateBucket": ("AWS::S3::Bucket", self.bucket),
+                          "ManagementVpc": ("AWS::EC2::VPC", self.management_vpc),
+                          "ManagementSubnet": ("AWS::EC2::Subnet", self.management_subnet),
                           "ControllerAuditLog": ("AWS::Logs::LogGroup", "/paperplanes/fixture/audit")}
         if mode == "managed":
             self.outputs["ManagedRuntimeZoneId"] = "ZFIXTURE"
@@ -71,6 +78,12 @@ class CleanupAws:
         self.snapshots = {self.state_key: {"1": ""}, self.launch_key: {"1": {"active": None}},
                           self.cert_key: {"1": {"arn": None}}}
         self.marker = False
+        self.old_markers = set()
+        self.network = {}
+        self.controller_details = {}
+        self.cert_summary = {}
+        self.cert_details = {}
+        self.unreadable = set()
         self.bucket_exists = True
         self.live = set()
         self.named = set()
@@ -108,6 +121,8 @@ class CleanupAws:
 
     def __call__(self, _profile, _region, service, action, *args):
         self.events.append((service, action, *args))
+        if action in self.unreadable:
+            raise self.missing("AccessDenied", action)
         if action == "describe-stacks":
             return {"Stacks": [{"StackId": self.arn, "StackStatus": self.status, "EnableTerminationProtection": True,
                                 "Outputs": [{"OutputKey": k, "OutputValue": v} for k, v in self.outputs.items()],
@@ -123,7 +138,8 @@ class CleanupAws:
             return {"Versions": [
                 {"Key": key, "VersionId": version, "IsLatest": version == max(rows) and not (self.marker and key == self.state_key)}
                 for key, rows in self.snapshots.items() for version in rows],
-                "DeleteMarkers": [{"Key": self.state_key, "VersionId": "marker", "IsLatest": True}] if self.marker else []}
+                "DeleteMarkers": [{"Key": key, "VersionId": "old-marker", "IsLatest": False} for key in self.old_markers]
+                + ([{"Key": self.state_key, "VersionId": "marker", "IsLatest": True}] if self.marker else [])}
         if action == "get-object":
             key, version = args[args.index("--key") + 1], args[args.index("--version-id") + 1]
             value = self.snapshots[key][version]
@@ -138,32 +154,55 @@ class CleanupAws:
             if action in self.after:
                 self.after[action]()
             for item in json.loads(args[-1])["Objects"]:
-                self.snapshots[item["Key"]].pop(item["VersionId"])
+                if item["VersionId"] == "old-marker":
+                    self.old_markers.remove(item["Key"])
+                else:
+                    self.snapshots[item["Key"]].pop(item["VersionId"])
             return {}
         if action == "describe-instances":
             if args[0] == "--instance-ids":
                 instance_ids = [args[1]]
                 self.checked.add(args[1])
-            else:
+                rows = []
+            elif args[1].startswith("Name=tag:Name,"):
                 instance_ids = [self.host] if self.host in self.named else []
-            return {"Reservations": [{"Instances": [
+                rows = []
+            else:
+                instance_ids = [self.controller] if self.status != "DELETE_COMPLETE" and (
+                    self.management_vpc in args[1] or self.management_subnet in args[1]) else []
+                rows = self.network.get((action, args[1]), [])
+            return {"Reservations": [{"Instances": rows + [
                 {"InstanceId": instance, "State": {"Name": "running" if instance in self.live
                     or instance == self.controller and self.status != "DELETE_COMPLETE" else "terminated"}}
+                | (self.controller_details if instance == self.controller else {})
                 for instance in instance_ids]}]}
-        if action in {"describe-vpcs", "describe-subnets", "describe-security-groups"}:
-            collection, id_key = {"describe-vpcs": ("Vpcs", "VpcId"), "describe-subnets": ("Subnets", "SubnetId"),
-                                  "describe-security-groups": ("SecurityGroups", "GroupId")}[action]
+        ec2_collections = {"describe-vpcs": ("Vpcs", "VpcId"), "describe-subnets": ("Subnets", "SubnetId"),
+                           "describe-security-groups": ("SecurityGroups", "GroupId"),
+                           "describe-network-interfaces": ("NetworkInterfaces", "NetworkInterfaceId"),
+                           "describe-volumes": ("Volumes", "VolumeId"), "describe-addresses": ("Addresses", "AllocationId"),
+                           "describe-nat-gateways": ("NatGateways", "NatGatewayId")}
+        if action in ec2_collections:
+            collection, field = ec2_collections[action]
+            rows = list(self.network.get((action, args[1]), []))
             if action == "describe-vpcs" and args[1] == f"Name=vpc-id,Values={self.vpc}":
                 self.checked.add(self.vpc)
-                return {collection: [{id_key: self.vpc}] if self.vpc in self.live else []}
-            return {collection: []}
+                if self.vpc in self.live:
+                    rows.append({field: self.vpc})
+            if action == "describe-subnets" and self.management_vpc in args[1] and self.status != "DELETE_COMPLETE":
+                rows.append({field: self.management_subnet})
+            if action == "describe-subnets" and args[1].startswith("Name=subnet-id,") and self.management_subnet in args[1] and (
+                    self.status != "DELETE_COMPLETE"):
+                rows.append({field: self.management_subnet})
+            return {collection: rows}
         if action == "describe-certificate":
             self.checked.add(args[1])
             if args[1] not in self.live:
                 raise self.missing("ResourceNotFoundException", "DescribeCertificate")
-            return {"Certificate": {"CertificateArn": args[1]}}
+            return {"Certificate": {"CertificateArn": args[1], "DomainName": self.hostname,
+                                    "SubjectAlternativeNames": []} | self.cert_details}
         if action == "list-certificates":
-            return {"CertificateSummaryList": [{"CertificateArn": self.cert, "DomainName": self.hostname}]
+            return {"CertificateSummaryList": [{"CertificateArn": self.cert, "DomainName": self.hostname,
+                                                 "SubjectAlternativeNameSummaries": []} | self.cert_summary]
                     if self.cert in self.live else []}
         if action in {"get-role", "get-instance-profile"}:
             operation, field, kind = ("GetRole", "Role", "role") if action == "get-role" else (
@@ -437,7 +476,7 @@ class ProvisionerTests(unittest.TestCase):
             fixture.live.clear()
             fixture.records = [{"Name": "unrelated.example.", "Type": "A"}]
             for fixture.outage in ("role", "route53"):
-                with self.assertRaises(subprocess.CalledProcessError):
+                with self.assertRaisesRegex(ValueError, "Inventory checks unavailable"):
                     self.run_cleanup(fixture, output)
             self.assertNotIn("stop-instances", fixture.actions())
             fixture.outage = None
@@ -549,6 +588,188 @@ class ProvisionerTests(unittest.TestCase):
                     if point == "partly-purged":
                         with self.assertRaisesRegex(ValueError, "current Terraform state"):
                             self.run_cleanup(fixture, output.with_name("different-output.json"))
+
+    def test_reseeded_backend_with_a_surviving_purge_marker_cannot_be_certified(self):
+        for label in ("state_key", "launch_key", "cert_key"):
+            with self.subTest(record=label), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                output = Path(scratch) / "new-output-path.json"
+                # The partial purge lost the original launch ID. All three
+                # current objects exist above the marker and appear empty.
+                fixture.old_markers.add(getattr(fixture, label))
+                fixture.snapshots[fixture.state_key] = {"3": ""}
+                fixture.snapshots[fixture.launch_key] = {"3": {"active": None}}
+                fixture.network[("describe-vpcs", f"Name=cidr,Values={fixture.cidr}")] = [{"VpcId": fixture.vpc}]
+                scope = f"Name=vpc-id,Values={fixture.vpc},{fixture.management_vpc}"
+                fixture.network[("describe-instances", scope)] = [{"InstanceId": fixture.host, "State": {"Name": "running"}}]
+                with self.assertRaisesRegex(ValueError, "surviving delete marker") as error:
+                    self.run_cleanup(fixture, output)
+                self.assertIn(fixture.host, str(error.exception))
+                fixture.network.clear()
+                with self.assertRaisesRegex(ValueError, "surviving delete marker"):
+                    self.run_cleanup(fixture, output)
+                self.assertNotIn("stop-instances", fixture.actions())
+                self.assertFalse(output.exists())
+
+    def test_pending_acm_request_blocks_cleanup_even_without_a_matching_certificate(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = CleanupAws()
+            fixture.snapshots[fixture.cert_key]["2"] = {"arn": None, "requesting": "fixture-event"}
+            output = Path(scratch) / "audit.json"
+            fixture.live.add(fixture.cert)
+            with self.assertRaisesRegex(ValueError, "unresolved ACM certificate request") as error:
+                self.run_cleanup(fixture, output)
+            self.assertIn(fixture.cert, str(error.exception))
+            fixture.live.clear()
+            with self.assertRaisesRegex(ValueError, "unresolved ACM certificate request"):
+                self.run_cleanup(fixture, output)
+            self.assertNotIn("stop-instances", fixture.actions())
+            self.assertFalse(output.exists())
+            # Historical pending records are expected after a resolved request.
+            fixture.snapshots[fixture.cert_key]["3"] = {"arn": None}
+            self.run_cleanup(fixture, output)
+            self.assertEqual(json.loads(output.read_text())["remaining_resources"], 0)
+
+    def test_unresolved_launch_blocks_cleanup_and_historical_lock_markers_are_allowed(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = CleanupAws()
+            output = Path(scratch) / "audit.json"
+            fixture.snapshots[fixture.launch_key]["2"] = {"active": {"client_token_sha256": "a" * 64}}
+            fixture.old_markers.add(fixture.state_key + ".tflock")
+            with self.assertRaisesRegex(ValueError, "unresolved EC2 launch reservation"):
+                self.run_cleanup(fixture, output)
+            fixture.snapshots[fixture.launch_key]["3"] = {"active": None}
+            self.run_cleanup(fixture, output)
+            self.assertEqual(json.loads(output.read_text())["remaining_resources"], 0)
+
+    def test_acm_inventory_covers_name_summary_and_truncated_sans_without_ledger(self):
+        for source in ("domain", "summary SAN", "extended SAN"):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                fixture.live.add(fixture.cert)
+                if source != "domain":
+                    fixture.cert_summary["DomainName"] = "other.example"
+                if source == "summary SAN":
+                    fixture.cert_summary["SubjectAlternativeNameSummaries"] = [fixture.hostname.upper() + "."]
+                elif source == "extended SAN":
+                    fixture.cert_summary["HasAdditionalSubjectAlternativeNames"] = True
+                    fixture.cert_details = {"DomainName": "other.example", "SubjectAlternativeNames": [fixture.hostname]}
+                output = Path(scratch) / "audit.json"
+                with self.assertRaisesRegex(ValueError, fixture.cert):
+                    self.run_cleanup(fixture, output)
+                self.assertNotIn("stop-instances", fixture.actions())
+                self.assertFalse(output.exists())
+
+    def test_independent_ec2_inventory_finds_untagged_and_mistagged_resources(self):
+        attached = "eni-0123456789abcdef0"
+        volume = "vol-0123456789abcdef0"
+        address = "eipalloc-0123456789abcdef0"
+        gateway = "nat-0123456789abcdef0"
+        extra_subnet = "subnet-0123456789abcdef4"
+        for kind in ("VPC instance", "subnet instance", "subnet", "interface", "volume", "ENI address", "NAT address"):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                network = f"Name=vpc-id,Values={fixture.management_vpc}"
+                subnet = f"Name=subnet-id,Values={fixture.management_subnet}"
+                tags = [{"Key": "PaperplanesDeployment", "Value": "some-other-installation"}]
+                host = {"InstanceId": fixture.host, "State": {"Name": "running"}, "Tags": tags}
+                interface = {"NetworkInterfaceId": attached}
+                if kind == "VPC instance":
+                    fixture.network[("describe-instances", network)] = [host]
+                    expected = fixture.host
+                elif kind == "subnet instance":
+                    fixture.network[("describe-instances", subnet)] = [host]
+                    expected = fixture.host
+                elif kind == "subnet":
+                    fixture.network[("describe-subnets", network)] = [{"SubnetId": extra_subnet}]
+                    selector = f"Name=subnet-id,Values={fixture.management_subnet},{extra_subnet}"
+                    fixture.network[("describe-subnets", selector)] = [{"SubnetId": extra_subnet}]
+                    expected = extra_subnet
+                elif kind == "interface":
+                    fixture.network[("describe-network-interfaces", network)] = [interface]
+                    expected = attached
+                elif kind == "volume":
+                    fixture.network[("describe-volumes", f"Name=attachment.instance-id,Values={fixture.controller}")] = [
+                        {"VolumeId": volume, "Attachments": [{"InstanceId": fixture.controller}]}]
+                    expected = volume
+                elif kind == "ENI address":
+                    fixture.network[("describe-network-interfaces", network)] = [interface]
+                    fixture.network[("describe-addresses", f"Name=network-interface-id,Values={attached}")] = [{"AllocationId": address}]
+                    expected = address
+                else:
+                    fixture.network[("describe-nat-gateways", network)] = [
+                        {"NatGatewayId": gateway, "State": "available", "NatGatewayAddresses": [{"AllocationId": address}]}]
+                    expected = address
+                output = Path(scratch) / "audit.json"
+                with self.assertRaisesRegex(ValueError, expected):
+                    self.run_cleanup(fixture, output)
+                self.assertFalse(output.exists())
+                self.assertNotIn("stop-instances", fixture.actions())
+
+    def test_final_inventory_rechecks_stack_resources_and_journal_identity(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = CleanupAws()
+            output = Path(scratch) / "audit.json"
+            journal = output.with_suffix(".json.pending")
+            with patch("delete_provisioner.empty_backend", side_effect=OSError("interrupted")):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    self.run_cleanup(fixture, output)
+            snapshot = json.loads(journal.read_text())
+            snapshot["runtime_identities"].append(["aws_instance", fixture.host])
+            journal.write_text(json.dumps(snapshot))
+            fixture.live.add(fixture.host)
+            with self.assertRaisesRegex(ValueError, fixture.host):
+                self.run_cleanup(fixture, output)
+            fixture.live.clear()
+
+            def unexpected_after_stack_removal():
+                fixture.network[("describe-vpcs", f"Name=vpc-id,Values={fixture.management_vpc}")] = [
+                    {"VpcId": fixture.management_vpc}]
+
+            fixture.after["delete-stack"] = unexpected_after_stack_removal
+            with self.assertRaisesRegex(ValueError, fixture.management_vpc):
+                self.run_cleanup(fixture, output)
+            self.assertFalse(output.exists())
+
+    def test_controller_attachments_are_verified_after_cloudformation_deletion(self):
+        for leaked_resource in ("volume", "interface"):
+            with self.subTest(leaked_resource=leaked_resource), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                volume = "vol-0123456789abcdef0"
+                interface = "eni-0123456789abcdef0"
+                fixture.controller_details["BlockDeviceMappings"] = [
+                    {"Ebs": {"VolumeId": volume, "DeleteOnTermination": True}}]
+                volume_attachment = ("describe-volumes", f"Name=attachment.instance-id,Values={fixture.controller}")
+                interface_scope = ("describe-network-interfaces", f"Name=vpc-id,Values={fixture.management_vpc}")
+                fixture.network[volume_attachment] = [{"VolumeId": volume, "Attachments": [{"InstanceId": fixture.controller}]}]
+                fixture.network[interface_scope] = [{"NetworkInterfaceId": interface, "Attachment": {
+                    "InstanceId": fixture.controller, "DeleteOnTermination": True}}]
+
+                def orphan_after_delete():
+                    fixture.network.clear()
+                    if leaked_resource == "volume":
+                        fixture.network[("describe-volumes", f"Name=volume-id,Values={volume}")] = [{"VolumeId": volume}]
+                    else:
+                        fixture.network[("describe-network-interfaces", f"Name=network-interface-id,Values={interface}")] = [
+                            {"NetworkInterfaceId": interface}]
+
+                fixture.after["delete-stack"] = orphan_after_delete
+                output = Path(scratch) / "audit.json"
+                with self.assertRaisesRegex(ValueError, volume if leaked_resource == "volume" else interface):
+                    self.run_cleanup(fixture, output)
+                self.assertIn("delete-stack", fixture.actions())
+                self.assertFalse(output.exists())
+
+    def test_unreadable_inventory_blocks_certification(self):
+        for action in ("get-object", "list-stack-resources", "describe-vpcs", "describe-instances", "list-certificates"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                fixture.unreadable.add(action)
+                output = Path(scratch) / "audit.json"
+                with self.assertRaisesRegex(ValueError, "Cannot certify zero"):
+                    self.run_cleanup(fixture, output)
+                self.assertFalse(output.exists())
+                self.assertNotIn("stop-instances", fixture.actions())
 
     def test_resumed_managed_cleanup_derives_dns_even_if_the_journal_has_none(self):
         fixture = CleanupAws("managed")

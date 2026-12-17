@@ -15,27 +15,14 @@ from urllib.request import Request, urlopen
 
 from fleet_gate import read, write
 from aws_transport import CONTROL_DEFAULTS
-from cleanup_inventory import (
-    acm_certificates_for_hostname, ec2_named_instances, ec2_named_resources,
-    missing, remaining_identities, stack_identity_candidates, state_identities,
-)
+from cleanup_inventory import INVENTORY_ERRORS, live_inventory, missing, state_identities
 from managed_dns import assert_parent_delegation_removed
-
-
-INVENTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError)
 
 
 def aws(profile, region, *command):
     result = subprocess.run(["aws", "--profile", profile, "--region", region, "--no-cli-pager",
                              "--output", "json", *command], check=True, capture_output=True, text=True)
     return json.loads(result.stdout or "null")
-
-
-def tagged_runtime_arns(call, name):
-    tags = call("resourcegroupstaggingapi", "get-resources", "--tag-filters", f"Key=PaperplanesDeployment,Values={name}")
-    if tags.get("PaginationToken") or tags.get("NextToken"):
-        raise ValueError("AWS did not return the complete deployment tag inventory.")
-    return [row["ResourceARN"] for row in tags["ResourceTagMappingList"]]
 
 
 def console_teardown_status(origin, access_key, attempt_id, installation):
@@ -128,6 +115,11 @@ def inspect_backend(call, bucket, account, name, page, identities):
                     continue
                 fingerprint.append((collection, key, version, latest))
                 if collection == "DeleteMarkers":
+                    # Terraform routinely releases .tflock with DeleteObject.
+                    # Any marker on evidence can hide a previous partial purge,
+                    # even when a newer object was written above it.
+                    if key != state_key + ".tflock":
+                        errors.append(f"A surviving delete marker for {key} makes the backend history incomplete.")
                     continue
                 try:
                     document = True if key == state_key + ".tflock" else read_backend_version(
@@ -137,17 +129,25 @@ def inspect_backend(call, bucket, account, name, page, identities):
                     continue
                 if latest:
                     current[key] = document
+    if not ({state_key} | records.keys()) <= current.keys():
+        errors.append("The current Terraform state or controller ledgers are missing from S3.")
+    if state_key + ".tflock" in current:
+        errors.append("The state bucket still has a lockfile.")
+    for key, record in records.items():
+        if key not in current:
+            continue
+        document = current[key]
+        if record == "launch" and document["active"] is not None and not document["active"].get("instance_id"):
+            errors.append("The controller has an unresolved EC2 launch reservation.")
+        if record == "certificate" and "requesting" in document:
+            errors.append("The controller has an unresolved ACM certificate request.")
     if errors:
         raise ValueError(" ".join(sorted(set(errors))))
-    if not ({state_key} | records.keys()) <= current.keys():
-        raise ValueError("The current Terraform state or controller ledgers are missing from S3.")
     return current, sha256(json.dumps(sorted(fingerprint)).encode()).hexdigest()
 
 
 def assert_terraform_empty(name, current):
     state_key, records = backend_keys(name)
-    if state_key + ".tflock" in current:
-        raise ValueError("The state bucket still has a lockfile.")
     if current[state_key] is not None and current[state_key]["resources"]:
         raise ValueError("Terraform still records runtime resources. Complete fleet teardown first.")
     for key, record in records.items():
@@ -196,43 +196,10 @@ def byo_dns_evidence(parameters):
     return {"hostname": hostname, "zones": zones}
 
 
-def assert_runtime_empty(call, name, region, byo_dns, identities):
-    remaining = remaining_identities(call, identities)
-    tagged = tagged_runtime_arns(call, name)
-    remaining.extend(f"{arn} (still carries the installation tag in {region})" for arn in tagged)
-    runtime = name + "-runtime"
-    for command, operation, flag, field in (
-            ("get-role", "GetRole", "--role-name", "Role"),
-            ("get-instance-profile", "GetInstanceProfile", "--instance-profile-name", "InstanceProfile")):
-        try:
-            answer = call("iam", command, flag, runtime)
-        except subprocess.CalledProcessError as error:
-            if not missing(error, "NoSuchEntity", operation):
-                raise
-        else:
-            remaining.append(answer[field]["Arn"])
-    if byo_dns:
-        hostname = byo_dns["hostname"]
-        for zone in byo_dns["zones"]:
-            try:
-                records = call("route53", "list-resource-record-sets", "--hosted-zone-id", zone)["ResourceRecordSets"]
-            except subprocess.CalledProcessError as error:
-                if not missing(error, "NoSuchHostedZone", "ListResourceRecordSets"):
-                    raise
-                continue
-            for record in records:
-                fqdn, kind = record["Name"].lower().rstrip("."), record["Type"]
-                label, _, parent = fqdn.partition(".")
-                if ((fqdn == hostname and kind in {"A", "AAAA"}) or
-                        (parent == hostname and kind == "CNAME" and re.fullmatch(r"_[a-f0-9]{32}", label))):
-                    remaining.append(f"Route 53 {zone} {kind} {fqdn}")
-    if remaining:
-        raise ValueError("Review and remove these remaining runtime resources before cleanup:\n" + "\n".join(remaining))
-
-
 def stack_resources(call, arn):
-    resources = call("cloudformation", "list-stack-resources", "--stack-name", arn)["StackResourceSummaries"]
-    if not resources:
+    result = call("cloudformation", "list-stack-resources", "--stack-name", arn)
+    resources = result["StackResourceSummaries"]
+    if not resources or result.get("NextToken"):
         raise ValueError("CloudFormation returned no tracked stack resources.")
     return resources
 
@@ -285,40 +252,29 @@ def managed_dns_identity(parameters, outputs, tracked, attempt_id):
     return hostname
 
 
-def refuse_incomplete(call, name, hostname, tracked, reviewed, recorded, reason):
-    # Journal records can help locate resources. Only the AWS evidence read in
-    # this invocation can establish the complete set of runtime identities.
-    cached = (reviewed or {}).get("runtime_identities") or []
-    identities = recorded | stack_identity_candidates(tracked)
-    identities.update(tuple(row) for row in cached if isinstance(row, list) and row
-                      and all(isinstance(value, str) and value for value in row))
-    remaining = set()
-    unavailable = []
+def journal_identities(reviewed):
+    cached = (reviewed or {}).get("runtime_identities", [])
+    if not isinstance(cached, list) or any(
+            not isinstance(row, list) or len(row) < 2 or any(not isinstance(value, str) or not value for value in row)
+            for row in cached):
+        raise ValueError("The cleanup journal has unreadable runtime resource identities.")
+    return {tuple(row) for row in cached}
 
-    def inspect(label, lookup, *args):
-        try:
-            remaining.update(lookup(call, *args))
-        except INVENTORY_ERRORS:
-            unavailable.append(label)
 
-    for row in sorted(identities):
-        inspect("recorded identity " + " ".join(row), remaining_identities, {row})
-    inspect("deployment tags", tagged_runtime_arns, name)
-    # Name is another installation tag applied to the EC2 resources. Inspect
-    # each service independently so one failed lookup does not hide the others.
-    inspect("EC2 instance names", ec2_named_instances, name)
-    for operation, collection, id_key in (("describe-vpcs", "Vpcs", "VpcId"),
-                                           ("describe-subnets", "Subnets", "SubnetId"),
-                                           ("describe-security-groups", "SecurityGroups", "GroupId")):
-        inspect(operation + " by Name", ec2_named_resources, name, operation, collection, id_key)
-    if hostname:
-        inspect("ACM hostname", acm_certificates_for_hostname, hostname)
-    detail = [reason]
+def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_dns, *,
+                           before_stack_removal, incomplete=None):
+    remaining, unavailable, attachments = live_inventory(
+        call, name, hostname, cidr, tracked, identities, byo_dns, before_stack_removal=before_stack_removal)
+    if incomplete or unavailable:
+        detail = [incomplete] if incomplete else []
+        if remaining:
+            detail.append("Live resources found: " + ", ".join(remaining))
+        if unavailable:
+            detail.append("Inventory checks unavailable: " + ", ".join(unavailable))
+        raise ValueError("Cannot certify zero remaining resources without complete AWS evidence. " + "\n".join(detail))
     if remaining:
-        detail.append("Live resources found: " + ", ".join(sorted(remaining)))
-    if unavailable:
-        detail.append("Inventory checks unavailable: " + ", ".join(unavailable))
-    raise ValueError("Cannot certify zero remaining resources without complete AWS backend evidence. " + "\n".join(detail))
+        raise ValueError("Review and remove these remaining runtime resources before cleanup:\n" + "\n".join(remaining))
+    return attachments
 
 
 def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *, abandoned_fleet=False):
@@ -342,6 +298,13 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         raise ValueError("The saved cleanup review is for a different stack.")
     if reviewed is not None and reviewed.get("abandoned_fleet", False) != abandoned_fleet:
         raise ValueError("Resume with the same fleet cleanup mode as the saved review.")
+    cached = journal_identities(reviewed)
+    tracked, hostname, cidr, byo_dns = {}, None, None, None
+
+    def check_inventory(recorded, reason=None, *, before_stack_removal=True):
+        return assert_inventory_empty(call, name, hostname, cidr, tracked, recorded | cached, byo_dns,
+                                      before_stack_removal=before_stack_removal, incomplete=reason)
+
     try:
         tracked = resource_ids(stack_resources(call, stack_arn))
     except INVENTORY_ERRORS:
@@ -349,17 +312,22 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     try:
         stack, = call("cloudformation", "describe-stacks", "--stack-name", stack_arn)["Stacks"]
     except INVENTORY_ERRORS:
-        refuse_incomplete(call, name, None, tracked, reviewed, set(), "CloudFormation stack metadata is unavailable.")
+        check_inventory(set(), "CloudFormation stack metadata is unavailable.")
     outputs = {row["OutputKey"]: row["OutputValue"] for row in stack.get("Outputs", [])}
     parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack.get("Parameters", [])}
     if stack["StackId"] != stack_arn or outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2":
-        refuse_incomplete(call, name, None, tracked, reviewed, set(), "CloudFormation could not verify the v2 stack.")
+        check_inventory(set(), "CloudFormation could not verify the v2 stack.")
     bucket, controller = outputs.get("StateBucket"), outputs.get("ControllerInstanceId")
     if outputs.get("Installation") != name or not bucket or not re.fullmatch(r"i-[a-f0-9]{8,17}", controller or ""):
-        refuse_incomplete(call, name, None, tracked, reviewed, set(), "CloudFormation stack outputs are incomplete.")
+        check_inventory(set(), "CloudFormation stack outputs are incomplete.")
     managed_hostname = managed_dns_identity(parameters, outputs, tracked, attempt_id)
     byo_dns = byo_dns_evidence(parameters)
-    public_hostname = managed_hostname or (byo_dns and byo_dns["hostname"])
+    hostname = parameters.get("RuntimeHostname")
+    cidr = parameters.get("RuntimeVpcCidr")
+    if not hostname or hostname != outputs.get("RuntimeHostname", hostname):
+        check_inventory(set(), "The stack's runtime hostname is missing or inconsistent.")
+    if not cidr or cidr != outputs.get("RuntimeVpcCidr", cidr):
+        check_inventory(set(), "The stack's runtime VPC CIDR is missing or inconsistent.")
     origin = console_origin or os.environ.get("PPR_CONSOLE_ORIGIN")
     key = access_key or os.environ.get("PPR_ACCESS_KEY")
     if (abandoned_fleet or managed_hostname) and (not origin or not key):
@@ -391,28 +359,29 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         except INVENTORY_ERRORS as error:
             reason = str(error) if isinstance(error, ValueError) and not isinstance(error, json.JSONDecodeError) else (
                 "AWS backend versions could not be read and verified.")
-            refuse_incomplete(call, name, public_hostname, tracked, reviewed, recorded, reason)
+            check_inventory(recorded, reason)
         if not abandoned_fleet:
             assert_terraform_empty(name, current)
-        assert_runtime_empty(call, name, region, byo_dns, recorded)
         return page, recorded, fingerprint
 
     assert_managed_clearance()
     if (tracked.get("Controller") != ["AWS::EC2::Instance", controller]
             or tracked.get("StateBucket") != ["AWS::S3::Bucket", bucket]
             or managed_hostname and not tracked.get("ManagedRuntimeZone")):
-        refuse_incomplete(call, name, public_hostname, tracked, reviewed, set(),
-                          "CloudFormation resources are unavailable or do not match the stack outputs.")
+        check_inventory(set(), "CloudFormation resources are unavailable or do not match the stack outputs.")
     # A legacy journal has no trustworthy baseline for detecting a partial purge.
     expected_fingerprint = None if reviewed is None else reviewed.get("backend_fingerprint", "")
     _, recorded, fingerprint = verified_backend(expected_fingerprint)
     if stack.get("StackStatus") in {"DELETE_IN_PROGRESS", "DELETE_COMPLETE"}:
-        refuse_incomplete(call, name, public_hostname, tracked, reviewed, recorded, "Stack deletion already started.")
+        check_inventory(recorded, "Stack deletion already started.", before_stack_removal=False)
+    attachments = check_inventory(recorded)
     if input("Enter the full reviewed stack ARN to stop and delete the controller and its state: ").strip() != stack_arn:
         raise ValueError("Stack ARN confirmation did not match.")
     assert_managed_clearance()
     stop_controller(call, controller)
     page, identities, fingerprint = verified_backend(fingerprint)
+    attachments.update(check_inventory(identities))
+    identities |= cached
     write(journal, {**identity, "abandoned_fleet": abandoned_fleet, "backend_fingerprint": fingerprint,
                     "runtime_identities": sorted(identities)})
     empty_backend(call, bucket, account, name, page)
@@ -429,7 +398,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             row["ResourceStatus"] != "DELETE_COMPLETE" and row not in retained for row in resources):
         raise ValueError("CloudFormation did not verify deletion of every tracked stack resource.")
     assert_managed_clearance()
-    assert_runtime_empty(call, name, region, byo_dns, identities)
+    check_inventory(identities | attachments, before_stack_removal=False)
     audit = {"account_id": account, "region": region, "stack_arn": stack_arn, "installation": name,
              "abandoned_fleet": abandoned_fleet,
              "verified_at": datetime.now(timezone.utc).isoformat(), "remaining_resources": 0,

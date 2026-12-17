@@ -1,6 +1,11 @@
-"""Verify the resource identities saved by the guided Terraform deployment."""
+"""Read live AWS inventory for guided fleet cleanup."""
 from hashlib import sha256
+from ipaddress import IPv4Network
+import re
 import subprocess
+
+
+INVENTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError)
 
 
 # EC2 filters by ID return an empty list once the resource is absent. Some
@@ -90,8 +95,17 @@ def state_identities(state):
                         yield (resource_type, attr[field])
 
 
+def inventory_rows(reply, collection):
+    if any(reply.get(key) for key in ("NextToken", "PaginationToken", "NextMarker", "IsTruncated")):
+        raise ValueError(f"AWS returned an incomplete {collection} inventory.")
+    rows = reply[collection]
+    if not isinstance(rows, list):
+        raise ValueError(f"AWS returned an invalid {collection} inventory.")
+    return rows
+
+
 def instances(reply):
-    return (instance for row in reply["Reservations"] for instance in row["Instances"])
+    return (instance for row in inventory_rows(reply, "Reservations") for instance in row["Instances"])
 
 
 def resource_exists(call, kind, *identity):
@@ -103,7 +117,7 @@ def resource_exists(call, kind, *identity):
     if kind in EC2_INVENTORY:
         command, collection, key, filter_key = EC2_INVENTORY[kind]
         flag = "--filter" if kind == "aws_nat_gateway" else "--filters"
-        rows = call("ec2", command, flag, f"Name={filter_key},Values={identifier}")[collection]
+        rows = inventory_rows(call("ec2", command, flag, f"Name={filter_key},Values={identifier}"), collection)
         return any(row[key] == identifier and row.get("State") != "deleted" for row in rows)
     if kind == "aws_instance":
         reply = lookup(call, "ec2", "describe-instances", "DescribeInstances", "InvalidInstanceID.NotFound",
@@ -124,7 +138,7 @@ def resource_exists(call, kind, *identity):
                        "--hosted-zone-id", identifier)
         return reply is not None and any(row["Name"].lower().rstrip(".") == fqdn.lower().rstrip(".") and row["Type"] == record_type
                                          and row.get("SetIdentifier") == next(iter(set_id), None)
-                                         for row in reply["ResourceRecordSets"])
+                                         for row in inventory_rows(reply, "ResourceRecordSets"))
     if kind == "aws_lb_target_group_attachment":
         reply = lookup(call, "elbv2", "describe-target-health", "DescribeTargetHealth", "TargetGroupNotFound",
                        "--target-group-arn", identifier)
@@ -195,12 +209,164 @@ def ec2_named_instances(call, name):
     return {row["InstanceId"] for row in rows if row["State"]["Name"] != "terminated"}
 
 
-def ec2_named_resources(call, name, operation, collection, id_key):
-    return {row[id_key] for row in call("ec2", operation, "--filters", f"Name=tag:Name,Values={name}")[collection]}
+def ec2_rows(call, operation, collection, key, values, flag="--filters"):
+    return inventory_rows(call("ec2", operation, flag, f"Name={key},Values={','.join(sorted(values))}"), collection)
+
+
+def runtime_vpcs(call, cidr):
+    # The controller may have lost every runtime tag and resource ID. The
+    # primary CIDR is set by CloudFormation and EC2 keeps it for the VPC's life.
+    network = IPv4Network(cidr)
+    if not 16 <= network.prefixlen <= 28:
+        raise ValueError("The stack has no valid runtime VPC CIDR.")
+    return {row["VpcId"] for row in ec2_rows(call, "describe-vpcs", "Vpcs", "cidr", {str(network)})}
+
+
+def network_inventory(call, vpcs, subnets, controller):
+    remaining = set()
+    controller_attachments = set()
+    hosts = {}
+    interfaces = {}
+    if vpcs:
+        subnets = subnets | {row["SubnetId"] for row in ec2_rows(call, "describe-subnets", "Subnets", "vpc-id", vpcs)}
+    for key, values in (("vpc-id", vpcs), ("subnet-id", subnets)):
+        if not values:
+            continue
+        response = call("ec2", "describe-instances", "--filters", f"Name={key},Values={','.join(sorted(values))}")
+        hosts.update((row["InstanceId"], row) for row in instances(response) if row["State"]["Name"] != "terminated")
+        interfaces.update((row["NetworkInterfaceId"], row) for row in
+                          ec2_rows(call, "describe-network-interfaces", "NetworkInterfaces", key, values))
+    remaining.update(("aws_instance", identifier) for identifier in hosts)
+    if subnets:
+        rows = ec2_rows(call, "describe-subnets", "Subnets", "subnet-id", subnets)
+        remaining.update(("aws_subnet", row["SubnetId"]) for row in rows)
+    for identifier, interface in interfaces.items():
+        attachment = interface.get("Attachment", {})
+        if controller and attachment.get("InstanceId") == controller and attachment.get("DeleteOnTermination") is True:
+            controller_attachments.add(("aws_network_interface", identifier))
+        else:
+            remaining.add(("aws_network_interface", identifier))
+    if hosts:
+        controller_volumes = {device["Ebs"]["VolumeId"] for device in hosts.get(controller, {}).get("BlockDeviceMappings", [])
+                              if device.get("Ebs", {}).get("DeleteOnTermination") is True}
+        volumes = ec2_rows(call, "describe-volumes", "Volumes", "attachment.instance-id", hosts)
+        for volume in volumes:
+            identifier = volume["VolumeId"]
+            if identifier in controller_volumes and {row["InstanceId"] for row in volume["Attachments"]} == {controller}:
+                controller_attachments.add(("aws_ebs_volume", identifier))
+            else:
+                remaining.add(("aws_ebs_volume", identifier))
+    if interfaces:
+        addresses = ec2_rows(call, "describe-addresses", "Addresses", "network-interface-id", interfaces)
+        remaining.update(("aws_eip", row["AllocationId"]) for row in addresses)
+    if vpcs:
+        gateways = ec2_rows(call, "describe-nat-gateways", "NatGateways", "vpc-id", vpcs, flag="--filter")
+        for gateway in gateways:
+            if gateway["State"] != "deleted":
+                remaining.add(("aws_nat_gateway", gateway["NatGatewayId"]))
+                remaining.update(("aws_eip", row["AllocationId"]) for row in gateway.get("NatGatewayAddresses", [])
+                                 if row.get("AllocationId"))
+    return remaining, controller_attachments
 
 
 def acm_certificates_for_hostname(call, hostname):
     reply = call("acm", "list-certificates", "--includes",
                  "keyTypes=RSA_1024,RSA_2048,RSA_3072,RSA_4096,EC_prime256v1,EC_secp384r1,EC_secp521r1")
-    return {row["CertificateArn"] for row in reply["CertificateSummaryList"]
-            if row["DomainName"].lower().rstrip(".") == hostname.lower().rstrip(".")}
+    found = set()
+    hostname = hostname.lower().rstrip(".")
+    for row in inventory_rows(reply, "CertificateSummaryList"):
+        arn = row["CertificateArn"]
+        names = [row["DomainName"], *row.get("SubjectAlternativeNameSummaries", [])]
+        if hostname in {name.lower().rstrip(".") for name in names}:
+            found.add(arn)
+        elif row.get("HasAdditionalSubjectAlternativeNames") or "SubjectAlternativeNameSummaries" not in row:
+            detail = lookup(call, "acm", "describe-certificate", "DescribeCertificate", "ResourceNotFoundException",
+                            "--certificate-arn", arn)
+            if detail is not None:
+                certificate = detail["Certificate"]
+                names = [certificate["DomainName"], *certificate["SubjectAlternativeNames"]]
+                if hostname in {name.lower().rstrip(".") for name in names}:
+                    found.add(arn)
+    return found
+
+
+def named_runtime_iam(call, name):
+    runtime = name + "-runtime"
+    for command, operation, flag, field in (
+            ("get-role", "GetRole", "--role-name", "Role"),
+            ("get-instance-profile", "GetInstanceProfile", "--instance-profile-name", "InstanceProfile")):
+        result = lookup(call, "iam", command, operation, "NoSuchEntity", flag, runtime)
+        if result is not None:
+            yield result[field]["Arn"]
+
+
+def byo_records(call, hostname, zone):
+    result = lookup(call, "route53", "list-resource-record-sets", "ListResourceRecordSets", "NoSuchHostedZone",
+                    "--hosted-zone-id", zone)
+    if result is not None:
+        for row in inventory_rows(result, "ResourceRecordSets"):
+            fqdn, kind = row["Name"].lower().rstrip("."), row["Type"]
+            label, _, parent = fqdn.partition(".")
+            if ((fqdn == hostname and kind in {"A", "AAAA"}) or
+                    (parent == hostname and kind == "CNAME" and re.fullmatch(r"_[a-f0-9]{32}", label))):
+                yield f"Route 53 {zone} {kind} {fqdn}"
+
+
+def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, before_stack_removal):
+    """Collect independent AWS findings and any checks that could not be completed."""
+    remaining = set()
+    unavailable = []
+
+    def inspect(label, operation, *args):
+        try:
+            return set(operation(call, *args))
+        except INVENTORY_ERRORS:
+            unavailable.append(label)
+            return set()
+
+    physical = stack_identity_candidates(tracked)
+    expected = physical if before_stack_removal else set()
+    for row in identities | (physical - expected):
+        remaining.update(inspect("recorded identity " + " ".join(map(str, row)), remaining_identities, {row}))
+
+    def tagged(call, name):
+        result = call("resourcegroupstaggingapi", "get-resources", "--tag-filters", f"Key=PaperplanesDeployment,Values={name}")
+        return [f"{row['ResourceARN']} (still carries the installation tag)"
+                for row in inventory_rows(result, "ResourceTagMappingList")]
+
+    remaining.update(inspect("deployment tags", tagged, name))
+    remaining.update(inspect("EC2 instance names", ec2_named_instances, name))
+    for operation, collection, field in (("describe-vpcs", "Vpcs", "VpcId"),
+                                         ("describe-subnets", "Subnets", "SubnetId"),
+                                         ("describe-security-groups", "SecurityGroups", "GroupId")):
+        try:
+            rows = ec2_rows(call, operation, collection, "tag:Name", {name})
+            remaining.update(row[field] for row in rows)
+        except INVENTORY_ERRORS:
+            unavailable.append(operation + " by Name")
+    remaining.update(inspect("runtime IAM names", named_runtime_iam, name))
+    if hostname:
+        remaining.update(inspect("ACM hostname", acm_certificates_for_hostname, hostname))
+    else:
+        unavailable.append("stack hostname for ACM inventory")
+    if byo_dns:
+        for zone in byo_dns["zones"]:
+            remaining.update(inspect(f"Route 53 zone {zone}", byo_records, byo_dns["hostname"], zone))
+
+    candidates = set()
+    if cidr:
+        candidates = inspect("VPCs matching the CloudFormation runtime CIDR", runtime_vpcs, cidr)
+    else:
+        unavailable.append("CloudFormation runtime VPC CIDR")
+    vpcs = candidates | {row[1] for row in identities | physical if row[0] == "aws_vpc"}
+    subnets = {row[1] for row in identities | physical if row[0] == "aws_subnet"}
+    remaining.update(f"{identifier} (matches the stack runtime CIDR)" for identifier in candidates
+                     if ("aws_vpc", identifier) not in expected)
+    controller = tracked.get("Controller", [None, None])[1] if before_stack_removal else None
+    attached = set()
+    try:
+        discovered, attached = network_inventory(call, vpcs, subnets, controller)
+        remaining.update(identifier for kind, identifier in discovered - expected)
+    except INVENTORY_ERRORS:
+        unavailable.append("instances, subnets, interfaces, volumes or addresses in the deployment network")
+    return sorted(remaining), sorted(unavailable), attached
