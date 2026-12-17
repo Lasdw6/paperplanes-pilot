@@ -1002,8 +1002,21 @@ if __name__ == "__main__":
     parser.add_argument("--review-teardown", type=uuid.UUID)
     parser.add_argument("--confirm-teardown", type=uuid.UUID)
     parser.add_argument("--manifest-sha256")
+    parser.add_argument("--acknowledge-audit-event", type=uuid.UUID)
+    parser.add_argument("--audit-phase", choices=("intent", "result", "denial"))
     args = parser.parse_args()
     os.umask(0o077)
+    if args.acknowledge_audit_event or args.audit_phase:
+        if not args.acknowledge_audit_event or not args.audit_phase or args.review_teardown or args.confirm_teardown:
+            parser.error("supply the audit event UUID and phase independently of teardown commands")
+        from aws_guard import AwsGuard
+
+        try:
+            audit = AwsGuard(read(args.config), STATE / "private", "controller")
+            print(audit.acknowledge_audit(args.acknowledge_audit_event, args.audit_phase))
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
+        raise SystemExit(0)
     if args.review_teardown or args.confirm_teardown:
         operation = STATE / "private" / str(args.review_teardown or args.confirm_teardown)
         manifest = read(operation / "prepared.json")

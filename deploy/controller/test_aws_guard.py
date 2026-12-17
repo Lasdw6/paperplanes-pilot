@@ -4,7 +4,7 @@ from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
 
-from aws_guard import AwsGuard, GuardDenied
+from aws_guard import AuditExpired, AwsGuard, GuardDenied
 
 
 class AwsGuardTests(unittest.TestCase):
@@ -72,6 +72,10 @@ class AwsGuardTests(unittest.TestCase):
             self.assertEqual(payload["logStreamName"], "controller")
             self.assertEqual(json.loads(payload["logEvents"][0]["message"]), event)
 
-            request.return_value = (200, {}, b'{"rejectedLogEventsInfo":{"tooNewLogEventStartIndex":0}}')
-            with self.assertRaises(GuardDenied):
+            request.return_value = (200, {}, b'{"rejectedLogEventsInfo":{"tooNewLogEventStartIndex":0,"tooOldLogEventEndIndex":-1}}')
+            with self.assertRaises(GuardDenied) as retryable:
+                guard.deliver([event])
+            self.assertNotIsInstance(retryable.exception, AuditExpired)
+            request.return_value = (200, {}, b'{"rejectedLogEventsInfo":{"expiredLogEventEndIndex":0}}')
+            with self.assertRaises(AuditExpired):
                 guard.deliver([event])

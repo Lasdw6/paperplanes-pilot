@@ -4,10 +4,11 @@ import fcntl
 from http.client import HTTPException
 from ipaddress import ip_network
 import json
+import os
 import re
 import subprocess
 import time
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fleet_gate import encoded, read, write
 
@@ -22,12 +23,19 @@ HOST_OPERATIONS = {
 }
 EC2_RESOURCE = re.compile(r"(?:i|ami|sg|sgr|subnet|vpc|igw|rtb|nat|eipalloc|vol|eni|key|lt)-[a-f0-9]{8,17}\Z")
 CLI_REQUEST_ID = re.compile(r"['\"](?:x-amz(?:n)?-request-?id|requestid)['\"]\s*:\s*['\"]([a-zA-Z0-9-]{12,64})", re.I)
+AUDIT_PHASES = {"intent", "result", "denial"}
+AUDIT_RECOVERY_MS = 120_000
 
 
 class GuardDenied(ValueError):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+
+
+class AuditExpired(GuardDenied):
+    def __init__(self):
+        super().__init__("audit_unavailable", "CloudWatch rejected an audit record outside its retention window.")
 
 
 def supported_instance(kind, virtualization):
@@ -119,45 +127,103 @@ class AwsGuard:
         headers = {"content-type": "application/x-amz-json-1.1", "x-amz-target": "Logs_20140328.PutLogEvents"}
         try:
             status, _, body = http_aws("logs", self.deployment["region"], instance_credentials(), "POST", "/", headers, payload)
-            if status != 200 or json.loads(body or "{}").get("rejectedLogEventsInfo"):
-                raise ValueError("CloudWatch rejected events")
+            response = json.loads(body or "{}") if status == 200 else {}
+            if not isinstance(response, dict):
+                raise ValueError("invalid CloudWatch acknowledgement")
+            rejected = response.get("rejectedLogEventsInfo", {})
+            if not isinstance(rejected, dict):
+                raise ValueError("invalid CloudWatch rejection details")
         except (OSError, HTTPException, ValueError) as cause:
             raise GuardDenied("audit_unavailable", "The customer CloudWatch audit stream is unavailable.") from cause
+        expired = [rejected.get(key) for key in ("expiredLogEventEndIndex", "tooOldLogEventEndIndex")]
+        if any(type(index) is int and index >= 0 for index in expired):
+            raise AuditExpired()
+        if status != 200 or rejected:
+            raise GuardDenied("audit_unavailable", "The customer CloudWatch audit stream did not acknowledge the record.")
 
-    def enqueue(self, event):
+    @contextmanager
+    def audit_lock(self):
         outbox = self.private / "aws-audit-outbox"
         outbox.mkdir(mode=0o700, exist_ok=True)
-        write(outbox / f"{event['event_id']}-{event['phase']}.json", event)
-
-    def flush(self):
-        outbox = self.private / "aws-audit-outbox"
-        if not outbox.is_dir():
-            return
         with (outbox / "delivery.lock").open("a", encoding="ascii") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            now = int(time.time() * 1000)
-            for path in sorted(outbox.glob("*.json")):
+            yield outbox
+
+    def quarantine(self, path):
+        dead_letter = self.private / "aws-audit-dead-letter"
+        dead_letter.mkdir(mode=0o700, exist_ok=True)
+        destination = dead_letter / path.name
+        os.replace(path, destination)
+        for directory in (dead_letter, path.parent, self.private):
+            fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        return destination
+
+    def acknowledge_audit(self, event_id, phase):
+        if not isinstance(event_id, UUID) or phase not in AUDIT_PHASES:
+            raise ValueError("Select an audit event UUID and phase.")
+        with self.audit_lock() as outbox:
+            path = outbox / f"{event_id}-{phase}.json"
+            if time.time() * 1000 - path.stat().st_mtime * 1000 < AUDIT_RECOVERY_MS:
+                raise ValueError("Only historical audit records can be acknowledged.")
+            return self.quarantine(path)
+
+    def flush(self):
+        with self.audit_lock() as outbox:
+            self.flush_locked(outbox)
+
+    def flush_locked(self, outbox, required_intent=None):
+        acknowledged = required_intent is None
+        for path in sorted(outbox.glob("*.json")):
+            try:
                 event = read(path)
-                if event["result"] == "dispatch_pending":
-                    if event["time_ms"] > now - 120_000:
-                        continue
-                    event = {**event, "result": "response_unknown"}
-                    write(path, event)
+                if (not isinstance(event, dict) or not isinstance(event.get("phase"), str) or event["phase"] not in AUDIT_PHASES
+                        or type(event.get("time_ms")) is not int or "result" not in event
+                        or path.name != f"{event.get('event_id')}-{event['phase']}.json"):
+                    raise ValueError("invalid audit record")
+            except (OSError, ValueError) as cause:
+                raise GuardDenied("audit_unavailable", f"Review the unreadable customer audit record {path.name}.") from cause
+            now = int(time.time() * 1000)
+            if event["phase"] == "intent":
+                pending = outbox / f"{event['event_id']}-result.json"
+                if not pending.exists():
+                    write(pending, {**event, "time_ms": now, "phase": "result", "result": "dispatch_pending"})
+            if event["result"] == "dispatch_pending":
+                if event["time_ms"] > now - AUDIT_RECOVERY_MS:
+                    continue
+                event = {**event, "result": "response_unknown"}
+                write(path, event)
+            try:
                 self.deliver([event])
-                path.unlink()
+            except AuditExpired:
+                if path == required_intent:
+                    raise
+                self.quarantine(path)
+                continue
+            if path == required_intent:
+                acknowledged = True
+            path.unlink()
+        if not acknowledged:
+            raise GuardDenied("audit_unavailable", "CloudWatch did not acknowledge the current mutation intent.")
 
     def begin(self, operation, resources=(), *, mutation):
         event = {**self.record(operation, "allow", resources=resources, result="dispatch_pending"),
                  "event_id": str(uuid4()), "phase": "result"}
-        if mutation:
-            self.enqueue({**event, "phase": "intent", "result": "authorized"})
-            try:
-                self.flush()
-            except GuardDenied:
-                self.enqueue({**event, "result": "not_dispatched", "error_code": "audit_unavailable"})
-                raise
-            event["time_ms"] = int(time.time() * 1000)
-        self.enqueue(event)
+        with self.audit_lock() as outbox:
+            result = outbox / f"{event['event_id']}-result.json"
+            if mutation:
+                intent = outbox / f"{event['event_id']}-intent.json"
+                write(intent, {**event, "phase": "intent", "result": "authorized"})
+                try:
+                    self.flush_locked(outbox, required_intent=intent)
+                except GuardDenied:
+                    write(result, {**event, "result": "not_dispatched", "error_code": "audit_unavailable"})
+                    raise
+                event["time_ms"] = int(time.time() * 1000)
+            write(result, event)
         return event
 
     def replay(self):
@@ -169,17 +235,21 @@ class AwsGuard:
             time.sleep(30)
 
     def finish(self, event, request_id, result):
-        self.enqueue({**event, "time_ms": int(time.time() * 1000), "request_id": request_id, "result": result})
-        try:
-            self.flush()
-        except GuardDenied:
-            # The request already ran. Keep its result for replay and return the AWS response.
-            pass
+        with self.audit_lock() as outbox:
+            write(outbox / f"{event['event_id']}-result.json",
+                  {**event, "time_ms": int(time.time() * 1000), "request_id": request_id, "result": result})
+            try:
+                self.flush_locked(outbox)
+            except GuardDenied:
+                # The request may have run. Keep its result for replay and return the AWS response.
+                pass
 
     def audit(self, operation, decision, **fields):
-        self.enqueue({**self.record(operation, decision, **fields), "event_id": str(uuid4()),
-                      "phase": "denial" if decision == "deny" else "result"})
-        self.flush()
+        event = {**self.record(operation, decision, **fields), "event_id": str(uuid4()),
+                 "phase": "denial" if decision == "deny" else "result"}
+        with self.audit_lock() as outbox:
+            write(outbox / f"{event['event_id']}-{event['phase']}.json", event)
+            self.flush_locked(outbox)
 
     def ec2(self, env, operation, args, resources=()):
         if operation not in {"describe-images", "describe-instances"}:

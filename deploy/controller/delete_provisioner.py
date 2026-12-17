@@ -42,7 +42,8 @@ def assert_empty(call, name, region, bucket, account):
             elif records[object_key] == "launch" and json.loads(raw)["active"] is not None:
                 raise ValueError("A launch is still reserved. Complete fleet teardown or approve abandoned-fleet cleanup.")
             elif records[object_key] == "certificate" and json.loads(raw) != {"arn": None}:
-                raise ValueError("The installation still records an ACM certificate or pending request.")
+                raise ValueError("An ACM certificate or pending request remains. Reconcile it in ACM and complete fleet teardown "
+                                 "or approve abandoned-fleet cleanup.")
     assert_no_runtime_tags(call, name, region)
 
 

@@ -93,9 +93,12 @@ owned by the installation and may supply only the required resource tags.
 Immediately before dispatching a launch, the broker counts live tagged hosts
 and conditionally reserves the installation's host slot in its versioned S3
 state bucket. This ledger binds the launch to the approved manifest, the saved
-plan hash and the approved host count. Teardown releases the verified host's
-slot and preserves the consumed approval. If the launch outcome is unknown,
-the reservation stays in place for customer reconciliation. Public ACM requests
+plan hash and the approved host count. The broker checks the expiry again just
+before dispatch and enforces the approved On-Demand or one-time Spot market.
+Teardown releases the slot only for a confirmed matching instance ID and
+preserves the consumed approval. If the launch outcome is unknown, check EC2
+inventory for the installation tags and use the approved abandoned-fleet
+cleanup path if the controller cannot confirm the launch. Public ACM requests
 can include the exact runtime hostname as their sole SAN and must apply
 installation tags at creation. The broker records the returned ARN in S3 and
 checks it before any later certificate tag or delete request.
@@ -121,7 +124,9 @@ that step refuses the mutation. The following `result` shares the `event_id`
 and records the AWS request ID when available. Reads emit one `result`, and
 rejected requests emit a `denial`. The controller writes results and denials
 to a local outbox and retries delivery after an interruption. Consumers
-deduplicate CloudWatch retries by `(event_id, phase)`.
+deduplicate CloudWatch retries by `(event_id, phase)`. The controller records
+a pending result on disk before sending an intent. If the response is lost,
+the pending result ages into `response_unknown`.
 
 The broker uses IMDSv2 to get its own identity. The audit stream writer has
 access to the one stream and its delivery calls end the audit chain. It cannot
@@ -168,6 +173,50 @@ the stack and rechecks its tracked resources and the runtime tags. It writes
 stream survive stack deletion or replacement. Their events expire after
 `AuditRetentionDays` (30 days by default). Delete the retained group manually
 once you no longer need it.
+
+### Recover teardown during an audit outage
+
+Teardown mutations, including Terraform state and lock writes, pause whenever
+the controller cannot get a CloudWatch acknowledgement. Some resources may
+already have been removed when an outage starts. Restore access to the stack's
+`controller` stream and verify the controller's clock and IAM writer role.
+Once audit delivery resumes, use Fleet to reconcile the teardown against live
+inventory. Review and approve a fresh teardown manifest if Fleet requires one.
+
+CloudWatch can reject older events after its ingestion or retention window
+closes. The controller preserves those records in
+`/var/lib/paperplanes-fleet-ops/private/aws-audit-dead-letter/` and continues
+replaying the outbox. For another persistent rejection, inspect the matching
+historical JSON file in the root-only `aws-audit-outbox/` directory. If you
+confirm that CloudWatch cannot ingest it, record the reason in your incident
+notes and move that specific record to the dead-letter directory:
+
+```sh
+sudo python3 /usr/local/lib/pilot/fleet_gate.py --acknowledge-audit-event "$event_id" --audit-phase "$phase"
+```
+
+Use `intent`, `result` or `denial` for the phase. Preserve dead-letter records
+with your teardown evidence. Each new mutation still requires its own CloudWatch
+acknowledgement.
+
+For manual cleanup, use the Console's emergency revoke and approved
+abandoned-fleet flow below. In the AWS console, open the deployment's account
+and region. Compare the saved teardown manifest with Resource Groups Tag
+Editor and the individual service inventories. Match `PaperplanesDeployment`,
+`ppr.owner` and the recorded resource IDs before deleting resources. After
+reviewing sandbox data and retained disks, terminate the EC2 host, cancel its
+Spot request, and remove its EBS volumes and networking resources. Delete
+the installation's load balancer and target groups before deleting its
+ACM certificate, subnets or security groups. Remove its NAT gateway, release
+its Elastic IPs, detach the internet gateway, and clear its routes and VPC.
+Remove the installation's runtime IAM instance profile and role, and review
+any runtime logs and exact DNS records listed in the manifest. For a BYO DNS
+zone, remove the installation's records and leave the zone in place.
+
+After runtime inventory is empty, preserve the state and audit evidence you
+need and remove the provisioner stack using the approved cleanup command
+below. The stack owns the controller and its backend; the audit group and
+stream are retained.
 
 CloudFormation owns `StatusRole` and `ManagedRuntimeZone` in the provisioner
 stack. If someone deletes the stack directly while the controller is still

@@ -37,6 +37,13 @@ FORWARDED = {"content-type", "content-md5", "if-match", "if-none-match", "range"
 RESPONSE_ID = {"requestid", "x-amzn-requestid", "x-amzn-request-id", "x-amz-request-id"}
 QUERY_SERVICES = {"ec2", "sts", "iam", "elasticloadbalancing"}
 READ_ACTION = re.compile(r"(?:Describe|Get|List|Head)[A-Z]")
+# Only the controller's scoped permission probe uses EC2 DryRun.
+EC2_DRY_RUN_ACTIONS = {"CreateVpc"}
+SPOT_MARKET_OPTIONS = {
+    "InstanceMarketOptions.MarketType": "spot",
+    "InstanceMarketOptions.SpotOptions.InstanceInterruptionBehavior": "terminate",
+    "InstanceMarketOptions.SpotOptions.SpotInstanceType": "one-time",
+}
 CONTROL_DEFAULTS = {"launch": {"active": None, "approvals": {}}, "certificate": {"arn": None}}
 
 
@@ -111,7 +118,7 @@ def read_operation(service, method, url, headers, body):
     if url.scheme or url.netloc or url.fragment or not url.path.startswith("/") or url.path.startswith("//"):
         raise GuardDenied("operation", "Invalid AWS request target.")
     if service in QUERY_SERVICES:
-        if method not in {"GET", "POST"} or url.path != "/":
+        if method not in {"GET", "POST"} or url.path != "/" or (method == "GET" and body):
             raise GuardDenied("operation", "Invalid AWS Query request.")
         fields = parse_qsl(url.query, keep_blank_values=True)
         if method == "POST":
@@ -213,7 +220,7 @@ class GuardedTransport:
         active = ledger["active"]
         if active is None:
             return
-        if active.get("instance_id") != instance_id:
+        if not isinstance(instance_id, str) or not re.fullmatch(r"i-[a-f0-9]{17}", instance_id) or active.get("instance_id") != instance_id:
             raise GuardDenied("host_count", "The verified teardown does not match the recorded launch.")
         ledger["active"] = None
         self.write_control("launch", ledger, etag)
@@ -256,10 +263,18 @@ class GuardedTransport:
                                                - datetime.timedelta(minutes=2))
             return self.credentials
 
-    def forward(self, service, operation, credentials, method, target, headers, body, resources=(), include_returned=True, *, mutation=None):
+    def forward(self, service, operation, credentials, method, target, headers, body, resources=(), include_returned=True,
+                *, mutation=None, before_dispatch=None):
         if mutation is None:
             mutation = not READ_ACTION.match(operation)
         event = self.guard.begin(f"{service}:{operation}", resources, mutation=mutation)
+        if before_dispatch:
+            try:
+                before_dispatch(event)
+            except (GuardDenied, OSError, HTTPException) as error:
+                event["error_code"] = error.code if isinstance(error, GuardDenied) else "transport_error"
+                self.guard.finish(event, None, "not_dispatched")
+                raise
         try:
             response = self.upstream(service, self.region, credentials, method, target, headers, body)
         except (OSError, HTTPException):
@@ -300,7 +315,7 @@ class GuardedTransport:
         self.guard.finish(event, request_id, "response" if status < 400 else "error")
         return response
 
-    def authorize(self, service, operation, parameters, headers, body):
+    def authorize(self, service, operation, parameters, headers, body, *, dry_run=False):
         check_deployment(self.deployment, self.guard.limits)
         permissions = self.config["aws_transport"][self.phase]
         permission_service = "tag" if service == "tagging" else service
@@ -383,7 +398,7 @@ class GuardedTransport:
             role_name = self.deployment["name"] + "-runtime"
             if any(name in parameters and parameters[name] != role_name for name in ("RoleName", "InstanceProfileName")):
                 raise GuardDenied("resource", "The IAM request targets a different instance role or profile.")
-        if not READ_ACTION.match(operation) and parameters.get("DryRun") != "true":
+        if not READ_ACTION.match(operation) and not dry_run:
             self.consume_mutation()
         return None
 
@@ -450,11 +465,23 @@ class GuardedTransport:
                     or not isinstance(options, dict) or options.get("Export", "DISABLED") != "DISABLED"):
                 raise GuardDenied("resource", "The ACM request must match the reviewed runtime hostname.")
             self.consume_mutation()
-            record, etag = self.read_control("certificate")
-            if record != {"arn": None}:
-                raise GuardDenied("resource", "The installation already has a requested or issued ACM certificate.")
-            pending = {"arn": None, "requesting": self.session}
-            self.write_control("certificate", pending, etag)
+            pending = None
+
+            def reserve_certificate(event):
+                nonlocal pending
+                record, etag = self.read_control("certificate")
+                if record != {"arn": None}:
+                    raise GuardDenied("resource", "The installation already has a requested or issued ACM certificate.")
+                pending = {"arn": None, "requesting": event["event_id"]}
+                try:
+                    self.write_control("certificate", pending, etag)
+                except (GuardDenied, OSError, HTTPException):
+                    # The reservation write can have committed even though its response was lost.
+                    with contextlib.suppress(GuardDenied, OSError, HTTPException):
+                        current, current_etag = self.read_control("certificate")
+                        if current == pending:
+                            self.write_control("certificate", {"arn": None}, current_etag)
+                    raise
 
             def record_certificate(status, response):
                 record, etag = self.read_control("certificate")
@@ -468,7 +495,7 @@ class GuardedTransport:
                 elif 400 <= status < 500 and status not in {408, 409, 429}:
                     self.write_control("certificate", {"arn": None}, etag)
 
-            return record_certificate
+            return reserve_certificate, record_certificate
         arn = parameters.get("CertificateArn")
         if not self.is_certificate_arn(arn):
             raise GuardDenied("resource", "The ACM operation requires an installation certificate ARN.")
@@ -481,7 +508,7 @@ class GuardedTransport:
                 if status == 200:
                     self.write_control("certificate", {"arn": None}, etag)
 
-            return clear_certificate
+            return None, clear_certificate
         return None
 
     def authorize_launch(self, parameters):
@@ -498,8 +525,12 @@ class GuardedTransport:
             raise GuardDenied("host_count", "The controller may launch one instance per operation.")
         if self.deployment["virtualization"] == "nested" and parameters.get("CpuOptions.NestedVirtualization") != "enabled":
             raise GuardDenied("instance_type", "EC2 must enable nested virtualization.")
-        if self.deployment["purchase"] == "on-demand" and any(key.startswith("InstanceMarketOptions.") for key in parameters):
-            raise GuardDenied("instance_type", "The approved On-Demand launch cannot change its market.")
+        purchase = self.deployment["purchase"]
+        expected_market = SPOT_MARKET_OPTIONS if purchase == "spot" else {}
+        market = {key: value for key, value in parameters.items()
+                  if key == "InstanceMarketOptions" or key.startswith("InstanceMarketOptions.")}
+        if purchase not in {"on-demand", "spot"} or market != expected_market:
+            raise GuardDenied("instance_type", "EC2 must use the approved market and Spot options.")
         for prefix, resource in tags_by_type(parameters).items():
             if resource != "instance":
                 continue
@@ -543,7 +574,16 @@ class GuardedTransport:
                        "host_count": approval["host_count"], "client_token_sha256": hashlib.sha256(token.encode()).hexdigest()}
         ledger["approvals"][self.session] = {"plan_sha256": approval["plan_sha256"], "host_count": approval["host_count"]}
         ledger["active"] = reservation
-        self.write_control("launch", ledger, etag)
+
+        def reserve_launch(_event):
+            self.write_control("launch", ledger, etag)
+            if approval["expires_at_ms"] <= int(time.time() * 1000):
+                with contextlib.suppress(GuardDenied, OSError, HTTPException):
+                    current, current_etag = self.read_control("launch")
+                    if current["active"] == reservation:
+                        current["active"] = None
+                        self.write_control("launch", current, current_etag)
+                raise GuardDenied("host_count", "The owner-approved launch expired before EC2 dispatch.")
 
         def record_instance(status, response):
             if status != 200:
@@ -558,7 +598,7 @@ class GuardedTransport:
             ledger["active"] = {**reservation, "instance_id": instances[0].text}
             self.write_control("launch", ledger, etag)
 
-        return record_instance
+        return reserve_launch, record_instance
 
     def validate_launch_template(self, parameters):
         template = parameters.get("LaunchTemplate.LaunchTemplateId", "")
@@ -620,7 +660,12 @@ class GuardedTransport:
             ids = sorted({value for value in values if isinstance(value, str) and EC2_RESOURCE.fullmatch(value)})
             if service == "acm" and self.is_certificate_arn(parameters.get("CertificateArn")):
                 ids.append(parameters["CertificateArn"])
-            complete = self.authorize(service, operation, parameters, headers, body)
+            supports_dry_run = service == "ec2" and operation in EC2_DRY_RUN_ACTIONS
+            if "DryRun" in parameters and not supports_dry_run:
+                raise GuardDenied("operation", "DryRun is only supported for the controller's EC2 permission probe.")
+            dry_run = supports_dry_run and parameters.get("DryRun") == "true"
+            before_dispatch, complete = self.authorize(service, operation, parameters, headers, body,
+                                                       dry_run=dry_run) or (None, None)
         except GuardDenied as error:
             self.deny(service, operation, error, ids)
             raise
@@ -641,8 +686,13 @@ class GuardedTransport:
         include_returned = operation != "DescribeInstances" or bool(ids) or any(
             key.startswith("Filter.") and key.endswith(".Name") and value == "tag:PaperplanesDeployment"
             for key, value in parameters.items())
-        response = self.forward(service, operation, self.role_credentials(), method, target, headers, body, ids,
-                                include_returned, mutation=not READ_ACTION.match(operation) and parameters.get("DryRun") != "true")
+        try:
+            response = self.forward(service, operation, self.role_credentials(), method, target, headers, body, ids,
+                                    include_returned, mutation=not READ_ACTION.match(operation) and not dry_run,
+                                    before_dispatch=before_dispatch)
+        except GuardDenied as error:
+            self.deny(service, operation, error, ids)
+            raise
         if complete:
             complete(response[0], response[2])
         if service == "ssm" and operation == "SendCommand" and response[0] == 200:
