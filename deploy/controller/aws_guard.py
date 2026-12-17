@@ -155,7 +155,9 @@ class AwsGuard:
             raise GuardDenied("aws_unavailable", "The controller could not verify AWS capacity or AMI ownership.") from error
 
     def host_call(self, env, service, operation, args):
-        if (service, operation) not in HOST_OPERATIONS:
+        private_key_read = (self.config.get("aws_transport") and self.config.get("test_runtime_key_parameter")
+                            and (service, operation) == ("ssm", "get-parameter"))
+        if (service, operation) not in HOST_OPERATIONS and not private_key_read:
             self.audit("fleet.host", "deny", error="operation")
             raise GuardDenied("operation", "This AWS operation is outside the controller's host allowlist.")
         return self.aws(env, service, operation, args, resources=[value for value in args if EC2_RESOURCE.fullmatch(value)])
