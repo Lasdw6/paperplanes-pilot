@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import select
+import signal
 import subprocess
 import sys
 import threading
@@ -99,7 +100,14 @@ def guarded_stream(guard, region, session):
             worker.join()
 
 
+def proxy_interrupted(signum, _frame):
+    raise SystemExit(128 + signum)
+
+
 def main(instance):
+    # OpenSSH sends SIGHUP to ProxyCommand when the SSH connection ends.
+    signal.signal(signal.SIGHUP, proxy_interrupted)
+    signal.signal(signal.SIGTERM, proxy_interrupted)
     config = read(CONFIG)
     caller = os.environ.get("PPR_FLEET_CALLER", "controller")
     private = STATE / "private"

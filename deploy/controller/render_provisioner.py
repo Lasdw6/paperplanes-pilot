@@ -319,7 +319,11 @@ def role_policies(runtime_policies, pins):
                          {"StringEquals": {"ssm:resourceTag/PaperplanesDeployment": NAME}}),
                    allow("ssm:SendCommand", f"arn:aws:ssm:{REGION}::document/AWS-RunShellScript"),
                    allow("ssm:GetCommandInvocation", "*", {"StringEquals": {"aws:RequestedRegion": REGION}})]
-    host_access += subset(runner, lambda action: action.startswith(("ssm:", "ssmmessages:")))
+    session_actions = ["ssm:TerminateSession", "ssmmessages:OpenDataChannel"]
+    host_access += subset(runner, lambda action: action.startswith(("ssm:", "ssmmessages:")) and action not in session_actions)
+    host_access.append(allow(session_actions, f"arn:aws:ssm:{REGION}:{ACCOUNT}:session/*", {
+        "StringEquals": {"ssm:resourceTag/aws:ssmmessages:session-id": "${aws:userid}"},
+    }))
     if private:
         host_access.append(allow("ssm:GetParameter", f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter{private['key_parameter']}"))
     else:

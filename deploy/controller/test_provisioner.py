@@ -143,6 +143,12 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("ec2:DescribeInstanceTypeOfferings", ec2_reads["Action"])
         self.assertIn("ec2:DescribeInstances", ec2_reads["Action"])
         self.assertEqual(ec2_reads["Condition"]["StringEquals"]["aws:RequestedRegion"], {"Fn::Sub": "${AWS::Region}"})
+        close_session, = [statement for statement in host_statements if "ssm:TerminateSession" in statement["Action"]]
+        self.assertEqual(close_session["Action"], ["ssm:TerminateSession", "ssmmessages:OpenDataChannel"])
+        self.assertEqual(close_session["Resource"], {"Fn::Sub": "arn:aws:ssm:${AWS::Region}:${AWS::AccountId}:session/*"})
+        self.assertEqual(close_session["Condition"], {
+            "StringEquals": {"ssm:resourceTag/aws:ssmmessages:session-id": {"Fn::Sub": "${!aws:userid}"}},
+        })
         for role in ("Plan", "Apply"):
             statements = [statement for name, resource in document["Resources"].items() if name.startswith(role + "Policy")
                           for statement in resource["Properties"]["PolicyDocument"]["Statement"]]
