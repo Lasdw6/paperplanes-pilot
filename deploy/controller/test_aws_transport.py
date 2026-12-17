@@ -133,7 +133,7 @@ class GuardedTransportTests(unittest.TestCase):
         descriptor = (f"<DescribeLaunchTemplatesResponse><launchTemplates><item><launchTemplateId>{template}</launchTemplateId>"
                       f"<launchTemplateName>test-network</launchTemplateName>{arn_tags}</item></launchTemplates></DescribeLaunchTemplatesResponse>")
         version = (f"<DescribeLaunchTemplateVersionsResponse><launchTemplateVersionSet><item><launchTemplateId>{template}</launchTemplateId>"
-                   f"<versionNumber>1</versionNumber><launchTemplateData><tagSpecificationSet><item>"
+                   f"<versionNumber>1</versionNumber><launchTemplateData><userData/><tagSpecificationSet><item>"
                    f"<resourceType>network-interface</resourceType>{arn_tags}</item></tagSpecificationSet>"
                    "</launchTemplateData></item></launchTemplateVersionSet></DescribeLaunchTemplateVersionsResponse>")
         parameters = {"Action": "RunInstances", "InstanceType": "c8i.2xlarge", "ImageId": transport.deployment["ami_id"],
@@ -152,7 +152,7 @@ class GuardedTransportTests(unittest.TestCase):
             call_ec2(**{"LaunchTemplate.Version": "$Latest"})
         self.upstream.assert_not_called()
         self.upstream.side_effect = [(200, {}, xml.encode()) for xml in (descriptor,
-            version.replace("</launchTemplateData>", "<userData>unexpected</userData></launchTemplateData>"))]
+            version.replace("<userData/>", "<userData>unexpected</userData>"))]
         with self.assertRaisesRegex(GuardDenied, "only resource tags"):
             call_ec2()
         self.assertEqual([parse_qs(call.args[6].decode())["Action"][0] for call in self.upstream.call_args_list],

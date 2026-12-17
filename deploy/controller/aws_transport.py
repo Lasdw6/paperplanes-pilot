@@ -423,7 +423,12 @@ class GuardedTransport:
                 or entries[0].findtext("{*}versionNumber") != version):
             raise GuardDenied("resource", "AWS could not verify the installation launch template version.")
         body = entries[0].find("{*}launchTemplateData")
-        if body is None or [item.tag.split("}")[-1] for item in body] != ["tagSpecificationSet"]:
+        if body is None:
+            raise GuardDenied("resource", "AWS did not return the installation launch template data.")
+        # EC2 can return a present but empty UserData field for a tags-only template.
+        fields = [item.tag.split("}")[-1] for item in body
+                  if not (item.tag.split("}")[-1] == "userData" and not item.text and not len(item) and not item.attrib)]
+        if fields != ["tagSpecificationSet"]:
             raise GuardDenied("resource", "The installation launch template may supply only resource tags.")
         allowed = {"network-interface"} if guided else set()
         if self.deployment["purchase"] == "spot":
