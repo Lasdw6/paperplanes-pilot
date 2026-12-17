@@ -64,6 +64,28 @@ class ProvisionerTests(unittest.TestCase):
                        "Resource": {"Fn::Sub": "arn:${AWS::Partition}:route53:::hostedzone/*"}}, status_policy)
         self.assertNotIn("pip install", script)
 
+    def test_private_acceptance_template_has_no_dns_or_acm_permissions(self):
+        private = {"hostname": "runtime.ppr-accept-12345678.test",
+                   "key_parameter": "/paperplanes/acceptance/ppr-accept-12345678/tls-key",
+                   "tag": "ppr-accept-12345678"}
+
+        def private_policies(deployment):
+            self.assertEqual(deployment["endpoint"]["certificate_mode"], "customer-tls")
+            policies = {key: {"Version": "2012-10-17", "Statement": []}
+                        for key in ("provisioner", "public_endpoint", "runtime_boundary", "backend")}
+            policies["provisioner"]["Statement"].append({"Effect": "Allow", "Action": "route53:CreateHostedZone", "Resource": "*"})
+            return policies
+
+        document = template(private_policies, PINS | {"test_private_endpoint": private},
+                            "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
+        rendered = json.dumps(document)
+        self.assertNotIn("route53:", rendered)
+        self.assertNotIn("acm:", rendered)
+        self.assertNotIn("AWS::Route53::HostedZone", rendered)
+        self.assertIn(private["key_parameter"], rendered)
+        self.assertEqual(document["Parameters"]["RuntimeHostname"]["AllowedValues"], [private["hostname"]])
+        self.assertEqual(document["Parameters"]["RuntimeInstanceType"]["AllowedValues"], ["c8i.2xlarge"])
+
     def test_pilot_release_is_verified_by_bytes_and_digest(self):
         payload = b"reviewed Pilot archive"
         artifact = {"version": f"v{PILOT_VERSION}", "bytes": len(payload), "sha256": sha256(payload).hexdigest()}

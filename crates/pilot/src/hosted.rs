@@ -1016,6 +1016,8 @@ mod tests {
     #[test]
     fn validates_both_console_signup_bundles_and_rejects_a_cross_tenant_signer_set() {
         use base64::{Engine, engine::general_purpose::STANDARD};
+        #[cfg(windows)]
+        use sha2::{Digest, Sha256};
         let fixture = include_str!("../../../contracts/onboarding-tenant-trust.ndjson");
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("enrollment.json");
@@ -1023,11 +1025,31 @@ mod tests {
         for line in fixture.lines() {
             let row: Value = serde_json::from_str(line).unwrap();
             let bytes = STANDARD.decode(row["bundle"].as_str().unwrap()).unwrap();
+            let fingerprint = row["sha256"].as_str().unwrap();
+            #[cfg(windows)]
+            let (bytes, windows_fingerprint) = {
+                assert_eq!(hex::encode(Sha256::digest(&bytes)), fingerprint);
+                let mut document: Value = serde_json::from_slice(&bytes).unwrap();
+                for field in [
+                    "state_file",
+                    "lifecycle_token_file",
+                    "customer_delete_token_file",
+                    "trust_admin_token_file",
+                ] {
+                    let relative = document[field].as_str().unwrap().trim_start_matches('/');
+                    document[field] = json!(directory.path().join(relative));
+                }
+                let bytes = serde_json::to_vec(&document).unwrap();
+                let fingerprint = hex::encode(Sha256::digest(&bytes));
+                (bytes, fingerprint)
+            };
+            #[cfg(windows)]
+            let fingerprint = windows_fingerprint.as_str();
             std::fs::write(&path, &bytes).unwrap();
             Hosted::check_pinned_enrollment(
                 &path,
                 row["account_id"].as_str().unwrap().into(),
-                row["sha256"].as_str().unwrap(),
+                fingerprint,
             )
             .unwrap();
             documents.push(serde_json::from_slice::<Value>(&bytes).unwrap());

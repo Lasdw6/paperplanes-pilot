@@ -7,12 +7,13 @@ import json
 import os
 from pathlib import Path
 import secrets
+import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
 from urllib.error import HTTPError
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 IMDS = "http://169.254.169.254/latest"
 STS_BODY = b"Action=GetCallerIdentity&Version=2011-06-15"
@@ -27,8 +28,13 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
-def request(url, limit, *, data=None, method=None, headers=None):
-    opener = build_opener(NoRedirects(), ProxyHandler({}))
+def request(url, limit, *, data=None, method=None, headers=None, ca_file=None):
+    handlers = [NoRedirects(), ProxyHandler({})]
+    if ca_file is not None:
+        if not url.startswith("https://"):
+            raise ValueError("a custom CA requires an HTTPS endpoint")
+        handlers.append(HTTPSHandler(context=ssl.create_default_context(cafile=ca_file)))
+    opener = build_opener(*handlers)
     with opener.open(Request(url, data=data, method=method, headers=headers or {}), timeout=20) as response:
         payload = response.read(limit + 1)
     if len(payload) > limit:
@@ -126,7 +132,8 @@ def enroll(config, csr):
     def exchange():
         proof = aws_proof(credentials, config["region"], payload, datetime.datetime.now(datetime.timezone.utc))
         return json.loads(request(config["origin"] + "/v0/bootstrap/aws", 8192,
-                                  data=encode(dict(payload, proof=proof)), headers={"Content-Type": "application/json"}))
+                                  data=encode(dict(payload, proof=proof)), headers={"Content-Type": "application/json"},
+                                  ca_file=config.get("gateway_ca")))
 
     response = exchange()
     if "enrollment_token" in response:
@@ -178,11 +185,12 @@ def install_identity(config, *, release_installer=install_release, operations=("
         f"PILOT_RUNTIME_OPERATE_TOKEN={secrets.token_hex(32)}\n"
         f"PILOT_RUNTIME_ADMIN_TOKEN={secrets.token_hex(32)}\n"
     ).encode())
+    gateway_ca = '\nca_cert = "gateway-ca.pem"' if config.get("gateway_ca") else ""
     atomic_write(CONF / "pilot.toml", f"""[identity]
 account_id = "{config['console_account']}"
 pilot_id = "{config['attempt']}"
 [console]
-url = "wss://{config['origin'].removeprefix('https://')}/v0"
+url = "wss://{config['origin'].removeprefix('https://')}/v0"{gateway_ca}
 client_cert = "pilot-client.pem"
 client_key = "pilot-client.key"
 client_ca_cert = "pilot-client-ca.pem"

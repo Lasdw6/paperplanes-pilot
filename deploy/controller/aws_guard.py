@@ -161,6 +161,16 @@ class AwsGuard:
         return self.aws(env, service, operation, args, resources=[value for value in args if EC2_RESOURCE.fullmatch(value)])
 
     def aws(self, env, service, operation, args, *, resources):
+        if self.config.get("aws_transport"):
+            from aws_transport import guarded_environment, isolated_command
+
+            with guarded_environment(self.config, self.private, env, self.caller) as scoped:
+                command = isolated_command(["aws", "--region", self.deployment["region"], service, operation, *args, "--output", "json"])
+                result = subprocess.run(command, env=scoped, check=False, capture_output=True,
+                                        text=True, timeout=45)
+            if result.returncode:
+                raise subprocess.CalledProcessError(result.returncode, [service, operation])
+            return json.loads(result.stdout or "{}")
         check_deployment(self.deployment, self.limits)
         # Capture IDs in memory. The AWS CLI debug stream can contain credentials,
         # request bodies and AWS responses and is never forwarded to a log sink.

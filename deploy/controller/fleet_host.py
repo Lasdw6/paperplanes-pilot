@@ -216,8 +216,9 @@ class Host:
     def remote(self, instance_id, action, host_key, payload=None):
         if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/=]{40,120}', host_key):
             raise ValueError('invalid host SSH key')
-        proxy = shlex.join([*self.aws_args, 'ssm', 'start-session', '--target', '%h', '--document-name',
-                           'AWS-StartSSHSession', '--parameters', 'portNumber=%p'])
+        proxy = shlex.join([self.gate['python'], str(Path(__file__).with_name('ssm_transport.py')), '%h']
+                           if self.gate.get('aws_transport') else [*self.aws_args, 'ssm', 'start-session', '--target', '%h',
+                           '--document-name', 'AWS-StartSSHSession', '--parameters', 'portNumber=%p'])
         remote = shlex.join(['sudo', '-n', '/usr/bin/python3', '-c', protected(str(REMOTE)), action])
         with tempfile.NamedTemporaryFile(mode='w', dir=STATE / 'private') as known:
             known.write(instance_id + ' ' + host_key + '\n')
@@ -226,7 +227,8 @@ class Host:
                                   '-o', 'IdentitiesOnly=yes', '-o', 'HostKeyAlgorithms=ssh-ed25519',
                                   '-o', 'UserKnownHostsFile=' + known.name, '-o', 'ProxyCommand=' + proxy,
                                   '-i', self.config['ssh_key'], 'ubuntu@' + instance_id, remote,
-                                  env=self.env, data=json.dumps(payload or {}), timeout=300))
+                                  env={**self.env, 'PPR_FLEET_CALLER': os.environ.get('PPR_FLEET_CALLER', 'controller')},
+                                  data=json.dumps(payload or {}), timeout=300))
 
     def activation_message(self, context, challenge):
         revision = context['revision']

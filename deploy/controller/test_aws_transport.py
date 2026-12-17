@@ -1,0 +1,81 @@
+import json
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock
+
+from aws_transport import GuardDenied, GuardedTransport
+
+
+class GuardedTransportTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.private = Path(scratch.name)
+        self.upstream = Mock(return_value=(200, {"x-amzn-requestid": "test-request-0001"}, b"{}"))
+        deployment = {"account_id": "123456789012", "region": "us-east-2", "instance_type": "c8i.2xlarge",
+                      "virtualization": "nested", "host_count": 1, "vpc_cidr": "10.40.0.0/16",
+                      "ami_id": "ami-1234567890abcdef0", "purchase": "on-demand",
+                      "state": {"bucket": "test-customer-state", "key": "installations/test/terraform.tfstate"}}
+        limits = {"regions": ["us-east-2"], "instance_types": ["c8i.2xlarge"], "max_hosts": 1,
+                  "vpc_cidr": deployment["vpc_cidr"], "required_tags": {"PaperplanesDeployment": "test"},
+                  "log_group": "/paperplanes/test/audit"}
+        config = {"deployment": deployment, "aws_guard": limits,
+                  "aws_transport": {"apply": ["ec2:DescribeInstances", "ec2:CreateVpc", "s3:GetObject", "ssm:StartSession"]}}
+        self.transport = GuardedTransport(config, self.private, "apply", "test-console-id", "fixture", upstream=self.upstream)
+        self.transport.role_credentials = Mock(return_value={"SessionToken": "temporary-test-value"})
+        self.transport.guard.audit = Mock()
+        self.transport.guard.deliver = Mock()
+
+    def test_denied_query_and_s3_operations_never_reach_aws(self):
+        for service, method, target, body in (
+            ("ec2", "POST", "/", b"Action=TerminateInstances&InstanceId.1=i-1234567890abcdef0"),
+            ("ec2", "POST", "/", b"Action=CreateVpc&CidrBlock=10.0.0.0%2F8"),
+            ("s3", "GET", "/another-bucket/installations/test/terraform.tfstate", b""),
+            ("ssm", "POST", "/", json.dumps({"Target": "i-1234567890abcdef0", "DocumentName": "AWS-StartPortForwardingSession"}).encode()),
+        ):
+            with self.subTest(service=service, body=body):
+                self.transport.guard.audit.reset_mock()
+                with self.assertRaises(GuardDenied):
+                    self.transport.dispatch(service, method, target, {"x-amz-target": "AmazonSSM.StartSession"}, body)
+                self.transport.guard.audit.assert_called_once()
+                self.assertEqual(self.transport.guard.audit.call_args.args[1], "deny")
+        self.upstream.assert_not_called()
+        self.transport.role_credentials.assert_not_called()
+
+    def test_each_permitted_request_emits_one_audit_record(self):
+        for service, method, target, body, operation in (
+            ("ec2", "POST", "/", b"Action=DescribeInstances", "ec2:DescribeInstances"),
+            ("s3", "GET", "/test-customer-state/installations/test/terraform.tfstate", b"", "s3:GetObject"),
+        ):
+            with self.subTest(operation=operation):
+                self.transport.guard.deliver.reset_mock()
+                self.upstream.reset_mock()
+                self.transport.dispatch(service, method, target, {}, body)
+                self.upstream.assert_called_once()
+                self.transport.guard.deliver.assert_called_once()
+                event, = self.transport.guard.deliver.call_args.args[0]
+                self.assertEqual((event["op"], event["guard_decision"], event["request_id"], event["result"]),
+                    (operation, "allow", "test-request-0001", "response"))
+                self.assertFalse(list((self.private / "aws-audit-outbox").glob("*.json")))
+
+    def test_private_runtime_key_is_scoped_to_decrypted_read_by_host_role(self):
+        transport = self.transport
+        name = "/paperplanes/acceptance/ppr-accept-12345678/tls-key"
+        transport.config["test_runtime_key_parameter"] = name
+        transport.config["teardown_parameter"] = "/paperplanes/test/teardown"
+        transport.config["aws_transport"]["host"] = ["ssm:GetParameter"]
+        transport.config["aws_transport"]["apply"].append("ssm:GetParameter")
+        headers = {"x-amz-target": "AmazonSSM.GetParameter"}
+        for phase, requested, decrypt in (("apply", name, True), ("host", name, False), ("host", name + "x", True)):
+            transport.phase = phase
+            with self.assertRaises(GuardDenied):
+                transport.dispatch("ssm", "POST", "/", headers,
+                                   json.dumps({"Name": requested, "WithDecryption": decrypt}).encode())
+        self.upstream.assert_not_called()
+        transport.phase = "host"
+        transport.dispatch("ssm", "POST", "/", headers, json.dumps({"Name": name, "WithDecryption": True}).encode())
+        self.upstream.assert_called_once()
+        event, = transport.guard.deliver.call_args.args[0]
+        self.assertEqual(event["op"], "ssm:GetParameter")
+        self.assertNotIn(name, json.dumps(event))

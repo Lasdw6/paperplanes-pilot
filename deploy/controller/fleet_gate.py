@@ -1,6 +1,7 @@
 """Customer-side gate for the pinned Paperplanes Terraform contract."""
 import argparse
 import configparser
+from contextlib import nullcontext
 import errno
 import fcntl
 import hashlib
@@ -114,9 +115,10 @@ def deployment_for(revision, config):
     if (network["mode"] != NETWORK_MODE or network["egress"] != "nat"
             or network["vpcCidr"] != local.get("vpc_cidr") or local.get("existing_network")):
         raise ValueError("this gate supports a new VPC with NAT")
-    if endpoint["mode"] == "public" and (endpoint["domain"] != local["endpoint"]["hostname"]
+    if (endpoint["mode"] == "public" or config.get("test_runtime_key_parameter")) and (
+            endpoint["domain"] != local["endpoint"]["hostname"]
             or endpoint.get("certificateArn") != local["endpoint"].get("public_certificate_arn")):
-        raise ValueError("public endpoint differs")
+        raise ValueError("endpoint differs")
     return {"deployment": local}
 
 
@@ -185,19 +187,24 @@ class Gate:
                "AWS_PAGER": "", "TF_IN_AUTOMATION": "1"}
         if self.config.get("bundled_module"):
             env["PYTHONPATH"] = str(aws_files.parent / "python")
-        identity = json.loads(run("aws", "--profile", role["profile"], "--region", self.config["deployment"]["region"],
-                                  "sts", "get-caller-identity", env=env, timeout=8))
+        identity = self.runner_identity(env)
         if identity["Account"] != self.config["deployment"]["account_id"] or not identity["Arn"].startswith(role["session_arn_prefix"] + "/"):
             raise ValueError("incorrect customer runner role")
         return env
 
     def approved_apply_environment(self, env, operation, exact):
         # Terraform and its AWS CLI helpers must use the same manifest-named STS session.
+        session = digest(exact)
+        if self.config.get("aws_transport"):
+            bound = {**env, "PPR_AWS_SESSION": session}
+            prefix = self.config["authority"]["apply"]["session_arn_prefix"]
+            if self.runner_identity(bound)["Arn"] != f"{prefix}/{session}":
+                raise ValueError("apply credentials did not use the approved manifest session")
+            return bound
         profile = env["AWS_PROFILE"]
         settings = configparser.ConfigParser(interpolation=None)
         with open(env["AWS_CONFIG_FILE"], encoding="utf-8") as source:
             settings.read_file(source)
-        session = digest(exact)
         settings[f"profile {profile}"]["role_session_name"] = session
         config = operation / "apply-aws-config"
         with config.open("w", encoding="utf-8") as destination:
@@ -211,33 +218,60 @@ class Gate:
             raise ValueError("apply credentials did not use the approved manifest session")
         return bound
 
+    def guarded_env(self, env):
+        if not self.config.get("aws_transport"):
+            return nullcontext(env)
+        from aws_transport import guarded_environment
+
+        caller = self.current["operation_id"] if self.current else "controller"
+        return guarded_environment(self.config, self.private, env, caller)
+
+    def aws(self, env, *args, **options):
+        with self.guarded_env(env) as scoped:
+            return subprocess.run(self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region",
+                                  self.config["deployment"]["region"], *args), env=scoped, capture_output=True, text=True, **options)
+
+    def scoped_command(self, *command):
+        if not self.config.get("aws_transport"):
+            return list(command)
+        from aws_transport import isolated_command
+
+        return isolated_command(command)
+
+    def runner_identity(self, env):
+        if self.config.get("aws_transport"):
+            return json.loads(self.aws(env, "sts", "get-caller-identity", "--output", "json", check=True, timeout=30).stdout)
+        return json.loads(run("aws", "--profile", env["AWS_PROFILE"], "--region", self.config["deployment"]["region"],
+                              "sts", "get-caller-identity", env=env, timeout=8))
+
     def check_iam(self):
         self.environment("plan")
         env = self.environment("apply")
         deployment = self.config["deployment"]
         tags = [{"ResourceType": "vpc", "Tags": [{"Key": "PaperplanesDeployment", "Value": deployment["name"]}]}]
-        answer = subprocess.run(
-            ["aws", "--profile", env["AWS_PROFILE"], "--region", deployment["region"], "ec2", "create-vpc",
-             "--cidr-block", deployment["vpc_cidr"], "--tag-specifications", json.dumps(tags), "--dry-run"],
-            env=env, capture_output=True, text=True, timeout=8, check=False,
-        )
+        answer = self.aws(env, "ec2", "create-vpc", "--cidr-block", deployment["vpc_cidr"],
+                          "--tag-specifications", json.dumps(tags), "--dry-run", timeout=30, check=False)
         if answer.returncode == 0 or "(DryRunOperation)" not in answer.stderr:
             raise ValueError("IAM did not authorize the deployment-tagged EC2 dry run")
         return "Scoped runner roles and EC2 VPC creation authorization verified"
 
     def runtime(self, env, *args):
         output = {"stderr": subprocess.PIPE} if args[0] == "verify-empty" else {}
-        if self.config.get("aws_guard") and args[0] == "apply-approved":
+        script = Path(__file__).with_name("provisioner_summary.py") if (
+            self.config.get("aws_guard") and args[0] == "summary") else "../deployment.py"
+        if not self.config.get("aws_transport") and self.config.get("aws_guard") and args[0] == "apply-approved":
             from aws_guard import AwsGuard
 
             guard = AwsGuard(self.config, self.private, self.current["operation_id"])
             command = [self.config.get("python", "python3"), "../deployment.py", "--profile", env["AWS_PROFILE"], *map(str, args)]
             return guard.audited_apply(command, env, self.root)
-        return run(self.config.get("python", "python3"), "../deployment.py", "--profile", env["AWS_PROFILE"], *map(str, args),
-                   cwd=self.root, env=env, **output)
+        with self.guarded_env(env) as scoped:
+            return run(*self.scoped_command(self.config.get("python", "python3"), script, "--profile", env["AWS_PROFILE"], *map(str, args)),
+                       cwd=self.root, env=scoped, **output)
 
     def terraform(self, env, *args):
-        return run("terraform", *args, cwd=self.root, env=env)
+        with self.guarded_env(env) as scoped:
+            return run(*self.scoped_command("terraform", *args), cwd=self.root, env=scoped)
 
     def state_version(self, env):
         raw = self.terraform(env, "state", "pull").strip()
@@ -328,9 +362,7 @@ class Gate:
         if not profile or not region:
             return False
         try:
-            response = subprocess.run(["aws", "--profile", profile, "--region", region,
-                                       "ec2", "describe-instances", "--instance-ids", instance_id, "--output", "json"],
-                                      env=env, capture_output=True, text=True, timeout=30)
+            response = self.aws(env, "ec2", "describe-instances", "--instance-ids", instance_id, "--output", "json", timeout=30)
         except subprocess.SubprocessError:
             return False
         if response.returncode != 0:
@@ -403,7 +435,8 @@ class Gate:
                 self.hook("preflight", raw)
             write(tfvars, json.loads(self.runtime(env, "compile-manifest", raw)))
             backend = operation / "backend.hcl"
-            backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner"))
+            backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner") +
+                               ("\nuse_path_style = true\n" if self.config.get("aws_transport") else ""))
             self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
             lineage, serial = self.state_version(env)
 
@@ -479,8 +512,7 @@ class Gate:
             return read(local) if local.exists() else None
         try:
             env = self.environment("plan")
-            result = run("aws", "--profile", env["AWS_PROFILE"], "--region", self.config["deployment"]["region"],
-                         "ssm", "get-parameter", "--name", parameter, "--output", "json", env=env, timeout=10)
+            result = self.aws(env, "ssm", "get-parameter", "--name", parameter, "--output", "json", timeout=30, check=True).stdout
             return json.loads(result)["Parameter"]["Value"]
         except subprocess.SubprocessError:
             return None
@@ -640,8 +672,9 @@ class Gate:
             if any(tags.get(key) != value for key, value in expected.items()):
                 return False
             if not address.get("AssociationId"):
-                run("aws", "--profile", env["AWS_PROFILE"], "--region", manifest["region"], "ec2", "release-address",
-                    "--allocation-id", allocation, env=env, timeout=30)
+                with self.guarded_env(env) as scoped:
+                    run(*self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", manifest["region"],
+                                             "ec2", "release-address", "--allocation-id", allocation), env=scoped, timeout=30)
                 break
             time.sleep(5)
         if self.describe_address(env, allocation) is not None or self.state_version(env) != version:
@@ -650,9 +683,7 @@ class Gate:
         return True
 
     def describe_address(self, env, allocation):
-        response = subprocess.run(["aws", "--profile", env["AWS_PROFILE"], "--region", self.config["deployment"]["region"],
-                                   "ec2", "describe-addresses", "--allocation-ids", allocation, "--output", "json"],
-                                  env=env, capture_output=True, text=True, timeout=30)
+        response = self.aws(env, "ec2", "describe-addresses", "--allocation-ids", allocation, "--output", "json", timeout=30)
         if response.returncode != 0 and "(InvalidAllocationID.NotFound)" in response.stderr:
             return None
         response.check_returncode()

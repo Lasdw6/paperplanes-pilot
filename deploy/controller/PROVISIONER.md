@@ -71,7 +71,9 @@ AWS account. `RuntimeVpcCidr` sets the private VPC. The saved plan must use the
 private host subnet and host security group created for that VPC. The guard checks
 the installation's `PaperplanesDeployment`, `Name` and `ppr.owner` tags, the
 regional tagged host inventory, and a persistent `MaxAppliesPerHour` limit. The
-default permits two approved apply attempts per hour. CFN updates to bootstrap
+default permits two approved apply attempts per hour. The default AWS mutation
+rate is 300 requests per minute, shared across processes by the controller.
+CFN updates to bootstrap
 pin values should be reviewed as controller replacements.
 
 The stack binds the IAM runner's launch permissions to the selected type, region,
@@ -79,15 +81,35 @@ AMI and installation tags. Terraform uses separate plan and apply roles. The
 controller role alone can write to the `controller` audit stream. The Console
 links to `/paperplanes/<stack-name>/audit`. `AuditRetentionDays` defaults to 30.
 
-Audit records contain `time_ms`, `op`, `request_id`, `resource_ids`,
-`guard_decision`, `caller`, `error_code` and `result`. The caller is the Console
-fleet operation UUID. A rejected request has a guard code and no AWS request ID.
-The stream records guard checks and AWS responses observed in the pinned
-Terraform provider's apply diagnostics. The controller extracts allowlisted
-metadata in memory and discards the diagnostic text. Provider observations do
-not cover every Terraform backend request, host handoff request, or interrupted
-provider process. The runtime API and AWS-side guard coverage for those calls
-remains separate from the apply check.
+Terraform, its S3 backend, and the controller's AWS CLI use loopback SDK
+endpoints. The controller checks each operation against the applicable IAM
+role's action list before it signs and sends the request. It checks the exact
+S3 state and lock keys, the configured region, and the launch type, AMI,
+count, network and tags. Terraform and the AWS CLI run with synthetic
+credentials in a systemd scope that can reach only loopback. Bootstrap verifies
+that the scope blocks access to EC2 metadata. Terraform providers are fetched
+into a local mirror before the scope starts. The runtime keeps the pinned
+Terraform lock file.
+
+Session Manager control requests use the same broker. The plugin uses a
+single-use loopback WebSocket that forwards only the AWS-returned session at
+the regional `ssmmessages` endpoint. The SSH host key still authenticates the
+runtime. The broker retains the input, credentials and AWS responses in memory.
+The audit event contains `time_ms`, `op`, `request_id`, `resource_ids`,
+`guard_decision`, `caller`, `error_code`, and `result`. The caller is the Console
+fleet operation UUID when a fleet operation is active. Brokered requests also
+have an `event_id` and a local outbox entry so the audit event survives an
+interrupted response or CloudWatch delivery. CloudWatch consumers can deduplicate
+delivery retries by `event_id`.
+
+The broker uses IMDSv2 to get its own identity. The audit stream writer has
+access to the one stream and its delivery calls end the audit chain. It cannot
+audit its own write recursively. AWS CloudFormation performs stack creation
+and AWS's SSM Agent on the runtime maintains its service channels using its
+dedicated IAM role. Those managed service calls occur outside the controller.
+During Connect, the Console sends the STS proof and describes the role-only
+stack before a controller or its CloudWatch stream exists. Setup verification
+and launch evidence reads from Console use the separate stack status role.
 
 The runtime Pilot policy advertises sandbox creation for the pinned profile.
 The hosted controller path checks the locally enrolled host and profile
@@ -172,6 +194,9 @@ a release pins JSON document with these fields:
 - Optional `instance_types` mapping reviewed instance types to `nested` or
   `metal`. Include the default `deployment.instance_type` and verify each type
   is priced by the pinned runtime module and the Console catalog.
+  The On-Demand C8i defaults include `c8i.2xlarge` and `c8i.4xlarge`. The
+  16 GiB instance uses the pinned agent profile with `start.pool_size=2` before
+  runtime installation. Its Ohio compute price is $0.37484 per hour.
 - `deployment` with the fixed runtime contract fields. Include contract version
   1, host count 1, instance type, virtualization, purchase, sandbox volume and
   capacity, VPC CIDR, management and guest egress, runtime and Pilot artifact
@@ -195,15 +220,29 @@ before uploading. The installer verifies the bundle, the inner Pilot
 archive and Terraform against their respective pins. The bundle includes
 the hash-pinned Linux Python wheels' contents for manifest validation.
 
-For a disposable acceptance run, render with `--test-origin` pointing to an
-isolated console's Pilot gateway with end-to-end mTLS. Use AWS profile
-`pprplanes` in `us-east-2`, a run-specific `ppr.test` tag and a separate
-`test.run.paperplanes.sh` or `run-test.paperplanes.sh` DNS namespace.
-Exercise readiness, preflight, passkey approval, hosted API create with the
-customer key and direct runtime exec. Record the time from stack launch to the
-first command. Use trap-based cleanup and include the controller in the
-16 On-Demand vCPU budget. Verify Cloudflare has zero test delegation records and add
-that evidence to the generated AWS cleanup audit after the approved teardown.
+For a disposable acceptance run in the `pprplanes` profile and `us-east-2`,
+use a dedicated tagged `t3.small` for the Console and gateway. Allow inbound
+TCP 443 to the gateway and restrict the separate Console HTTPS port to the
+operator's IPv4 address. Set `--test-origin` to the instance's EC2 public DNS
+name and `--test-gateway-ca` to the public CA certificate that signed its TLS
+certificate. The controller and host still use their separate mTLS client
+identities.
+
+Use `--test-run ppr-accept-<eight-hex-digits>` and
+`--test-private-runtime-certificate` with a server certificate for
+`runtime.<run>.test` signed by the same CA. Store its key in the run's
+SecureString at `/paperplanes/acceptance/<run>/tls-key`. The controller's
+scoped HostRole reads the key through the guarded transport, and the runtime
+uses local name resolution inside its VPC. From an SSM session on that host,
+exercise sandbox create, exec, files and delete with the test CA. The private
+test template grants no Route 53 or ACM permissions. Public HTTPS and managed
+DNS are outside this run's scope.
+
+Record timings from Connect to the first sandbox. Tag test resources
+`ppr.test=<run>`. The 12 On-Demand vCPU limit covers the staging `t3.small`,
+one `t3.small` controller and one `c8i.2xlarge` runtime. Use trap-based cleanup
+and audit `us-east-2`, `us-east-1` and `us-west-2`, including the staging
+network, keys, certificates and parameter.
 
 See [FLEET.md](FLEET.md) for the manual controller and recovery procedures.
 

@@ -40,8 +40,8 @@ ELB_READS = ["DescribeListeners", "DescribeListenerAttributes", "DescribeListene
              "DescribeLoadBalancerAttributes", "DescribeRules", "DescribeSSLPolicies", "DescribeTags",
              "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth"]
 FILES = (
-    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_artifact.py", "aws_guard.py", "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
-    "fleet_host_remote.py", "fleet_host_bootstrap.sh", "managed_dns.py", "pilot-controller-imds.service",
+    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
+    "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
 )
 
@@ -114,6 +114,74 @@ def external_module(root, commit):
     return subprocess.check_output(["git", "-C", str(root), "archive", commit, "deploy/terraform/aws"])
 
 
+def with_small_profile(module_tar, default_profile):
+    profile = json.loads(default_profile)
+    if profile["id"] != "agent" or profile["start"]["mode"] != "warm":
+        raise ValueError("the pinned runtime must supply the warm agent profile")
+    profile["start"]["pool_size"] = 2
+    marker = b'      ], var.deployment.purchase == "spot" ? ['
+    insert = b'''    ], var.deployment.instance_type == "c8i.2xlarge" ? [{
+      path        = "/etc/paperplanes/profiles/agent.json"
+      permissions = "0644"
+      encoding    = "b64"
+      content     = filebase64("${path.module}/host/agent-16gib.json")
+    }] : [], var.deployment.purchase == "spot" ? ['''
+    result = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(module_tar)) as supplied, tarfile.open(fileobj=result, mode="w") as bundle:
+        modified = False
+        for entry in supplied:
+            payload = supplied.extractfile(entry).read() if entry.isfile() else None
+            if entry.name == "deploy/terraform/aws/compute.tf":
+                if payload.count(marker) != 1:
+                    raise ValueError("the pinned compute template changed its cloud-init structure")
+                payload = payload.replace(marker, insert)
+                entry.size = len(payload)
+                modified = True
+            bundle.addfile(entry, io.BytesIO(payload) if payload is not None else None)
+        if not modified:
+            raise ValueError("the pinned module lacks its compute template")
+        document = json.dumps(profile, sort_keys=True, separators=(",", ":")).encode()
+        entry = tarfile.TarInfo("deploy/terraform/aws/host/agent-16gib.json")
+        entry.size = len(document)
+        bundle.addfile(entry, io.BytesIO(document))
+    return result.getvalue()
+
+
+def with_private_test_endpoint(module_tar, run):
+    changes = {
+        "endpoint.tf": [
+            (b'count = !local.public && var.deployment.endpoint.private_zone_id == null ? 1 : 0', b'count = 0'),
+            (b'count   = local.public ? 0 : 1', b'count   = 0'),
+        ],
+        "outputs.tf": [(b'aws_route53_record.private[0].zone_id', b'null')],
+        "network.tf": [
+            (b'{ PaperplanesDeployment = local.name }', b'{ PaperplanesDeployment = local.name, "ppr.test" = "' + run.encode() + b'" }'),
+        ],
+        "compute.tf": [
+            (b'runcmd = [["/usr/local/sbin/paperplanes-bootstrap"]]',
+             b'runcmd = [["sh", "-c", "echo 127.0.0.1 ${local.hostname} >> /etc/hosts"], ["/usr/local/sbin/paperplanes-bootstrap"]]'),
+        ],
+        "deployment.py": [
+            (b'for zone in aws(region, "route53", "list-hosted-zones")["HostedZones"]}',
+             b'for zone in aws(region, "route53", "list-hosted-zones")["HostedZones"]} if ids.get("aws_route53_zone") or before["records"] else set()'),
+        ],
+    }
+    result = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(module_tar)) as source, tarfile.open(fileobj=result, mode="w") as target:
+        for item in source:
+            payload = source.extractfile(item).read() if item.isfile() else None
+            path = item.name.removeprefix("deploy/terraform/aws/")
+            for before, after in changes.pop(path, ()):
+                if payload.count(before) != 1:
+                    raise ValueError("the reviewed runtime private endpoint module has changed")
+                payload = payload.replace(before, after)
+                item.size = len(payload)
+            target.addfile(item, io.BytesIO(payload) if payload is not None else None)
+    if changes:
+        raise ValueError("the reviewed runtime module lacks private endpoint files")
+    return result.getvalue()
+
+
 def load_policy(module_tar):
     with tarfile.open(fileobj=io.BytesIO(module_tar)) as module:
         source = module.extractfile("deploy/terraform/aws/provisioning_policy.py").read()
@@ -145,13 +213,17 @@ def vendor_python(target):
     return files
 
 
-def bundle(output, module_tar, pins, pilot, plugin):
+def bundle(output, module_tar, pins, pilot, plugin, gateway_ca=None, runtime_certificate=None):
     files = {name: (HERE / name).read_bytes() for name in FILES}
     files["pilot-fleet-gate.service"] = files["pilot-fleet-gate.service"].replace(
         b"/usr/bin/python3 ", b"/usr/bin/python3.12 ").replace(
             b"[Unit]\n", b"[Unit]\nRequires=pilot-controller-imds.service\nAfter=pilot-controller-imds.service\n", 1)
     files.update({"runtime-module.tar": module_tar, "release.json": json.dumps(pins, sort_keys=True).encode(),
                   ARCHIVE: pilot, "session-manager-plugin.rpm": plugin.read_bytes()})
+    if gateway_ca is not None:
+        files["gateway-ca.pem"] = gateway_ca
+    if runtime_certificate is not None:
+        files["runtime-certificate.pem"] = runtime_certificate
     with tempfile.TemporaryDirectory() as scratch:
         files.update(vendor_python(Path(scratch)))
     with output.open("wb") as destination, gzip.GzipFile(fileobj=destination, filename="", mtime=0) as archive:
@@ -170,10 +242,12 @@ def installation_name():
 
 
 def role_policies(runtime_policies, pins):
+    private = pins.get("test_private_endpoint")
     deployment = pins["deployment"] | {
         "name": NAME, "owner": OWNER, "account_id": ACCOUNT, "region": REGION, "ami_id": AMI,
         "runtime_permissions_boundary_arn": f"arn:aws:iam::{ACCOUNT}:policy/{NAME}-runtime-boundary",
-        "endpoint": {"mode": "public", "hostname": HOST, "certificate_mode": "acm-dns", "public_zone_id": ZONE},
+        "endpoint": ({"mode": "private", "hostname": HOST, "certificate_mode": "customer-tls"} if private else
+                     {"mode": "public", "hostname": HOST, "certificate_mode": "acm-dns", "public_zone_id": ZONE}),
         "state": {"bucket": BUCKET, "key": f"installations/{NAME}/terraform.tfstate", "region": REGION, "use_lockfile": True},
     }
 
@@ -230,6 +304,8 @@ def role_policies(runtime_policies, pins):
 
     rendered = runtime_policies(deployment)
     runner = rendered["provisioner"]["Statement"]
+    if private:
+        runner = subset(runner, lambda action: not action.startswith("route53:"))
     endpoint = rendered["public_endpoint"]["Statement"]
     backend = rendered["backend"]["Statement"]
     host_access = [allow("servicequotas:GetServiceQuota", "*", {"StringEquals": {"aws:RequestedRegion": REGION}}),
@@ -241,13 +317,18 @@ def role_policies(runtime_policies, pins):
                    allow("ssm:SendCommand", f"arn:aws:ssm:{REGION}::document/AWS-RunShellScript"),
                    allow("ssm:GetCommandInvocation", "*", {"StringEquals": {"aws:RequestedRegion": REGION}})]
     host_access += subset(runner, lambda action: action == "ec2:Describe*" or action.startswith(("ssm:", "ssmmessages:")))
-    host_access.append(allow("route53:GetHostedZone", f"arn:aws:route53:::hostedzone/{ZONE}"))
+    if private:
+        host_access.append(allow("ssm:GetParameter", f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter{private['key_parameter']}"))
+    else:
+        host_access.append(allow("route53:GetHostedZone", f"arn:aws:route53:::hostedzone/{ZONE}"))
     teardown_parameter = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter/paperplanes/{NAME}/teardown"
     plan = backend + subset(runner + endpoint, reads) + [allow("ssm:GetParameter", teardown_parameter)]
     apply = backend + subset(runner + endpoint, lambda action: not action.startswith(("ssm:", "ssmmessages:")))
-    apply.append(allow("acm:DeleteCertificate", f"arn:aws:acm:{REGION}:{ACCOUNT}:certificate/*",
-                       {"StringEquals": {"aws:ResourceTag/PaperplanesDeployment": NAME}}))
-    linked_roles = [("elasticloadbalancing.amazonaws.com", "AWSServiceRoleForElasticLoadBalancing")]
+    linked_roles = []
+    if not private:
+        apply.append(allow("acm:DeleteCertificate", f"arn:aws:acm:{REGION}:{ACCOUNT}:certificate/*",
+                           {"StringEquals": {"aws:ResourceTag/PaperplanesDeployment": NAME}}))
+        linked_roles.append(("elasticloadbalancing.amazonaws.com", "AWSServiceRoleForElasticLoadBalancing"))
     if deployment["purchase"] == "spot":
         linked_roles.append(("spot.amazonaws.com", "AWSServiceRoleForEC2Spot"))
     for service, role_name in linked_roles:
@@ -270,6 +351,7 @@ def role_policies(runtime_policies, pins):
 
 
 def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN):
+    private = pins.get("test_private_endpoint")
     url = urlsplit(bundle_url)
     if (url.scheme != "https" or not url.hostname or url.username or url.fragment
             or not re.fullmatch(r"[A-Za-z0-9._~/%?=+&:-]+", bundle_url)
@@ -287,13 +369,18 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     }
     result["Parameters"].update({name: {"Type": "String", "AllowedPattern": rule} for name, rule in params.items()})
     baseline = pins["deployment"]["instance_type"]
-    instance_types = pins.get("instance_types", {baseline: pins["deployment"].get("virtualization", "nested")})
+    default_types = {baseline: pins["deployment"].get("virtualization", "nested")}
+    if baseline in {"c8i.2xlarge", "c8i.4xlarge"} and pins["deployment"]["purchase"] == "on-demand":
+        default_types.update({"c8i.2xlarge": "nested", "c8i.4xlarge": "nested"})
+    instance_types = pins.get("instance_types", default_types)
     if baseline not in instance_types or any(not supported_instance(kind, mode) for kind, mode in instance_types.items()):
         raise ValueError("configure reviewed nested c8i/m8i/r8i or metal instance types")
     result["Parameters"].update({
-        "RuntimeInstanceType": {"Type": "String", "Default": baseline, "AllowedValues": sorted(instance_types)},
+        "RuntimeInstanceType": {"Type": "String", "Default": "c8i.2xlarge" if "c8i.2xlarge" in instance_types else baseline,
+                                "AllowedValues": sorted(instance_types)},
         "AllowedAmiOwners": {"Type": "CommaDelimitedList", "Default": "099720109477", "AllowedPattern": "[0-9]{12}"},
         "MaxAppliesPerHour": {"Type": "Number", "Default": 2, "MinValue": 1, "MaxValue": 10},
+        "MaxAwsMutationsPerMinute": {"Type": "Number", "Default": 300, "MinValue": 1, "MaxValue": 300},
         "AuditRetentionDays": {"Type": "Number", "Default": 30, "AllowedValues": [14, 30, 90, 180, 365]},
         "RuntimeVpcCidr": {"Type": "String", "Default": pins["deployment"].get("vpc_cidr", "10.40.0.0/16"),
                            "AllowedPattern": r"(?:[0-9]{1,3}\.){3}[0-9]{1,3}/(?:1[6-9]|2[0-8])"},
@@ -367,6 +454,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "zone_id": "${RuntimePublicZoneId}", "zones": "${RuntimeZones}", "endpoint_mode": "${RuntimeEndpointMode}",
         "instance_type": "${RuntimeInstanceType}", "virtualization": "${RuntimeVirtualization}", "audit_log": "${ControllerAuditLog}",
         "ami_owners": "${AmiOwners}", "applies_per_hour": "${MaxAppliesPerHour}", "vpc_cidr": "${RuntimeVpcCidr}",
+        "mutations_per_minute": "${MaxAwsMutationsPerMinute}",
     }
     script = LOADER.replace("@CONFIG@", json.dumps(config)).replace("@URL@", bundle_url)
     script = script.replace("@SHA@", bundle_sha).replace("@SIZE@", str(bundle_size))
@@ -391,6 +479,17 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "RuntimeAmiId": {"Value": {"Fn::FindInMap": ["RuntimeImages", ref("AWS::Region"), "ImageId"]}},
         "ManagedRuntimeZoneId": {"Condition": "ManagedDns", "Value": ref("ManagedRuntimeZone")},
     })
+    if private:
+        result["Parameters"]["RuntimeHostname"] = {"Type": "String", "AllowedValues": [private["hostname"]]}
+        result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "private", "AllowedValues": ["private"]}
+        result["Parameters"]["RuntimeZones"]["AllowedPattern"] = "us-east-2[a-z]"
+        result["Parameters"]["PublicZoneId"]["AllowedPattern"] = "^$"
+        result["Parameters"]["RuntimeInstanceType"]["AllowedValues"] = ["c8i.2xlarge"]
+        del result["Rules"]["Endpoint"], result["Conditions"], resources["ManagedRuntimeZone"]
+        del result["Outputs"]["ManagedRuntimeZoneId"]
+        status_policy[:] = [statement for statement in status_policy if statement["Action"] != "route53:GetHostedZone"]
+        substitutions = launch["UserData"]["Fn::Base64"]["Fn::Sub"][1]
+        substitutions["RuntimePublicZoneId"] = ""
     return result
 
 
@@ -407,9 +506,21 @@ def main():
     parser.add_argument("--bundle-url", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--test-origin", default=ORIGIN)
+    parser.add_argument("--test-gateway-ca", type=Path)
+    parser.add_argument("--test-private-runtime-certificate", type=Path)
+    parser.add_argument("--test-run")
     parser.add_argument("--publish-template", metavar="s3://BUCKET/KEY")
     args = parser.parse_args()
+    ca = None
+    if args.test_gateway_ca:
+        if args.test_origin == ORIGIN or args.publish_template:
+            parser.error("a test gateway CA requires a separate origin and a local template")
+        ca = args.test_gateway_ca.read_bytes()
+        if len(ca) > 16_384 or not re.fullmatch(rb"(?:-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*)+", ca):
+            parser.error("use a PEM bundle containing only CA certificates")
     pins = json.loads(args.release_pins.read_bytes()) | {"module_commit": args.runtime_commit}
+    if "test_private_endpoint" in pins:
+        parser.error("test endpoint settings must come from the dedicated acceptance flags")
     runtime = pins["deployment"]["runtime"]
     host_pilot = pins["deployment"]["pilot"]
     if (runtime["tag"] != "v0.1.0-alpha.17" or not re.fullmatch(r"[0-9a-f]{64}", runtime["checksums_sha256"])
@@ -419,9 +530,36 @@ def main():
     # A build cannot substitute authenticated draft assets or locally built binaries.
     pilot = download(pin_from(pins))
     module = external_module(args.runtime_tree, args.runtime_commit)
+    runtime_policies = load_policy(module)
+    if not re.fullmatch(r"[0-9a-f]{40}", runtime["commit"]):
+        parser.error("the runtime release requires a full commit pin")
+    profile = subprocess.check_output(["git", "-C", str(args.runtime_tree), "show", runtime["commit"] + ":profiles/agent.json"])
+    module = with_small_profile(module, profile)
+    runtime_certificate = None
+    if args.test_private_runtime_certificate or args.test_run:
+        if (ca is None or not args.test_private_runtime_certificate or not args.test_run
+                or not re.fullmatch(r"ppr-accept-[0-9a-f]{8}", args.test_run)
+                or pins["deployment"]["purchase"] != "on-demand"
+                or pins["deployment"]["instance_type"] not in {"c8i.2xlarge", "c8i.4xlarge"}
+                or "c8i.2xlarge" not in pins.get("instance_types", {"c8i.2xlarge": "nested"})
+                or "us-east-2" not in pins["runtime_amis"]):
+            parser.error("private acceptance needs a run ID, a separate gateway CA, a runtime certificate and Ohio On-Demand pins")
+        hostname = f"runtime.{args.test_run}.test"
+        subprocess.run(["openssl", "verify", "-CAfile", str(args.test_gateway_ca), "-verify_hostname", hostname,
+                        str(args.test_private_runtime_certificate)], check=True)
+        runtime_certificate = args.test_private_runtime_certificate.read_bytes()
+        pins["test_private_endpoint"] = {"hostname": hostname, "key_parameter": f"/paperplanes/acceptance/{args.test_run}/tls-key",
+                                         "tag": args.test_run}
+        module = with_private_test_endpoint(module, args.test_run)
+    policies = role_policies(runtime_policies, pins)
+    pins["aws_transport"] = {
+        role.lower(): sorted({action for document in policies[role] for statement in document["Statement"]
+                             for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])})
+        for role in ("Plan", "Apply", "Host")
+    }
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm)
-    manifest = template(load_policy(module), pins, args.bundle_url, sha256(payload).hexdigest(), len(payload), args.test_origin)
+    payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate)
+    manifest = template(runtime_policies, pins, args.bundle_url, sha256(payload).hexdigest(), len(payload), args.test_origin)
     output = args.output_dir / "controller.json"
     output.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
     if args.publish_template:
