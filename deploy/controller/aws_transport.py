@@ -232,7 +232,8 @@ class GuardedTransport:
                 pass
             else:
                 fields = {"instanceId", "imageId", "vpcId", "subnetId", "groupId", "internetGatewayId", "natGatewayId",
-                          "routeTableId", "allocationId", "volumeId", "networkInterfaceId", "keyPairId", "securityGroupRuleId"}
+                          "routeTableId", "allocationId", "volumeId", "networkInterfaceId", "keyPairId", "securityGroupRuleId",
+                          "launchTemplateId"}
                 returned = {item.text for item in root.iter()
                             if item.tag.split("}")[-1] in fields and item.text and EC2_RESOURCE.fullmatch(item.text)}
                 event["resource_ids"] = sorted(set(resources) | returned)[:100]
@@ -373,8 +374,8 @@ class GuardedTransport:
             raise GuardDenied("host_count", "The controller may launch one instance per operation.")
         if self.deployment["virtualization"] == "nested" and parameters.get("CpuOptions.NestedVirtualization") != "enabled":
             raise GuardDenied("instance_type", "EC2 must enable nested virtualization.")
-        if self.deployment["purchase"] == "on-demand" and any(key.startswith(("InstanceMarketOptions.", "LaunchTemplate.")) for key in parameters):
-            raise GuardDenied("instance_type", "The approved On-Demand launch cannot change its market or launch template.")
+        if self.deployment["purchase"] == "on-demand" and any(key.startswith("InstanceMarketOptions.") for key in parameters):
+            raise GuardDenied("instance_type", "The approved On-Demand launch cannot change its market.")
         for prefix, resource in tags_by_type(parameters).items():
             if resource != "instance":
                 continue
@@ -384,11 +385,14 @@ class GuardedTransport:
                 break
         else:
             raise GuardDenied("required_tags", "EC2 must apply the installation tags at launch.")
+        if any(key.startswith("LaunchTemplate.") for key in parameters):
+            self.validate_launch_template(parameters)
         interfaces = {key.removesuffix(".SubnetId") for key in parameters if re.fullmatch(r"NetworkInterface\.\d+\.SubnetId", key)}
         groups = sorted({value for key, value in parameters.items() if re.fullmatch(r"(?:NetworkInterface\.\d+\.)?SecurityGroupId\.\d+", key)})
         subnet = parameters.get("SubnetId") or (parameters[next(iter(interfaces)) + ".SubnetId"] if len(interfaces) == 1 else None)
         if (not subnet or not re.fullmatch(r"subnet-[0-9a-f]{8,17}", subnet) or len(groups) != 1
                 or not re.fullmatch(r"sg-[0-9a-f]{8,17}", groups[0]) or len(interfaces) > 1
+                or any(key.startswith("SecondaryInterface.") or key.endswith(".NetworkInterfaceId") for key in parameters)
                 or any(key.endswith(".AssociatePublicIpAddress") and value != "false" for key, value in parameters.items())):
             raise GuardDenied("network", "EC2 must launch in one private subnet and one approved security group.")
         self.validate_launch_network(subnet, groups[0])
@@ -399,6 +403,38 @@ class GuardedTransport:
             if self.launch_token is not None and self.launch_token != token:
                 raise GuardDenied("host_count", "This approved controller operation already dispatched a launch.")
             self.launch_token = token
+
+    def validate_launch_template(self, parameters):
+        template = parameters.get("LaunchTemplate.LaunchTemplateId", "")
+        version = parameters.get("LaunchTemplate.Version", "")
+        fields = {key for key in parameters if key.startswith("LaunchTemplate.")}
+        if (not re.fullmatch(r"lt-[0-9a-f]{17}", template) or not re.fullmatch(r"[1-9][0-9]{0,8}", version)
+                or fields != {"LaunchTemplate.LaunchTemplateId", "LaunchTemplate.Version"}):
+            raise GuardDenied("resource", "EC2 requires the installation launch template's numeric version.")
+        resource = self.ec2_inventory("DescribeLaunchTemplates", "LaunchTemplateId.1", template, "launchTemplates/item")
+        guided = self.deployment.get("contract_version") is not None
+        name = self.deployment["name"] + ("-network" if guided else "-spot")
+        if resource.findtext("launchTemplateId") != template or resource.findtext("launchTemplateName") != name:
+            raise GuardDenied("resource", "EC2 must use the installation's own launch template.")
+        status, document = self.query("ec2", "DescribeLaunchTemplateVersions", "2016-11-15",
+                                      LaunchTemplateId=template, **{"LaunchTemplateVersion.1": version})
+        entries = document.findall("{*}launchTemplateVersionSet/{*}item")
+        if (status != 200 or len(entries) != 1 or entries[0].findtext("{*}launchTemplateId") != template
+                or entries[0].findtext("{*}versionNumber") != version):
+            raise GuardDenied("resource", "AWS could not verify the installation launch template version.")
+        body = entries[0].find("{*}launchTemplateData")
+        if body is None or [item.tag.split("}")[-1] for item in body] != ["tagSpecificationSet"]:
+            raise GuardDenied("resource", "The installation launch template may supply only resource tags.")
+        allowed = {"network-interface"} if guided else set()
+        if self.deployment["purchase"] == "spot":
+            allowed.add("spot-instances-request")
+        specifications = body.findall("{*}tagSpecificationSet/{*}item")
+        if len(specifications) != len(allowed) or {item.findtext("{*}resourceType") for item in specifications} != allowed:
+            raise GuardDenied("required_tags", "The installation launch template has unexpected tag specifications.")
+        for specification in specifications:
+            tags = {tag.findtext("{*}key"): tag.findtext("{*}value") for tag in specification.findall("{*}tagSet/{*}item")}
+            if any(tags.get(key) != value for key, value in self.guard.limits["required_tags"].items()):
+                raise GuardDenied("required_tags", "The installation launch template must apply the required tags.")
 
     def validate_launch_network(self, subnet, group):
         host_subnet = self.ec2_inventory("DescribeSubnets", "SubnetId.1", subnet, "subnetSet/item")

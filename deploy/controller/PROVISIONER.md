@@ -85,7 +85,9 @@ Terraform, its S3 backend, and the controller's AWS CLI use loopback SDK
 endpoints. The controller checks each operation against the applicable IAM
 role's action list before it signs and sends the request. It checks the exact
 S3 state and lock keys, the configured region, and the launch type, AMI,
-count, network and tags. Terraform and the AWS CLI run with synthetic
+count, network and tags. The launch template must be a numbered version
+owned by the installation and may supply only the required resource tags.
+Terraform and the AWS CLI run with synthetic
 credentials in a systemd scope that can reach only loopback. Bootstrap verifies
 that the scope blocks access to EC2 metadata. Terraform providers are fetched
 into a local mirror before the scope starts. The runtime keeps the pinned

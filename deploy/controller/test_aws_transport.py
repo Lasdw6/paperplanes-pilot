@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import Mock
+from urllib.parse import parse_qs, urlencode
 
 from aws_transport import GuardDenied, GuardedTransport
 
@@ -120,3 +121,44 @@ class GuardedTransportTests(unittest.TestCase):
         self.transport.dispatch("ec2", "POST", "/", {}, b"Action=DescribeInstances&Filter.1.Name=instance-state-name")
         event, = self.transport.guard.deliver.call_args.args[0]
         self.assertEqual(event["resource_ids"], [])
+
+    def test_run_instances_accepts_only_the_tag_template_for_the_installation(self):
+        transport = self.transport
+        transport.deployment.update(name="test", contract_version=1)
+        transport.config["aws_transport"]["apply"].extend(("ec2:RunInstances", "ec2:DescribeLaunchTemplates",
+                                                          "ec2:DescribeLaunchTemplateVersions"))
+        transport.validate_launch_network = Mock()
+        template = "lt-0123456789abcdef0"
+        arn_tags = "<tagSet><item><key>PaperplanesDeployment</key><value>test</value></item></tagSet>"
+        descriptor = (f"<DescribeLaunchTemplatesResponse><launchTemplates><item><launchTemplateId>{template}</launchTemplateId>"
+                      f"<launchTemplateName>test-network</launchTemplateName>{arn_tags}</item></launchTemplates></DescribeLaunchTemplatesResponse>")
+        version = (f"<DescribeLaunchTemplateVersionsResponse><launchTemplateVersionSet><item><launchTemplateId>{template}</launchTemplateId>"
+                   f"<versionNumber>1</versionNumber><launchTemplateData><tagSpecificationSet><item>"
+                   f"<resourceType>network-interface</resourceType>{arn_tags}</item></tagSpecificationSet>"
+                   "</launchTemplateData></item></launchTemplateVersionSet></DescribeLaunchTemplateVersionsResponse>")
+        parameters = {"Action": "RunInstances", "InstanceType": "c8i.2xlarge", "ImageId": transport.deployment["ami_id"],
+                      "MinCount": 1, "MaxCount": 1, "CpuOptions.NestedVirtualization": "enabled",
+                      "LaunchTemplate.LaunchTemplateId": template, "LaunchTemplate.Version": "1",
+                      "NetworkInterface.1.SubnetId": "subnet-0123456789abcdef0",
+                      "NetworkInterface.1.SecurityGroupId.1": "sg-0123456789abcdef0",
+                      "NetworkInterface.1.AssociatePublicIpAddress": "false", "ClientToken": "approved-launch",
+                      "TagSpecification.1.ResourceType": "instance", "TagSpecification.1.Tag.1.Key": "PaperplanesDeployment",
+                      "TagSpecification.1.Tag.1.Value": "test"}
+
+        def call_ec2(**changes):
+            return transport.dispatch("ec2", "POST", "/", {}, urlencode(parameters | changes).encode())
+
+        with self.assertRaisesRegex(GuardDenied, "numeric version"):
+            call_ec2(**{"LaunchTemplate.Version": "$Latest"})
+        self.upstream.assert_not_called()
+        self.upstream.side_effect = [(200, {}, xml.encode()) for xml in (descriptor,
+            version.replace("</launchTemplateData>", "<userData>unexpected</userData></launchTemplateData>"))]
+        with self.assertRaisesRegex(GuardDenied, "only resource tags"):
+            call_ec2()
+        self.assertEqual([parse_qs(call.args[6].decode())["Action"][0] for call in self.upstream.call_args_list],
+                         ["DescribeLaunchTemplates", "DescribeLaunchTemplateVersions"])
+
+        self.upstream.side_effect = [(200, {}, xml.encode()) for xml in (descriptor, version, "<RunInstancesResponse/>")]
+        status, _, _ = call_ec2()
+        self.assertEqual(status, 200)
+        self.assertEqual(parse_qs(self.upstream.call_args.args[6].decode())["Action"], ["RunInstances"])

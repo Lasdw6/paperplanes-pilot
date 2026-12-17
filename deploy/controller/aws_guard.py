@@ -17,7 +17,7 @@ HOST_OPERATIONS = {
     ("s3api", "get-bucket-policy"), ("s3api", "head-object"),
     ("ssm", "send-command"), ("ssm", "get-command-invocation"),
 }
-EC2_RESOURCE = re.compile(r"(?:i|ami|sg|sgr|subnet|vpc|igw|rtb|nat|eipalloc|vol|eni|key)-[a-f0-9]{8,17}\Z")
+EC2_RESOURCE = re.compile(r"(?:i|ami|sg|sgr|subnet|vpc|igw|rtb|nat|eipalloc|vol|eni|key|lt)-[a-f0-9]{8,17}\Z")
 CLI_REQUEST_ID = re.compile(r"['\"](?:x-amz(?:n)?-request-?id|requestid)['\"]\s*:\s*['\"]([a-zA-Z0-9-]{12,64})", re.I)
 
 
