@@ -71,7 +71,9 @@ ADDITIONAL_KINDS = {
 
 
 def missing(error, code, operation):
-    return f"({code}) when calling the {operation} operation:" in (error.stderr or "")
+    message = (rf"^(?:aws: \[ERROR\]: )?(?:An error occurred )?\({re.escape(code)}\) when calling the "
+               rf"{re.escape(operation)} operation(?: \(reached max retries: [0-9]+\))?:")
+    return re.search(message, error.stderr or "", re.MULTILINE) is not None
 
 
 def lookup(call, service, command, operation, absent, *args):

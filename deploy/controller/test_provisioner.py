@@ -100,6 +100,7 @@ class CleanupAws:
         self.events = []
         self.checked = set()
         self.outage = None
+        self.single_attempt_errors = False
         self.clearance = True
         self.after = {}
 
@@ -114,9 +115,11 @@ class CleanupAws:
         self.snapshots[self.launch_key]["2"] = {"active": {"instance_id": self.host}}
         self.snapshots[self.cert_key].update({"2": {"arn": self.cert}, "3": {"arn": None}})
 
-    @staticmethod
-    def missing(code, operation):
-        return subprocess.CalledProcessError(254, ["aws"], stderr=f"({code}) when calling the {operation} operation: fixture")
+    def missing(self, code, operation):
+        diagnostic = f"({code}) when calling the {operation} operation"
+        if self.single_attempt_errors:
+            diagnostic = f"\naws: [ERROR]: An error occurred {diagnostic} (reached max retries: 0)"
+        return subprocess.CalledProcessError(254, ["aws"], stderr=f"{diagnostic}: fixture")
 
     def console_clearance(self, _origin, _key, attempt, name):
         self.events.append(("console", "teardown", attempt, name))
@@ -772,6 +775,23 @@ class ProvisionerTests(unittest.TestCase):
                               fixture.events)
                 self.assertCountEqual(remaining, [fixture.host, gateway, rule] if state == "live" else [])
                 self.assertEqual(unavailable, [f"recorded identity aws_security_group_rule {rule}"] if state == "unavailable" else [])
+
+    def test_aws_cli_single_attempt_absence_is_distinct_from_unavailable_inventory(self):
+        for readable in (True, False):
+            with self.subTest(readable=readable), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws(mode="private")
+                fixture.single_attempt_errors = True
+                report = Path(scratch) / "audit.json"
+                if readable:
+                    self.run_cleanup(fixture, report)
+                    self.assertEqual(json.loads(report.read_text())["remaining_resources"], 0)
+                    self.assertIn("get-instance-profile", fixture.actions())
+                else:
+                    fixture.unreadable.add("get-role")
+                    with self.assertRaisesRegex(ValueError, "runtime IAM names"):
+                        self.run_cleanup(fixture, report)
+                    self.assertFalse(report.exists())
+                    self.assertNotIn("stop-instances", fixture.actions())
 
     def test_final_inventory_rechecks_stack_resources_and_journal_identity(self):
         with tempfile.TemporaryDirectory() as scratch:
