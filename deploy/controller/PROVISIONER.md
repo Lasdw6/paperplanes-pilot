@@ -153,7 +153,10 @@ exact reviewed manifest to the stack's `TeardownApprovalParameter` using your
 AWS identity. The controller can read that parameter. Only the customer's
 AWS identity can write it. Keep the controller enrolled while the gate acquires
 the runtime teardown fence, destroys the approved resources, verifies the
-original cleanup receipt, and revokes the runtime host certificate. Wait until
+original cleanup receipt, and revokes the runtime host certificate. If the
+Runtime reports tagged volumes or interfaces, Fleet confirms that each one is
+still attached to the CloudFormation controller and set to delete on
+termination before it can verify teardown. Wait until
 Fleet shows **Teardown verified** (`empty`), then select **Retire controller**
 in Settings. For a managed endpoint,
 verify public DNS no longer delegates to the Route 53 nameserver set (the

@@ -844,10 +844,11 @@ class Gate:
                 inspect_backend(call, state["bucket"], account, name, versions, recorded)
             except INVENTORY_ERRORS as error:
                 incomplete = str(error) if type(error) is ValueError else "AWS backend versions could not be verified."
-            assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,
-                                   stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete)
+            attachments = assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,
+                                                 stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete)
             if backend_versions(call, state["bucket"], account, prefix=prefix) != versions:
                 raise ValueError("The S3 backend changed during live fleet inventory.")
+            return attachments
 
     def complete_approved_teardown(self, frame, operation, env=None):
         original = self.approved_teardown(operation)
@@ -863,6 +864,7 @@ class Gate:
             return self.defer_completion(frame, operation, "verify-empty", error, "verify_empty_inconclusive")
 
         receipt = operation / "receipt.json"
+        runtime_attachments = set()
         try:
             if env is None:
                 env = self.environment("teardown")
@@ -892,13 +894,24 @@ class Gate:
                     inventory = None
                 if (isinstance(inventory, dict) and inventory.get("empty") is False
                         and isinstance(inventory.get("remaining"), list) and inventory["remaining"]):
-                    retry_path.unlink(missing_ok=True)
-                    return None
-            return inconclusive(error)
+                    remaining = inventory["remaining"]
+                    if (inventory.get("deployment") == self.config["deployment"]["name"]
+                            and all(isinstance(item, str) and re.fullmatch(r"(?:vol|eni)-[a-f0-9]{8,17}", item)
+                                    for item in remaining)):
+                        # The Runtime counts tagged controller attachments too. The
+                        # live check must identify each one as delete-on-termination.
+                        runtime_attachments = set(remaining)
+                    else:
+                        retry_path.unlink(missing_ok=True)
+                        return None
+            if not runtime_attachments:
+                return inconclusive(error)
         except (OSError, subprocess.SubprocessError) as error:
             return inconclusive(error)
         try:
-            self.verify_teardown_inventory(env, receipt)
+            attachments = self.verify_teardown_inventory(env, receipt)
+            if runtime_attachments and not runtime_attachments <= {identifier for _, identifier in attachments}:
+                raise ValueError("Runtime reported a volume or interface that live inventory could not verify as a controller attachment.")
         except INVENTORY_ERRORS as error:
             return inconclusive(error)
         retry_path.unlink(missing_ok=True)

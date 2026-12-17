@@ -1087,6 +1087,65 @@ class ProvisionerTests(unittest.TestCase):
                         self.assertEqual(gate.runtime.call_count, 2)
                         gate.emit.assert_called_with(frame, "empty", inventory_verified=True)
 
+    def test_runtime_inventory_accepts_only_live_controller_attachments(self):
+        volume = "vol-0123456789abcdef0"
+        interface = "eni-0123456789abcdef0"
+        for attachment in ("verified", "persistent-interface", "missing-volume"):
+            with self.subTest(attachment=attachment), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                fixture.controller_details = {
+                    "NetworkInterfaces": [{"NetworkInterfaceId": interface}],
+                }
+                if attachment != "missing-volume":
+                    fixture.controller_details["BlockDeviceMappings"] = [
+                        {"Ebs": {"VolumeId": volume, "DeleteOnTermination": True}},
+                    ]
+                    fixture.network[("describe-volumes", f"Name=attachment.instance-id,Values={fixture.controller}")] = [
+                        {"VolumeId": volume, "Attachments": [{"InstanceId": fixture.controller}]},
+                    ]
+                fixture.network[("describe-network-interfaces", f"Name=vpc-id,Values={fixture.management_vpc}")] = [
+                    {"NetworkInterfaceId": interface, "Attachment": {
+                        "InstanceId": fixture.controller, "DeleteOnTermination": attachment != "persistent-interface",
+                    }},
+                ]
+                env = {"AWS_PROFILE": "teardown"}
+                gate = Gate.__new__(Gate)
+                gate.config = {"stack_arn": fixture.arn, "deployment": {
+                    "account_id": fixture.account, "region": fixture.region, "name": fixture.name,
+                    "vpc_cidr": fixture.cidr, "state": {"bucket": fixture.bucket, "key": fixture.state_key},
+                    "endpoint": {"mode": "public", "hostname": fixture.hostname, "public_zone_id": "ZFIXTURE"},
+                }}
+                gate.current = None
+                gate.guarded_env = nullcontext
+                gate.scoped_command = lambda *args: args
+                gate.hook, gate.emit = Mock(), Mock()
+                gate.runtime = Mock(side_effect=subprocess.CalledProcessError(
+                    1, ["verify-empty"], output=encoded({
+                        "deployment": fixture.name, "empty": False, "remaining": [interface, volume],
+                    }),
+                ))
+                operation = Path(scratch)
+                frame = {"operation_id": operation.name, "revision_sha256": "a" * 64}
+                receipt = operation / "receipt.json"
+                write(receipt, {"instance_id": None})
+                write(operation / "original-teardown.json", encoded({
+                    **frame, "receipt_sha256": digest(receipt.read_bytes()),
+                }))
+
+                def cli(*argv, **_options):
+                    return encoded(fixture("test", fixture.region, *argv[7:]))
+
+                with (patch("fleet_gate.run", side_effect=cli),
+                      patch("cleanup_inventory.live_inventory", wraps=live_inventory) as inventory):
+                    self.assertEqual(gate.complete_approved_teardown(frame, operation, env), attachment == "verified")
+                gate.runtime.assert_called_once_with(env, "verify-empty", receipt)
+                inventory.assert_called_once()
+                if attachment == "verified":
+                    gate.emit.assert_called_once_with(frame, "empty", inventory_verified=True)
+                else:
+                    gate.emit.assert_not_called()
+                    gate.hook.assert_not_called()
+
     def test_zero_resource_emitters_use_live_inventory_in_the_same_invocation(self):
         directory = Path(__file__).resolve().parent
         with self.assertRaisesRegex(ValueError, "live inventory verification"):
@@ -1133,7 +1192,7 @@ class ProvisionerTests(unittest.TestCase):
             else:
                 for required in ("runtime", "verify_teardown_inventory"):
                     self.assertTrue(any(isinstance(statement, ast.Try) and statement.lineno < line
-                        and isinstance(statement.body[0], ast.Expr) and isinstance(statement.body[0].value, ast.Call)
+                        and isinstance(statement.body[0], (ast.Expr, ast.Assign)) and isinstance(statement.body[0].value, ast.Call)
                         and name(statement.body[0].value.func) == required for statement in function.body))
         for file, caller, required in (
             ("delete_provisioner.py", "check_inventory", "assert_inventory_empty"),
