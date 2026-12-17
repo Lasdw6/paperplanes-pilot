@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from fleet_diagnostics import candidate_for, checks, supported
+from fleet_diagnostics import candidate_for, checks, state_backend, supported
 from delete_provisioner import cleanup
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
@@ -33,6 +33,34 @@ def policy_fixture(deployment):
 
 
 class ProvisionerTests(unittest.TestCase):
+    def test_state_readiness_checks_the_fixed_backend_through_the_broker(self):
+        host = Mock()
+        host.gate = {"aws_transport": True}
+        host.config = {"profile": "host"}
+        host.deployment = {"account_id": "123456789012", "state": {"bucket": "fixed-state", "key": "fleet/terraform.tfstate",
+                                                               "use_lockfile": True}}
+        sec_fields = ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")
+        public = "<PublicAccessBlockConfiguration>" + "".join(f"<{key}>true</{key}>" for key in sec_fields) + "</PublicAccessBlockConfiguration>"
+        policy = {"Statement": [{"Effect": "Deny", "Principal": "*", "Action": "s3:*",
+                                  "Condition": {"Bool": {"aws:SecureTransport": "false"}},
+                                  "Resource": ["arn:aws:s3:::fixed-state", "arn:aws:s3:::fixed-state/*"]}]}
+        broker = host.audit_guard.transport.return_value
+        broker.dispatch.side_effect = [(200, {}, body) for body in (
+            b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>',
+            b"<ServerSideEncryptionConfiguration><Rule/></ServerSideEncryptionConfiguration>",
+            public.encode(), json.dumps(policy).encode(), b"",
+        )]
+        self.assertIn("Versioned encrypted state", state_backend(host))
+        host.aws.assert_not_called()
+        self.assertEqual([call.args[:3] for call in broker.dispatch.call_args_list], [
+            ("s3", "GET", "/fixed-state?versioning"), ("s3", "GET", "/fixed-state?encryption"),
+            ("s3", "GET", "/fixed-state?publicAccessBlock"), ("s3", "GET", "/fixed-state?policy"),
+            ("s3", "HEAD", "/fixed-state/fleet/terraform.tfstate"),
+        ])
+        broker.dispatch.side_effect = [(403, {}, b"")]
+        with self.assertRaisesRegex(ValueError, "state backend"):
+            state_backend(host)
+
     def test_installed_controller_imports_run_without_the_unpacked_bundle(self):
         bundle = Path(__file__).resolve().parent
         with tempfile.TemporaryDirectory() as folder:

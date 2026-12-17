@@ -195,7 +195,7 @@ class GuardedTransport:
                                                - datetime.timedelta(minutes=2))
             return self.credentials
 
-    def forward(self, service, operation, credentials, method, target, headers, body, resources=()):
+    def forward(self, service, operation, credentials, method, target, headers, body, resources=(), include_returned=True):
         directory = self.guard.private / "aws-audit-outbox"
         directory.mkdir(mode=0o700, exist_ok=True)
         event = self.guard.record(f"{service}:{operation}", "allow", resources=resources, result="dispatch_pending")
@@ -210,7 +210,7 @@ class GuardedTransport:
         status, response_headers, response_body = response
         request_id = next((value for key, value in response_headers.items() if key in RESPONSE_ID
                            and re.fullmatch(r"[a-zA-Z0-9-]{12,64}", value)), None)
-        if service == "ec2" and status < 400:
+        if service == "ec2" and status < 400 and include_returned:
             try:
                 root = ElementTree.fromstring(response_body)
             except ElementTree.ParseError:
@@ -420,8 +420,12 @@ class GuardedTransport:
         elif service == "ssm" and operation == "GetParameter":
             name_hash = hashlib.sha256(parameters["Name"].encode()).hexdigest()
             ids.append("ssm-parameter-sha256:" + name_hash)
+        # Quota checks read the account-wide inventory to count usage. They do not need to log those IDs.
+        include_returned = operation != "DescribeInstances" or bool(ids) or any(
+            key.startswith("Filter.") and key.endswith(".Name") and value == "tag:PaperplanesDeployment"
+            for key, value in parameters.items())
         self.flush_audit()
-        return self.forward(service, operation, self.role_credentials(), method, target, headers, body, ids)
+        return self.forward(service, operation, self.role_credentials(), method, target, headers, body, ids, include_returned)
 
 
 def tags_by_type(parameters):

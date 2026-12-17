@@ -162,15 +162,21 @@ class AwsGuard:
             raise GuardDenied("operation", "This AWS operation is outside the controller's host allowlist.")
         return self.aws(env, service, operation, args, resources=[value for value in args if EC2_RESOURCE.fullmatch(value)])
 
+    def transport(self, phase, session="ppr-controller"):
+        from aws_transport import GuardedTransport
+
+        key = (phase, session)
+        transport = self.transports.get(key)
+        if transport is None:
+            transport = GuardedTransport(self.config, self.private, phase, self.caller, session)
+            self.transports[key] = transport
+        return transport
+
     def aws(self, env, service, operation, args, *, resources):
         if self.config.get("aws_transport"):
-            from aws_transport import GuardedTransport, guarded_environment, isolated_command
+            from aws_transport import guarded_environment, isolated_command
 
-            key = (env["AWS_PROFILE"], env.get("PPR_AWS_SESSION", "ppr-controller"))
-            transport = self.transports.get(key)
-            if transport is None:
-                transport = GuardedTransport(self.config, self.private, key[0], self.caller, key[1])
-                self.transports[key] = transport
+            transport = self.transport(env["AWS_PROFILE"], env.get("PPR_AWS_SESSION", "ppr-controller"))
             with guarded_environment(self.config, self.private, env, self.caller, transport=transport) as scoped:
                 command = isolated_command(["aws", "--region", self.deployment["region"], service, operation, *args, "--output", "json"])
                 result = subprocess.run(command, env=scoped, check=False, capture_output=True,

@@ -102,3 +102,10 @@ class GuardedTransportTests(unittest.TestCase):
         event, = self.transport.guard.deliver.call_args.args[0]
         self.assertEqual(event["error_code"], "DryRunOperation")
         self.assertNotIn("private details", json.dumps(event))
+
+    def test_regional_quota_inventory_does_not_log_unrelated_instance_ids(self):
+        self.upstream.return_value = (200, {"x-amzn-requestid": "test-request-0001"},
+                                      b"<response><instanceId>i-1234567890abcdef0</instanceId></response>")
+        self.transport.dispatch("ec2", "POST", "/", {}, b"Action=DescribeInstances&Filter.1.Name=instance-state-name")
+        event, = self.transport.guard.deliver.call_args.args[0]
+        self.assertEqual(event["resource_ids"], [])
