@@ -320,12 +320,13 @@ class ProvisionerTests(unittest.TestCase):
             self.assertNotIn('stop-instances', events)
             tagged.append({'ResourceARN': 'arn:aws:ec2:us-east-2:123456789012:vpc/vpc-live'})
             events.clear()
+            inventories = iter([{}])
             with self.assertRaisesRegex(ValueError, 'still carry the installation tag'):
                 cleanup("fixture", arn, output, "https://console.example", "fixture", abandoned_fleet=True)
             self.assertNotIn('stop-instances', events)
             tagged.clear()
             events.clear()
-            inventories = iter([{}, {}])
+            inventories = iter([{}, {}, {}])
             cleanup("fixture", arn, output, "https://console.example", "fixture", abandoned_fleet=True)
             self.assertNotIn('get-object', events)
             self.assertEqual(events.count('get-resources'), 3)
@@ -436,6 +437,117 @@ class ProvisionerTests(unittest.TestCase):
             run()
             self.assertEqual(changes, ['stop-instances', 'delete-stack'])
             self.assertTrue(output.exists())
+
+    def test_abandoned_cleanup_checks_the_recorded_ids_and_keeps_them_after_purging_s3(self):
+        account = "123456789012"
+        region = "us-east-2"
+        attempt = "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"
+        arn = f"arn:aws:cloudformation:{region}:{account}:stack/ppr-onboard-{attempt}/{attempt}"
+        name = "ppr-" + "a" * 16
+        bucket = "fixture-state"
+        controller, host = "i-0123456789abcdef0", "i-0123456789abcdef1"
+        cert = f"arn:aws:acm:{region}:{account}:certificate/01234567-89ab-4cde-8fab-0123456789ab"
+        vpc = "vpc-0123456789abcdef2"
+        prefix = f"installations/{name}/"
+        snapshots = {
+            (prefix + "terraform.tfstate", "1"): {"version": 4, "resources": [
+                {"mode": "managed", "type": "aws_vpc", "instances": [{"attributes": {"id": vpc}}]},
+                {"mode": "data", "type": "aws_vpc", "instances": [{"attributes": {"id": "vpc-shared"}}]},
+            ]},
+            (prefix + "terraform.tfstate", "2"): {"version": 4, "resources": []},
+            (prefix + "controller-launch.json", "1"): {"active": {"instance_id": host}},
+            (prefix + "controller-certificate.json", "1"): {"arn": cert},
+            (prefix + "controller-certificate.json", "2"): {"arn": None},
+        }
+        outputs = {"ControllerBootstrapRevision": "pilot-controller-v2", "StateBucket": bucket,
+                   "Installation": name, "ControllerInstanceId": controller}
+        params = {"RuntimeEndpointMode": "byo", "RuntimeHostname": "runtime.example", "PublicZoneId": "ZFIXTURE"}
+        stack = {"StackId": arn, "StackStatus": "CREATE_COMPLETE",
+                 "Outputs": [{"OutputKey": key, "OutputValue": value} for key, value in outputs.items()],
+                 "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in params.items()]}
+        authorization = {"stack_arn": arn, "abandoned": True, "abandonment_approved": True}
+        live = {host, cert, vpc}
+        checked = set()
+        changes = []
+
+        def gone(code, operation):
+            return subprocess.CalledProcessError(254, ["aws"], stderr=f"({code}) when calling the {operation} operation: gone")
+
+        def aws(_profile, _region, service, action, *args):
+            if action == "list-object-versions":
+                return {"Versions": [{"Key": key, "VersionId": version} for key, version in snapshots]}
+            if action == "get-object":
+                self.assertIn("--expected-bucket-owner", args)
+                resource = args[args.index("--key") + 1], args[args.index("--version-id") + 1]
+                Path(args[-1]).write_text(json.dumps(snapshots[resource]))
+                return {}
+            if action == "get-role":
+                raise gone("NoSuchEntity", "GetRole")
+            if action == "get-instance-profile":
+                raise gone("NoSuchEntity", "GetInstanceProfile")
+            if action == "describe-vpcs":
+                self.assertEqual(args, ("--filters", f"Name=vpc-id,Values={vpc}"))
+                checked.add(vpc)
+                return {"Vpcs": [{"VpcId": vpc}] if vpc in live else []}
+            if action == "describe-instances":
+                self.assertEqual(args[0], "--instance-ids")
+                if args[1] == host:
+                    checked.add(host)
+                    return {"Reservations": [{"Instances": [{"InstanceId": host,
+                            "State": {"Name": "running" if host in live else "terminated"}}]}]}
+                self.assertEqual(args[1], controller)
+                return {"Reservations": [{"Instances": [{"InstanceId": controller, "State": {"Name": "stopped"}}]}]}
+            if action == "describe-certificate":
+                self.assertEqual(args, ("--certificate-arn", cert))
+                checked.add(cert)
+                if cert not in live:
+                    raise gone("ResourceNotFoundException", "DescribeCertificate")
+                return {"Certificate": {"CertificateArn": cert}}
+            if action == "list-stack-resources":
+                return {"StackResourceSummaries": [
+                    {"LogicalResourceId": key, "ResourceType": kind, "PhysicalResourceId": physical,
+                     "ResourceStatus": stack["StackStatus"]} for key, kind, physical in (
+                         ("Controller", "AWS::EC2::Instance", controller), ("StateBucket", "AWS::S3::Bucket", bucket))]}
+            if action == "delete-objects":
+                changes.append(action)
+                self.assertEqual({row[1] for row in json.loads(journal.read_text())["runtime_identities"]}, {host, cert, vpc})
+                snapshots.clear()
+                return {}
+            if action == "delete-stack":
+                changes.append(action)
+                stack["StackStatus"] = "DELETE_COMPLETE"
+                live.add(host)  # The final report still checks the journal after the backend is gone.
+                return {}
+            return {"get-caller-identity": {"Account": account}, "describe-stacks": {"Stacks": [stack]},
+                    "get-resources": {"ResourceTagMappingList": []}, "list-resource-record-sets": {"ResourceRecordSets": []},
+                    "wait": {}}[action]
+
+        with (tempfile.TemporaryDirectory() as scratch, patch("builtins.input", return_value=arn) as prompt,
+              patch("delete_provisioner.aws", side_effect=aws),
+              patch("delete_provisioner.console_teardown_status", return_value=authorization)):
+            output = Path(scratch) / "audit.json"
+            journal = output.with_name(output.name + ".pending")
+
+            def run():
+                cleanup("fixture", arn, output, "https://console.example", "fixture", abandoned_fleet=True)
+
+            with self.assertRaises(ValueError) as refused:
+                run()
+            for resource in live:
+                self.assertIn(resource, str(refused.exception))
+            self.assertEqual(checked, live)
+            self.assertFalse(changes)
+            prompt.assert_not_called()
+            live.clear()
+            with self.assertRaisesRegex(ValueError, host):
+                run()
+            self.assertEqual(changes, ["delete-objects", "delete-stack"])
+            self.assertFalse(output.exists())
+            live.clear()
+            run()
+            audit = json.loads(output.read_text())
+            self.assertEqual({row[1] for row in audit["verified_runtime_identities"]}, {host, cert, vpc})
+            self.assertEqual(audit["remaining_resources"], 0)
 
     def test_resumes_partial_stack_deletion_with_missing_zone_instance_and_bucket(self):
         account = "123456789012"

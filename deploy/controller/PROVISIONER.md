@@ -126,7 +126,8 @@ rejected requests emit a `denial`. The controller writes results and denials
 to a local outbox and retries delivery after an interruption. Consumers
 deduplicate CloudWatch retries by `(event_id, phase)`. The controller records
 a pending result on disk before sending an intent. If the response is lost,
-the pending result ages into `response_unknown`.
+the pending result ages into `response_unknown` once its request lease is no
+longer held. A slow request keeps the lease until it records a result or exits.
 
 The broker uses IMDSv2 to get its own identity. The audit stream writer has
 access to the one stream and its delivery calls end the audit chain. It cannot
@@ -246,11 +247,15 @@ removing the provisioner stack. Once the tagged inventory is empty, use the
 same reviewed stack ARN and append `--abandoned-fleet` to the cleanup command.
 Pass `--console-origin` and an account access key via `--access-key`, or set
 `PPR_CONSOLE_ORIGIN` and `PPR_ACCESS_KEY`. The console must confirm approved
-abandonment for the exact stack. The tool checks tagged inventory, the exact
-runtime IAM role and instance profile, and the runtime records in configured
-BYO Route 53 zones. It reports remaining resources for manual removal and
-allows stale Terraform state after those checks pass. The existing managed
-DNS clearance and stack ARN confirmation still apply.
+abandonment for the exact stack. The tool checks tagged inventory and looks up
+recorded IDs directly using versioned Terraform state and the controller's
+launch and certificate ledgers. It also checks the exact runtime IAM role,
+instance profile and records in configured BYO Route 53 zones. The operator
+profile needs S3 version-read access and permission to inspect the recorded AWS
+resources. The tool preserves the identities in the cleanup journal before
+deleting state versions, then checks them again before writing the final audit.
+Remove any reported resources and run the cleanup command again. Managed DNS
+clearance and stack ARN confirmation still apply.
 
 ## Build a release
 

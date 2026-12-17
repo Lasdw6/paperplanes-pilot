@@ -167,9 +167,20 @@ class AwsGuard:
             raise ValueError("Select an audit event UUID and phase.")
         with self.audit_lock() as outbox:
             path = outbox / f"{event_id}-{phase}.json"
-            if time.time() * 1000 - path.stat().st_mtime * 1000 < AUDIT_RECOVERY_MS:
+            if (time.time() * 1000 - path.stat().st_mtime * 1000 < AUDIT_RECOVERY_MS
+                    or self.audit_event_active(outbox / f"{event_id}.lease")):
                 raise ValueError("Only historical audit records can be acknowledged.")
             return self.quarantine(path)
+
+    def audit_event_active(self, path):
+        try:
+            with path.open("rb") as lease:
+                fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        except FileNotFoundError:
+            pass
+        return False
 
     def flush(self):
         with self.audit_lock() as outbox:
@@ -192,10 +203,12 @@ class AwsGuard:
                 if not pending.exists():
                     write(pending, {**event, "time_ms": now, "phase": "result", "result": "dispatch_pending"})
             if event["result"] == "dispatch_pending":
-                if event["time_ms"] > now - AUDIT_RECOVERY_MS:
+                lease = outbox / f"{event['event_id']}.lease"
+                if event["time_ms"] > now - AUDIT_RECOVERY_MS or self.audit_event_active(lease):
                     continue
                 event = {**event, "result": "response_unknown"}
                 write(path, event)
+                lease.unlink(missing_ok=True)
             try:
                 self.deliver([event])
             except AuditExpired:
@@ -209,9 +222,24 @@ class AwsGuard:
         if not acknowledged:
             raise GuardDenied("audit_unavailable", "CloudWatch did not acknowledge the current mutation intent.")
 
-    def begin(self, operation, resources=(), *, mutation):
+    @contextmanager
+    def track(self, operation, resources=(), *, mutation):
         event = {**self.record(operation, "allow", resources=resources, result="dispatch_pending"),
                  "event_id": str(uuid4()), "phase": "result"}
+        # Replay also runs in other processes. The kernel releases this lease if
+        # the request process exits, even if its recovery marker is left behind.
+        outbox = self.private / "aws-audit-outbox"
+        outbox.mkdir(mode=0o700, exist_ok=True)
+        lease_path = outbox / f"{event['event_id']}.lease"
+        with lease_path.open("xb") as lease:
+            fcntl.flock(lease, fcntl.LOCK_EX)
+            try:
+                self.begin_tracked(event, mutation)
+                yield event
+            finally:
+                lease_path.unlink(missing_ok=True)
+
+    def begin_tracked(self, event, mutation):
         with self.audit_lock() as outbox:
             result = outbox / f"{event['event_id']}-result.json"
             if mutation:
@@ -224,7 +252,6 @@ class AwsGuard:
                     raise
                 event["time_ms"] = int(time.time() * 1000)
             write(result, event)
-        return event
 
     def replay(self):
         while True:
@@ -236,8 +263,10 @@ class AwsGuard:
 
     def finish(self, event, request_id, result):
         with self.audit_lock() as outbox:
-            write(outbox / f"{event['event_id']}-result.json",
-                  {**event, "time_ms": int(time.time() * 1000), "request_id": request_id, "result": result})
+            path = outbox / f"{event['event_id']}-result.json"
+            if not path.exists() or read(path)["result"] != "dispatch_pending":
+                return
+            write(path, {**event, "time_ms": int(time.time() * 1000), "request_id": request_id, "result": result})
             try:
                 self.flush_locked(outbox)
             except GuardDenied:

@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode
 from uuid import UUID
 
-from aws_guard import AuditExpired
+from aws_guard import AuditExpired, AwsGuard
 from aws_transport import GuardDenied, GuardedTransport
 from fleet_gate import write
 
@@ -276,6 +276,44 @@ class GuardedTransportTests(unittest.TestCase):
                 transport.release_launch(receipt)
         transport.write_control.assert_not_called()
 
+    def test_lost_launch_reservation_response_preserves_the_approval_and_releases_the_slot(self):
+        transport = self.transport
+        request = self.launch_request()
+        consumed = transport.session
+        saved = {"active": None, "approvals": {}}
+        lost = True
+
+        def write_reservation(_name, value, _etag):
+            nonlocal lost
+            saved.update(deepcopy(value))
+            if saved["active"] and lost:
+                lost = False
+                raise OSError("S3 committed without replying")
+
+        def upstream(_service, _region, _credentials, _method, _target, _headers, body):
+            if parse_qs(body.decode())["Action"] == ["DescribeInstances"]:
+                return 200, {}, b"<DescribeInstancesResponse><reservationSet/></DescribeInstancesResponse>"
+            return 200, {}, (b"<RunInstancesResponse><instancesSet><item><instanceId>i-0123456789abcdef0</instanceId>"
+                             b"</item></instancesSet></RunInstancesResponse>")
+
+        transport.read_control = Mock(side_effect=lambda _name: (deepcopy(saved), '"reserved"' if saved["active"] else '"empty"'))
+        transport.write_control = Mock(side_effect=write_reservation)
+        self.upstream.side_effect = upstream
+        with self.assertRaisesRegex(OSError, "S3 committed"):
+            transport.dispatch("ec2", "POST", "/", {}, urlencode(request).encode())
+        self.assertIsNone(saved["active"])
+        self.assertIn(consumed, saved["approvals"])
+        transport.write_control.assert_called_with("launch", saved, '"reserved"')
+        with self.assertRaisesRegex(GuardDenied, "already has a launch reservation"):
+            transport.dispatch("ec2", "POST", "/", {}, urlencode(request).encode())
+        self.assertEqual([parse_qs(call.args[6].decode())["Action"][0] for call in self.upstream.call_args_list],
+                         ["DescribeInstances", "DescribeInstances"])
+        transport.session = "c" * 64
+        status, _, _ = transport.dispatch("ec2", "POST", "/", {}, urlencode(request | {"ClientToken": "fresh"}).encode())
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["active"]["instance_id"], "i-0123456789abcdef0")
+        self.assertIn(consumed, saved["approvals"])
+
     def test_launch_expiring_after_reservation_and_intent_never_reaches_ec2(self):
         transport = self.transport
         request = self.launch_request()
@@ -449,6 +487,41 @@ class GuardedTransportTests(unittest.TestCase):
             guard.flush()
         result, = guard.deliver.call_args.args[0]
         self.assertEqual((result["event_id"], result["result"]), (intent["event_id"], "response_unknown"))
+
+    def test_slow_certificate_reservation_cannot_replay_a_live_event_as_abandoned(self):
+        transport = self.transport
+        transport.config["aws_transport"]["apply"].append("acm:RequestCertificate")
+        transport.deployment["endpoint"] = {"mode": "public", "hostname": "runtime.example.com"}
+        saved = {"arn": None}
+        now = 1000.0
+        reader = AwsGuard(transport.config, self.private, "replay")
+        reader.deliver = transport.guard.deliver
+
+        def write_record(_name, value, _etag):
+            nonlocal now
+            saved.clear()
+            saved.update(value)
+            if "requesting" in value:
+                now += 121
+                reader.flush()
+                pending, = (self.private / "aws-audit-outbox").glob("*-result.json")
+                self.assertEqual(json.loads(pending.read_text())["result"], "dispatch_pending")
+
+        transport.read_control = Mock(side_effect=lambda _name: (saved.copy(), '"etag"'))
+        transport.write_control = Mock(side_effect=write_record)
+        certificate = "arn:aws:acm:us-east-2:123456789012:certificate/01234567-89ab-4cde-8fab-0123456789ab"
+        self.upstream.return_value = (200, {"x-amzn-requestid": "test-request-0001"},
+                                      json.dumps({"CertificateArn": certificate}).encode())
+        request = {"DomainName": "runtime.example.com", "ValidationMethod": "DNS",
+                   "Tags": [{"Key": "PaperplanesDeployment", "Value": "test"}]}
+        with patch("aws_guard.time.time", side_effect=lambda: now):
+            transport.dispatch("acm", "POST", "/", {"x-amz-target": "CertificateManager.RequestCertificate"},
+                               json.dumps(request).encode())
+        intent, result = [call.args[0][0] for call in reader.deliver.call_args_list]
+        self.assertEqual([intent["phase"], result["phase"]], ["intent", "result"])
+        self.assertEqual(intent["event_id"], result["event_id"])
+        self.assertEqual(result["result"], "response")
+        self.assertEqual(saved, {"arn": certificate})
 
     def test_acm_intent_failure_leaves_no_pending_issuance(self):
         transport = self.transport

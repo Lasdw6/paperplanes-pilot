@@ -14,6 +14,7 @@ from urllib.request import Request, urlopen
 
 from fleet_gate import read, write
 from aws_transport import CONTROL_DEFAULTS
+from cleanup_inventory import missing, remaining_identities, state_identities
 from managed_dns import assert_parent_delegation_removed
 
 
@@ -89,13 +90,49 @@ def console_teardown(origin, access_key, attempt_id, installation):
     return hostname, deadline_unix
 
 
-def empty_backend(call, bucket, account, name):
+def backend_versions(call, bucket, account, name):
     key = f"installations/{name}/terraform.tfstate"
     page = call("s3api", "list-object-versions", "--bucket", bucket, "--expected-bucket-owner", account)
     versions = page.get("Versions", []) + page.get("DeleteMarkers", [])
     allowed = {key, key + ".tflock"} | {f"installations/{name}/controller-{record}.json" for record in CONTROL_DEFAULTS}
-    if any(row["Key"] not in allowed for row in versions):
+    if page.get("IsTruncated") or page.get("NextToken") or any(row["Key"] not in allowed for row in versions):
         raise ValueError("State bucket versions include an unexpected key.")
+    return page
+
+
+def recorded_runtime_identities(call, bucket, account, name, versions):
+    prefix = f"installations/{name}/"
+    identities = set()
+    with tempfile.TemporaryDirectory() as scratch:
+        path = Path(scratch) / "record.json"
+        for version in versions.get("Versions", []):
+            key = version["Key"]
+            if key == prefix + "terraform.tfstate.tflock":
+                continue
+            path.unlink(missing_ok=True)
+            call("s3api", "get-object", "--bucket", bucket, "--expected-bucket-owner", account, "--key", key,
+                 "--version-id", version["VersionId"], str(path))
+            raw = path.read_bytes()
+            if key == prefix + "terraform.tfstate":
+                if raw:
+                    identities.update(state_identities(json.loads(raw)))
+            elif key == prefix + "controller-launch.json":
+                active = json.loads(raw)["active"]
+                if active:
+                    if active.get("instance_id"):
+                        identities.add(("aws_instance", active["instance_id"]))
+                    else:
+                        identities.add(("launch_client_token_sha256", active["client_token_sha256"]))
+            elif key == prefix + "controller-certificate.json":
+                certificate = json.loads(raw)["arn"]
+                if certificate:
+                    identities.add(("aws_acm_certificate", certificate))
+    return identities
+
+
+def empty_backend(call, bucket, account, name, *, verified_versions=None):
+    page = verified_versions if verified_versions is not None else backend_versions(call, bucket, account, name)
+    versions = page.get("Versions", []) + page.get("DeleteMarkers", [])
     for start in range(0, len(versions), 1000):
         objects = [{key: row[key] for key in ("Key", "VersionId")} for row in versions[start:start + 1000]]
         response = call("s3api", "delete-objects", "--bucket", bucket, "--expected-bucket-owner", account,
@@ -103,12 +140,8 @@ def empty_backend(call, bucket, account, name):
         if response.get("Errors"):
             raise ValueError("S3 did not remove every state version.")
     remaining = call("s3api", "list-object-versions", "--bucket", bucket, "--expected-bucket-owner", account)
-    if remaining.get("Versions") or remaining.get("DeleteMarkers"):
+    if any(remaining.get(key) for key in ("Versions", "DeleteMarkers", "IsTruncated", "NextToken")):
         raise ValueError("The backend still has object versions.")
-
-
-def missing(error, code, operation):
-    return f"({code}) when calling the {operation} operation:" in (error.stderr or "")
 
 
 def byo_dns_evidence(parameters):
@@ -123,9 +156,9 @@ def byo_dns_evidence(parameters):
     return {"hostname": hostname, "zones": zones}
 
 
-def assert_no_abandoned_resources(call, name, region, byo_dns):
+def assert_no_abandoned_resources(call, name, region, byo_dns, identities):
     assert_no_runtime_tags(call, name, region)
-    remaining = []
+    remaining = remaining_identities(call, identities)
     runtime = name + "-runtime"
     for command, operation, flag, field in (
             ("get-role", "GetRole", "--role-name", "Role"),
@@ -267,9 +300,19 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
 
     def assert_fleet_empty():
         if abandoned_fleet:
-            assert_no_abandoned_resources(call, name, region, byo_dns)
+            versions = backend_versions(call, bucket, account, name)
+            identities = set(map(tuple, reviewed.get("runtime_identities", [])))
+            identities.update(recorded_runtime_identities(call, bucket, account, name, versions))
+            assert_no_abandoned_resources(call, name, region, byo_dns, identities)
+            reviewed["runtime_identities"] = sorted(identities)
+            return versions
         else:
             assert_empty(call, name, region, bucket, account)
+
+    def assert_reviewed_runtime_empty():
+        if "runtime_identities" not in reviewed:
+            raise ValueError("The cleanup review is missing the recorded runtime identities. Inspect the preserved deployment evidence.")
+        assert_no_abandoned_resources(call, name, region, byo_dns, map(tuple, reviewed["runtime_identities"]))
 
     def assert_managed_clearance():
         if not dns:
@@ -316,13 +359,16 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             assert_managed_clearance()
             stop_controller(call, controller)
             try:
-                assert_fleet_empty()
-                empty_backend(call, bucket, account, name)
+                versions = assert_fleet_empty()
+                if abandoned_fleet:
+                    # Persist the exact identities before deleting any of their S3 evidence.
+                    write(journal, reviewed)
+                empty_backend(call, bucket, account, name, verified_versions=versions)
             except subprocess.CalledProcessError as error:
                 if not resume or not any(missing(error, "NoSuchBucket", op) for op in ("ListObjectsV2", "ListObjectVersions")):
                     raise
                 if abandoned_fleet:
-                    assert_no_abandoned_resources(call, name, region, byo_dns)
+                    assert_reviewed_runtime_empty()
                 else:
                     assert_no_runtime_tags(call, name, region)
             if stack.get("EnableTerminationProtection"):
@@ -341,12 +387,13 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             row["ResourceStatus"] != "DELETE_COMPLETE" and row not in retained for row in resources):
         raise ValueError("CloudFormation did not verify deletion of every tracked stack resource.")
     if abandoned_fleet:
-        assert_no_abandoned_resources(call, name, region, byo_dns)
+        assert_reviewed_runtime_empty()
     else:
         assert_no_runtime_tags(call, name, region)
     audit = {"account_id": account, "region": region, "stack_arn": stack_arn, "installation": name,
              "abandoned_fleet": abandoned_fleet,
              "verified_at": datetime.now(timezone.utc).isoformat(), "remaining_resources": 0,
+             **({"verified_runtime_identities": reviewed["runtime_identities"]} if abandoned_fleet else {}),
              "retained_audit_resources": [row.get("PhysicalResourceId") for row in retained],
              "stack_resources": [{"type": row["ResourceType"], "id": row.get("PhysicalResourceId"),
                                   "status": row["ResourceStatus"]} for row in resources]}
@@ -364,7 +411,7 @@ if __name__ == "__main__":
     parser.add_argument("--console-origin")
     parser.add_argument("--access-key")
     parser.add_argument("--abandoned-fleet", action="store_true",
-                        help="Verify empty tagged runtime inventory after manual fleet cleanup; allow stale Terraform state.")
+                        help="Verify recorded runtime IDs and tagged inventory after manual fleet cleanup.")
     arguments = parser.parse_args()
     if arguments.output.exists():
         parser.error("choose an unused audit file path")

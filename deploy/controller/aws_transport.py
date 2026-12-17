@@ -267,53 +267,53 @@ class GuardedTransport:
                 *, mutation=None, before_dispatch=None):
         if mutation is None:
             mutation = not READ_ACTION.match(operation)
-        event = self.guard.begin(f"{service}:{operation}", resources, mutation=mutation)
-        if before_dispatch:
+        with self.guard.track(f"{service}:{operation}", resources, mutation=mutation) as event:
+            if before_dispatch:
+                try:
+                    before_dispatch(event)
+                except (GuardDenied, OSError, HTTPException) as error:
+                    event["error_code"] = error.code if isinstance(error, GuardDenied) else "transport_error"
+                    self.guard.finish(event, None, "not_dispatched")
+                    raise
             try:
-                before_dispatch(event)
-            except (GuardDenied, OSError, HTTPException) as error:
-                event["error_code"] = error.code if isinstance(error, GuardDenied) else "transport_error"
-                self.guard.finish(event, None, "not_dispatched")
+                response = self.upstream(service, self.region, credentials, method, target, headers, body)
+            except (OSError, HTTPException):
+                self.guard.finish(event, None, "transport_error")
                 raise
-        try:
-            response = self.upstream(service, self.region, credentials, method, target, headers, body)
-        except (OSError, HTTPException):
-            self.guard.finish(event, None, "transport_error")
-            raise
-        status, response_headers, response_body = response
-        request_id = next((value for key, value in response_headers.items() if key in RESPONSE_ID
-                           and re.fullmatch(r"[a-zA-Z0-9-]{12,64}", value)), None)
-        if service == "ec2" and status < 400 and include_returned:
-            try:
-                root = ElementTree.fromstring(response_body)
-            except ElementTree.ParseError:
-                pass
-            else:
-                fields = {"instanceId", "imageId", "vpcId", "subnetId", "groupId", "internetGatewayId", "natGatewayId",
-                          "routeTableId", "allocationId", "volumeId", "networkInterfaceId", "keyPairId", "securityGroupRuleId",
-                          "launchTemplateId"}
-                returned = {item.text for item in root.iter()
-                            if item.tag.split("}")[-1] in fields and item.text and EC2_RESOURCE.fullmatch(item.text)}
-                event["resource_ids"] = sorted(set(resources) | returned)[:100]
-        if status >= 400:
-            code = response_headers.get("x-amzn-errortype", "").split(":", 1)[0]
-            if not code and service in QUERY_SERVICES | {"s3", "route53"}:
+            status, response_headers, response_body = response
+            request_id = next((value for key, value in response_headers.items() if key in RESPONSE_ID
+                               and re.fullmatch(r"[a-zA-Z0-9-]{12,64}", value)), None)
+            if service == "ec2" and status < 400 and include_returned:
                 try:
                     root = ElementTree.fromstring(response_body)
-                    code = next((item.text for item in root.iter() if item.tag.split("}")[-1] == "Code"), "")
                 except ElementTree.ParseError:
                     pass
-            if code and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,63}", code):
-                event["error_code"] = code
-        elif service == "acm" and operation == "RequestCertificate":
-            try:
-                arn = json.loads(response_body).get("CertificateArn")
-            except (AttributeError, ValueError):
-                arn = None
-            if self.is_certificate_arn(arn):
-                event["resource_ids"] = [arn]
-        self.guard.finish(event, request_id, "response" if status < 400 else "error")
-        return response
+                else:
+                    fields = {"instanceId", "imageId", "vpcId", "subnetId", "groupId", "internetGatewayId", "natGatewayId",
+                              "routeTableId", "allocationId", "volumeId", "networkInterfaceId", "keyPairId", "securityGroupRuleId",
+                              "launchTemplateId"}
+                    returned = {item.text for item in root.iter()
+                                if item.tag.split("}")[-1] in fields and item.text and EC2_RESOURCE.fullmatch(item.text)}
+                    event["resource_ids"] = sorted(set(resources) | returned)[:100]
+            if status >= 400:
+                code = response_headers.get("x-amzn-errortype", "").split(":", 1)[0]
+                if not code and service in QUERY_SERVICES | {"s3", "route53"}:
+                    try:
+                        root = ElementTree.fromstring(response_body)
+                        code = next((item.text for item in root.iter() if item.tag.split("}")[-1] == "Code"), "")
+                    except ElementTree.ParseError:
+                        pass
+                if code and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,63}", code):
+                    event["error_code"] = code
+            elif service == "acm" and operation == "RequestCertificate":
+                try:
+                    arn = json.loads(response_body).get("CertificateArn")
+                except (AttributeError, ValueError):
+                    arn = None
+                if self.is_certificate_arn(arn):
+                    event["resource_ids"] = [arn]
+            self.guard.finish(event, request_id, "response" if status < 400 else "error")
+            return response
 
     def authorize(self, service, operation, parameters, headers, body, *, dry_run=False):
         check_deployment(self.deployment, self.guard.limits)
@@ -576,14 +576,19 @@ class GuardedTransport:
         ledger["active"] = reservation
 
         def reserve_launch(_event):
-            self.write_control("launch", ledger, etag)
-            if approval["expires_at_ms"] <= int(time.time() * 1000):
+            try:
+                self.write_control("launch", ledger, etag)
+                if approval["expires_at_ms"] <= int(time.time() * 1000):
+                    raise GuardDenied("host_count", "The owner-approved launch expired before EC2 dispatch.")
+            except (GuardDenied, OSError, HTTPException):
+                # S3 may have committed before losing the response. EC2 has not
+                # received the request, so clear only this unconfirmed reservation.
                 with contextlib.suppress(GuardDenied, OSError, HTTPException):
                     current, current_etag = self.read_control("launch")
                     if current["active"] == reservation:
                         current["active"] = None
                         self.write_control("launch", current, current_etag)
-                raise GuardDenied("host_count", "The owner-approved launch expired before EC2 dispatch.")
+                raise
 
         def record_instance(status, response):
             if status != 200:

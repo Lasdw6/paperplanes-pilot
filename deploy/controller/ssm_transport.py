@@ -71,20 +71,20 @@ def guarded_stream(guard, region, session):
             try:
                 target = url.path + ("?" + url.query if url.query else "")
                 try:
-                    event = guard.begin("ssmmessages:OpenDataChannel", [session_id], mutation=True)
+                    with guard.track("ssmmessages:OpenDataChannel", [session_id], mutation=True) as event:
+                        try:
+                            connection.request("GET", target, headers=headers)
+                            response = connection.getresponse()
+                        except (OSError, HTTPException):
+                            guard.finish(event, None, "transport_error")
+                            raise
+                        request_id = response.getheader("x-amzn-requestid") or response.getheader("x-amz-request-id")
+                        if request_id and not re.fullmatch(r"[a-zA-Z0-9-]{12,64}", request_id):
+                            request_id = None
+                        guard.finish(event, request_id, "response" if response.status == 101 else "error")
                 except GuardDenied:
                     self.send_error(503)
                     return
-                try:
-                    connection.request("GET", target, headers=headers)
-                    response = connection.getresponse()
-                except (OSError, HTTPException):
-                    guard.finish(event, None, "transport_error")
-                    raise
-                request_id = response.getheader("x-amzn-requestid") or response.getheader("x-amz-request-id")
-                if request_id and not re.fullmatch(r"[a-zA-Z0-9-]{12,64}", request_id):
-                    request_id = None
-                guard.finish(event, request_id, "response" if response.status == 101 else "error")
                 if response.status != 101:
                     self.send_error(502)
                     return
