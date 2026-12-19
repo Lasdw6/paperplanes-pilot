@@ -71,13 +71,12 @@ cat >install.sh <<'PILOT_INSTALL'
 #!/bin/bash
 set -eu
 if [[ ! -f release/verified ]]; then
-  dnf install -y awscli-2 python3.12 bind-utils openssh-clients iptables-nft
   curl --fail --silent --show-error --proto '=https' --max-time 120 --max-filesize @SIZE@ '@URL@' -o release.tar.gz
   test "$(wc -c <release.tar.gz)" -eq @SIZE@
   echo '@SHA@  release.tar.gz' | sha256sum --check --status
   mkdir -p release
   tar -xzf release.tar.gz -C release --no-same-owner
-  dnf install -y ./release/session-manager-plugin.rpm
+  dnf install -y awscli-2 python3.12 bind-utils openssh-clients iptables-nft ./release/session-manager-plugin.rpm
   touch release/verified
 fi
 python3.12 release/provisioner_bootstrap.py config.json
@@ -87,8 +86,9 @@ cat >bootstrap.timer <<'PILOT_TIMER'
 [Unit]
 Description=Retry provisioner bootstrap
 [Timer]
-OnBootSec=15s
+OnActiveSec=1s
 OnUnitInactiveSec=30s
+AccuracySec=1s
 [Install]
 WantedBy=timers.target
 PILOT_TIMER
