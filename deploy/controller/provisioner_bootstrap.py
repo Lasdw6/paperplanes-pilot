@@ -1,5 +1,6 @@
 """Install and configure the v2 provisioner using its verified release bundle."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -67,26 +68,21 @@ def install_controller_files(bundle):
         atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
 
 
-def configure(config, bundle, user):
-    private_directory(STATE, 0o750, gid=user.pw_gid)
-    private_directory(STATE / "inbox", 0o700, user.pw_uid, user.pw_gid)
-    private_directory(STATE / "private", 0o700)
-    shutil.copytree(bundle / "python", STATE / "private/python", dirs_exist_ok=True)
-    install_controller_files(bundle)
-
-    pins = json.loads((bundle / "release.json").read_bytes())
-    aws_home = STATE / "private"
+def install_module(bundle, aws_home, module_commit):
     module = ROOT.parents[3]
     if not module.exists():
         with tempfile.TemporaryDirectory(dir=aws_home) as scratch:
             with tarfile.open(bundle / "runtime-module.tar") as package:
                 package.extractall(scratch, filter="data")
             os.rename(scratch, module)
-    write_json(aws_home / "release.json", pins["module_commit"])
+    write_json(aws_home / "release.json", module_commit)
+
+
+def prepare_provider(aws_home):
     mirror = aws_home / "terraform-provider-mirror"
+    terraform_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "TF_IN_AUTOMATION": "1",
+                     "AWS_EC2_METADATA_DISABLED": "true", "HOME": str(aws_home)}
     if not mirror.exists():
-        terraform_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "TF_IN_AUTOMATION": "1",
-                         "AWS_EC2_METADATA_DISABLED": "true", "HOME": str(aws_home)}
         # Resolve the bundled local child module before asking Terraform for its providers.
         subprocess.run(["/usr/local/bin/terraform", "get", "-no-color"], cwd=ROOT, check=True,
                        timeout=60, stdout=subprocess.DEVNULL, env=terraform_env)
@@ -97,6 +93,29 @@ def configure(config, bundle, user):
                            env=terraform_env)
             os.rename(target, mirror)
     atomic_write(aws_home / "terraform.rc", f'provider_installation {{\n  filesystem_mirror {{ path = "{mirror}" }}\n}}\n'.encode())
+    # Verify and unpack the pinned provider before the first guarded plan.
+    subprocess.run(["/usr/local/bin/terraform", "init", "-backend=false", "-input=false", "-lockfile=readonly", "-no-color"],
+                   cwd=ROOT, check=True, timeout=120, stdout=subprocess.DEVNULL,
+                   env={**terraform_env, "TF_CLI_CONFIG_FILE": str(aws_home / "terraform.rc")})
+
+
+def configure(config, bundle, user):
+    aws_home = STATE / "private"
+    private_directory(STATE, 0o750, gid=user.pw_gid)
+    private_directory(STATE / "inbox", 0o700, user.pw_uid, user.pw_gid)
+    private_directory(aws_home, 0o700)
+    shutil.copytree(bundle / "python", aws_home / "python", dirs_exist_ok=True)
+    install_controller_files(bundle)
+    pins = json.loads((bundle / "release.json").read_bytes())
+    install_module(bundle, aws_home, pins["module_commit"])
+    with ThreadPoolExecutor(max_workers=1) as tasks:
+        provider = tasks.submit(prepare_provider, aws_home)
+        document, host_config, manifest = configure_installation(config, bundle, pins, aws_home)
+        provider.result()
+    initialize_installation(config, document, host_config, manifest)
+
+
+def configure_installation(config, bundle, pins, aws_home):
     ssh = aws_home / "operator"
     if not ssh.exists():
         run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(ssh))
@@ -180,6 +199,10 @@ def configure(config, bundle, user):
     write_json(CONF / "fleet-host.json", host_config)
     manifest = aws_home / "installation.json"
     write_json(manifest, {"deployment": deployment})
+    return document, host_config, manifest
+
+
+def initialize_installation(config, document, host_config, manifest):
     sys.path.insert(0, str(LIB))
     from fleet_gate import Gate
     from fleet_host import Host
@@ -200,10 +223,12 @@ def configure(config, bundle, user):
     gate.runtime(bootstrap_env, "seed-state", manifest)
     gate.aws_transport(bootstrap_env).seed_control()
     host = Host(document, host_config)
-    if private:
-        parameter = host.aws("ssm", "get-parameter", "--name", private["key_parameter"], "--with-decryption")["Parameter"]
-        if parameter.get("Type") != "SecureString" or parameter.get("Name") != private["key_parameter"]:
+    if private_tls := host_config.get("private_tls"):
+        name = document["test_runtime_key_parameter"]
+        parameter = host.aws("ssm", "get-parameter", "--name", name, "--with-decryption")["Parameter"]
+        if parameter.get("Type") != "SecureString" or parameter.get("Name") != name:
             raise ValueError("the test runtime TLS key must be stored as a SecureString")
+        certificate, key = (Path(private_tls[field]) for field in ("certificate", "key"))
         atomic_write(key, parameter["Value"].encode())
         run("openssl", "verify", "-CAfile", config["gateway_ca"], "-verify_hostname", config["hostname"], str(certificate))
         if run("openssl", "x509", "-in", str(certificate), "-noout", "-pubkey") != run("openssl", "pkey", "-in", str(key), "-pubout"):
