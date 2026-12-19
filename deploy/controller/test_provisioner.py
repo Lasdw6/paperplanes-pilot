@@ -9,6 +9,7 @@ from random import Random
 import subprocess
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -247,6 +248,60 @@ class CleanupAws:
 
 
 class ProvisionerTests(unittest.TestCase):
+    def test_provider_warmup_uses_the_pinned_mirror_without_a_backend(self):
+        with tempfile.TemporaryDirectory() as folder:
+            aws_home = Path(folder)
+            mirror = aws_home / "terraform-provider-mirror"
+            mirror.mkdir()
+            with (
+                patch.object(provisioner_bootstrap.os, "fchown"),
+                patch.object(provisioner_bootstrap.subprocess, "run") as terraform,
+            ):
+                provisioner_bootstrap.prepare_provider(aws_home)
+            terraform.assert_called_once()
+            args, = terraform.call_args.args
+            self.assertEqual(args, ["/usr/local/bin/terraform", "init", "-backend=false",
+                                    "-input=false", "-lockfile=readonly", "-no-color"])
+            options = terraform.call_args.kwargs
+            self.assertEqual(options["cwd"], provisioner_bootstrap.ROOT)
+            self.assertTrue(options["check"])
+            config = aws_home / "terraform.rc"
+            self.assertEqual(options["env"]["TF_CLI_CONFIG_FILE"], str(config))
+            self.assertEqual(options["env"]["AWS_EC2_METADATA_DISABLED"], "true")
+            self.assertIn(f'filesystem_mirror {{ path = "{mirror}" }}', config.read_text())
+
+    def test_provider_warmup_overlaps_local_setup_and_blocks_aws_on_failure(self):
+        provider_started, installation_done = Event(), Event()
+        failure = subprocess.CalledProcessError(1, ["terraform", "init"])
+
+        def prepare_provider(_aws_home):
+            provider_started.set()
+            self.assertTrue(installation_done.wait(timeout=5))
+            raise failure
+
+        def configure_installation(*_args):
+            self.assertTrue(provider_started.wait(timeout=5))
+            installation_done.set()
+            return {}, {}, None
+
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder)
+            (bundle / "release.json").write_text('{"module_commit":"test-pin"}')
+            with patch.multiple(
+                provisioner_bootstrap,
+                STATE=bundle / "state",
+                private_directory=Mock(),
+                install_controller_files=Mock(),
+                install_module=Mock(),
+                prepare_provider=prepare_provider,
+                configure_installation=configure_installation,
+                initialize_installation=Mock(),
+            ), patch.object(provisioner_bootstrap.shutil, "copytree"):
+                with self.assertRaises(subprocess.CalledProcessError) as error:
+                    provisioner_bootstrap.configure({}, bundle, Mock())
+                self.assertIs(error.exception, failure)
+                provisioner_bootstrap.initialize_installation.assert_not_called()
+
     def test_state_readiness_checks_the_fixed_backend_through_the_broker(self):
         host = Mock()
         host.gate = {"aws_transport": True}
