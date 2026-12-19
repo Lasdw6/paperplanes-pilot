@@ -353,6 +353,9 @@ class ProvisionerTests(unittest.TestCase):
                          "PaperplanesDeployment": document["Outputs"]["Installation"]["Value"]}
         self.assertEqual(tags, {"volume": expected_tags, "network-interface": expected_tags})
         script, _ = launch["UserData"]["Fn::Base64"]["Fn::Sub"]
+        self.assertEqual(launch["CreditSpecification"]["CpuCredits"], {"Ref": "ControllerCpuCredits"})
+        self.assertEqual(document["Parameters"]["ControllerCpuCredits"]["Default"], "unlimited")
+        self.assertEqual(document["Parameters"]["ControllerCpuCredits"]["AllowedValues"], ["standard", "unlimited"])
         self.assertIn("a" * 64, script)
         self.assertIn("--max-filesize 12345", script)
         self.assertLess(len(script) + 8192, 16 * 1024)

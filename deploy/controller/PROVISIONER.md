@@ -24,6 +24,11 @@ The AWS identity launching the stack needs permission to create its resources
 and acknowledge named IAM roles. The initial template supports one runtime
 in a new VPC with NAT and public HTTPS through an ALB.
 
+The On-Demand `t3.small` controller defaults to Unlimited CPU credits so it
+can burst during installation and Terraform planning. AWS can charge for
+surplus credits. Set `ControllerCpuCredits` to `standard` in CloudFormation
+to cap usage at earned credits.
+
 Provide the base64-encoded hosted enrollment document in `HostedTrust` and
 its independently verified SHA-256 in `HostedTrustSha256`. Use your account's
 pinned data-signing and authorizer keys, the installation ID shown in guided
