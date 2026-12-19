@@ -1,6 +1,7 @@
 """Customer-side gate for the pinned Paperplanes Terraform contract."""
 import argparse
 import configparser
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import errno
 import fcntl
@@ -495,8 +496,12 @@ class Gate:
             write(raw, deployment)
             if action == "apply":
                 if self.config.get("bundled_module"):
-                    self.check_iam()
-                self.hook("preflight", raw)
+                    with ThreadPoolExecutor(max_workers=1) as tasks:
+                        iam = tasks.submit(self.check_iam)
+                        self.hook("preflight", raw)
+                        iam.result()
+                else:
+                    self.hook("preflight", raw)
             write(tfvars, json.loads(self.runtime(env, "compile-manifest", raw)))
             backend = operation / "backend.hcl"
             backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner") +
@@ -524,10 +529,12 @@ class Gate:
             self.terraform(env, *plan_args)
             summary = json.loads(self.runtime(env, "summary", saved))
             targets = summary["delete_targets"]
-            saved_plan = json.loads(self.terraform(env, "show", "-json", str(saved)))
-            changes = [{"address": row["address"], "action": row["change"]["actions"][0]}
-                       for row in saved_plan.get("resource_changes", [])
-                       if row["mode"] == "managed" and row["change"]["actions"] in (["create"], ["update"])]
+            changes = summary.get("changes")
+            if changes is None:  # Older pinned runtime modules omit this field.
+                saved_plan = json.loads(self.terraform(env, "show", "-json", str(saved)))
+                changes = [{"address": row["address"], "action": row["change"]["actions"][0]}
+                           for row in saved_plan.get("resource_changes", [])
+                           if row["mode"] == "managed" and row["change"]["actions"] in (["create"], ["update"])]
             if action == "teardown" and not targets and recovery and original:
                 if fence_acquired:
                     self.release_teardown_fence(operation)

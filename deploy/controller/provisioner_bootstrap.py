@@ -1,5 +1,6 @@
 """Install and configure the v2 provisioner using its verified release bundle."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -67,13 +68,7 @@ def install_controller_files(bundle):
         atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
 
 
-def configure(config, bundle, user):
-    private_directory(STATE, 0o750, gid=user.pw_gid)
-    private_directory(STATE / "inbox", 0o700, user.pw_uid, user.pw_gid)
-    private_directory(STATE / "private", 0o700)
-    shutil.copytree(bundle / "python", STATE / "private/python", dirs_exist_ok=True)
-    install_controller_files(bundle)
-
+def install_module(bundle):
     pins = json.loads((bundle / "release.json").read_bytes())
     aws_home = STATE / "private"
     module = ROOT.parents[3]
@@ -83,10 +78,13 @@ def configure(config, bundle, user):
                 package.extractall(scratch, filter="data")
             os.rename(scratch, module)
     write_json(aws_home / "release.json", pins["module_commit"])
+
+
+def prepare_provider(aws_home):
     mirror = aws_home / "terraform-provider-mirror"
+    terraform_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "TF_IN_AUTOMATION": "1",
+                     "AWS_EC2_METADATA_DISABLED": "true", "HOME": str(aws_home)}
     if not mirror.exists():
-        terraform_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "TF_IN_AUTOMATION": "1",
-                         "AWS_EC2_METADATA_DISABLED": "true", "HOME": str(aws_home)}
         # Resolve the bundled local child module before asking Terraform for its providers.
         subprocess.run(["/usr/local/bin/terraform", "get", "-no-color"], cwd=ROOT, check=True,
                        timeout=60, stdout=subprocess.DEVNULL, env=terraform_env)
@@ -97,6 +95,28 @@ def configure(config, bundle, user):
                            env=terraform_env)
             os.rename(target, mirror)
     atomic_write(aws_home / "terraform.rc", f'provider_installation {{\n  filesystem_mirror {{ path = "{mirror}" }}\n}}\n'.encode())
+    # Verify the installed provider against the bundled lockfile before the first guarded plan.
+    subprocess.run(["/usr/local/bin/terraform", "init", "-backend=false", "-input=false", "-lockfile=readonly", "-no-color"],
+                   cwd=ROOT, check=True, timeout=120, stdout=subprocess.DEVNULL,
+                   env={**terraform_env, "TF_CLI_CONFIG_FILE": str(aws_home / "terraform.rc")})
+
+
+def configure(config, bundle, user):
+    private_directory(STATE, 0o750, gid=user.pw_gid)
+    private_directory(STATE / "inbox", 0o700, user.pw_uid, user.pw_gid)
+    private_directory(STATE / "private", 0o700)
+    shutil.copytree(bundle / "python", STATE / "private/python", dirs_exist_ok=True)
+    install_controller_files(bundle)
+    install_module(bundle)
+    with ThreadPoolExecutor(max_workers=1) as tasks:
+        provider = tasks.submit(prepare_provider, STATE / "private")
+        configure_installation(config, bundle)
+        provider.result()
+
+
+def configure_installation(config, bundle):
+    pins = json.loads((bundle / "release.json").read_bytes())
+    aws_home = STATE / "private"
     ssh = aws_home / "operator"
     if not ssh.exists():
         run("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(ssh))
@@ -138,6 +158,10 @@ def configure(config, bundle, user):
         "state": {"bucket": config["state_bucket"], "key": f"installations/{name}/terraform.tfstate",
                   "region": region, "use_lockfile": True},
     }
+    baked = pins.get("runtime_baked_amis", {}).get(region)
+    if baked and deployment["purchase"] == "on-demand":
+        deployment["ami_id"] = baked["image_id"]
+        deployment["runtime_image"] = {field: baked[field] for field in ("owner_id", "manifest_sha256")}
     private = pins.get("test_private_endpoint")
     if config["endpoint_mode"] == "private":
         if not private or private["hostname"] != config["hostname"] or config["zone_id"] or not config.get("gateway_ca"):

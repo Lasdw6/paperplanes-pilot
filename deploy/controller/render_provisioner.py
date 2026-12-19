@@ -117,6 +117,21 @@ def external_module(root, commit):
     return subprocess.check_output(["git", "-C", str(root), "archive", commit, "deploy/terraform/aws"])
 
 
+def runtime_images(pins):
+    images = {region: {"ImageId": ami} for region, ami in pins["runtime_amis"].items()}
+    baked = pins.get("runtime_baked_amis", {})
+    for region, image in baked.items():
+        if (region not in images or not isinstance(image, dict)
+                or set(image) != {"image_id", "owner_id", "manifest_sha256"}
+                or not re.fullmatch(r"ami-[a-f0-9]{17}", image["image_id"])
+                or not re.fullmatch(r"[0-9]{12}", image["owner_id"])
+                or not re.fullmatch(r"[a-f0-9]{64}", image["manifest_sha256"])):
+            raise ValueError("invalid regional runtime image pin")
+        if pins["deployment"]["purchase"] == "on-demand":
+            images[region]["ImageId"] = image["image_id"]
+    return images
+
+
 def with_small_profile(module_tar, default_profile):
     profile = json.loads(default_profile)
     if profile["id"] != "agent" or profile["start"]["mode"] != "warm":
@@ -441,12 +456,16 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     instance_types = pins.get("instance_types", default_types)
     if baseline not in instance_types or any(not supported_instance(kind, mode) for kind, mode in instance_types.items()):
         raise ValueError("configure reviewed nested c8i/m8i/r8i or metal instance types")
+    images = runtime_images(pins)
+    owners = {"099720109477"}
+    if pins["deployment"]["purchase"] == "on-demand":
+        owners.update(image["owner_id"] for image in pins.get("runtime_baked_amis", {}).values())
     result["Parameters"].update({
         "RuntimeInstanceType": {"Type": "String", "Default": "c8i.2xlarge" if "c8i.2xlarge" in instance_types else baseline,
                                 "AllowedValues": sorted(instance_types)},
         "ControllerCpuCredits": {"Type": "String", "Default": "unlimited", "AllowedValues": ["standard", "unlimited"],
                                  "Description": "Unlimited lets the controller burst from first boot and can incur surplus CPU charges."},
-        "AllowedAmiOwners": {"Type": "CommaDelimitedList", "Default": "099720109477", "AllowedPattern": "[0-9]{12}"},
+        "AllowedAmiOwners": {"Type": "CommaDelimitedList", "Default": ",".join(sorted(owners)), "AllowedPattern": "[0-9]{12}"},
         "MaxAppliesPerHour": {"Type": "Number", "Default": 2, "MinValue": 1, "MaxValue": 10},
         "MaxAwsMutationsPerMinute": {"Type": "Number", "Default": 300, "MinValue": 1, "MaxValue": 300},
         "AuditRetentionDays": {"Type": "Number", "Default": 30, "AllowedValues": [14, 30, 90, 180, 365]},
@@ -466,7 +485,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         ]},
         "AssertDescription": "Supply a Route 53 public zone ID only for the BYO endpoint.",
     }]}
-    result["Mappings"]["RuntimeImages"] = {region: {"ImageId": ami} for region, ami in pins["runtime_amis"].items()}
+    result["Mappings"]["RuntimeImages"] = images
     result["Mappings"]["RuntimeTypes"] = {kind: {"Virtualization": mode} for kind, mode in instance_types.items()}
     resources = result["Resources"]
     resources["ControllerAuditLog"] = resource("Logs::LogGroup", LogGroupName=sub("/paperplanes/${AWS::StackName}/audit"),

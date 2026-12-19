@@ -20,7 +20,7 @@ from fleet_gate import Gate, digest, encoded, write
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
 import provisioner_bootstrap
-from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, template
+from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, runtime_images, template
 
 
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
@@ -247,6 +247,16 @@ class CleanupAws:
 
 
 class ProvisionerTests(unittest.TestCase):
+    def test_regional_baked_image_has_fallback_and_exact_template_pin(self):
+        baked = {"image_id": "ami-abcdef01234567890", "owner_id": "123456789012", "manifest_sha256": "a" * 64}
+        pins = {**PINS, "runtime_baked_amis": {"us-east-2": baked}}
+        images = template(policy_fixture, pins, "https://release.example/v2.tar.gz", "a" * 64, 12345)["Mappings"]["RuntimeImages"]
+        self.assertEqual(images["us-east-2"]["ImageId"], baked["image_id"])
+        self.assertEqual(images["us-east-1"]["ImageId"], PINS["runtime_amis"]["us-east-1"])
+        spot_pins = {**pins, "deployment": {**pins["deployment"], "purchase": "spot"}}
+        self.assertEqual(runtime_images(spot_pins)["us-east-2"]["ImageId"], PINS["runtime_amis"]["us-east-2"])
+        with self.assertRaises(ValueError):
+            runtime_images({**pins, "runtime_baked_amis": {"us-east-2": {**baked, "manifest_sha256": "bad"}}})
     def test_state_readiness_checks_the_fixed_backend_through_the_broker(self):
         host = Mock()
         host.gate = {"aws_transport": True}

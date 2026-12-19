@@ -344,9 +344,15 @@ class AwsGuard:
             check_plan(plan, self.deployment, self.limits)
             ami = self.deployment["ami_id"]
             images = self.ec2(env, "describe-images", ["--image-ids", ami], [ami])["Images"]
-            if (len(images) != 1 or images[0]["ImageId"] != ami
-                    or images[0]["OwnerId"] not in self.limits["ami_owners"] or images[0]["State"] != "available"):
+            if (len(images) != 1 or images[0]["ImageId"] != ami or images[0]["State"] != "available"
+                    or images[0]["OwnerId"] not in self.limits["ami_owners"]):
                 raise GuardDenied("ami_owner", "The selected AMI is unavailable or its owner is outside the stack's allowlist.")
+            image = images[0]
+            baked = self.deployment.get("runtime_image")
+            if baked:
+                description = "paperplanes-runtime-v1 sha256:" + baked["manifest_sha256"]
+                if image["OwnerId"] != baked["owner_id"] or image.get("Description") != description:
+                    raise GuardDenied("ami_owner", "The baked AMI owner or contents manifest differs from the release pin.")
             inventory = self.ec2(env, "describe-instances", ["--filters",
                 "Name=tag:PaperplanesDeployment,Values=" + self.deployment["name"],
                 "Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down"])

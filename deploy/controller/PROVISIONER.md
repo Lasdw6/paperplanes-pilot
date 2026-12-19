@@ -315,6 +315,12 @@ a release pins JSON document with these fields:
 - `pilot_artifact` with `version` set to `v0.1.0-alpha.6`, exact `bytes` and
   lowercase `sha256` from the reviewed release artifact.
 - `runtime_amis` mapping supported regions to reviewed Canonical Ubuntu AMI IDs.
+- Optional `runtime_baked_amis` mapping regions to `image_id`, `owner_id`, and
+  `manifest_sha256` from the runtime image build. Keep the Canonical entry for
+  every supported region. On-Demand uses the baked image when present and the
+  Canonical image otherwise. The stack's AMI owner allowlist applies to both.
+  The guard checks the baked ID, owner and manifest digest before applying the
+  saved plan. The host checks the manifest and each pinned artifact at boot.
 - Optional `instance_types` mapping reviewed instance types to `nested` or
   `metal`. Include the default `deployment.instance_type` and verify each type
   is priced by the pinned runtime module and the Console catalog.

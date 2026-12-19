@@ -79,3 +79,25 @@ class AwsGuardTests(unittest.TestCase):
             request.return_value = (200, {}, b'{"rejectedLogEventsInfo":{"expiredLogEventEndIndex":0}}')
             with self.assertRaises(AuditExpired):
                 guard.deliver([event])
+
+    def test_baked_ami_pins_both_owner_and_contents(self):
+        owner = "123456789012"
+        digest = "a" * 64
+        self.limits["ami_owners"].append(owner)
+        self.deployment["runtime_image"] = {"owner_id": owner, "manifest_sha256": digest}
+        config = {"deployment": self.deployment, "aws_guard": self.limits}
+        image = {"ImageId": self.deployment["ami_id"], "OwnerId": owner, "State": "available",
+                 "Description": "paperplanes-runtime-v1 sha256:" + digest}
+        with tempfile.TemporaryDirectory() as folder:
+            guard = AwsGuard(config, Path(folder), "console-operation")
+            with patch.object(guard, "audit"), patch.object(guard, "ec2", side_effect=[
+                {"Images": [image | {"OwnerId": "099720109477"}]},
+                {"Images": [image | {"Description": "paperplanes-runtime-v1 sha256:" + "b" * 64}]},
+                {"Images": [image | {"ImageId": "ami-00000000000000000"}]},
+                {"Images": [image]}, {"Reservations": []},
+            ]):
+                for _ in range(3):
+                    with self.assertRaises(GuardDenied) as denied:
+                        guard.admit_apply({}, self.plan)
+                    self.assertEqual(denied.exception.code, "ami_owner")
+                self.assertEqual(guard.admit_apply({}, self.plan), 1)
