@@ -214,13 +214,15 @@ class Gate:
         # Scope timing to the active preparation and the exact durable snapshot.
         try:
             identity = {key: frame[key] for key in ("operation_id", "revision_sha256")}
+            saved = self.onboarding_timing
+            matches = saved and all(saved.get(key) == value for key, value in identity.items())
             if generation is not None:
+                if matches and saved["generation"] == generation:
+                    return
                 self.onboarding_timing = None
                 saved = {**identity, "generation": generation, "timings": {}}
-            else:
-                saved = self.onboarding_timing
-                if not saved or any(saved.get(key) != value for key, value in identity.items()):
-                    return
+            elif not matches:
+                return
             if not self.current or any(self.current.get(key) != value for key, value in identity.items()):
                 return
             sequence = self.current["sequence"]

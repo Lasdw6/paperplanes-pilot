@@ -106,6 +106,10 @@ class GateTests(unittest.TestCase):
                      "command": {"kind": "prepare", "action": "apply"}}
             gate.emit(frame, "preparing")
             gate.onboarding_time(frame, "preparing", generation=1)
+            resumed = Gate(config, base, verify_paths=False)
+            with patch("fleet_gate.publish_progress_attachment") as publish:
+                resumed.onboarding_time(frame, "preparing", generation=1)
+            publish.assert_not_called()
             gate.emit(frame, "recovery_required")
             old_timing = read(base / "onboarding-timing.json")
             gate.emit(frame, "preparing")
