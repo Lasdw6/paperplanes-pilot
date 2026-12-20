@@ -189,24 +189,26 @@ class Gate:
         write(self.progress, progress, mode=0o640, group=self.group)
         self.current = progress
 
-    def onboarding_time(self, frame, milestone, *, start=False):
+    def onboarding_time(self, frame, milestone, *, generation=None):
         # Keep telemetry separate so an older Pilot can still read progress.json.
-        path = self.base / "onboarding-timing.json"
-        identity = {key: frame[key] for key in ("operation_id", "revision_sha256")}
         try:
-            saved = read(path) if path.exists() else {}
-            if any(saved.get(key) != value for key, value in identity.items()):
-                if not start:
+            path = self.base / "onboarding-timing.json"
+            identity = {key: frame[key] for key in ("operation_id", "revision_sha256")}
+            if generation is not None:
+                saved = {**identity, "generation": generation, "timings": {}}
+            else:
+                saved = read(path) if path.exists() else {}
+                if (not isinstance(saved, dict) or not isinstance(saved.get("timings"), dict)
+                        or any(saved.get(key) != value for key, value in identity.items())):
                     return
-                saved = {**identity, "timings": {}}
             stamp = int(time.time() * 1000)
             if milestone not in saved["timings"] or milestone == "failed":
                 saved["timings"][milestone] = stamp
                 write(path, saved, mode=0o640, group=self.group)
                 print(encoded({"operation_id": frame["operation_id"], "milestone": milestone, "time_ms": stamp}), flush=True)
-        except (OSError, ValueError, KeyError, TypeError):
-            # Timing is observational and cannot interrupt the guarded operation.
-            print("Could not save onboarding timing", flush=True)
+        except Exception:
+            # Even a failed write or log sink must leave deployment and recovery running.
+            return
 
     def emit(self, frame, phase, manifest=None, *, reason=None, reconcile_manifest=None, inventory_verified=False):
         if phase == "empty" and not inventory_verified:
@@ -238,9 +240,9 @@ class Gate:
             # Preserve per-check proof even when a later check advances progress.
             write(pending.with_suffix(".snapshot"), progress, mode=0o640, group=self.group)
             write(pending, progress, mode=0o640, group=self.group)
-        if phase in {"preparing", "prepared", "applying", "verifying", "verified", "quarantined", "recovery_required"}:
+        if phase in {"prepared", "applying", "verifying", "verified", "quarantined", "recovery_required"}:
             milestone = "failed" if phase in {"quarantined", "recovery_required"} else phase
-            self.onboarding_time(frame, milestone, start=phase == "preparing" and command.get("action") == "apply")
+            self.onboarding_time(frame, milestone)
         print(encoded({"operation_id": progress["operation_id"], "phase": phase, "time_ms": int(time.time() * 1000)}), flush=True)
 
     def environment(self, phase):
@@ -503,6 +505,12 @@ class Gate:
         action = command["action"]
         if action not in {"apply", "teardown"}:
             raise ValueError("unknown fleet action")
+        if action == "apply":
+            if recovery and (not self.current or self.current["phase"] != "preparing"
+                             or self.current["operation_id"] != frame["operation_id"]):
+                self.emit(frame, "preparing")
+            generation = self.current["sequence"] if self.current else 1
+            self.onboarding_time(frame, "preparing", generation=generation)
         if self.config.get("aws_guard"):
             (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
         fence_acquired = False

@@ -95,6 +95,7 @@ struct Progress {
 struct OnboardingTiming {
     operation_id: Uuid,
     revision_sha256: String,
+    generation: u32,
     timings: std::collections::BTreeMap<String, u64>,
 }
 
@@ -102,9 +103,12 @@ fn progress_frame(kind: &str, progress: Progress, timing: Option<&OnboardingTimi
     let timing = timing.filter(|timing| {
         timing.operation_id == progress.operation_id
             && timing.revision_sha256 == progress.revision_sha256
+            && timing.generation > 0
+            && timing.generation <= progress.sequence
     });
     let mut frame = json!({ "type": kind, "progress": progress });
     if let Some(timing) = timing {
+        frame["progress"]["timing_generation"] = json!(timing.generation);
         frame["progress"]["timings"] = json!(timing.timings);
     }
     frame
@@ -502,17 +506,24 @@ mod tests {
         let mut timing = json!({
             "operation_id": progress["operation_id"],
             "revision_sha256": progress["revision_sha256"],
+            "generation": 1,
             "timings": { "applying": 1_000, "apply_finished": 2_000 }
         });
         fs::write(path.join("onboarding-timing.json"), timing.to_string()).unwrap();
 
         let frames = progress_in(path, true);
         assert_eq!(frames[0]["progress"]["timings"], timing["timings"]);
+        assert_eq!(frames[0]["progress"]["timing_generation"], 1);
         assert_eq!(
             read_progress(&path.join("progress.json")).unwrap().sequence,
             4
         );
 
+        timing["generation"] = json!(5);
+        fs::write(path.join("onboarding-timing.json"), timing.to_string()).unwrap();
+        assert_eq!(progress_in(path, true), vec![frame.clone()]);
+
+        timing["generation"] = json!(1);
         timing["operation_id"] = json!(Uuid::nil());
         fs::write(path.join("onboarding-timing.json"), timing.to_string()).unwrap();
         assert_eq!(progress_in(path, true), vec![frame]);

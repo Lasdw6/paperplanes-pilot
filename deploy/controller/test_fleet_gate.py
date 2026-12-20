@@ -17,6 +17,47 @@ import fleet_host_remote
 
 
 class GateTests(unittest.TestCase):
+    def test_restarting_apply_preparation_resets_the_operation_timeline(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+            gate = Gate({"module_commit": "a" * 40, "host_id": "host"}, base, verify_paths=False)
+            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": digest("{}"),
+                     "command": {"kind": "prepare", "action": "apply", "revision": 1, "revision_json": "{}", "recovery": True}}
+            gate.emit(frame, "preparing")
+            gate.onboarding_time(frame, "preparing", generation=1)
+            gate.emit(frame, "prepared", "{}")
+            gate.emit(frame, "recovery_required")
+            with patch("fleet_gate.deployment_for", return_value={}), patch.object(gate, "pin_module", side_effect=ValueError("fixture")):
+                self.assertTrue(gate.step(frame))
+            timing = read(base / "onboarding-timing.json")
+            self.assertEqual(timing["generation"], 4)
+            self.assertEqual(set(timing["timings"]), {"preparing", "failed"})
+            self.assertEqual(gate.current["phase"], "recovery_required")
+
+    def test_invalid_or_unwritable_timing_never_blocks_fleet_progress(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+            gate = Gate({"module_commit": "a" * 40, "host_id": "host"}, base, verify_paths=False)
+            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": "b" * 64}
+            path = base / "onboarding-timing.json"
+            for saved in (None, [], {**frame, "timings": None}, {**frame, "timings": []}):
+                with self.subTest(saved=saved):
+                    write(path, saved)
+                    gate.emit(frame, "verifying")
+                    self.assertEqual(read(gate.progress)["phase"], "verifying")
+            def fail_timing(target, *args, **kwargs):
+                if target == path:
+                    raise OSError("fixture")
+                return write(target, *args, **kwargs)
+            gate.onboarding_time(frame, "preparing", generation=gate.current["sequence"])
+            with patch("fleet_gate.write", side_effect=fail_timing):
+                gate.emit(frame, "verified")
+            self.assertEqual(read(gate.progress)["phase"], "verified")
+
     def test_apply_failure_reports_the_category_without_terraform_stderr(self):
         gate = Gate.__new__(Gate)
         gate.config = {}
