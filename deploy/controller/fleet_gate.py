@@ -77,6 +77,14 @@ def write(path, value, mode=0o600, group=None):
             Path(stage.name).unlink(missing_ok=True)
 
 
+def publish_progress_attachment(path, value, group):
+    # The reader only opens the final name. A failed directory sync on the staged
+    # name must leave that final name untouched.
+    staged = path.with_suffix(".pending")
+    write(staged, value, mode=0o640, group=group)
+    os.replace(staged, path)
+
+
 def run(*args, cwd=None, env=None, data=None, timeout=1800, stderr=subprocess.DEVNULL):
     return subprocess.run(args, cwd=cwd, env=env, input=data, text=True, timeout=timeout,
                           stdout=subprocess.PIPE, stderr=stderr, check=True).stdout
@@ -223,7 +231,7 @@ class Gate:
                 timings = {**timings, milestone: stamp}
             if milestone_changed or saved.get("sequence") != sequence:
                 snapshot = {**saved, "sequence": sequence, "timings": timings}
-                write(self.base / "onboarding-timing.json", snapshot, mode=0o640, group=self.group)
+                publish_progress_attachment(self.base / "onboarding-timing.json", snapshot, self.group)
                 self.onboarding_timing = snapshot
             if milestone_changed:
                 print(encoded({"operation_id": frame["operation_id"], "milestone": milestone, "time_ms": stamp}), flush=True)
@@ -256,6 +264,9 @@ class Gate:
                 write(pending, {**progress, "check_id": check}, mode=0o640, group=self.group)
         if phase in {"applying", "destroying", "verifying"}:
             write(self.base / f"{phase}.json", progress, mode=0o640, group=self.group)
+        if phase == "preparing" and command.get("action") == "apply":
+            # The following progress write syncs the checkpoint's final name too.
+            publish_progress_attachment(self.base / "preparing.json", progress, self.group)
         self.save_progress(progress)
         if pending and phase == "empty":
             # Preserve per-check proof even when a later check advances progress.
