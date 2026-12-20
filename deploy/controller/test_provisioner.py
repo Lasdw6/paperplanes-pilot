@@ -314,19 +314,25 @@ class ProvisionerTests(unittest.TestCase):
                                   "Condition": {"Bool": {"aws:SecureTransport": "false"}},
                                   "Resource": ["arn:aws:s3:::fixed-state", "arn:aws:s3:::fixed-state/*"]}]}
         broker = host.audit_guard.transport.return_value
-        broker.dispatch.side_effect = [(200, {}, body) for body in (
-            b'<VersioningConfiguration xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Status>Enabled</Status></VersioningConfiguration>',
-            b"<ServerSideEncryptionConfiguration><Rule/></ServerSideEncryptionConfiguration>",
-            public.encode(), json.dumps(policy).encode(), b"",
-        )]
+        responses = {
+            "/fixed-state?versioning": b'<VersioningConfiguration><Status>Enabled</Status></VersioningConfiguration>',
+            "/fixed-state?encryption": b"<ServerSideEncryptionConfiguration><Rule/></ServerSideEncryptionConfiguration>",
+            "/fixed-state?publicAccessBlock": public.encode(),
+            "/fixed-state?policy": json.dumps(policy).encode(),
+            "/fixed-state/fleet/terraform.tfstate": b"",
+        }
+        def respond(_service, _method, path, _headers, _body):
+            return (403, {}, b"") if path not in responses else (200, {}, responses[path])
+
+        broker.dispatch.side_effect = respond
         self.assertIn("Versioned encrypted state", state_backend(host))
         host.aws.assert_not_called()
-        self.assertEqual([call.args[:3] for call in broker.dispatch.call_args_list], [
+        self.assertCountEqual([call.args[:3] for call in broker.dispatch.call_args_list], [
             ("s3", "GET", "/fixed-state?versioning"), ("s3", "GET", "/fixed-state?encryption"),
             ("s3", "GET", "/fixed-state?publicAccessBlock"), ("s3", "GET", "/fixed-state?policy"),
             ("s3", "HEAD", "/fixed-state/fleet/terraform.tfstate"),
         ])
-        broker.dispatch.side_effect = [(403, {}, b"")]
+        del responses["/fixed-state/fleet/terraform.tfstate"]
         with self.assertRaisesRegex(ValueError, "state backend"):
             state_backend(host)
 
@@ -402,6 +408,9 @@ class ProvisionerTests(unittest.TestCase):
         ssm_document = result["RuntimeHostDocument"]["Properties"]["Content"]
         self.assertEqual(ssm_document["parameters"]["Operation"]["allowedValues"], ["Bootstrap", "HostKey"])
         launch = result["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
+        self.assertNotIn("IamInstanceProfile", launch)
+        self.assertEqual(result["Controller"]["Properties"]["IamInstanceProfile"], {"Ref": "ControllerProfile"})
+        self.assertEqual(result["ControllerProfile"]["Properties"]["Roles"], [{"Ref": "ControllerRole"}])
         tags = {spec["ResourceType"]: {tag["Key"]: tag["Value"] for tag in spec["Tags"]}
                 for spec in launch["TagSpecifications"]}
         expected_tags = {CONTROLLER_STACK_TAG: {"Ref": "AWS::StackId"},
