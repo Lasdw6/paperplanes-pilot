@@ -29,7 +29,7 @@ class GateTests(unittest.TestCase):
             gate.onboarding_time(frame, "preparing", generation=1)
             gate.emit(frame, "prepared", "{}")
             gate.emit(frame, "recovery_required")
-            with patch("fleet_gate.deployment_for", return_value={}), patch.object(gate, "pin_module", side_effect=ValueError("fixture")):
+            with patch("fleet_gate.deployment_for", side_effect=ValueError("fixture")):
                 self.assertTrue(gate.step(frame))
             timing = read(base / "onboarding-timing.json")
             self.assertEqual(timing["generation"], 4)
@@ -57,6 +57,43 @@ class GateTests(unittest.TestCase):
             with patch("fleet_gate.write", side_effect=fail_timing):
                 gate.emit(frame, "verified")
             self.assertEqual(read(gate.progress)["phase"], "verified")
+
+    def test_failed_timing_reset_cannot_append_retry_milestones_to_the_previous_generation(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+            config = {"module_commit": "a" * 40, "host_id": "host"}
+            gate = Gate(config, base, verify_paths=False)
+            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": digest("{}"),
+                     "command": {"kind": "prepare", "action": "apply", "revision": 1, "revision_json": "{}", "recovery": True}}
+            gate.emit(frame, "preparing")
+            gate.onboarding_time(frame, "preparing", generation=1)
+            gate.emit(frame, "recovery_required")
+            path = base / "onboarding-timing.json"
+            old_timing = read(path)
+            timing_writes = []
+
+            def fail_reset(target, value, **kwargs):
+                if target == path:
+                    timing_writes.append(value["generation"])
+                    if value["generation"] == 3:
+                        raise OSError("fixture")
+                return write(target, value, **kwargs)
+
+            with (patch("fleet_gate.write", side_effect=fail_reset),
+                  patch("fleet_gate.deployment_for", return_value={}),
+                  patch.object(gate, "pin_module", side_effect=ValueError("fixture"))):
+                self.assertTrue(gate.step(frame))
+            self.assertEqual(timing_writes, [3])
+            self.assertEqual(read(path), old_timing)
+            self.assertEqual(gate.current["phase"], "recovery_required")
+            self.assertGreater(gate.current["sequence"], old_timing["sequence"])
+
+            restarted = Gate(config, base, verify_paths=False)
+            self.assertIsNone(restarted.onboarding_timing)
+            restarted.emit(frame, "recovery_required")
+            self.assertEqual(read(path), old_timing)
 
     def test_apply_failure_reports_the_category_without_terraform_stderr(self):
         gate = Gate.__new__(Gate)

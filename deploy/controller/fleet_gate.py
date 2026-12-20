@@ -174,6 +174,7 @@ class Gate:
                     and result["revision_sha256"] == self.current["revision_sha256"]
                     and result["sequence"] > self.current["sequence"]):
                 self.save_progress({key: value for key, value in result.items() if key != "check_id"})
+        self.onboarding_timing = self.restore_onboarding_timing()
 
     def empty_result_snapshotted(self, path, result):
         if result.get("check_id") != path.stem:
@@ -189,22 +190,42 @@ class Gate:
         write(self.progress, progress, mode=0o640, group=self.group)
         self.current = progress
 
-    def onboarding_time(self, frame, milestone, *, generation=None):
-        # Keep telemetry separate so an older Pilot can still read progress.json.
+    def restore_onboarding_timing(self):
         try:
-            path = self.base / "onboarding-timing.json"
+            saved = read(self.base / "onboarding-timing.json")
+            if (self.current and isinstance(saved, dict) and isinstance(saved.get("timings"), dict)
+                    and type(saved.get("generation")) is int and 0 < saved["generation"] <= self.current["sequence"]
+                    and all(saved.get(key) == self.current[key] for key in ("operation_id", "revision_sha256", "sequence"))):
+                return saved
+        except Exception:
+            # Timing is optional, including after an interrupted write.
+            pass
+        return None
+
+    def onboarding_time(self, frame, milestone, *, generation=None):
+        # Scope timing to the active preparation and the exact durable snapshot.
+        try:
             identity = {key: frame[key] for key in ("operation_id", "revision_sha256")}
             if generation is not None:
+                self.onboarding_timing = None
                 saved = {**identity, "generation": generation, "timings": {}}
             else:
-                saved = read(path) if path.exists() else {}
-                if (not isinstance(saved, dict) or not isinstance(saved.get("timings"), dict)
-                        or any(saved.get(key) != value for key, value in identity.items())):
+                saved = self.onboarding_timing
+                if not saved or any(saved.get(key) != value for key, value in identity.items()):
                     return
+            if not self.current or any(self.current.get(key) != value for key, value in identity.items()):
+                return
+            sequence = self.current["sequence"]
+            timings = saved["timings"]
             stamp = int(time.time() * 1000)
-            if milestone not in saved["timings"] or milestone == "failed":
-                saved["timings"][milestone] = stamp
-                write(path, saved, mode=0o640, group=self.group)
+            milestone_changed = milestone not in timings or milestone == "failed"
+            if milestone_changed:
+                timings = {**timings, milestone: stamp}
+            if milestone_changed or saved.get("sequence") != sequence:
+                snapshot = {**saved, "sequence": sequence, "timings": timings}
+                write(self.base / "onboarding-timing.json", snapshot, mode=0o640, group=self.group)
+                self.onboarding_timing = snapshot
+            if milestone_changed:
                 print(encoded({"operation_id": frame["operation_id"], "milestone": milestone, "time_ms": stamp}), flush=True)
         except Exception:
             # Even a failed write or log sink must leave deployment and recovery running.
@@ -500,8 +521,6 @@ class Gate:
             dispatched = json.loads(read(operation / "prepared.json"))
             if dispatched["action"] == "apply":
                 return True  # Only read-only reconciliation can resolve a dispatched apply.
-        revision = json.loads(revision_json)
-        deployment = deployment_for(revision, self.config)
         action = command["action"]
         if action not in {"apply", "teardown"}:
             raise ValueError("unknown fleet action")
@@ -511,6 +530,8 @@ class Gate:
                 self.emit(frame, "preparing")
             generation = self.current["sequence"] if self.current else 1
             self.onboarding_time(frame, "preparing", generation=generation)
+        revision = json.loads(revision_json)
+        deployment = deployment_for(revision, self.config)
         if self.config.get("aws_guard"):
             (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
         fence_acquired = False

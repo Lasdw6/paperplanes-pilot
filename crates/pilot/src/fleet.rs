@@ -96,6 +96,7 @@ struct OnboardingTiming {
     operation_id: Uuid,
     revision_sha256: String,
     generation: u32,
+    sequence: u32,
     timings: std::collections::BTreeMap<String, u64>,
 }
 
@@ -103,6 +104,7 @@ fn progress_frame(kind: &str, progress: Progress, timing: Option<&OnboardingTimi
     let timing = timing.filter(|timing| {
         timing.operation_id == progress.operation_id
             && timing.revision_sha256 == progress.revision_sha256
+            && timing.sequence == progress.sequence
             && timing.generation > 0
             && timing.generation <= progress.sequence
     });
@@ -507,6 +509,7 @@ mod tests {
             "operation_id": progress["operation_id"],
             "revision_sha256": progress["revision_sha256"],
             "generation": 1,
+            "sequence": progress["sequence"],
             "timings": { "applying": 1_000, "apply_finished": 2_000 }
         });
         fs::write(path.join("onboarding-timing.json"), timing.to_string()).unwrap();
@@ -524,6 +527,11 @@ mod tests {
         assert_eq!(progress_in(path, true), vec![frame.clone()]);
 
         timing["generation"] = json!(1);
+        timing["sequence"] = json!(3);
+        fs::write(path.join("onboarding-timing.json"), timing.to_string()).unwrap();
+        assert_eq!(progress_in(path, true), vec![frame.clone()]);
+
+        timing["sequence"] = progress["sequence"].clone();
         timing["operation_id"] = json!(Uuid::nil());
         fs::write(path.join("onboarding-timing.json"), timing.to_string()).unwrap();
         assert_eq!(progress_in(path, true), vec![frame]);
