@@ -90,6 +90,47 @@ struct Progress {
     reason: Option<RecoveryReason>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OnboardingTiming {
+    operation_id: Uuid,
+    revision_sha256: String,
+    generation: u32,
+    sequence: u32,
+    timings: std::collections::BTreeMap<String, u64>,
+}
+
+fn progress_frame(
+    kind: &str,
+    progress: Progress,
+    preparation: Option<&Progress>,
+    timing: Option<&OnboardingTiming>,
+) -> Value {
+    let preparation = preparation.filter(|preparation| {
+        matches!(preparation.phase, Phase::Preparing)
+            && preparation.operation_id == progress.operation_id
+            && preparation.revision_sha256 == progress.revision_sha256
+            && preparation.sequence <= progress.sequence
+    });
+    let timing = timing.filter(|timing| {
+        timing.operation_id == progress.operation_id
+            && timing.revision_sha256 == progress.revision_sha256
+            && timing.sequence == progress.sequence
+            && timing.generation > 0
+            && timing.generation <= progress.sequence
+            && preparation.is_none_or(|preparation| timing.generation == preparation.sequence)
+    });
+    let mut frame = json!({ "type": kind, "progress": progress });
+    if let Some(preparation) = preparation {
+        frame["progress"]["preparation_sequence"] = json!(preparation.sequence);
+    }
+    if let Some(timing) = timing {
+        frame["progress"]["timing_generation"] = json!(timing.generation);
+        frame["progress"]["timings"] = json!(timing.timings);
+    }
+    frame
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum RecoveryReason {
@@ -309,6 +350,10 @@ fn matches_empty_snapshot(snapshot: &Progress, result: &Progress) -> bool {
 
 fn progress_in(state: &Path, durable_results: bool) -> Vec<Value> {
     let current = read_progress(&state.join("progress.json"));
+    let preparation = read_progress(&state.join("preparing.json"));
+    let timing: Option<OnboardingTiming> = fs::File::open(state.join("onboarding-timing.json"))
+        .ok()
+        .and_then(|file| serde_json::from_reader(file.take(4096)).ok());
     let mut results = Vec::new();
     if durable_results && let Ok(entries) = fs::read_dir(state.join("reconcile-results")) {
         for entry in entries.flatten() {
@@ -375,13 +420,23 @@ fn progress_in(state: &Path, durable_results: bool) -> Vec<Value> {
     });
     // Leave room for the heartbeat and other messages in the gateway ingress window.
     for result in results.into_iter().take(8) {
-        frames.push(json!({"type": "fleet.operation.reconcile.result", "progress": result}));
+        frames.push(progress_frame(
+            "fleet.operation.reconcile.result",
+            result,
+            preparation.as_ref(),
+            timing.as_ref(),
+        ));
     }
     if !snapshot_pending
         && let Some(current) = current
         && current.check_id.is_none()
     {
-        frames.push(json!({"type": "fleet.operation.progress", "progress": current}));
+        frames.push(progress_frame(
+            "fleet.operation.progress",
+            current,
+            preparation.as_ref(),
+            timing.as_ref(),
+        ));
     }
     frames
 }
@@ -453,6 +508,95 @@ mod tests {
                 assert!(enqueue_in(inbox.path(), &explicit.to_string(), &identity).unwrap());
             }
         }
+    }
+
+    #[test]
+    fn includes_onboarding_timing_only_for_the_matching_operation() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path();
+        let frame: Value = serde_json::from_str(
+            include_str!("../../../contracts/onboarding-apply-progress.ndjson")
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let progress = &frame["progress"];
+        fs::write(path.join("progress.json"), progress.to_string()).unwrap();
+        let mut timing = json!({
+            "operation_id": progress["operation_id"],
+            "revision_sha256": progress["revision_sha256"],
+            "generation": 1,
+            "sequence": progress["sequence"],
+            "timings": { "applying": 1_000, "apply_finished": 2_000 }
+        });
+        fs::write(path.join("onboarding-timing.json"), timing.to_string()).unwrap();
+
+        let frames = progress_in(path, true);
+        assert_eq!(frames[0]["progress"]["timings"], timing["timings"]);
+        assert_eq!(frames[0]["progress"]["timing_generation"], 1);
+        assert_eq!(
+            read_progress(&path.join("progress.json")).unwrap().sequence,
+            4
+        );
+
+        timing["generation"] = json!(5);
+        fs::write(path.join("onboarding-timing.json"), timing.to_string()).unwrap();
+        assert_eq!(progress_in(path, true), vec![frame.clone()]);
+
+        timing["generation"] = json!(1);
+        timing["sequence"] = json!(3);
+        fs::write(path.join("onboarding-timing.json"), timing.to_string()).unwrap();
+        assert_eq!(progress_in(path, true), vec![frame.clone()]);
+
+        timing["sequence"] = progress["sequence"].clone();
+        timing["operation_id"] = json!(Uuid::nil());
+        fs::write(path.join("onboarding-timing.json"), timing.to_string()).unwrap();
+        assert_eq!(progress_in(path, true), vec![frame]);
+    }
+
+    #[test]
+    fn reports_the_preparation_checkpoint_without_publishing_staged_timing() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path();
+        let preparation = json!({
+            "operation_id": Uuid::nil(),
+            "revision_sha256": "a".repeat(64),
+            "sequence": 8,
+            "phase": "preparing",
+        });
+        let mut failed = preparation.clone();
+        failed["sequence"] = json!(9);
+        failed["phase"] = json!("recovery_required");
+        fs::write(path.join("preparing.json"), preparation.to_string()).unwrap();
+        fs::write(path.join("progress.json"), failed.to_string()).unwrap();
+        let mut timing = json!({
+            "operation_id": preparation["operation_id"],
+            "revision_sha256": preparation["revision_sha256"],
+            "generation": 8,
+            "sequence": 9,
+            "timings": { "preparing": 1_000, "failed": 2_000 }
+        });
+        fs::write(path.join("onboarding-timing.pending"), timing.to_string()).unwrap();
+
+        let frames = progress_in(path, true);
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["progress"]["preparation_sequence"], 8);
+        assert!(frames[0]["progress"].get("timings").is_none());
+
+        timing["generation"] = json!(7);
+        fs::write(path.join("onboarding-timing.json"), timing.to_string()).unwrap();
+        assert_eq!(progress_in(path, true), frames);
+
+        fs::rename(
+            path.join("onboarding-timing.pending"),
+            path.join("onboarding-timing.json"),
+        )
+        .unwrap();
+        assert_eq!(
+            progress_in(path, true)[0]["progress"]["timing_generation"],
+            8
+        );
     }
 
     #[test]

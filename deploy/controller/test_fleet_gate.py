@@ -17,6 +17,130 @@ import fleet_host_remote
 
 
 class GateTests(unittest.TestCase):
+    def test_restarting_apply_preparation_resets_the_operation_timeline(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+            gate = Gate({"module_commit": "a" * 40, "host_id": "host"}, base, verify_paths=False)
+            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": digest("{}"),
+                     "command": {"kind": "prepare", "action": "apply", "revision": 1, "revision_json": "{}", "recovery": True}}
+            gate.emit(frame, "preparing")
+            gate.onboarding_time(frame, "preparing", generation=1)
+            gate.emit(frame, "prepared", "{}")
+            gate.emit(frame, "recovery_required")
+            with patch("fleet_gate.deployment_for", side_effect=ValueError("fixture")):
+                self.assertTrue(gate.step(frame))
+            timing = read(base / "onboarding-timing.json")
+            self.assertEqual(timing["generation"], 4)
+            self.assertEqual(set(timing["timings"]), {"preparing", "failed"})
+            self.assertEqual(gate.current["phase"], "recovery_required")
+
+    def test_invalid_or_unwritable_timing_never_blocks_fleet_progress(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+            gate = Gate({"module_commit": "a" * 40, "host_id": "host"}, base, verify_paths=False)
+            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": "b" * 64}
+            path = base / "onboarding-timing.json"
+            for saved in (None, [], {**frame, "timings": None}, {**frame, "timings": []}):
+                with self.subTest(saved=saved):
+                    write(path, saved)
+                    gate.emit(frame, "verifying")
+                    self.assertEqual(read(gate.progress)["phase"], "verifying")
+            def fail_timing(target, *args, **kwargs):
+                if target == path.with_suffix(".pending"):
+                    raise OSError("fixture")
+                return write(target, *args, **kwargs)
+            gate.onboarding_time(frame, "preparing", generation=gate.current["sequence"])
+            with patch("fleet_gate.write", side_effect=fail_timing):
+                gate.emit(frame, "verified")
+            self.assertEqual(read(gate.progress)["phase"], "verified")
+
+    def test_failed_timing_reset_cannot_append_retry_milestones_to_the_previous_generation(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+            config = {"module_commit": "a" * 40, "host_id": "host"}
+            gate = Gate(config, base, verify_paths=False)
+            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": digest("{}"),
+                     "command": {"kind": "prepare", "action": "apply", "revision": 1, "revision_json": "{}", "recovery": True}}
+            gate.emit(frame, "preparing")
+            gate.onboarding_time(frame, "preparing", generation=1)
+            gate.emit(frame, "recovery_required")
+            path = base / "onboarding-timing.json"
+            old_timing = read(path)
+            timing_writes = []
+
+            def fail_reset(target, value, **kwargs):
+                if target == path.with_suffix(".pending"):
+                    timing_writes.append(value["generation"])
+                    if value["generation"] == 3:
+                        raise OSError("fixture")
+                return write(target, value, **kwargs)
+
+            with (patch("fleet_gate.write", side_effect=fail_reset),
+                  patch("fleet_gate.deployment_for", return_value={}),
+                  patch.object(gate, "pin_module", side_effect=ValueError("fixture"))):
+                self.assertTrue(gate.step(frame))
+            self.assertEqual(timing_writes, [3])
+            self.assertEqual(read(path), old_timing)
+            self.assertEqual(gate.current["phase"], "recovery_required")
+            self.assertGreater(gate.current["sequence"], old_timing["sequence"])
+
+            restarted = Gate(config, base, verify_paths=False)
+            self.assertIsNone(restarted.onboarding_timing)
+            restarted.emit(frame, "recovery_required")
+            self.assertEqual(read(path), old_timing)
+
+    def test_timing_reset_renamed_before_a_failed_directory_sync_is_not_published(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+            config = {"module_commit": "a" * 40, "host_id": "host"}
+            gate = Gate(config, base, verify_paths=False)
+            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": digest("{}"),
+                     "command": {"kind": "prepare", "action": "apply"}}
+            gate.emit(frame, "preparing")
+            gate.onboarding_time(frame, "preparing", generation=1)
+            resumed = Gate(config, base, verify_paths=False)
+            with patch("fleet_gate.publish_progress_attachment") as publish:
+                resumed.onboarding_time(frame, "preparing", generation=1)
+            publish.assert_not_called()
+            gate.emit(frame, "recovery_required")
+            old_timing = read(base / "onboarding-timing.json")
+            gate.emit(frame, "preparing")
+            preparing = read(base / "preparing.json")
+            staged = base / "onboarding-timing.pending"
+            renamed = False
+            sync_failed = False
+            replace = os.replace
+            fsync = os.fsync
+
+            def observe_rename(source, target):
+                nonlocal renamed
+                replace(source, target)
+                if target == staged:
+                    renamed = True
+
+            def fail_after_rename(fd):
+                nonlocal sync_failed
+                if renamed:
+                    sync_failed = True
+                    raise OSError("directory sync failed")
+                fsync(fd)
+
+            with patch("fleet_gate.os.replace", side_effect=observe_rename), patch("fleet_gate.os.fsync", side_effect=fail_after_rename):
+                gate.onboarding_time(frame, "preparing", generation=preparing["sequence"])
+
+            self.assertTrue(sync_failed)
+            self.assertEqual(read(staged)["sequence"], preparing["sequence"])
+            self.assertEqual(read(base / "onboarding-timing.json"), old_timing)
+            self.assertIsNone(Gate(config, base, verify_paths=False).onboarding_timing)
+
     def test_apply_failure_reports_the_category_without_terraform_stderr(self):
         gate = Gate.__new__(Gate)
         gate.config = {}

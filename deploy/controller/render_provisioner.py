@@ -70,16 +70,22 @@ PILOT_SERVICE
 cat >install.sh <<'PILOT_INSTALL'
 #!/bin/bash
 set -eu
+milestone() { printf '{"milestone":"%s","time_ms":%s}\\n' "$1" "$(date +%s%3N)"; }
+milestone bootstrap_started
+trap 'milestone bootstrap_failed' ERR
 if [[ ! -f release/verified ]]; then
   curl --fail --silent --show-error --proto '=https' --max-time 120 --max-filesize @SIZE@ '@URL@' -o release.tar.gz
   test "$(wc -c <release.tar.gz)" -eq @SIZE@
   echo '@SHA@  release.tar.gz' | sha256sum --check --status
   mkdir -p release
   tar -xzf release.tar.gz -C release --no-same-owner
+  milestone release_unpacked
   dnf install -y awscli-2 python3.12 bind-utils openssh-clients iptables-nft ./release/session-manager-plugin.rpm
+  milestone packages_installed
   touch release/verified
 fi
 python3.12 release/provisioner_bootstrap.py config.json
+milestone bootstrap_finished
 systemctl disable --now pilot-controller-bootstrap.timer
 PILOT_INSTALL
 cat >bootstrap.timer <<'PILOT_TIMER'

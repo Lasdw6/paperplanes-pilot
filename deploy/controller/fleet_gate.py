@@ -77,6 +77,14 @@ def write(path, value, mode=0o600, group=None):
             Path(stage.name).unlink(missing_ok=True)
 
 
+def publish_progress_attachment(path, value, group):
+    # The reader only opens the final name. A failed directory sync on the staged
+    # name must leave that final name untouched.
+    staged = path.with_suffix(".pending")
+    write(staged, value, mode=0o640, group=group)
+    os.replace(staged, path)
+
+
 def run(*args, cwd=None, env=None, data=None, timeout=1800, stderr=subprocess.DEVNULL):
     return subprocess.run(args, cwd=cwd, env=env, input=data, text=True, timeout=timeout,
                           stdout=subprocess.PIPE, stderr=stderr, check=True).stdout
@@ -174,6 +182,7 @@ class Gate:
                     and result["revision_sha256"] == self.current["revision_sha256"]
                     and result["sequence"] > self.current["sequence"]):
                 self.save_progress({key: value for key, value in result.items() if key != "check_id"})
+        self.onboarding_timing = self.restore_onboarding_timing()
 
     def empty_result_snapshotted(self, path, result):
         if result.get("check_id") != path.stem:
@@ -188,6 +197,49 @@ class Gate:
     def save_progress(self, progress):
         write(self.progress, progress, mode=0o640, group=self.group)
         self.current = progress
+
+    def restore_onboarding_timing(self):
+        try:
+            saved = read(self.base / "onboarding-timing.json")
+            if (self.current and isinstance(saved, dict) and isinstance(saved.get("timings"), dict)
+                    and type(saved.get("generation")) is int and 0 < saved["generation"] <= self.current["sequence"]
+                    and all(saved.get(key) == self.current[key] for key in ("operation_id", "revision_sha256", "sequence"))):
+                return saved
+        except Exception:
+            # Timing is optional, including after an interrupted write.
+            pass
+        return None
+
+    def onboarding_time(self, frame, milestone, *, generation=None):
+        # Scope timing to the active preparation and the exact durable snapshot.
+        try:
+            identity = {key: frame[key] for key in ("operation_id", "revision_sha256")}
+            saved = self.onboarding_timing
+            matches = saved and all(saved.get(key) == value for key, value in identity.items())
+            if generation is not None:
+                if matches and saved["generation"] == generation:
+                    return
+                self.onboarding_timing = None
+                saved = {**identity, "generation": generation, "timings": {}}
+            elif not matches:
+                return
+            if not self.current or any(self.current.get(key) != value for key, value in identity.items()):
+                return
+            sequence = self.current["sequence"]
+            timings = saved["timings"]
+            stamp = int(time.time() * 1000)
+            milestone_changed = milestone not in timings or milestone == "failed"
+            if milestone_changed:
+                timings = {**timings, milestone: stamp}
+            if milestone_changed or saved.get("sequence") != sequence:
+                snapshot = {**saved, "sequence": sequence, "timings": timings}
+                publish_progress_attachment(self.base / "onboarding-timing.json", snapshot, self.group)
+                self.onboarding_timing = snapshot
+            if milestone_changed:
+                print(encoded({"operation_id": frame["operation_id"], "milestone": milestone, "time_ms": stamp}), flush=True)
+        except Exception:
+            # Even a failed write or log sink must leave deployment and recovery running.
+            return
 
     def emit(self, frame, phase, manifest=None, *, reason=None, reconcile_manifest=None, inventory_verified=False):
         if phase == "empty" and not inventory_verified:
@@ -214,11 +266,17 @@ class Gate:
                 write(pending, {**progress, "check_id": check}, mode=0o640, group=self.group)
         if phase in {"applying", "destroying", "verifying"}:
             write(self.base / f"{phase}.json", progress, mode=0o640, group=self.group)
+        if phase == "preparing" and command.get("action") == "apply":
+            # The following progress write syncs the checkpoint's final name too.
+            publish_progress_attachment(self.base / "preparing.json", progress, self.group)
         self.save_progress(progress)
         if pending and phase == "empty":
             # Preserve per-check proof even when a later check advances progress.
             write(pending.with_suffix(".snapshot"), progress, mode=0o640, group=self.group)
             write(pending, progress, mode=0o640, group=self.group)
+        if phase in {"prepared", "applying", "verifying", "verified", "quarantined", "recovery_required"}:
+            milestone = "failed" if phase in {"quarantined", "recovery_required"} else phase
+            self.onboarding_time(frame, milestone)
         print(encoded({"operation_id": progress["operation_id"], "phase": phase, "time_ms": int(time.time() * 1000)}), flush=True)
 
     def environment(self, phase):
@@ -476,11 +534,17 @@ class Gate:
             dispatched = json.loads(read(operation / "prepared.json"))
             if dispatched["action"] == "apply":
                 return True  # Only read-only reconciliation can resolve a dispatched apply.
-        revision = json.loads(revision_json)
-        deployment = deployment_for(revision, self.config)
         action = command["action"]
         if action not in {"apply", "teardown"}:
             raise ValueError("unknown fleet action")
+        if action == "apply":
+            if recovery and (not self.current or self.current["phase"] != "preparing"
+                             or self.current["operation_id"] != frame["operation_id"]):
+                self.emit(frame, "preparing")
+            generation = self.current["sequence"] if self.current else 1
+            self.onboarding_time(frame, "preparing", generation=generation)
+        revision = json.loads(revision_json)
+        deployment = deployment_for(revision, self.config)
         if self.config.get("aws_guard"):
             (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
         fence_acquired = False
@@ -653,6 +717,8 @@ class Gate:
         receipt = operation / "receipt.json"
         tfvars = operation / "deployment.tfvars.json"
         action = manifest["action"]
+        if action == "apply":
+            self.onboarding_time(frame, "execute_started")
         host_gone = action == "teardown" and self.controller_instance_gone(receipt)
         resuming = fence.exists()
         if resuming and not self.teardown_destroy_can_resume(operation, frame, exact, manifest, host_gone):
@@ -699,6 +765,7 @@ class Gate:
             else:
                 self.runtime(env, "apply-approved", operation / "plan.tfplan", "--sha256", manifest["plan_sha256"])
                 write(operation / "apply-complete.json", digest(exact))
+                self.onboarding_time(frame, "apply_finished")
                 handoff = self.capture_handoff(env, operation, tfvars)
                 self.emit(frame, "verifying")
                 self.hook("enroll-and-verify", handoff)
