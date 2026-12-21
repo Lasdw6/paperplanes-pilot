@@ -65,12 +65,15 @@ def state_backend(host):
                 raise ValueError("AWS could not verify the state backend")
             return body
 
-        enabled = ElementTree.fromstring(s3("GET", "?versioning")).findtext("{*}Status") == "Enabled"
-        encryption = ElementTree.fromstring(s3("GET", "?encryption")).findall("{*}Rule")
-        public_access = ElementTree.fromstring(s3("GET", "?publicAccessBlock"))
+        requests = [("GET", "?versioning"), ("GET", "?encryption"), ("GET", "?publicAccessBlock"),
+                    ("GET", "?policy"), ("HEAD", "/" + quote(state["key"], safe="/"))]
+        with ThreadPoolExecutor(max_workers=len(requests)) as pool:
+            versioning, encryption_doc, access_block, policy_doc, _ = pool.map(lambda args: s3(*args), requests)
+        enabled = ElementTree.fromstring(versioning).findtext("{*}Status") == "Enabled"
+        encryption = ElementTree.fromstring(encryption_doc).findall("{*}Rule")
+        public_access = ElementTree.fromstring(access_block)
         blocked = all(public_access.findtext("{*}" + field) == "true" for field in block_fields)
-        policy = json.loads(s3("GET", "?policy"))
-        s3("HEAD", "/" + quote(state["key"], safe="/"))
+        policy = json.loads(policy_doc)
     else:
         args = ("--bucket", state["bucket"], "--expected-bucket-owner", deployment["account_id"])
         enabled = host.aws("s3api", "get-bucket-versioning", *args).get("Status") == "Enabled"
