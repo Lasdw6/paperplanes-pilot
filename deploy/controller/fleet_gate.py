@@ -421,12 +421,16 @@ class Gate:
 
     def terraform_backend_metadata(self, path):
         metadata = read(path)
-        backend = metadata.get("backend") if isinstance(metadata, dict) else None
+        if not isinstance(metadata, dict) or type(metadata.get("version")) is not int or metadata["version"] <= 0:
+            raise ValueError("invalid Terraform backend metadata")
+        # Terraform's working-directory metadata has no state snapshot serial or lineage.
+        # Preserve other recognized document shapes for Terraform to interpret.
+        if metadata["version"] != 3 or metadata.get("backend") is None or metadata.get("state_store") is not None:
+            return None
+        backend = metadata["backend"]
         if (not isinstance(backend, dict) or not isinstance(backend.get("type"), str) or not backend["type"]
-                or not isinstance(backend.get("config"), dict) or type(backend.get("hash")) is not int or backend["hash"] < 0
-                or type(metadata.get("version")) is not int or metadata["version"] <= 0
-                or type(metadata.get("serial")) is not int or metadata["serial"] < 0
-                or not isinstance(metadata.get("lineage"), str)):
+                or not isinstance(backend.get("config"), dict)
+                or type(backend.get("hash")) is not int or not 0 <= backend["hash"] <= 2**64 - 1):
             raise ValueError("invalid Terraform backend metadata")
         if backend["type"] == "s3" and any(not isinstance(backend["config"].get(key), str) or not backend["config"][key]
                                            for key in ("bucket", "key")):
@@ -435,6 +439,8 @@ class Gate:
 
     def terraform_init_artifacts(self, initialized):
         backend = self.terraform_backend_metadata(initialized / "terraform.tfstate")
+        if backend is None:
+            raise ValueError("unsupported Terraform backend cache")
         modules = initialized / "modules/modules.json"
         index = read(modules)
         if not isinstance(index, dict) or not isinstance(index.get("Modules"), list) or not index["Modules"]:

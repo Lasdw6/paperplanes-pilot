@@ -740,6 +740,7 @@ impl Link {
         let mut validity = self.renewal.as_ref().map(Renewal::validity);
         let mut candidate: Option<(Credentials, Option<RenewalReply>)> = None;
         let mut retry_after = Instant::now();
+        let mut fleet_heartbeat = FleetHeartbeat::default();
         loop {
             if *shutdown.borrow() {
                 return Ok(());
@@ -816,6 +817,7 @@ impl Link {
                             &mut shutdown,
                             &cancellation,
                             &mut ingress,
+                            &mut fleet_heartbeat,
                             hosted,
                             durable_results,
                             validity.map(|validity| validity.expires_at),
@@ -1035,18 +1037,20 @@ async fn session<'a>(
     shutdown: &mut watch::Receiver<bool>,
     cancellation: &'a Cancellation,
     ingress: &mut Ingress,
+    fleet_heartbeat: &mut FleetHeartbeat,
     mut hosted: Option<HostedSession>,
     durable_results: bool,
     certificate_expires_at_unix: Option<u64>,
     mut renewal: SessionRenewal<'_, '_>,
 ) -> Result<Option<Credentials>, ConnectionError> {
-    let mut tick = interval_at(Instant::now() + HEARTBEAT_INTERVAL, HEARTBEAT_INTERVAL);
+    let now = Instant::now();
+    let initial_interval = fleet_heartbeat.interval(now);
+    let mut tick = interval_at(now + initial_interval, HEARTBEAT_INTERVAL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut ingress_tick = interval_at(Instant::now() + INGRESS_WINDOW, INGRESS_WINDOW);
     ingress_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut next_seq = 0_u32;
     let mut heartbeat = None;
-    let mut fleet_heartbeat = FleetHeartbeat::default();
     let health = hosted
         .as_ref()
         .filter(|session| session.has_capability(HEALTH_CAPABILITY))
@@ -1270,6 +1274,112 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn fleet_heartbeat_grace_survives_replayed_requests_on_reconnect() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        struct FleetHandler;
+
+        #[async_trait]
+        impl Handler for FleetHandler {
+            async fn handle(
+                &self,
+                _received: Received,
+                _cancellation: &Cancellation,
+            ) -> Result<Response, HandlerError> {
+                panic!("unexpected request")
+            }
+
+            fn busy(&self, _received: Received) -> Response {
+                panic!("unexpected request")
+            }
+
+            fn ingress(&self, _counts: IngressCounts, _closed: bool) -> Result<(), HandlerError> {
+                Ok(())
+            }
+
+            fn fleet_operations(&self) -> bool {
+                true
+            }
+
+            fn fleet_operation(&self, _message: &str) -> bool {
+                true
+            }
+        }
+
+        async fn drive_session(heartbeat: &mut FleetHeartbeat, operation: Uuid) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (pilot, (console, _)) = tokio::try_join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            )
+            .unwrap();
+            let mut pilot =
+                WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(pilot), Role::Client, None)
+                    .await;
+            let mut console = WebSocketStream::from_raw_socket(console, Role::Server, None).await;
+            let (_shutdown, mut shutdown) = watch::channel(false);
+            let (_disconnect, disconnected) = watch::channel(());
+            let cancellation = Cancellation {
+                disconnected,
+                shutdown: shutdown.clone(),
+            };
+            let mut pending = PendingRequests::default();
+            let mut ingress = Ingress::default();
+            let (_renew, mut requests) = mpsc::channel(1);
+            let mut forced = None;
+            let (result, ()) = timeout(Duration::from_secs(4), async {
+                tokio::join!(
+                    session(
+                        &mut pilot,
+                        &FleetHandler,
+                        &mut pending,
+                        &mut shutdown,
+                        &cancellation,
+                        &mut ingress,
+                        heartbeat,
+                        None,
+                        false,
+                        None,
+                        SessionRenewal {
+                            session: None,
+                            requests: &mut requests,
+                            forced: &mut forced
+                        },
+                    ),
+                    async {
+                        let frame =
+                            json!({"type": "fleet.operation.request", "operation_id": operation});
+                        console
+                            .send(Message::Text(frame.to_string().into()))
+                            .await
+                            .unwrap();
+                        console
+                            .send(Message::Ping(Vec::new().into()))
+                            .await
+                            .unwrap();
+                        assert!(matches!(console.next().await, Some(Ok(Message::Pong(_)))));
+                        console.close(None).await.unwrap();
+                    },
+                )
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(ConnectionError::Closed)));
+        }
+
+        let mut heartbeat = FleetHeartbeat::default();
+        let operation = Uuid::from_u128(1);
+        drive_session(&mut heartbeat, operation).await;
+        let original = heartbeat.active_until.unwrap();
+        drive_session(&mut heartbeat, operation).await;
+        assert_eq!(heartbeat.active_until, Some(original));
+        assert_eq!(heartbeat.interval(original.1), HEARTBEAT_INTERVAL);
+        drive_session(&mut heartbeat, Uuid::from_u128(2)).await;
+        assert_ne!(heartbeat.active_until.unwrap().0, operation);
+    }
 
     #[test]
     fn reconnect_delay_has_full_jitter_within_cap() {

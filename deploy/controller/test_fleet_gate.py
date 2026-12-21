@@ -1,4 +1,6 @@
+from functools import partial
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 from pathlib import Path
@@ -6,17 +8,97 @@ import os
 import shutil
 import subprocess
 import tempfile
+from threading import Thread
 import unittest
 from urllib.error import HTTPError
 from unittest.mock import Mock, call, patch
 import uuid
+from urllib.parse import parse_qs, urlsplit
+import zipfile
 
-from fleet_gate import PILOT, Gate, deployment_for, digest, encoded, read, read_request, write
+from bootstrap import request
+from fleet_gate import PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, write
 from fleet_host import Host
 import fleet_host_remote
+from provisioner_bootstrap import TF_SHA256, TF_URL
 
 
 class GateTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get("PPR_TEST_PINNED_TERRAFORM") == "1", "requires the pinned Terraform download")
+    def test_pinned_terraform_preserves_backend_change_detection(self):
+        class EmptyState(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                query = parse_qs(urlsplit(self.path).query)
+                if "list-type" in query:
+                    self.send_response(200)
+                    body = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                else:
+                    self.send_response(404)
+                    body = b"<Error><Code>NoSuchKey</Code></Error>"
+                self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_HEAD(self):
+                self.send_response(404)
+                self.end_headers()
+
+        archive = request(TF_URL, 64 * 1024 * 1024)
+        self.assertEqual(digest(archive), TF_SHA256)
+        with tempfile.TemporaryDirectory() as scratch, ThreadingHTTPServer(("127.0.0.1", 0), EmptyState) as server:
+            root = Path(scratch)
+            with zipfile.ZipFile(io.BytesIO(archive)) as package:
+                terraform = root / "terraform"
+                terraform.write_bytes(package.read("terraform"))
+                terraform.chmod(0o700)
+            worker = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
+            worker.start()
+            try:
+                endpoint = f"http://127.0.0.1:{server.server_port}"
+                env = {"PATH": str(root), "HOME": str(root), "TF_CLI_CONFIG_FILE": str(root / "terraform.rc"),
+                       "AWS_ACCESS_KEY_ID": "fixture", "AWS_SECRET_ACCESS_KEY": "fixture",
+                       "AWS_EC2_METADATA_DISABLED": "true", "AWS_ENDPOINT_URL": endpoint,
+                       "TF_IN_AUTOMATION": "1", "CHECKPOINT_DISABLE": "1"}
+                (root / "terraform.rc").touch()
+                version = subprocess.check_output([terraform, "version", "-json"], env=env, timeout=10)
+                self.assertEqual(json.loads(version)["terraform_version"], "1.14.3")
+                (root / "main.tf").write_text('terraform {\n  backend "s3" {}\n}\n')
+                backend = root / "backend.hcl"
+                tfvars = root / "deployment.tfvars.json"
+                tfvars.write_text("{}")
+                settings = (f'bucket = "fixture-state"\nregion = "us-east-2"\nendpoints = {{ s3 = "{endpoint}" }}\n'
+                            'use_path_style = true\nskip_credentials_validation = true\nskip_requesting_account_id = true\n'
+                            'skip_metadata_api_check = true\nskip_region_validation = true\n')
+                backend.write_text(settings + 'key = "original.tfstate"\n')
+                gate = Gate.__new__(Gate)
+                gate.root = gate.private = root
+                gate.config = {}
+                gate.module_commit = "pinned"
+
+                def initialize():
+                    with patch("fleet_gate.run", side_effect=partial(run, stderr=subprocess.PIPE, timeout=20)):
+                        gate.init_backend(env, backend, tfvars)
+
+                initialize()
+                state = root / ".terraform/terraform.tfstate"
+                original = state.read_bytes()
+                self.assertEqual(read(state)["backend"]["config"]["key"], "original.tfstate")
+                self.assertIsNotNone(gate.terraform_backend_metadata(state))
+                initialize()
+                backend.write_text(settings + 'key = "different.tfstate"\n')
+                with self.assertRaises(subprocess.CalledProcessError) as failure:
+                    initialize()
+                self.assertIn("Backend configuration changed", failure.exception.stderr)
+                self.assertEqual(state.read_bytes(), original)
+                self.assertEqual(list(root.glob("terraform-backend-corrupt-*.json")), [])
+            finally:
+                server.shutdown()
+                worker.join()
+
     def test_prepare_reuses_only_matching_initialized_backend(self):
         with tempfile.TemporaryDirectory() as scratch:
             base = Path(scratch)
@@ -39,7 +121,7 @@ class GateTests(unittest.TestCase):
             backend.write_text("approved backend")
             tfvars = base / "deployment.tfvars.json"
             tfvars.write_text("{}")
-            backend_metadata = {"version": 3, "serial": 1, "lineage": str(uuid.uuid4()),
+            backend_metadata = {"version": 3, "terraform_version": "1.14.3",
                                 "backend": {"type": "s3", "config": {"bucket": "fixture", "key": "state"}, "hash": 42}}
             observed_metadata = []
 
