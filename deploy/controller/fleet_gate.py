@@ -419,8 +419,22 @@ class Gate:
         return [self.module_commit, str(Path(executable).resolve()), binary_digest.hexdigest(), str(cli_config.resolve()),
                 *[digest(path.read_bytes()) for path in (backend, tfvars, lockfile, cli_config)]]
 
+    def terraform_backend_metadata(self, path):
+        metadata = read(path)
+        backend = metadata.get("backend") if isinstance(metadata, dict) else None
+        if (not isinstance(backend, dict) or not isinstance(backend.get("type"), str) or not backend["type"]
+                or not isinstance(backend.get("config"), dict) or type(backend.get("hash")) is not int or backend["hash"] < 0
+                or type(metadata.get("version")) is not int or metadata["version"] <= 0
+                or type(metadata.get("serial")) is not int or metadata["serial"] < 0
+                or not isinstance(metadata.get("lineage"), str)):
+            raise ValueError("invalid Terraform backend metadata")
+        if backend["type"] == "s3" and any(not isinstance(backend["config"].get(key), str) or not backend["config"][key]
+                                           for key in ("bucket", "key")):
+            raise ValueError("invalid Terraform S3 backend metadata")
+        return digest(encoded(metadata))
+
     def terraform_init_artifacts(self, initialized):
-        metadata = initialized / "terraform.tfstate"
+        backend = self.terraform_backend_metadata(initialized / "terraform.tfstate")
         modules = initialized / "modules/modules.json"
         index = read(modules)
         if not isinstance(index, dict) or not isinstance(index.get("Modules"), list) or not index["Modules"]:
@@ -441,10 +455,23 @@ class Gate:
                                   info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
         if not providers:
             raise ValueError("Terraform providers are missing")
-        return {"backend": digest(metadata.read_bytes()), "modules": digest(modules.read_bytes()), "providers": providers}
+        return {"backend": backend, "modules": digest(modules.read_bytes()), "providers": providers}
 
-    def init_backend(self, env, backend, tfvars):
+    def init_backend(self, env, backend, tfvars, *, reuse=True):
         initialized = self.root / ".terraform"
+        metadata = initialized / "terraform.tfstate"
+        try:
+            self.terraform_backend_metadata(metadata)
+        except FileNotFoundError:
+            pass
+        except ValueError:
+            # Keep corrupt local metadata for diagnosis. Prepare already verified the
+            # pinned backend independently, and guarded init reopens that exact backend.
+            metadata.replace(self.private / f"terraform-backend-corrupt-{uuid.uuid4().hex}.json")
+        args = ("init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
+        if not reuse:
+            self.terraform(env, *args)
+            return
         marker = self.private / "terraform-initialized.json"
         inputs = saved = artifacts = None
         try:
@@ -460,14 +487,14 @@ class Gate:
             return
         if marker.is_file() and (artifacts is None or
                                  isinstance(saved, dict) and saved.get("artifacts") != artifacts):
-            # Rebuild derived files while retaining the backend metadata and its change checks.
+            # Retain valid backend metadata so Terraform still detects backend changes.
             for name in ("providers", "modules"):
                 directory = initialized / name
                 if directory.is_symlink() or directory.is_file():
                     directory.unlink()
                 elif directory.is_dir():
                     shutil.rmtree(directory)
-        self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
+        self.terraform(env, *args)
         try:
             if inputs is not None:
                 write(marker, {"inputs": inputs, "artifacts": self.terraform_init_artifacts(initialized)})
@@ -641,10 +668,7 @@ class Gate:
             backend = operation / "backend.hcl"
             backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner") +
                                ("\nuse_path_style = true\n" if self.config.get("aws_transport") else ""))
-            if action == "apply":
-                self.init_backend(env, backend, tfvars)
-            else:
-                self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
+            self.init_backend(env, backend, tfvars, reuse=action == "apply")
             lineage, serial = self.state_version(env)
 
             plan_args = ["plan", "-input=false", "-lock-timeout=5m",

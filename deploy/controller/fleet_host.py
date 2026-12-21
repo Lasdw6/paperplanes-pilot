@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from fleet_gate import CONFIG, PILOT, STATE, digest, read, run, write
-from aws_guard import AwsGuard
+from aws_guard import AwsGuard, remaining_request_time
 from managed_dns import check_delegation, zone_report
 
 HOST_CONFIG = Path('/etc/pilot/fleet-host.json')
@@ -70,7 +70,7 @@ class Host:
     def aws(self, *args):
         if self.audit_guard:
             return self.audit_guard.host_call({**self.env, 'AWS_PROFILE': self.config['profile']}, *args[:2], args[2:])
-        return json.loads(run(*self.aws_args, *args, '--output', 'json', env=self.env, timeout=8))
+        return json.loads(run(*self.aws_args, *args, '--output', 'json', env=self.env, timeout=remaining_request_time(8)))
 
     def instance(self, instance_id):
         if not instance_id or not INSTANCE_ID.fullmatch(instance_id):

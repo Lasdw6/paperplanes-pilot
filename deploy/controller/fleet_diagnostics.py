@@ -58,7 +58,37 @@ def terraform():
     return "Terraform " + TERRAFORM_VERSION
 
 
-def state_backend(host):
+def state_backend(make_host):
+    deadline = time.monotonic() + STATE_CHECK_TIMEOUT
+    if not state_check_slot.acquire(timeout=max(0, deadline - time.monotonic())):
+        raise TimeoutError("state backend diagnostics are busy")
+    pending = {}
+    token = request_deadline.set(deadline)
+    try:
+        remaining_request_time()
+        return verify_state_backend(make_host(), deadline, pending)
+    finally:
+        request_deadline.reset(token)
+        # Keep the slot until all siblings have stopped, even when the check
+        # has already returned an error from its first failed request.
+        outstanding = set(pending)
+        completed_lock = Lock()
+
+        def worker_stopped(future):
+            with completed_lock:
+                outstanding.remove(future)
+                if not outstanding:
+                    state_check_slot.release()
+
+        if not outstanding:
+            state_check_slot.release()
+        for future in pending:
+            future.add_done_callback(worker_stopped)
+            future.cancel()
+
+
+def verify_state_backend(host, deadline, pending):
+    remaining_request_time()
     deployment = host.deployment
     state = deployment["state"]
     block_fields = ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")
@@ -66,7 +96,6 @@ def state_backend(host):
         transport = host.audit_guard.transport(host.config["profile"])
         path = "/" + state["bucket"]
         headers = {"x-amz-expected-bucket-owner": deployment["account_id"]}
-        deadline = time.monotonic() + STATE_CHECK_TIMEOUT
 
         def s3(method, suffix):
             token = request_deadline.set(deadline)
@@ -80,33 +109,12 @@ def state_backend(host):
                 request_deadline.reset(token)
 
         requests = [*STATE_CHECK_REQUESTS, ("HEAD", "/" + quote(state["key"], safe="/"))]
-        if not state_check_slot.acquire(timeout=max(0, deadline - time.monotonic())):
-            raise TimeoutError("state backend diagnostics are busy")
-        pending = {}
-        try:
-            for pos, args in enumerate(requests):
-                pending[state_check_pool.submit(s3, *args)] = pos
-            documents = [None] * len(requests)
-            for completed in as_completed(pending, timeout=max(0, deadline - time.monotonic())):
-                documents[pending[completed]] = completed.result()
-            versioning, encryption_doc, access_block, policy_doc, _ = documents
-        finally:
-            # Reserve the shared worker group until all siblings have stopped.
-            # A failed request still returns immediately without waiting for them.
-            outstanding = set(pending)
-            completed_lock = Lock()
-
-            def worker_stopped(future):
-                with completed_lock:
-                    outstanding.remove(future)
-                    if not outstanding:
-                        state_check_slot.release()
-
-            if not outstanding:
-                state_check_slot.release()
-            for future in pending:
-                future.add_done_callback(worker_stopped)
-                future.cancel()
+        for pos, args in enumerate(requests):
+            pending[state_check_pool.submit(s3, *args)] = pos
+        documents = [None] * len(requests)
+        for completed in as_completed(pending, timeout=max(0, deadline - time.monotonic())):
+            documents[pending[completed]] = completed.result()
+        versioning, encryption_doc, access_block, policy_doc, _ = documents
         enabled = ElementTree.fromstring(versioning).findtext("{*}Status") == "Enabled"
         encryption = ElementTree.fromstring(encryption_doc).findall("{*}Rule")
         public_access = ElementTree.fromstring(access_block)
@@ -127,6 +135,7 @@ def state_backend(host):
                      for statement in policy["Statement"])
     if not (enabled and blocked and tls_denied and state.get("use_lockfile") and encryption):
         raise ValueError("unsafe backend configuration")
+    remaining_request_time()
     return "Versioned encrypted state with TLS enforcement and an S3 lockfile"
 
 
@@ -154,7 +163,7 @@ def checks(config, host_config, candidate=None):
     kind = config["deployment"]["instance_type"]
     pending = [
         ("iam_permissions", gate.check_iam, "Provisioning permissions", "Restore the roles defined by the connection stack."),
-        ("state_backend", lambda: state_backend(make_host()), "Terraform state backend", "Restore the state bucket policy and the exact state key."),
+        ("state_backend", lambda: state_backend(make_host), "Terraform state backend", "Restore the state bucket policy and the exact state key."),
         ("terraform", terraform, "Terraform installation", "Restore the checksum-pinned Terraform installation."),
         ("approval_gate", approval_gate, "Local approval gate", "Check the approval gate service on the controller."),
         ("trust", lambda: trust(gate, make_host()), "Customer trust", "Verify the owner passkey and hosted data trust enrolled in this stack."),

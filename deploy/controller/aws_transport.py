@@ -6,12 +6,15 @@ import hashlib
 import hmac
 from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from ipaddress import ip_network
+from ipaddress import ip_address, ip_network
 import json
 from pathlib import Path
 import re
 import secrets
 import socket
+import ssl
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -87,6 +90,54 @@ def aws_signature(method, path, query, body, headers, service, region, credentia
     return host, signed
 
 
+def deadline_addresses(host, port):
+    try:
+        address = ip_address(host)
+    except ValueError:
+        # System name resolution has no socket timeout. A child can be stopped
+        # at the deadline while retaining the controller's usual resolver.
+        try:
+            resolved = subprocess.run([sys.executable, "-I", "-c",
+                "import json,socket,sys; print(json.dumps(socket.getaddrinfo(sys.argv[1], int(sys.argv[2]), type=socket.SOCK_STREAM)))",
+                host, str(port)], capture_output=True, check=True, timeout=remaining_request_time())
+        except subprocess.TimeoutExpired as error:
+            raise TimeoutError("guarded AWS name resolution deadline elapsed") from error
+        except subprocess.CalledProcessError as error:
+            raise OSError("guarded AWS name resolution failed") from error
+        return [(family, tuple(sockaddr)) for family, _, _, _, sockaddr in json.loads(resolved.stdout)]
+    if address.version == 4:
+        return [(socket.AF_INET, (host, port))]
+    return [(socket.AF_INET6, (host, port, 0, 0))]
+
+
+class DeadlineConnection(HTTPConnection):
+    def __init__(self, host, port, *, tls=False):
+        super().__init__(host, port)
+        self.tls = tls
+
+    def connect(self):
+        last_error = None
+        for family, address in deadline_addresses(self.host, self.port):
+            remaining_request_time()
+            peer = socket.socket(family, socket.SOCK_STREAM)
+            try:
+                peer.settimeout(remaining_request_time())
+                peer.connect(address)
+                if self.tls:
+                    context = ssl.create_default_context()
+                    context.set_alpn_protocols(["http/1.1"])
+                    peer.settimeout(remaining_request_time())
+                    peer = context.wrap_socket(peer, server_hostname=self.host)
+                remaining_request_time()
+                self.sock = peer
+                return
+            except OSError as error:
+                peer.close()
+                last_error = error
+        remaining_request_time()
+        raise OSError("guarded AWS connection failed") from last_error
+
+
 def http_exchange(connection, method, target, headers, body, limit):
     timer = None
     try:
@@ -122,7 +173,8 @@ def http_aws(service, region, credentials, method, target, headers, body):
     url = urlsplit(target)
     host, signed = aws_signature(method, url.path, url.query, body, headers, service, region, credentials,
                                  datetime.datetime.now(datetime.timezone.utc))
-    connection = HTTPSConnection(host, timeout=remaining_request_time())
+    connection = (HTTPSConnection(host, timeout=remaining_request_time()) if request_deadline.get() is None else
+                  DeadlineConnection(host, 443, tls=True))
     return http_exchange(connection, method, target, signed, body, MAX_BODY)
 
 
@@ -130,7 +182,7 @@ def metadata_request(url, limit, *, method="GET", headers=None):
     if request_deadline.get() is None:
         return request(url, limit, method=method, headers=headers)
     target = urlsplit(url)
-    connection = HTTPConnection(target.hostname, timeout=remaining_request_time(20))
+    connection = DeadlineConnection(target.hostname, 80)
     status, _, payload = http_exchange(connection, method, target.path, headers or {}, None, limit)
     if status != 200:
         raise OSError("EC2 instance credentials are unavailable")

@@ -340,9 +340,9 @@ pub fn progress(durable_results: bool) -> Vec<Value> {
     progress_in(Path::new(STATE), durable_results)
 }
 
-pub(crate) fn operation_active() -> Option<bool> {
+pub(crate) fn operation_state() -> Option<(Uuid, bool)> {
     read_progress(&Path::new(STATE).join("progress.json")).map(|progress| {
-        matches!(
+        let active = matches!(
             progress.phase,
             Phase::Preparing
                 | Phase::Prepared
@@ -350,7 +350,8 @@ pub(crate) fn operation_active() -> Option<bool> {
                 | Phase::Applying
                 | Phase::Verifying
                 | Phase::Destroying
-        )
+        );
+        (progress.operation_id, active)
     })
 }
 

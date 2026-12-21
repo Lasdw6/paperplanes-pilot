@@ -39,13 +39,18 @@ class GateTests(unittest.TestCase):
             backend.write_text("approved backend")
             tfvars = base / "deployment.tfvars.json"
             tfvars.write_text("{}")
+            backend_metadata = {"version": 3, "serial": 1, "lineage": str(uuid.uuid4()),
+                                "backend": {"type": "s3", "config": {"bucket": "fixture", "key": "state"}, "hash": 42}}
+            observed_metadata = []
+
             def initialize(*_args):
+                observed_metadata.append(read(metadata) if metadata.is_file() else None)
                 provider.parent.mkdir(parents=True, exist_ok=True)
                 provider.write_text("provider binary")
                 provider.chmod(0o700)
                 modules.parent.mkdir(parents=True, exist_ok=True)
                 modules.write_text('{"Modules":[{"Key":"","Dir":"."}]}')
-                metadata.write_text("backend metadata")
+                metadata.write_text(json.dumps(backend_metadata))
 
             gate.terraform = Mock(side_effect=initialize)
             env = {"PATH": str(base)}
@@ -54,8 +59,11 @@ class GateTests(unittest.TestCase):
             self.assertEqual(gate.terraform.call_count, 1)
             tfvars.write_text('{"changed": true}')
             gate.init_backend(env, backend, tfvars)
-            metadata.write_text("different backend metadata")
+            changed_backend = {**backend_metadata, "backend": {
+                **backend_metadata["backend"], "config": {"bucket": "different", "key": "state"}}}
+            metadata.write_text(json.dumps(changed_backend))
             gate.init_backend(env, backend, tfvars)
+            self.assertEqual(observed_metadata[-1], changed_backend)
             lockfile.write_text("new provider pin")
             gate.init_backend(env, backend, tfvars)
             self.assertEqual(gate.terraform.call_count, 4)
@@ -71,6 +79,21 @@ class GateTests(unittest.TestCase):
                     self.assertEqual(gate.terraform.call_count, expected)
                     gate.init_backend(env, backend, tfvars)
                     self.assertEqual(gate.terraform.call_count, expected)
+            for corrupt in ("{", '{"version":3,"backend":{"type":"s3","config":[],"hash":42}}'):
+                with self.subTest(corrupt=corrupt):
+                    metadata.write_text(corrupt)
+                    count = gate.terraform.call_count
+                    gate.init_backend(env, backend, tfvars)
+                    self.assertEqual(gate.terraform.call_count, count + 1)
+                    self.assertIsNone(observed_metadata[-1])
+                    self.assertIn(corrupt, [path.read_text() for path in base.glob("terraform-backend-corrupt-*.json")])
+                    gate.init_backend(env, backend, tfvars)
+                    self.assertEqual(gate.terraform.call_count, count + 1)
+            metadata.write_text("invalid teardown cache")
+            count = gate.terraform.call_count
+            gate.init_backend(env, backend, tfvars, reuse=False)
+            self.assertEqual(gate.terraform.call_count, count + 1)
+            self.assertIsNone(observed_metadata[-1])
 
     def test_restarting_apply_preparation_resets_the_operation_timeline(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -1025,6 +1048,7 @@ class GateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             operation = Path(scratch)
             gate = Gate.__new__(Gate)
+            gate.root = operation
             gate.config = {
                 "passkeys": "/fake/trust", "host_helper": "/fixture/host-helper", "stack_arn": "stack-fixture",
                 "host_id": "fixture-host", "profile_ref": "agent@1", "module_commit": "a" * 40,
@@ -1105,7 +1129,7 @@ class GateTests(unittest.TestCase):
             original_receipt = receipt.read_bytes()
             gate = Gate.__new__(Gate)
             gate.verify_teardown_inventory = Mock()
-            gate.private = Path(scratch)
+            gate.root = gate.private = Path(scratch)
             gate.config = {"passkeys": "/fake/trust", "stack_arn": "stack", "host_id": "fixture-host",
                            "deployment": {"region": "us-east-2"}, "account_id": "tenant", "pilot_id": str(uuid.uuid4())}
             gate.module_commit = "a" * 40

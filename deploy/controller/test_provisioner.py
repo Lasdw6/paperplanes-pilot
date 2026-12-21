@@ -326,7 +326,7 @@ class ProvisionerTests(unittest.TestCase):
             return (403, {}, b"") if path not in responses else (200, {}, responses[path])
 
         broker.dispatch.side_effect = respond
-        self.assertIn("Versioned encrypted state", state_backend(host))
+        self.assertIn("Versioned encrypted state", state_backend(lambda: host))
         host.aws.assert_not_called()
         self.assertCountEqual([call.args[:3] for call in broker.dispatch.call_args_list], [
             ("s3", "GET", "/fixed-state?versioning"), ("s3", "GET", "/fixed-state?encryption"),
@@ -335,7 +335,7 @@ class ProvisionerTests(unittest.TestCase):
         ])
         del responses["/fixed-state/fleet/terraform.tfstate"]
         with self.assertRaisesRegex(ValueError, "state backend"):
-            state_backend(host)
+            state_backend(lambda: host)
 
     def test_failed_state_check_returns_while_a_sibling_is_in_flight(self):
         host = Mock()
@@ -347,6 +347,11 @@ class ProvisionerTests(unittest.TestCase):
         returned = Event()
         deadlines = []
         errors = []
+        authentication_deadlines = []
+
+        def authenticate():
+            authentication_deadlines.append(request_deadline.get())
+            return host
 
         def respond(_service, _method, path, _headers, _body):
             deadlines.append(request_deadline.get())
@@ -360,7 +365,7 @@ class ProvisionerTests(unittest.TestCase):
 
         def run_check():
             try:
-                state_backend(host)
+                state_backend(authenticate)
             except ValueError as error:
                 errors.append(str(error))
             finally:
@@ -374,11 +379,13 @@ class ProvisionerTests(unittest.TestCase):
             self.assertEqual(errors, ["AWS could not verify the state backend"])
             self.assertNotIn(None, deadlines)
             self.assertEqual(len(set(deadlines)), 1)
+            self.assertEqual(authentication_deadlines, [deadlines[0]])
             calls = host.audit_guard.transport.return_value.dispatch.call_count
             with patch("fleet_diagnostics.STATE_CHECK_TIMEOUT", 0.05):
                 with self.assertRaisesRegex(TimeoutError, "diagnostics are busy"):
-                    state_backend(host)
+                    state_backend(authenticate)
             self.assertEqual(host.audit_guard.transport.return_value.dispatch.call_count, calls)
+            self.assertEqual(len(authentication_deadlines), 1)
         finally:
             release.set()
             checker.join(timeout=5)

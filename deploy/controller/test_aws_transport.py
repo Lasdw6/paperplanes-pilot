@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from random import Random
 import socket
+import subprocess
+import sys
 import tempfile
 from threading import Event, Thread
 import time
@@ -16,7 +18,7 @@ from uuid import UUID
 from xml.etree import ElementTree
 
 from aws_guard import AuditExpired, AwsGuard
-from aws_transport import GuardDenied, GuardedTransport, metadata_request, request_deadline
+from aws_transport import DeadlineConnection, GuardDenied, GuardedTransport, deadline_addresses, metadata_request, request_deadline
 from fleet_gate import read, write
 
 
@@ -84,13 +86,57 @@ class GuardedTransportTests(unittest.TestCase):
             start = time.monotonic()
             token = request_deadline.set(start + 0.2)
             try:
-                with patch("aws_transport.HTTPConnection", return_value=connection), self.assertRaises(OSError):
+                with patch("aws_transport.DeadlineConnection", return_value=connection), self.assertRaises(OSError):
                     metadata_request("http://fixture/token", 1024)
                 self.assertLess(time.monotonic() - start, 0.7)
             finally:
                 request_deadline.reset(token)
                 stop.set()
                 worker.join(timeout=1)
+
+    def test_deadline_stops_stalled_name_resolution(self):
+        actual_run = subprocess.run
+
+        def stall(_command, **options):
+            return actual_run([sys.executable, "-I", "-c", "import time; time.sleep(3)"], **options)
+
+        start = time.monotonic()
+        token = request_deadline.set(start + 0.15)
+        try:
+            with patch("aws_transport.subprocess.run", side_effect=stall), self.assertRaisesRegex(TimeoutError, "name resolution"):
+                deadline_addresses("aws.test", 443)
+            self.assertLess(time.monotonic() - start, 0.8)
+        finally:
+            request_deadline.reset(token)
+
+    def test_connection_and_tls_use_budget_remaining_after_resolution(self):
+        clock = [0.0]
+        peer = Mock()
+        context = Mock()
+        context.wrap_socket.return_value = peer
+
+        def resolve(_host, _port):
+            clock[0] = 3
+            return [(socket.AF_INET, ("192.0.2.1", 443))]
+
+        def connect(_address):
+            clock[0] = 6
+
+        peer.connect.side_effect = connect
+        token = request_deadline.set(8)
+        try:
+            with patch("aws_guard.time.monotonic", side_effect=lambda: clock[0]), \
+                    patch("aws_transport.deadline_addresses", side_effect=resolve), \
+                    patch("aws_transport.socket.socket", return_value=peer), \
+                    patch("aws_transport.ssl.create_default_context", return_value=context):
+                connection = DeadlineConnection("aws.test", 443, tls=True)
+                connection.connect()
+                self.assertIs(connection.sock, peer)
+                self.assertEqual([call.args[0] for call in peer.settimeout.call_args_list], [5, 2])
+                context.wrap_socket.assert_called_once_with(peer, server_hostname="aws.test")
+                connection.close()
+        finally:
+            request_deadline.reset(token)
 
     def test_denied_query_and_s3_operations_never_reach_aws(self):
         for service, method, target, body in (

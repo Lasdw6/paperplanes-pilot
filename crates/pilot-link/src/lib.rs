@@ -12,7 +12,7 @@ use rustls::{
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     fs::File,
     io::BufReader,
     path::Path,
@@ -32,6 +32,7 @@ use tokio_tungstenite::{
     },
 };
 use url::Url;
+use uuid::Uuid;
 use x509_parser::{extensions::GeneralName, prelude::*};
 
 mod hosted;
@@ -56,28 +57,41 @@ const FLEET_PROGRESS_GRACE: Duration = Duration::from_secs(15);
 
 #[derive(Default)]
 struct FleetHeartbeat {
-    active_until: Option<Instant>,
+    active_until: Option<(Uuid, Instant)>,
+    requested_operations: HashSet<Uuid>,
 }
 
 impl FleetHeartbeat {
-    fn request(&mut self, now: Instant) -> bool {
-        if self.active_until.is_some() {
+    fn request(&mut self, operation: Uuid, now: Instant) -> bool {
+        if !self.requested_operations.insert(operation) {
             return false;
         }
-        self.active_until = Some(now + FLEET_PROGRESS_GRACE);
-        true
+        let was_idle = self.interval(now) == HEARTBEAT_INTERVAL;
+        self.active_until = Some((operation, now + FLEET_PROGRESS_GRACE));
+        was_idle
     }
 
-    fn observe(&mut self, active: Option<bool>, now: Instant) {
-        match active {
-            Some(true) => self.active_until = Some(now + FLEET_PROGRESS_GRACE),
-            Some(false) => self.active_until = None,
-            None => {}
+    fn observe(&mut self, progress: Option<(Uuid, bool)>, now: Instant) {
+        let Some((operation, active)) = progress else {
+            return;
+        };
+        if active {
+            if self
+                .active_until
+                .is_none_or(|(tracked, until)| tracked == operation || until <= now)
+            {
+                self.active_until = Some((operation, now + FLEET_PROGRESS_GRACE));
+            }
+        } else if self
+            .active_until
+            .is_some_and(|(tracked, _)| tracked == operation)
+        {
+            self.active_until = None;
         }
     }
 
     fn interval(&self, now: Instant) -> Duration {
-        if self.active_until.is_some_and(|until| now < until) {
+        if self.active_until.is_some_and(|(_, until)| now < until) {
             FLEET_HEARTBEAT_INTERVAL
         } else {
             HEARTBEAT_INTERVAL
@@ -342,7 +356,7 @@ pub trait Handler: Sync {
         Vec::new()
     }
 
-    fn fleet_operation_active(&self) -> Option<bool> {
+    fn fleet_operation_state(&self) -> Option<(Uuid, bool)> {
         None
     }
 
@@ -1062,7 +1076,7 @@ async fn session<'a>(
                 } else {
                     send(socket, FromPilot::Heartbeat { seq: next_seq }).await?;
                     if hosted.is_none() {
-                        fleet_heartbeat.observe(handler.fleet_operation_active(), Instant::now());
+                        fleet_heartbeat.observe(handler.fleet_operation_state(), Instant::now());
                         for progress in handler.fleet_progress(durable_results) {
                             send_value(socket, &progress).await?;
                         }
@@ -1113,6 +1127,7 @@ async fn session<'a>(
                             struct MessageType {
                                 #[serde(rename = "type")]
                                 kind: String,
+                                operation_id: Option<Uuid>,
                             }
                             if let Ok(message) = serde_json::from_str::<MessageType>(&text)
                                 && (message.kind == "fleet.operation.request"
@@ -1121,7 +1136,10 @@ async fn session<'a>(
                                 if !handler.fleet_operation(&text) {
                                     return Err(ConnectionError::Message);
                                 }
-                                if message.kind == "fleet.operation.request" && fleet_heartbeat.request(Instant::now()) {
+                                if message.kind == "fleet.operation.request"
+                                    && let Some(operation) = message.operation_id
+                                    && fleet_heartbeat.request(operation, Instant::now())
+                                {
                                     tick.reset_after(FLEET_HEARTBEAT_INTERVAL);
                                 }
                                 continue;
@@ -1196,22 +1214,31 @@ mod tests {
     #[test]
     fn missing_fleet_progress_returns_to_idle_cadence() {
         let mut heartbeat = super::FleetHeartbeat::default();
+        let first = super::Uuid::from_u128(1);
+        let second = super::Uuid::from_u128(2);
         let started = super::Instant::now();
-        assert!(heartbeat.request(started));
+        assert!(heartbeat.request(first, started));
         assert_eq!(heartbeat.interval(started), super::FLEET_HEARTBEAT_INTERVAL);
         let observed = started + super::FLEET_HEARTBEAT_INTERVAL;
-        heartbeat.observe(Some(true), observed);
+        heartbeat.observe(Some((first, true)), observed);
         let missing = observed + super::FLEET_HEARTBEAT_INTERVAL;
         heartbeat.observe(None, missing);
         assert_eq!(heartbeat.interval(missing), super::FLEET_HEARTBEAT_INTERVAL);
-        assert!(!heartbeat.request(missing));
+        assert!(!heartbeat.request(first, missing));
+        let expired = observed + super::FLEET_PROGRESS_GRACE;
+        assert_eq!(heartbeat.interval(expired), super::HEARTBEAT_INTERVAL);
+        assert!(!heartbeat.request(first, expired));
+        assert!(heartbeat.request(second, expired));
+        heartbeat.observe(Some((first, false)), expired);
+        assert_eq!(heartbeat.interval(expired), super::FLEET_HEARTBEAT_INTERVAL);
+        assert!(!heartbeat.request(first, expired + super::FLEET_HEARTBEAT_INTERVAL));
         assert_eq!(
-            heartbeat.interval(observed + super::FLEET_PROGRESS_GRACE),
+            heartbeat.interval(expired + super::FLEET_PROGRESS_GRACE),
             super::HEARTBEAT_INTERVAL
         );
-        heartbeat.observe(Some(true), missing);
-        heartbeat.observe(Some(false), missing);
-        assert_eq!(heartbeat.interval(missing), super::HEARTBEAT_INTERVAL);
+        heartbeat.observe(Some((second, true)), expired);
+        heartbeat.observe(Some((second, false)), expired);
+        assert_eq!(heartbeat.interval(expired), super::HEARTBEAT_INTERVAL);
     }
 
     #[test]

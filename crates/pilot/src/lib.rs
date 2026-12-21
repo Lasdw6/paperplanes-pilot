@@ -526,12 +526,10 @@ impl<R: Runtime> Handler for Pilot<R> {
         }
     }
 
-    fn fleet_operation_active(&self) -> Option<bool> {
-        if self.fleet_operations() {
-            fleet::operation_active()
-        } else {
-            Some(false)
-        }
+    fn fleet_operation_state(&self) -> Option<(uuid::Uuid, bool)> {
+        self.fleet_operations()
+            .then(fleet::operation_state)
+            .flatten()
     }
 
     fn fleet_reconcile_results(&self) -> bool {
