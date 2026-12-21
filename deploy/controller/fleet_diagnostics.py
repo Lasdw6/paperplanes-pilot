@@ -1,25 +1,33 @@
 """Read-only checks performed inside the customer's controller boundary."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.client import HTTPException
 import json
 import os
 import socketserver
 import subprocess
+from threading import Lock
+import time
 from urllib.parse import quote
 from xml.etree import ElementTree
 
 from fleet_gate import CONFIG, NETWORK_MODE, PILOT, STATE, Gate, encoded, read, run, strict_object
 from fleet_host import HOST_CONFIG, Host, protected
 from managed_dns import check_delegation, zone_report
+from aws_guard import remaining_request_time, request_deadline
 
 
 TERRAFORM_VERSION = "1.14.3"
+STATE_CHECK_REQUESTS = [("GET", "?versioning"), ("GET", "?encryption"), ("GET", "?publicAccessBlock"), ("GET", "?policy")]
+STATE_CHECK_TIMEOUT = 8
+state_check_pool = ThreadPoolExecutor(max_workers=len(STATE_CHECK_REQUESTS) + 1)
+state_check_slot = Lock()
 
 
 def check(check_id, action, detail, remediation):
     try:
         message = action()
         return {"id": check_id, "ok": True, "detail": message or detail, "remediation": ""}
-    except (OSError, KeyError, TypeError, ValueError, ElementTree.ParseError, subprocess.SubprocessError):
+    except (OSError, HTTPException, KeyError, TypeError, ValueError, ElementTree.ParseError, subprocess.SubprocessError):
         return {"id": check_id, "ok": False, "detail": detail + " check failed", "remediation": remediation}
 
 
@@ -50,7 +58,37 @@ def terraform():
     return "Terraform " + TERRAFORM_VERSION
 
 
-def state_backend(host):
+def state_backend(make_host):
+    deadline = time.monotonic() + STATE_CHECK_TIMEOUT
+    if not state_check_slot.acquire(timeout=max(0, deadline - time.monotonic())):
+        raise TimeoutError("state backend diagnostics are busy")
+    pending = {}
+    token = request_deadline.set(deadline)
+    try:
+        remaining_request_time()
+        return verify_state_backend(make_host(), deadline, pending)
+    finally:
+        request_deadline.reset(token)
+        # Keep the slot until all siblings have stopped, even when the check
+        # has already returned an error from its first failed request.
+        outstanding = set(pending)
+        completed_lock = Lock()
+
+        def worker_stopped(future):
+            with completed_lock:
+                outstanding.remove(future)
+                if not outstanding:
+                    state_check_slot.release()
+
+        if not outstanding:
+            state_check_slot.release()
+        for future in pending:
+            future.add_done_callback(worker_stopped)
+            future.cancel()
+
+
+def verify_state_backend(host, deadline, pending):
+    remaining_request_time()
     deployment = host.deployment
     state = deployment["state"]
     block_fields = ("BlockPublicAcls", "IgnorePublicAcls", "BlockPublicPolicy", "RestrictPublicBuckets")
@@ -60,15 +98,23 @@ def state_backend(host):
         headers = {"x-amz-expected-bucket-owner": deployment["account_id"]}
 
         def s3(method, suffix):
-            status, _, body = transport.dispatch("s3", method, path + suffix, headers, b"")
-            if status != 200:
-                raise ValueError("AWS could not verify the state backend")
-            return body
+            token = request_deadline.set(deadline)
+            try:
+                remaining_request_time()
+                status, _, body = transport.dispatch("s3", method, path + suffix, headers, b"")
+                if status != 200:
+                    raise ValueError("AWS could not verify the state backend")
+                return body
+            finally:
+                request_deadline.reset(token)
 
-        requests = [("GET", "?versioning"), ("GET", "?encryption"), ("GET", "?publicAccessBlock"),
-                    ("GET", "?policy"), ("HEAD", "/" + quote(state["key"], safe="/"))]
-        with ThreadPoolExecutor(max_workers=len(requests)) as pool:
-            versioning, encryption_doc, access_block, policy_doc, _ = pool.map(lambda args: s3(*args), requests)
+        requests = [*STATE_CHECK_REQUESTS, ("HEAD", "/" + quote(state["key"], safe="/"))]
+        for pos, args in enumerate(requests):
+            pending[state_check_pool.submit(s3, *args)] = pos
+        documents = [None] * len(requests)
+        for completed in as_completed(pending, timeout=max(0, deadline - time.monotonic())):
+            documents[pending[completed]] = completed.result()
+        versioning, encryption_doc, access_block, policy_doc, _ = documents
         enabled = ElementTree.fromstring(versioning).findtext("{*}Status") == "Enabled"
         encryption = ElementTree.fromstring(encryption_doc).findall("{*}Rule")
         public_access = ElementTree.fromstring(access_block)
@@ -89,6 +135,7 @@ def state_backend(host):
                      for statement in policy["Statement"])
     if not (enabled and blocked and tls_denied and state.get("use_lockfile") and encryption):
         raise ValueError("unsafe backend configuration")
+    remaining_request_time()
     return "Versioned encrypted state with TLS enforcement and an S3 lockfile"
 
 
@@ -116,7 +163,7 @@ def checks(config, host_config, candidate=None):
     kind = config["deployment"]["instance_type"]
     pending = [
         ("iam_permissions", gate.check_iam, "Provisioning permissions", "Restore the roles defined by the connection stack."),
-        ("state_backend", lambda: state_backend(make_host()), "Terraform state backend", "Restore the state bucket policy and the exact state key."),
+        ("state_backend", lambda: state_backend(make_host), "Terraform state backend", "Restore the state bucket policy and the exact state key."),
         ("terraform", terraform, "Terraform installation", "Restore the checksum-pinned Terraform installation."),
         ("approval_gate", approval_gate, "Local approval gate", "Check the approval gate service on the controller."),
         ("trust", lambda: trust(gate, make_host()), "Customer trust", "Verify the owner passkey and hosted data trust enrolled in this stack."),

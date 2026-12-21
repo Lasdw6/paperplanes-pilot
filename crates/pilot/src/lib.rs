@@ -526,6 +526,12 @@ impl<R: Runtime> Handler for Pilot<R> {
         }
     }
 
+    fn fleet_operation_state(&self) -> Option<(uuid::Uuid, bool)> {
+        self.fleet_operations()
+            .then(fleet::operation_state)
+            .flatten()
+    }
+
     fn fleet_reconcile_results(&self) -> bool {
         self.fleet_operations() && fleet::durable_results_enabled()
     }

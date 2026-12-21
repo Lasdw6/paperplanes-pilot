@@ -1,5 +1,6 @@
 """Customer-side gate for the pinned Paperplanes Terraform contract."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import configparser
 from contextlib import nullcontext
 import errno
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -401,6 +403,113 @@ class Gate:
             return None, 0
         return state["lineage"], state["serial"]
 
+    def terraform_init_inputs(self, env, backend, tfvars):
+        # Match the executable and CLI configuration used by guarded_env.
+        executable = shutil.which("terraform", path=env.get("PATH", os.defpath))
+        cli_config = (self.private / "terraform.rc" if self.config.get("aws_transport") else
+                      Path(env.get("TF_CLI_CONFIG_FILE") or Path(env.get("HOME", str(Path.home()))) / ".terraformrc"))
+        if not executable or not cli_config.is_file() or any(
+                key == "TF_DATA_DIR" or key == "TF_PLUGIN_CACHE_DIR" or key.startswith("TF_CLI_ARGS") for key in env):
+            return None
+        lockfile = self.root / ".terraform.lock.hcl"
+        binary_digest = hashlib.sha256()
+        with Path(executable).open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                binary_digest.update(chunk)
+        return [self.module_commit, str(Path(executable).resolve()), binary_digest.hexdigest(), str(cli_config.resolve()),
+                *[digest(path.read_bytes()) for path in (backend, tfvars, lockfile, cli_config)]]
+
+    def terraform_backend_metadata(self, path):
+        metadata = read(path)
+        if not isinstance(metadata, dict) or type(metadata.get("version")) is not int or metadata["version"] <= 0:
+            raise ValueError("invalid Terraform backend metadata")
+        # Terraform's working-directory metadata has no state snapshot serial or lineage.
+        # Preserve other recognized document shapes for Terraform to interpret.
+        if metadata["version"] != 3 or metadata.get("backend") is None or metadata.get("state_store") is not None:
+            return None
+        backend = metadata["backend"]
+        if (not isinstance(backend, dict) or not isinstance(backend.get("type"), str) or not backend["type"]
+                or not isinstance(backend.get("config"), dict)
+                or type(backend.get("hash")) is not int or not 0 <= backend["hash"] <= 2**64 - 1):
+            raise ValueError("invalid Terraform backend metadata")
+        if backend["type"] == "s3" and any(not isinstance(backend["config"].get(key), str) or not backend["config"][key]
+                                           for key in ("bucket", "key")):
+            raise ValueError("invalid Terraform S3 backend metadata")
+        return digest(encoded(metadata))
+
+    def terraform_init_artifacts(self, initialized):
+        backend = self.terraform_backend_metadata(initialized / "terraform.tfstate")
+        if backend is None:
+            raise ValueError("unsupported Terraform backend cache")
+        modules = initialized / "modules/modules.json"
+        index = read(modules)
+        if not isinstance(index, dict) or not isinstance(index.get("Modules"), list) or not index["Modules"]:
+            raise ValueError("invalid Terraform module index")
+        if any(not isinstance(module, dict) or not isinstance(module.get("Dir"), str)
+               or not (self.root / module["Dir"]).is_dir() for module in index["Modules"]):
+            raise ValueError("Terraform module directory is missing")
+        providers = []
+        for platform in sorted((initialized / "providers").glob("*/*/*/*/*")):
+            executables = sorted(platform.glob("terraform-provider-*"))
+            if not executables:
+                raise ValueError("Terraform provider is missing")
+            for binary in executables:
+                info = binary.stat()
+                if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111 or not info.st_size:
+                    raise ValueError("invalid Terraform provider")
+                providers.append([str(binary.relative_to(initialized)), str(binary.resolve()), info.st_dev,
+                                  info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+        if not providers:
+            raise ValueError("Terraform providers are missing")
+        return {"backend": backend, "modules": digest(modules.read_bytes()), "providers": providers}
+
+    def init_backend(self, env, backend, tfvars, *, reuse=True):
+        initialized = self.root / ".terraform"
+        metadata = initialized / "terraform.tfstate"
+        try:
+            self.terraform_backend_metadata(metadata)
+        except FileNotFoundError:
+            pass
+        except ValueError:
+            # Keep corrupt local metadata for diagnosis. Prepare already verified the
+            # pinned backend independently, and guarded init reopens that exact backend.
+            metadata.replace(self.private / f"terraform-backend-corrupt-{uuid.uuid4().hex}.json")
+        args = ("init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
+        if not reuse:
+            self.terraform(env, *args)
+            return
+        marker = self.private / "terraform-initialized.json"
+        inputs = saved = artifacts = None
+        try:
+            inputs = self.terraform_init_inputs(env, backend, tfvars)
+            saved = read(marker)
+        except (OSError, ValueError):
+            pass
+        try:
+            artifacts = self.terraform_init_artifacts(initialized)
+        except (OSError, ValueError):
+            pass
+        if inputs is not None and artifacts is not None and saved == {"inputs": inputs, "artifacts": artifacts}:
+            return
+        if marker.is_file() and (artifacts is None or
+                                 isinstance(saved, dict) and saved.get("artifacts") != artifacts):
+            # Retain valid backend metadata so Terraform still detects backend changes.
+            for name in ("providers", "modules"):
+                directory = initialized / name
+                if directory.is_symlink() or directory.is_file():
+                    directory.unlink()
+                elif directory.is_dir():
+                    shutil.rmtree(directory)
+        self.terraform(env, *args)
+        try:
+            if inputs is not None:
+                write(marker, {"inputs": inputs, "artifacts": self.terraform_init_artifacts(initialized)})
+            else:
+                marker.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            # Cache bookkeeping must never fail an otherwise successful init.
+            pass
+
     def pin_module(self):
         if self.config.get("bundled_module"):
             if read(self.private / "release.json") != self.module_commit or not self.root.is_dir():
@@ -565,7 +674,7 @@ class Gate:
             backend = operation / "backend.hcl"
             backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner") +
                                ("\nuse_path_style = true\n" if self.config.get("aws_transport") else ""))
-            self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
+            self.init_backend(env, backend, tfvars, reuse=action == "apply")
             lineage, serial = self.state_version(env)
 
             plan_args = ["plan", "-input=false", "-lock-timeout=5m",
@@ -737,8 +846,13 @@ class Gate:
                     raise ValueError("original teardown receipt did not match its approval")
             env = self.environment(action)
             if action == "apply":
-                self.hook("preflight", operation / "deployment.json")
-            if self.state_version(env) != (manifest["state_lineage"], manifest["state_serial"]):
+                with ThreadPoolExecutor(max_workers=1) as tasks:
+                    preflight = tasks.submit(self.hook, "preflight", operation / "deployment.json")
+                    state_version = self.state_version(env)
+                    preflight.result()
+            else:
+                state_version = self.state_version(env)
+            if state_version != (manifest["state_lineage"], manifest["state_serial"]):
                 raise ValueError("state changed after the saved plan was prepared")
             if action == "apply" and self.config.get("bundled_module"):
                 env = self.approved_apply_environment(env, operation, exact)
