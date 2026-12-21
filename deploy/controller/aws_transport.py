@@ -1,5 +1,6 @@
 """Loopback AWS endpoints for the pinned Terraform provider, backend and AWS CLI."""
 import contextlib
+from contextvars import ContextVar
 import datetime
 import fcntl
 import hashlib
@@ -86,14 +87,32 @@ def aws_signature(method, path, query, body, headers, service, region, credentia
     return host, signed
 
 
+request_deadline = ContextVar("request_deadline", default=None)
+
+
+def remaining_request_time():
+    deadline = request_deadline.get()
+    if deadline is None:
+        return 35
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("guarded AWS request deadline elapsed")
+    return min(remaining, 35)
+
+
 def http_aws(service, region, credentials, method, target, headers, body):
     url = urlsplit(target)
     host, signed = aws_signature(method, url.path, url.query, body, headers, service, region, credentials,
                                  datetime.datetime.now(datetime.timezone.utc))
-    connection = HTTPSConnection(host, timeout=35)
+    connection = HTTPSConnection(host, timeout=remaining_request_time())
     try:
         connection.request(method, target, body=body, headers=signed)
+        peer = connection.sock
+        if peer and request_deadline.get() is not None:
+            peer.settimeout(remaining_request_time())
         response = connection.getresponse()
+        if peer and request_deadline.get() is not None:
+            peer.settimeout(remaining_request_time())
         result = response.read(MAX_BODY + 1)
         if len(result) > MAX_BODY:
             raise OSError("AWS response exceeded the guarded transport limit")

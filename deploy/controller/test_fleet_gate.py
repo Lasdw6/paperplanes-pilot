@@ -17,6 +17,36 @@ import fleet_host_remote
 
 
 class GateTests(unittest.TestCase):
+    def test_prepare_reuses_only_matching_initialized_backend(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            gate = Gate.__new__(Gate)
+            gate.root = gate.private = base
+            gate.module_commit = "pinned"
+            data = base / ".terraform"
+            (data / "providers").mkdir(parents=True)
+            (data / "modules").mkdir()
+            (data / "modules/modules.json").write_text("{}")
+            (data / "terraform.tfstate").write_text("backend metadata")
+            lockfile = base / ".terraform.lock.hcl"
+            lockfile.write_text("pinned provider")
+            backend = base / "backend.hcl"
+            backend.write_text("approved backend")
+            tfvars = base / "deployment.tfvars.json"
+            tfvars.write_text("{}")
+            gate.terraform = Mock()
+
+            gate.init_backend({}, backend, tfvars)
+            gate.init_backend({}, backend, tfvars)
+            self.assertEqual(gate.terraform.call_count, 1)
+            tfvars.write_text('{"changed": true}')
+            gate.init_backend({}, backend, tfvars)
+            (data / "terraform.tfstate").write_text("different backend metadata")
+            gate.init_backend({}, backend, tfvars)
+            lockfile.write_text("new provider pin")
+            gate.init_backend({}, backend, tfvars)
+            self.assertEqual(gate.terraform.call_count, 4)
+
     def test_restarting_apply_preparation_resets_the_operation_timeline(self):
         with tempfile.TemporaryDirectory() as scratch:
             base = Path(scratch)

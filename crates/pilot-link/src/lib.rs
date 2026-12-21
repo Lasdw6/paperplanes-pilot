@@ -51,6 +51,7 @@ type HostedPending<'a> = FuturesUnordered<BoxFuture<'a, (usize, Value)>>;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
+const FLEET_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -995,6 +996,7 @@ async fn session<'a>(
     ingress_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut next_seq = 0_u32;
     let mut heartbeat = None;
+    let mut fleet_active = false;
     let health = hosted
         .as_ref()
         .filter(|session| session.has_capability(HEALTH_CAPABILITY))
@@ -1024,13 +1026,19 @@ async fn session<'a>(
                 } else {
                     send(socket, FromPilot::Heartbeat { seq: next_seq }).await?;
                     if hosted.is_none() {
-                        for progress in handler.fleet_progress(durable_results) {
+                        let frames = handler.fleet_progress(durable_results);
+                        if let Some(phase) = frames.last().and_then(|frame| frame["progress"]["phase"].as_str()) {
+                            fleet_active = matches!(phase, "preparing" | "prepared" | "waiting_for_confirmation" |
+                                "applying" | "verifying" | "destroying");
+                        }
+                        for progress in frames {
                             send_value(socket, &progress).await?;
                         }
                     }
                     heartbeat = Some((next_seq, Instant::now()));
                     next_seq = next_seq.wrapping_add(1);
                 }
+                tick.reset_after(if fleet_active { FLEET_HEARTBEAT_INTERVAL } else { HEARTBEAT_INTERVAL });
             }
             Some(reply) = renewal.requests.recv() => {
                 match &mut renewal.session {
@@ -1074,12 +1082,16 @@ async fn session<'a>(
                                 #[serde(rename = "type")]
                                 kind: String,
                             }
-                            if serde_json::from_str::<MessageType>(&text)
-                                .is_ok_and(|message| message.kind == "fleet.operation.request"
+                            if let Ok(message) = serde_json::from_str::<MessageType>(&text)
+                                && (message.kind == "fleet.operation.request"
                                     || (durable_results && message.kind == "fleet.operation.reconcile.ack"))
                             {
                                 if !handler.fleet_operation(&text) {
                                     return Err(ConnectionError::Message);
+                                }
+                                if message.kind == "fleet.operation.request" && !fleet_active {
+                                    fleet_active = true;
+                                    tick.reset_after(FLEET_HEARTBEAT_INTERVAL);
                                 }
                                 continue;
                             }

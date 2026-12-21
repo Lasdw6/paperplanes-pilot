@@ -1,15 +1,18 @@
 """Read-only checks performed inside the customer's controller boundary."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from http.client import HTTPException
 import json
 import os
 import socketserver
 import subprocess
+import time
 from urllib.parse import quote
 from xml.etree import ElementTree
 
 from fleet_gate import CONFIG, NETWORK_MODE, PILOT, STATE, Gate, encoded, read, run, strict_object
 from fleet_host import HOST_CONFIG, Host, protected
 from managed_dns import check_delegation, zone_report
+from aws_transport import request_deadline
 
 
 TERRAFORM_VERSION = "1.14.3"
@@ -19,7 +22,7 @@ def check(check_id, action, detail, remediation):
     try:
         message = action()
         return {"id": check_id, "ok": True, "detail": message or detail, "remediation": ""}
-    except (OSError, KeyError, TypeError, ValueError, ElementTree.ParseError, subprocess.SubprocessError):
+    except (OSError, HTTPException, KeyError, TypeError, ValueError, ElementTree.ParseError, subprocess.SubprocessError):
         return {"id": check_id, "ok": False, "detail": detail + " check failed", "remediation": remediation}
 
 
@@ -58,17 +61,30 @@ def state_backend(host):
         transport = host.audit_guard.transport(host.config["profile"])
         path = "/" + state["bucket"]
         headers = {"x-amz-expected-bucket-owner": deployment["account_id"]}
+        timeout = 8
+        deadline = time.monotonic() + timeout
 
         def s3(method, suffix):
-            status, _, body = transport.dispatch("s3", method, path + suffix, headers, b"")
-            if status != 200:
-                raise ValueError("AWS could not verify the state backend")
-            return body
+            token = request_deadline.set(deadline)
+            try:
+                status, _, body = transport.dispatch("s3", method, path + suffix, headers, b"")
+                if status != 200:
+                    raise ValueError("AWS could not verify the state backend")
+                return body
+            finally:
+                request_deadline.reset(token)
 
         requests = [("GET", "?versioning"), ("GET", "?encryption"), ("GET", "?publicAccessBlock"),
                     ("GET", "?policy"), ("HEAD", "/" + quote(state["key"], safe="/"))]
-        with ThreadPoolExecutor(max_workers=len(requests)) as pool:
-            versioning, encryption_doc, access_block, policy_doc, _ = pool.map(lambda args: s3(*args), requests)
+        pool = ThreadPoolExecutor(max_workers=len(requests))
+        try:
+            pending = {pool.submit(s3, *args): pos for pos, args in enumerate(requests)}
+            documents = [None] * len(requests)
+            for completed in as_completed(pending, timeout=max(0, deadline - time.monotonic())):
+                documents[pending[completed]] = completed.result()
+            versioning, encryption_doc, access_block, policy_doc, _ = documents
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
         enabled = ElementTree.fromstring(versioning).findtext("{*}Status") == "Enabled"
         encryption = ElementTree.fromstring(encryption_doc).findall("{*}Rule")
         public_access = ElementTree.fromstring(access_block)

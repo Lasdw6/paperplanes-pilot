@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Receipt-bound installation, smoke test, and drain for a managed runtime host."""
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 import hashlib
 import json
@@ -88,9 +89,12 @@ class Host:
             raise ValueError('preflight does not match independently pinned deployment')
         if self.deployment["endpoint"].get("managed_public_zone"):
             check_delegation(zone_report(self), run)
-        self.check_offerings()
-        self.check_quota()
-        self.trust()
+        with ThreadPoolExecutor(max_workers=2) as checks:
+            offerings = checks.submit(self.check_offerings)
+            quota = checks.submit(self.check_quota)
+            self.trust()
+            offerings.result()
+            quota.result()
 
     def check_offerings(self):
         kind = self.deployment['instance_type']

@@ -9,12 +9,13 @@ from random import Random
 import subprocess
 import sys
 import tempfile
-from threading import Event
+from threading import Event, Thread
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from fleet_diagnostics import candidate_for, checks, state_backend, supported
+from aws_transport import request_deadline
 from cleanup_inventory import CONTROLLER_STACK_TAG, inspect_backend, live_inventory
 from delete_provisioner import JOURNAL_SCHEMA_VERSION, cleanup, journal_digest
 from fleet_gate import Gate, digest, encoded, write
@@ -335,6 +336,47 @@ class ProvisionerTests(unittest.TestCase):
         del responses["/fixed-state/fleet/terraform.tfstate"]
         with self.assertRaisesRegex(ValueError, "state backend"):
             state_backend(host)
+
+    def test_failed_state_check_returns_while_a_sibling_is_in_flight(self):
+        host = Mock()
+        host.gate = {"aws_transport": True}
+        host.config = {"profile": "host"}
+        host.deployment = {"account_id": "123456789012", "state": {"bucket": "fixed-state", "key": "fleet/state"}}
+        slow_started = Event()
+        release = Event()
+        returned = Event()
+        deadlines = []
+        errors = []
+
+        def respond(_service, _method, path, _headers, _body):
+            deadlines.append(request_deadline.get())
+            if path.endswith("?versioning"):
+                slow_started.set()
+                release.wait(timeout=4)
+            elif path.endswith("?encryption"):
+                slow_started.wait(timeout=2)
+                return 403, {}, b""
+            return 200, {}, b""
+
+        def run_check():
+            try:
+                state_backend(host)
+            except ValueError as error:
+                errors.append(str(error))
+            finally:
+                returned.set()
+
+        host.audit_guard.transport.return_value.dispatch.side_effect = respond
+        checker = Thread(target=run_check)
+        checker.start()
+        try:
+            self.assertTrue(returned.wait(timeout=2))
+            self.assertEqual(errors, ["AWS could not verify the state backend"])
+            self.assertNotIn(None, deadlines)
+            self.assertEqual(len(set(deadlines)), 1)
+        finally:
+            release.set()
+            checker.join(timeout=5)
 
     def test_installed_controller_imports_run_without_the_unpacked_bundle(self):
         bundle = Path(__file__).resolve().parent

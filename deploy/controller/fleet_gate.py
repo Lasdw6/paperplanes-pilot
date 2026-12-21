@@ -1,5 +1,6 @@
 """Customer-side gate for the pinned Paperplanes Terraform contract."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import configparser
 from contextlib import nullcontext
 import errno
@@ -401,6 +402,22 @@ class Gate:
             return None, 0
         return state["lineage"], state["serial"]
 
+    def init_backend(self, env, backend, tfvars):
+        lockfile = self.root / ".terraform.lock.hcl"
+        initialized = self.root / ".terraform"
+        metadata = initialized / "terraform.tfstate"
+        marker = self.private / "terraform-initialized.json"
+        inputs = [backend, tfvars, lockfile]
+        fingerprint = [self.module_commit, *[digest(path.read_bytes()) for path in inputs]] if lockfile.is_file() else None
+        if (fingerprint is not None and marker.is_file() and metadata.is_file()
+                and (initialized / "providers").is_dir() and (initialized / "modules/modules.json").is_file()
+                and read(marker) == [*fingerprint, digest(metadata.read_bytes())]):
+            return
+        marker.unlink(missing_ok=True)
+        self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
+        if fingerprint is not None and metadata.is_file():
+            write(marker, [*fingerprint, digest(metadata.read_bytes())])
+
     def pin_module(self):
         if self.config.get("bundled_module"):
             if read(self.private / "release.json") != self.module_commit or not self.root.is_dir():
@@ -565,7 +582,10 @@ class Gate:
             backend = operation / "backend.hcl"
             backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner") +
                                ("\nuse_path_style = true\n" if self.config.get("aws_transport") else ""))
-            self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
+            if action == "apply":
+                self.init_backend(env, backend, tfvars)
+            else:
+                self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
             lineage, serial = self.state_version(env)
 
             plan_args = ["plan", "-input=false", "-lock-timeout=5m",
@@ -737,8 +757,13 @@ class Gate:
                     raise ValueError("original teardown receipt did not match its approval")
             env = self.environment(action)
             if action == "apply":
-                self.hook("preflight", operation / "deployment.json")
-            if self.state_version(env) != (manifest["state_lineage"], manifest["state_serial"]):
+                with ThreadPoolExecutor(max_workers=1) as tasks:
+                    preflight = tasks.submit(self.hook, "preflight", operation / "deployment.json")
+                    state_version = self.state_version(env)
+                    preflight.result()
+            else:
+                state_version = self.state_version(env)
+            if state_version != (manifest["state_lineage"], manifest["state_serial"]):
                 raise ValueError("state changed after the saved plan was prepared")
             if action == "apply" and self.config.get("bundled_module"):
                 env = self.approved_apply_environment(env, operation, exact)
