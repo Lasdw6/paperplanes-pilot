@@ -526,6 +526,14 @@ impl<R: Runtime> Handler for Pilot<R> {
         }
     }
 
+    fn fleet_operation_active(&self) -> Option<bool> {
+        if self.fleet_operations() {
+            fleet::operation_active()
+        } else {
+            Some(false)
+        }
+    }
+
     fn fleet_reconcile_results(&self) -> bool {
         self.fleet_operations() && fleet::durable_results_enabled()
     }

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -402,21 +403,79 @@ class Gate:
             return None, 0
         return state["lineage"], state["serial"]
 
-    def init_backend(self, env, backend, tfvars):
+    def terraform_init_inputs(self, env, backend, tfvars):
+        # Match the executable and CLI configuration used by guarded_env.
+        executable = shutil.which("terraform", path=env.get("PATH", os.defpath))
+        cli_config = (self.private / "terraform.rc" if self.config.get("aws_transport") else
+                      Path(env.get("TF_CLI_CONFIG_FILE") or Path(env.get("HOME", str(Path.home()))) / ".terraformrc"))
+        if not executable or not cli_config.is_file() or any(
+                key == "TF_DATA_DIR" or key == "TF_PLUGIN_CACHE_DIR" or key.startswith("TF_CLI_ARGS") for key in env):
+            return None
         lockfile = self.root / ".terraform.lock.hcl"
-        initialized = self.root / ".terraform"
+        binary_digest = hashlib.sha256()
+        with Path(executable).open("rb") as source:
+            for chunk in iter(lambda: source.read(1024 * 1024), b""):
+                binary_digest.update(chunk)
+        return [self.module_commit, str(Path(executable).resolve()), binary_digest.hexdigest(), str(cli_config.resolve()),
+                *[digest(path.read_bytes()) for path in (backend, tfvars, lockfile, cli_config)]]
+
+    def terraform_init_artifacts(self, initialized):
         metadata = initialized / "terraform.tfstate"
+        modules = initialized / "modules/modules.json"
+        index = read(modules)
+        if not isinstance(index, dict) or not isinstance(index.get("Modules"), list) or not index["Modules"]:
+            raise ValueError("invalid Terraform module index")
+        if any(not isinstance(module, dict) or not isinstance(module.get("Dir"), str)
+               or not (self.root / module["Dir"]).is_dir() for module in index["Modules"]):
+            raise ValueError("Terraform module directory is missing")
+        providers = []
+        for platform in sorted((initialized / "providers").glob("*/*/*/*/*")):
+            executables = sorted(platform.glob("terraform-provider-*"))
+            if not executables:
+                raise ValueError("Terraform provider is missing")
+            for binary in executables:
+                info = binary.stat()
+                if not stat.S_ISREG(info.st_mode) or not info.st_mode & 0o111 or not info.st_size:
+                    raise ValueError("invalid Terraform provider")
+                providers.append([str(binary.relative_to(initialized)), str(binary.resolve()), info.st_dev,
+                                  info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+        if not providers:
+            raise ValueError("Terraform providers are missing")
+        return {"backend": digest(metadata.read_bytes()), "modules": digest(modules.read_bytes()), "providers": providers}
+
+    def init_backend(self, env, backend, tfvars):
+        initialized = self.root / ".terraform"
         marker = self.private / "terraform-initialized.json"
-        inputs = [backend, tfvars, lockfile]
-        fingerprint = [self.module_commit, *[digest(path.read_bytes()) for path in inputs]] if lockfile.is_file() else None
-        if (fingerprint is not None and marker.is_file() and metadata.is_file()
-                and (initialized / "providers").is_dir() and (initialized / "modules/modules.json").is_file()
-                and read(marker) == [*fingerprint, digest(metadata.read_bytes())]):
+        inputs = saved = artifacts = None
+        try:
+            inputs = self.terraform_init_inputs(env, backend, tfvars)
+            saved = read(marker)
+        except (OSError, ValueError):
+            pass
+        try:
+            artifacts = self.terraform_init_artifacts(initialized)
+        except (OSError, ValueError):
+            pass
+        if inputs is not None and artifacts is not None and saved == {"inputs": inputs, "artifacts": artifacts}:
             return
-        marker.unlink(missing_ok=True)
+        if marker.is_file() and (artifacts is None or
+                                 isinstance(saved, dict) and saved.get("artifacts") != artifacts):
+            # Rebuild derived files while retaining the backend metadata and its change checks.
+            for name in ("providers", "modules"):
+                directory = initialized / name
+                if directory.is_symlink() or directory.is_file():
+                    directory.unlink()
+                elif directory.is_dir():
+                    shutil.rmtree(directory)
         self.terraform(env, "init", "-input=false", "-lockfile=readonly", "-backend-config=" + str(backend))
-        if fingerprint is not None and metadata.is_file():
-            write(marker, [*fingerprint, digest(metadata.read_bytes())])
+        try:
+            if inputs is not None:
+                write(marker, {"inputs": inputs, "artifacts": self.terraform_init_artifacts(initialized)})
+            else:
+                marker.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            # Cache bookkeeping must never fail an otherwise successful init.
+            pass
 
     def pin_module(self):
         if self.config.get("bundled_module"):

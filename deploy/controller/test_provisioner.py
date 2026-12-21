@@ -374,6 +374,11 @@ class ProvisionerTests(unittest.TestCase):
             self.assertEqual(errors, ["AWS could not verify the state backend"])
             self.assertNotIn(None, deadlines)
             self.assertEqual(len(set(deadlines)), 1)
+            calls = host.audit_guard.transport.return_value.dispatch.call_count
+            with patch("fleet_diagnostics.STATE_CHECK_TIMEOUT", 0.05):
+                with self.assertRaisesRegex(TimeoutError, "diagnostics are busy"):
+                    state_backend(host)
+            self.assertEqual(host.audit_guard.transport.return_value.dispatch.call_count, calls)
         finally:
             release.set()
             checker.join(timeout=5)

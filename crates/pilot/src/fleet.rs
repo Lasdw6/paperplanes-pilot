@@ -340,6 +340,20 @@ pub fn progress(durable_results: bool) -> Vec<Value> {
     progress_in(Path::new(STATE), durable_results)
 }
 
+pub(crate) fn operation_active() -> Option<bool> {
+    read_progress(&Path::new(STATE).join("progress.json")).map(|progress| {
+        matches!(
+            progress.phase,
+            Phase::Preparing
+                | Phase::Prepared
+                | Phase::WaitingForConfirmation
+                | Phase::Applying
+                | Phase::Verifying
+                | Phase::Destroying
+        )
+    })
+}
+
 fn matches_empty_snapshot(snapshot: &Progress, result: &Progress) -> bool {
     matches!(snapshot.phase, Phase::Empty)
         && snapshot.check_id == result.check_id

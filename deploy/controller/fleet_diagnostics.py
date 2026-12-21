@@ -5,6 +5,7 @@ import json
 import os
 import socketserver
 import subprocess
+from threading import Lock
 import time
 from urllib.parse import quote
 from xml.etree import ElementTree
@@ -12,10 +13,14 @@ from xml.etree import ElementTree
 from fleet_gate import CONFIG, NETWORK_MODE, PILOT, STATE, Gate, encoded, read, run, strict_object
 from fleet_host import HOST_CONFIG, Host, protected
 from managed_dns import check_delegation, zone_report
-from aws_transport import request_deadline
+from aws_guard import remaining_request_time, request_deadline
 
 
 TERRAFORM_VERSION = "1.14.3"
+STATE_CHECK_REQUESTS = [("GET", "?versioning"), ("GET", "?encryption"), ("GET", "?publicAccessBlock"), ("GET", "?policy")]
+STATE_CHECK_TIMEOUT = 8
+state_check_pool = ThreadPoolExecutor(max_workers=len(STATE_CHECK_REQUESTS) + 1)
+state_check_slot = Lock()
 
 
 def check(check_id, action, detail, remediation):
@@ -61,12 +66,12 @@ def state_backend(host):
         transport = host.audit_guard.transport(host.config["profile"])
         path = "/" + state["bucket"]
         headers = {"x-amz-expected-bucket-owner": deployment["account_id"]}
-        timeout = 8
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + STATE_CHECK_TIMEOUT
 
         def s3(method, suffix):
             token = request_deadline.set(deadline)
             try:
+                remaining_request_time()
                 status, _, body = transport.dispatch("s3", method, path + suffix, headers, b"")
                 if status != 200:
                     raise ValueError("AWS could not verify the state backend")
@@ -74,17 +79,34 @@ def state_backend(host):
             finally:
                 request_deadline.reset(token)
 
-        requests = [("GET", "?versioning"), ("GET", "?encryption"), ("GET", "?publicAccessBlock"),
-                    ("GET", "?policy"), ("HEAD", "/" + quote(state["key"], safe="/"))]
-        pool = ThreadPoolExecutor(max_workers=len(requests))
+        requests = [*STATE_CHECK_REQUESTS, ("HEAD", "/" + quote(state["key"], safe="/"))]
+        if not state_check_slot.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise TimeoutError("state backend diagnostics are busy")
+        pending = {}
         try:
-            pending = {pool.submit(s3, *args): pos for pos, args in enumerate(requests)}
+            for pos, args in enumerate(requests):
+                pending[state_check_pool.submit(s3, *args)] = pos
             documents = [None] * len(requests)
             for completed in as_completed(pending, timeout=max(0, deadline - time.monotonic())):
                 documents[pending[completed]] = completed.result()
             versioning, encryption_doc, access_block, policy_doc, _ = documents
         finally:
-            pool.shutdown(wait=False, cancel_futures=True)
+            # Reserve the shared worker group until all siblings have stopped.
+            # A failed request still returns immediately without waiting for them.
+            outstanding = set(pending)
+            completed_lock = Lock()
+
+            def worker_stopped(future):
+                with completed_lock:
+                    outstanding.remove(future)
+                    if not outstanding:
+                        state_check_slot.release()
+
+            if not outstanding:
+                state_check_slot.release()
+            for future in pending:
+                future.add_done_callback(worker_stopped)
+                future.cancel()
         enabled = ElementTree.fromstring(versioning).findtext("{*}Status") == "Enabled"
         encryption = ElementTree.fromstring(encryption_doc).findall("{*}Rule")
         public_access = ElementTree.fromstring(access_block)

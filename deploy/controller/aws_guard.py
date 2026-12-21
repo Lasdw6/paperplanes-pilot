@@ -1,5 +1,6 @@
 """Customer-owned deployment limits for the provisioner's approved apply."""
 from contextlib import contextmanager
+from contextvars import ContextVar
 import fcntl
 from http.client import HTTPException
 from ipaddress import ip_network
@@ -25,6 +26,17 @@ EC2_RESOURCE = re.compile(r"(?:i|ami|sg|sgr|subnet|vpc|igw|rtb|nat|eipalloc|vol|
 CLI_REQUEST_ID = re.compile(r"['\"](?:x-amz(?:n)?-request-?id|requestid)['\"]\s*:\s*['\"]([a-zA-Z0-9-]{12,64})", re.I)
 AUDIT_PHASES = {"intent", "result", "denial"}
 AUDIT_RECOVERY_MS = 120_000
+request_deadline = ContextVar("request_deadline", default=None)
+
+
+def remaining_request_time(default=35):
+    deadline = request_deadline.get()
+    if deadline is None:
+        return default
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("guarded AWS request deadline elapsed")
+    return min(remaining, default)
 
 
 class GuardDenied(ValueError):
@@ -146,7 +158,16 @@ class AwsGuard:
         outbox = self.private / "aws-audit-outbox"
         outbox.mkdir(mode=0o700, exist_ok=True)
         with (outbox / "delivery.lock").open("a", encoding="ascii") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            if request_deadline.get() is None:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+            else:
+                while True:
+                    remaining = remaining_request_time()
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        time.sleep(min(0.05, remaining))
             yield outbox
 
     def quarantine(self, path):
@@ -262,16 +283,16 @@ class AwsGuard:
             time.sleep(30)
 
     def finish(self, event, request_id, result):
-        with self.audit_lock() as outbox:
-            path = outbox / f"{event['event_id']}-result.json"
-            if not path.exists() or read(path)["result"] != "dispatch_pending":
-                return
-            write(path, {**event, "time_ms": int(time.time() * 1000), "request_id": request_id, "result": result})
-            try:
-                self.flush_locked(outbox)
-            except GuardDenied:
-                # The request may have run. Keep its result for replay and return the AWS response.
-                pass
+        # The active event lease keeps replay from replacing the pending result.
+        path = self.private / "aws-audit-outbox" / f"{event['event_id']}-result.json"
+        if not path.exists() or read(path)["result"] != "dispatch_pending":
+            return
+        write(path, {**event, "time_ms": int(time.time() * 1000), "request_id": request_id, "result": result})
+        try:
+            self.flush()
+        except (GuardDenied, TimeoutError):
+            # Keep the durable result for replay if delivery is unavailable or out of time.
+            pass
 
     def audit(self, operation, decision, **fields):
         event = {**self.record(operation, decision, **fields), "event_id": str(uuid4()),

@@ -1,10 +1,14 @@
 import hashlib
 from copy import deepcopy
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
 from random import Random
+import socket
 import tempfile
+from threading import Event, Thread
+import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlencode
@@ -12,8 +16,8 @@ from uuid import UUID
 from xml.etree import ElementTree
 
 from aws_guard import AuditExpired, AwsGuard
-from aws_transport import GuardDenied, GuardedTransport
-from fleet_gate import write
+from aws_transport import GuardDenied, GuardedTransport, metadata_request, request_deadline
+from fleet_gate import read, write
 
 
 class GuardedTransportTests(unittest.TestCase):
@@ -35,6 +39,58 @@ class GuardedTransportTests(unittest.TestCase):
         self.transport.role_credentials = Mock(return_value={"SessionToken": "temporary-test-value"})
         self.transport.guard.audit = Mock()
         self.transport.guard.deliver = Mock()
+
+    def test_deadline_bounds_credential_and_audit_lock_contention(self):
+        guard = self.transport.guard
+        with guard.track("s3:GetObject", mutation=False) as event:
+            with self.transport.lock, guard.audit_lock():
+                token = request_deadline.set(time.monotonic() + 0.05)
+                try:
+                    with self.assertRaises(TimeoutError):
+                        GuardedTransport.role_credentials(self.transport)
+                finally:
+                    request_deadline.reset(token)
+                token = request_deadline.set(time.monotonic() + 0.05)
+                try:
+                    with self.assertRaises(TimeoutError):
+                        guard.begin_tracked({**event, "event_id": "unstarted"}, False)
+                    guard.finish(event, "test-request-0002", "response")
+                    result = self.private / "aws-audit-outbox" / f"{event['event_id']}-result.json"
+                    self.assertEqual(read(result)["result"], "response")
+                    guard.deliver.assert_not_called()
+                finally:
+                    request_deadline.reset(token)
+            guard.flush()
+            self.assertFalse(result.exists())
+            guard.deliver.assert_called_once()
+
+    def test_credential_response_cannot_trickle_past_deadline(self):
+        stop = Event()
+        client, server = socket.socketpair()
+        with client, server:
+            def trickle():
+                try:
+                    server.recv(4096)
+                    server.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n")
+                    while not stop.wait(0.02):
+                        server.sendall(b"x")
+                except OSError:
+                    pass
+
+            connection = HTTPConnection("fixture")
+            connection.connect = lambda: setattr(connection, "sock", client)
+            worker = Thread(target=trickle)
+            worker.start()
+            start = time.monotonic()
+            token = request_deadline.set(start + 0.2)
+            try:
+                with patch("aws_transport.HTTPConnection", return_value=connection), self.assertRaises(OSError):
+                    metadata_request("http://fixture/token", 1024)
+                self.assertLess(time.monotonic() - start, 0.7)
+            finally:
+                request_deadline.reset(token)
+                stop.set()
+                worker.join(timeout=1)
 
     def test_denied_query_and_s3_operations_never_reach_aws(self):
         for service, method, target, body in (

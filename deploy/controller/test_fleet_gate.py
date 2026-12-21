@@ -23,29 +23,54 @@ class GateTests(unittest.TestCase):
             gate = Gate.__new__(Gate)
             gate.root = gate.private = base
             gate.module_commit = "pinned"
+            gate.config = {"aws_transport": True}
             data = base / ".terraform"
-            (data / "providers").mkdir(parents=True)
-            (data / "modules").mkdir()
-            (data / "modules/modules.json").write_text("{}")
-            (data / "terraform.tfstate").write_text("backend metadata")
+            provider = data / "providers/registry.example/hashicorp/aws/1.0/linux_amd64/terraform-provider-aws"
+            modules = data / "modules/modules.json"
+            metadata = data / "terraform.tfstate"
+            cli = base / "terraform.rc"
+            executable = base / "terraform"
+            cli.write_text("provider installation")
+            executable.write_text("fixture binary")
+            executable.chmod(0o700)
             lockfile = base / ".terraform.lock.hcl"
             lockfile.write_text("pinned provider")
             backend = base / "backend.hcl"
             backend.write_text("approved backend")
             tfvars = base / "deployment.tfvars.json"
             tfvars.write_text("{}")
-            gate.terraform = Mock()
+            def initialize(*_args):
+                provider.parent.mkdir(parents=True, exist_ok=True)
+                provider.write_text("provider binary")
+                provider.chmod(0o700)
+                modules.parent.mkdir(parents=True, exist_ok=True)
+                modules.write_text('{"Modules":[{"Key":"","Dir":"."}]}')
+                metadata.write_text("backend metadata")
 
-            gate.init_backend({}, backend, tfvars)
-            gate.init_backend({}, backend, tfvars)
+            gate.terraform = Mock(side_effect=initialize)
+            env = {"PATH": str(base)}
+            gate.init_backend(env, backend, tfvars)
+            gate.init_backend(env, backend, tfvars)
             self.assertEqual(gate.terraform.call_count, 1)
             tfvars.write_text('{"changed": true}')
-            gate.init_backend({}, backend, tfvars)
-            (data / "terraform.tfstate").write_text("different backend metadata")
-            gate.init_backend({}, backend, tfvars)
+            gate.init_backend(env, backend, tfvars)
+            metadata.write_text("different backend metadata")
+            gate.init_backend(env, backend, tfvars)
             lockfile.write_text("new provider pin")
-            gate.init_backend({}, backend, tfvars)
+            gate.init_backend(env, backend, tfvars)
             self.assertEqual(gate.terraform.call_count, 4)
+            files = [(base / "terraform-initialized.json", "{"), (cli, "new install config"),
+                     (executable, "new binary"), (modules, "{"), (provider, None)]
+            for expected, (path, content) in enumerate(files, 5):
+                with self.subTest(path=path.name):
+                    if content is None:
+                        path.unlink()
+                    else:
+                        path.write_text(content)
+                    gate.init_backend(env, backend, tfvars)
+                    self.assertEqual(gate.terraform.call_count, expected)
+                    gate.init_backend(env, backend, tfvars)
+                    self.assertEqual(gate.terraform.call_count, expected)
 
     def test_restarting_apply_preparation_resets_the_operation_timeline(self):
         with tempfile.TemporaryDirectory() as scratch:

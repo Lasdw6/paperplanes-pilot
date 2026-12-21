@@ -1,17 +1,17 @@
 """Loopback AWS endpoints for the pinned Terraform provider, backend and AWS CLI."""
 import contextlib
-from contextvars import ContextVar
 import datetime
 import fcntl
 import hashlib
 import hmac
-from http.client import HTTPException, HTTPSConnection
+from http.client import HTTPConnection, HTTPException, HTTPSConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from ipaddress import ip_network
 import json
 from pathlib import Path
 import re
 import secrets
+import socket
 import tempfile
 import threading
 import time
@@ -19,7 +19,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 from uuid import uuid4
 from xml.etree import ElementTree
 
-from aws_guard import AwsGuard, EC2_RESOURCE, GuardDenied, check_deployment
+from aws_guard import AwsGuard, EC2_RESOURCE, GuardDenied, check_deployment, remaining_request_time, request_deadline
 from bootstrap import IMDS, request
 from cleanup_inventory import CONTROL_DEFAULTS, backend_keys
 from fleet_gate import read, strict_object, write
@@ -87,17 +87,35 @@ def aws_signature(method, path, query, body, headers, service, region, credentia
     return host, signed
 
 
-request_deadline = ContextVar("request_deadline", default=None)
+def http_exchange(connection, method, target, headers, body, limit):
+    timer = None
+    try:
+        if request_deadline.get() is not None:
+            connection.connect()
+            peer = connection.sock
 
+            def interrupt():
+                try:
+                    peer.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
 
-def remaining_request_time():
-    deadline = request_deadline.get()
-    if deadline is None:
-        return 35
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError("guarded AWS request deadline elapsed")
-    return min(remaining, 35)
+            # A socket's idle timeout restarts on every read. Close the peer
+            # at the absolute deadline even if the response is still trickling.
+            timer = threading.Timer(remaining_request_time(), interrupt)
+            timer.daemon = True
+            timer.start()
+        connection.request(method, target, body=body, headers=headers)
+        with connection.getresponse() as response:
+            payload = response.read(limit + 1)
+            remaining_request_time()
+            if len(payload) > limit:
+                raise OSError("response exceeds its size limit")
+            return response.status, {key.lower(): value for key, value in response.getheaders()}, payload
+    finally:
+        if timer is not None:
+            timer.cancel()
+        connection.close()
 
 
 def http_aws(service, region, credentials, method, target, headers, body):
@@ -105,30 +123,28 @@ def http_aws(service, region, credentials, method, target, headers, body):
     host, signed = aws_signature(method, url.path, url.query, body, headers, service, region, credentials,
                                  datetime.datetime.now(datetime.timezone.utc))
     connection = HTTPSConnection(host, timeout=remaining_request_time())
-    try:
-        connection.request(method, target, body=body, headers=signed)
-        peer = connection.sock
-        if peer and request_deadline.get() is not None:
-            peer.settimeout(remaining_request_time())
-        response = connection.getresponse()
-        if peer and request_deadline.get() is not None:
-            peer.settimeout(remaining_request_time())
-        result = response.read(MAX_BODY + 1)
-        if len(result) > MAX_BODY:
-            raise OSError("AWS response exceeded the guarded transport limit")
-        return response.status, {key.lower(): value for key, value in response.getheaders()}, result
-    finally:
-        connection.close()
+    return http_exchange(connection, method, target, signed, body, MAX_BODY)
+
+
+def metadata_request(url, limit, *, method="GET", headers=None):
+    if request_deadline.get() is None:
+        return request(url, limit, method=method, headers=headers)
+    target = urlsplit(url)
+    connection = HTTPConnection(target.hostname, timeout=remaining_request_time(20))
+    status, _, payload = http_exchange(connection, method, target.path, headers or {}, None, limit)
+    if status != 200:
+        raise OSError("EC2 instance credentials are unavailable")
+    return payload
 
 
 def instance_credentials():
-    token = request(IMDS + "/api/token", 4096, method="PUT", headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"})
+    token = metadata_request(IMDS + "/api/token", 4096, method="PUT", headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"})
     headers = {"X-aws-ec2-metadata-token": token.decode()}
     base = IMDS + "/meta-data/iam/security-credentials/"
-    role = request(base, 256, headers=headers).decode().strip()
+    role = metadata_request(base, 256, headers=headers).decode().strip()
     if not re.fullmatch(r"[\w+=,.@-]{1,64}", role):
         raise OSError("unexpected instance role")
-    credentials = json.loads(request(base + role, 8192, headers=headers))
+    credentials = json.loads(metadata_request(base + role, 8192, headers=headers))
     credentials["SessionToken"] = credentials.pop("Token")
     return credentials
 
@@ -262,7 +278,10 @@ class GuardedTransport:
         return {key: caller.findtext("{*}" + key, "") for key in ("Account", "Arn")}
 
     def role_credentials(self):
-        with self.lock:
+        wait = request_deadline.get() is not None
+        if not self.lock.acquire(timeout=remaining_request_time() if wait else -1):
+            raise TimeoutError("guarded AWS credential lock deadline elapsed")
+        try:
             if self.credentials is not None and self.credentials["Expiration"] > datetime.datetime.now(datetime.timezone.utc):
                 return self.credentials
             role = self.config["authority"][self.phase]["role_arn"]
@@ -283,6 +302,8 @@ class GuardedTransport:
             self.credentials["Expiration"] = (datetime.datetime.fromisoformat(self.credentials["Expiration"])
                                                - datetime.timedelta(minutes=2))
             return self.credentials
+        finally:
+            self.lock.release()
 
     def forward(self, service, operation, credentials, method, target, headers, body, resources=(), include_returned=True,
                 *, mutation=None, before_dispatch=None):

@@ -52,6 +52,38 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 const FLEET_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+const FLEET_PROGRESS_GRACE: Duration = Duration::from_secs(15);
+
+#[derive(Default)]
+struct FleetHeartbeat {
+    active_until: Option<Instant>,
+}
+
+impl FleetHeartbeat {
+    fn request(&mut self, now: Instant) -> bool {
+        if self.active_until.is_some() {
+            return false;
+        }
+        self.active_until = Some(now + FLEET_PROGRESS_GRACE);
+        true
+    }
+
+    fn observe(&mut self, active: Option<bool>, now: Instant) {
+        match active {
+            Some(true) => self.active_until = Some(now + FLEET_PROGRESS_GRACE),
+            Some(false) => self.active_until = None,
+            None => {}
+        }
+    }
+
+    fn interval(&self, now: Instant) -> Duration {
+        if self.active_until.is_some_and(|until| now < until) {
+            FLEET_HEARTBEAT_INTERVAL
+        } else {
+            HEARTBEAT_INTERVAL
+        }
+    }
+}
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 const BACKOFF_MIN: Duration = Duration::from_secs(1);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -308,6 +340,10 @@ pub trait Handler: Sync {
 
     fn fleet_progress(&self, _durable_results: bool) -> Vec<Value> {
         Vec::new()
+    }
+
+    fn fleet_operation_active(&self) -> Option<bool> {
+        None
     }
 
     fn fleet_reconcile_results(&self) -> bool {
@@ -996,7 +1032,7 @@ async fn session<'a>(
     ingress_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut next_seq = 0_u32;
     let mut heartbeat = None;
-    let mut fleet_active = false;
+    let mut fleet_heartbeat = FleetHeartbeat::default();
     let health = hosted
         .as_ref()
         .filter(|session| session.has_capability(HEALTH_CAPABILITY))
@@ -1026,19 +1062,15 @@ async fn session<'a>(
                 } else {
                     send(socket, FromPilot::Heartbeat { seq: next_seq }).await?;
                     if hosted.is_none() {
-                        let frames = handler.fleet_progress(durable_results);
-                        if let Some(phase) = frames.last().and_then(|frame| frame["progress"]["phase"].as_str()) {
-                            fleet_active = matches!(phase, "preparing" | "prepared" | "waiting_for_confirmation" |
-                                "applying" | "verifying" | "destroying");
-                        }
-                        for progress in frames {
+                        fleet_heartbeat.observe(handler.fleet_operation_active(), Instant::now());
+                        for progress in handler.fleet_progress(durable_results) {
                             send_value(socket, &progress).await?;
                         }
                     }
                     heartbeat = Some((next_seq, Instant::now()));
                     next_seq = next_seq.wrapping_add(1);
                 }
-                tick.reset_after(if fleet_active { FLEET_HEARTBEAT_INTERVAL } else { HEARTBEAT_INTERVAL });
+                tick.reset_after(fleet_heartbeat.interval(Instant::now()));
             }
             Some(reply) = renewal.requests.recv() => {
                 match &mut renewal.session {
@@ -1089,8 +1121,7 @@ async fn session<'a>(
                                 if !handler.fleet_operation(&text) {
                                     return Err(ConnectionError::Message);
                                 }
-                                if message.kind == "fleet.operation.request" && !fleet_active {
-                                    fleet_active = true;
+                                if message.kind == "fleet.operation.request" && fleet_heartbeat.request(Instant::now()) {
                                     tick.reset_after(FLEET_HEARTBEAT_INTERVAL);
                                 }
                                 continue;
@@ -1162,6 +1193,27 @@ async fn session<'a>(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_fleet_progress_returns_to_idle_cadence() {
+        let mut heartbeat = super::FleetHeartbeat::default();
+        let started = super::Instant::now();
+        assert!(heartbeat.request(started));
+        assert_eq!(heartbeat.interval(started), super::FLEET_HEARTBEAT_INTERVAL);
+        let observed = started + super::FLEET_HEARTBEAT_INTERVAL;
+        heartbeat.observe(Some(true), observed);
+        let missing = observed + super::FLEET_HEARTBEAT_INTERVAL;
+        heartbeat.observe(None, missing);
+        assert_eq!(heartbeat.interval(missing), super::FLEET_HEARTBEAT_INTERVAL);
+        assert!(!heartbeat.request(missing));
+        assert_eq!(
+            heartbeat.interval(observed + super::FLEET_PROGRESS_GRACE),
+            super::HEARTBEAT_INTERVAL
+        );
+        heartbeat.observe(Some(true), missing);
+        heartbeat.observe(Some(false), missing);
+        assert_eq!(heartbeat.interval(missing), super::HEARTBEAT_INTERVAL);
+    }
+
     #[test]
     fn reconciliation_checks_the_session_bound_watermark_and_local_progress() {
         let mut session = super::HostedSession {
