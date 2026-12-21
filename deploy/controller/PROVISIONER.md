@@ -1,6 +1,6 @@
 # AWS provisioner controller v2
 
-The deployment stack installs Pilot v0.1.0-alpha.6, Terraform 1.14.3, the pinned
+The deployment stack installs Pilot v0.1.0-alpha.7, Terraform 1.14.3, the pinned
 runtime module and the fleet approval gate. It creates a customer-owned
 SSE-S3 bucket with versioning, public access blocking, a TLS-only policy and
 native S3 state locking. The controller has no inbound access.
@@ -305,14 +305,14 @@ including on resume.
 
 ## Build a release
 
-Pilot `v0.1.0-alpha.6` must pass the release reliability gate and be publicly
+Pilot `v0.1.0-alpha.7` must pass the release reliability gate and be publicly
 released before the template can go live. The renderer downloads the published
 archive anonymously from GitHub and verifies its exact size and SHA-256
 before rendering. Use a Git checkout containing the reviewed runtime module
 commit and stage the approved x86-64 AWS Session Manager plugin RPM. Supply
 a release pins JSON document with these fields:
 
-- `pilot_artifact` with `version` set to `v0.1.0-alpha.6`, exact `bytes` and
+- `pilot_artifact` with `version` set to `v0.1.0-alpha.7`, exact `bytes` and
   lowercase `sha256` from the reviewed release artifact.
 - `runtime_amis` mapping supported regions to reviewed Canonical Ubuntu AMI IDs.
 - Optional `instance_types` mapping reviewed instance types to `nested` or
