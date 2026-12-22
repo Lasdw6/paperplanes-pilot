@@ -30,6 +30,7 @@ def _normalize(name):
 
 def _parse_dig(output):
     status = None
+    flags = set()
     answers = []
     authority = []
     section = None
@@ -38,6 +39,9 @@ def _parse_dig(output):
             match = re.search(r"status:\s*([A-Z]+)", line)
             if match:
                 status = match.group(1)
+            continue
+        if line.startswith(";; flags:"):
+            flags = set(line.removeprefix(";; flags:").split(";", 1)[0].split())
             continue
         if line.startswith(";; ANSWER SECTION"):
             section = "answers"
@@ -48,14 +52,14 @@ def _parse_dig(output):
         if not line.strip() or line.startswith(";"):
             continue
         parts = line.split()
-        if len(parts) < 5 or parts[3] != "NS":
+        if len(parts) < 5 or parts[2] != "IN" or section is None:
             continue
-        record = {"name": _normalize(parts[0]), "data": _normalize(parts[4])}
+        record = {"name": _normalize(parts[0]), "type": parts[3], "data": _normalize(parts[4])}
         if section == "authority":
             authority.append(record)
         else:
             answers.append(record)
-    return {"status": status or "UNKNOWN", "answers": answers, "authority": authority}
+    return {"status": status or "UNKNOWN", "flags": flags, "answers": answers, "authority": authority}
 
 
 def _dig(run, *args):
@@ -68,35 +72,43 @@ def parent_zone_nameservers(zone_apex=ZONE_APEX, run=None):
     result = _dig(run, zone_apex + ".", "NS")
     if result["status"] not in {"NOERROR", "NXDOMAIN"}:
         raise ValueError("Parent zone nameservers are unavailable")
-    servers = [record["data"] for record in result["answers"] if record["name"] == _normalize(zone_apex)]
+    servers = _ns_names(result["answers"], _normalize(zone_apex))
     if not servers:
         raise ValueError("Parent zone nameservers are unavailable")
     return servers
 
 
-def _delegation_names(parsed, hostname):
+def _ns_names(records, hostname):
+    return [record["data"] for record in records if record["type"] == "NS" and record["name"] == hostname]
+
+
+def authoritative_delegation(hostname, parent_ns, run, *, parent_zone=ZONE_APEX, ipv4_only=False):
     target = _normalize(hostname)
-    names = []
-    for section in (parsed["answers"], parsed["authority"]):
-        for record in section:
-            if record["name"] == target:
-                names.append(record["data"])
-    return names
-
-
-def authoritative_delegation(hostname, parent_ns, run):
+    parent = _normalize(parent_zone)
+    if not parent_ns or not target.endswith("." + parent):
+        raise ValueError("Expected authoritative nameservers for the parent zone")
+    family = ("-4",) if ipv4_only else ()
     observed = []
     for server in parent_ns:
-        # The controller VPC is IPv4-only. Query each parent directly and
-        # leave dig's TCP fallback enabled for truncated UDP replies.
-        parsed = _dig(run, "-4", "+norecurse", "@" + server, hostname + ".", "NS")
+        # Keep dig's TCP fallback for truncated UDP replies.
+        parsed = _dig(run, *family, "+norecurse", "@" + server, target + ".", "NS")
         if parsed["status"] == "SERVFAIL":
             raise ValueError("Authoritative DNS query failed")
         if parsed["status"] not in {"NOERROR", "NXDOMAIN"}:
             raise ValueError("Authoritative DNS returned an unexpected status")
-        observed.append(set(_delegation_names(parsed, hostname)))
-    if not observed:
-        return set()
+        if "tc" in parsed["flags"]:
+            raise ValueError("Authoritative DNS reply is truncated")
+        answers = _ns_names(parsed["answers"], target)
+        referrals = _ns_names(parsed["authority"], target)
+        authoritative = "aa" in parsed["flags"]
+        soa_owners = {record["name"] for record in parsed["authority"] if record["type"] == "SOA"}
+        if not answers and not referrals:
+            if not authoritative or parent not in soa_owners:
+                raise ValueError("DNS response did not prove absence at the authoritative parent")
+        elif (parsed["status"] != "NOERROR" or
+              not authoritative and (parsed["answers"] or soa_owners or not referrals)):
+            raise ValueError("DNS response did not prove delegation at the authoritative parent")
+        observed.append(set(answers + referrals))
     live = observed[0]
     for names in observed[1:]:
         if names != live:
@@ -124,7 +136,7 @@ def parent_zone_for_hostname(hostname, managed_parent=None):
 
 def check_delegation(report, run):
     parent_ns = parent_zone_nameservers(ZONE_APEX, run)
-    live = authoritative_delegation(report["hostname"], parent_ns, run)
+    live = authoritative_delegation(report["hostname"], parent_ns, run, ipv4_only=True)
     if live != set(report["name_servers"]):
         raise ValueError("Public DNS does not delegate to the exact nameservers assigned by Route 53.")
     return "Public DNS delegates to the four customer Route 53 nameservers"
@@ -139,7 +151,7 @@ def assert_parent_delegation_removed(hostname, run, deadline_unix, parent_zone=N
     if parent_zone != ZONE_APEX:
         raise ValueError("Managed DNS parent zone does not match the configured apex")
     parent_ns = parent_zone_nameservers(parent_zone, run)
-    if authoritative_delegation(hostname, parent_ns, run):
+    if authoritative_delegation(hostname, parent_ns, run, parent_zone=parent_zone):
         raise ValueError("Parent delegation still publishes nameservers in public DNS.")
     if time.time() < deadline_unix:
         raise ValueError("Parent delegation removal is still inside its safety deadline.")

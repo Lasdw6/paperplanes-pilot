@@ -8,6 +8,7 @@ from pathlib import Path
 from random import Random
 import subprocess
 import sys
+import tarfile
 import tempfile
 from threading import Event, Thread
 import unittest
@@ -22,7 +23,7 @@ from fleet_gate import Gate, digest, encoded, write
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
 import provisioner_bootstrap
-from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, template
+from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, template, with_public_readiness
 
 
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
@@ -575,23 +576,38 @@ class ProvisionerTests(unittest.TestCase):
 
         def resolver(*cmd, **kwargs):
             if apex(cmd):
-                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
+                return header + ";; ANSWER SECTION:\npaperplanes.sh. 300 IN NS parent-ns.example.net.\n"
             if any(arg.startswith("@") for arg in cmd):
-                return header + "\n".join(f"{hostname}. 60 IN NS {server}." for server in servers) + "\n"
+                return header + ";; AUTHORITY SECTION:\n" + "\n".join(f"{hostname}. 60 IN NS {server}." for server in servers) + "\n"
             return header
 
         self.assertIn("four", check_delegation(report, resolver))
         def partial(*cmd, **kwargs):
             if apex(cmd):
-                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
+                return header + ";; ANSWER SECTION:\npaperplanes.sh. 300 IN NS parent-ns.example.net.\n"
             if any(arg.startswith("@") for arg in cmd):
-                return header + f"{hostname}. 60 IN NS {servers[0]}.\n"
+                return header + f";; AUTHORITY SECTION:\n{hostname}. 60 IN NS {servers[0]}.\n"
             return header
         with self.assertRaisesRegex(ValueError, "exact nameservers"):
             check_delegation(report, partial)
         hosted_zone["Name"] = "other.run.paperplanes.sh"
         with self.assertRaisesRegex(ValueError, "did not match"):
             zone_report(host)
+
+    def test_bundle_adds_readiness_location_to_runtime_proxy(self):
+        path = "deploy/terraform/aws/host/enroll.sh"
+        body = b"    location /data/v1/ {\n        proxy_pass http://runtime;\n    }\n"
+        module = io.BytesIO()
+        with tarfile.open(fileobj=module, mode="w") as archive:
+            entry = tarfile.TarInfo(path)
+            entry.size = len(body)
+            archive.addfile(entry, io.BytesIO(body))
+        with tarfile.open(fileobj=io.BytesIO(with_public_readiness(module.getvalue()))) as archive:
+            script = archive.extractfile(path).read()
+        self.assertIn(b"location ^~ /data/v1/fleet-readiness/ {", script)
+        self.assertIn(b"alias /run/paperplanes-fleet-readiness/;", script)
+        self.assertIn(b"add_header Cache-Control no-store always;", script)
+        self.assertTrue(script.endswith(body))
 
     def run_cleanup(self, fixture, output, *, abandoned=True, authorization=None):
         if authorization is None:
@@ -1466,24 +1482,23 @@ class ProvisionerTests(unittest.TestCase):
 
         def resolver(*cmd, **kwargs):
             if apex(cmd):
-                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
+                return header + ";; ANSWER SECTION:\npaperplanes.sh. 300 IN NS parent-ns.example.net.\n"
             if any(arg.startswith("@") for arg in cmd):
-                return header + "\n".join(f"{hostname}. 60 IN NS {server}." for server in servers) + "\n"
+                return header + ";; AUTHORITY SECTION:\n" + "\n".join(f"{hostname}. 60 IN NS {server}." for server in servers) + "\n"
             return header
         with self.assertRaisesRegex(ValueError, "Parent delegation still"):
             assert_parent_delegation_removed(hostname, resolver, 0)
 
         def cleared(*cmd, **kwargs):
             if apex(cmd):
-                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
-            if any(arg.startswith("@") for arg in cmd):
-                return header
-            return header
+                return header + ";; ANSWER SECTION:\npaperplanes.sh. 300 IN NS parent-ns.example.net.\n"
+            return (header + ";; flags: qr aa;\n;; AUTHORITY SECTION:\n"
+                    "paperplanes.sh. 60 IN SOA parent-ns.example.net. dns.example.net. 1 2 3 4 5\n")
         assert_parent_delegation_removed(hostname, cleared, 0)
 
         def redelegated(*cmd, **kwargs):
             if any(arg.startswith("@") for arg in cmd):
-                return header + f"{hostname}. 60 IN NS replacement.example.net.\n"
+                return header + f";; AUTHORITY SECTION:\n{hostname}. 60 IN NS replacement.example.net.\n"
             return cleared(*cmd, **kwargs)
 
         with self.assertRaisesRegex(ValueError, "Parent delegation still"):

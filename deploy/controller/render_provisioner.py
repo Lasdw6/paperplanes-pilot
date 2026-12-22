@@ -21,6 +21,13 @@ from provisioner_artifact import ARCHIVE, PILOT_VERSION, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
 
 REVISION = "pilot-controller-v2"
+READINESS_LOCATION = b"""    location ^~ /data/v1/fleet-readiness/ {
+        alias /run/paperplanes-fleet-readiness/;
+        autoindex off;
+        default_type text/plain;
+        add_header Cache-Control no-store always;
+    }
+"""
 NAME = "ppr-runtime-marker"
 ACCOUNT = "111122223333"
 REGION = "us-west-9"
@@ -157,7 +164,7 @@ def with_small_profile(module_tar, default_profile):
 
 
 def with_private_test_endpoint(module_tar, run):
-    changes = {
+    return replace_module_files(module_tar, {
         "endpoint.tf": [
             (b'count = !local.public && var.deployment.endpoint.private_zone_id == null ? 1 : 0', b'count = 0'),
             (b'count   = local.public ? 0 : 1', b'count   = 0'),
@@ -174,7 +181,15 @@ def with_private_test_endpoint(module_tar, run):
             (b'for zone in aws(region, "route53", "list-hosted-zones")["HostedZones"]}',
              b'for zone in aws(region, "route53", "list-hosted-zones")["HostedZones"]} if ids.get("aws_route53_zone") or before["records"] else set()'),
         ],
-    }
+    })
+
+
+def with_public_readiness(module_tar):
+    marker = b"    location /data/v1/ {\n"
+    return replace_module_files(module_tar, {"host/enroll.sh": [(marker, READINESS_LOCATION + marker)]})
+
+
+def replace_module_files(module_tar, changes):
     result = io.BytesIO()
     with tarfile.open(fileobj=io.BytesIO(module_tar)) as source, tarfile.open(fileobj=result, mode="w") as target:
         for item in source:
@@ -182,12 +197,12 @@ def with_private_test_endpoint(module_tar, run):
             path = item.name.removeprefix("deploy/terraform/aws/")
             for before, after in changes.pop(path, ()):
                 if payload.count(before) != 1:
-                    raise ValueError("the reviewed runtime private endpoint module has changed")
+                    raise ValueError(f"the reviewed runtime module file {path} has changed")
                 payload = payload.replace(before, after)
                 item.size = len(payload)
             target.addfile(item, io.BytesIO(payload) if payload is not None else None)
     if changes:
-        raise ValueError("the reviewed runtime module lacks private endpoint files")
+        raise ValueError("the reviewed runtime module lacks expected files")
     return result.getvalue()
 
 
@@ -660,6 +675,8 @@ def main():
         pins["test_private_endpoint"] = {"hostname": hostname, "key_parameter": f"/paperplanes/acceptance/{args.test_run}/tls-key",
                                          "tag": args.test_run}
         module = with_private_test_endpoint(module, args.test_run)
+    else:
+        module = with_public_readiness(module)
     policies = role_policies(runtime_policies, pins)
     pins["aws_transport"] = {
         role.lower(): sorted({action for document in policies[role] for statement in document["Statement"]
