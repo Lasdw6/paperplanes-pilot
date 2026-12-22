@@ -25,6 +25,22 @@ class ManagedDnsTests(unittest.TestCase):
         live = authoritative_delegation("p-" + "a" * 32 + ".run.paperplanes.sh", servers, run)
         self.assertEqual(live, set())
 
+    def test_queries_each_dual_stack_parent_over_ipv4_without_recursion(self):
+        header = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
+        hostname = "p-" + "d" * 32 + ".run.paperplanes.sh"
+        parents = ["ns-first.example", "ns-second.example"]
+        queried = []
+
+        def run(*cmd, timeout=4):
+            if "-4" not in cmd:
+                raise TimeoutError("IPv6 is unreachable")
+            self.assertIn("+norecurse", cmd)
+            queried.append(cmd[-3])
+            return header + f"{hostname}. 60 IN NS ns-child.example.\n"
+
+        self.assertEqual(authoritative_delegation(hostname, parents, run), {"ns-child.example"})
+        self.assertEqual(queried, ["@" + parent for parent in parents])
+
     def test_servfail_is_not_treated_as_absence(self):
         header_ok = ";; ->>HEADER<<- opcode: QUERY, status: NOERROR, id: 1\n"
         header_fail = ";; ->>HEADER<<- opcode: QUERY, status: SERVFAIL, id: 2\n"

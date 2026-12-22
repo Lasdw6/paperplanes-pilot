@@ -296,7 +296,8 @@ class Host:
         if handoff['endpoint']['data_origin'] != origin or json.loads(trust)['placement']['zone'] != instance['Placement']['AvailabilityZone']:
             raise ValueError('host origin or zone differs from the pinned enrollment')
         context = {**handoff, 'instance_id': instance_id, 'data_origin': origin}
-        probe = {'operation_id': handoff['operation_id'], 'data_origin': origin, 'trust_ca': tls and tls['trust_ca']}
+        probe = {'operation_id': handoff['operation_id'], 'data_origin': origin,
+                 'endpoint_mode': handoff['endpoint']['mode'], 'trust_ca': tls and tls['trust_ca']}
         started = time.monotonic()
         enrollment_path = operation_dir / 'enrollment-response.json'
         bootstrap_path = operation_dir / 'bootstrap.json'

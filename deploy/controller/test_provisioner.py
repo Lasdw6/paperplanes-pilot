@@ -411,6 +411,12 @@ class ProvisionerTests(unittest.TestCase):
 
     def test_rendered_stack_uses_a_pinned_bundle_and_scoped_customer_roles(self):
         document = template(policy_fixture, PINS, "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
+        group = document["Resources"]["ControllerSecurityGroup"]["Properties"]
+        self.assertNotIn("SecurityGroupIngress", group)
+        self.assertCountEqual(group["SecurityGroupEgress"], [
+            {"IpProtocol": protocol, "FromPort": port, "ToPort": port, "CidrIp": "0.0.0.0/0"}
+            for protocol, port in (("tcp", 443), ("udp", 53), ("tcp", 53))
+        ])
         result = document["Resources"]
         self.assertEqual(REVISION, document["Outputs"]["ControllerBootstrapRevision"]["Value"])
         self.assertEqual(result["StateBucket"]["Properties"]["VersioningConfiguration"], {"Status": "Enabled"})

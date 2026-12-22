@@ -87,7 +87,9 @@ def _delegation_names(parsed, hostname):
 def authoritative_delegation(hostname, parent_ns, run):
     observed = []
     for server in parent_ns:
-        parsed = _dig(run, "@" + server, hostname + ".", "NS")
+        # The controller VPC is IPv4-only. Query each parent directly and
+        # leave dig's TCP fallback enabled for truncated UDP replies.
+        parsed = _dig(run, "-4", "+norecurse", "@" + server, hostname + ".", "NS")
         if parsed["status"] == "SERVFAIL":
             raise ValueError("Authoritative DNS query failed")
         if parsed["status"] not in {"NOERROR", "NXDOMAIN"}:

@@ -87,6 +87,19 @@ def runtime(method, path, purpose='admin', payload=None, **headers):
 def check_endpoint(document):
     context = ssl.create_default_context(cadata=document.get('trust_ca'))
     opener = build_opener(NoRedirects(), ProxyHandler({}), HTTPSHandler(context=context))
+    if document['endpoint_mode'] == 'public':
+        # The public ALB only forwards the data API. Check local health, then
+        # require the runtime's authentication challenge through the listener.
+        runtime('GET', 'healthz')
+        probe_id = uuid.UUID(document['operation_id'])
+        try:
+            with opener.open(f"{document['data_origin']}/data/v1/sandboxes/{probe_id}/files", timeout=10):
+                raise ValueError('public data endpoint did not require authentication')
+        except HTTPError as error:
+            with error:
+                if error.code != 401 or error.headers.get('WWW-Authenticate') != 'DPoP error="invalid_token"':
+                    raise
+        return
     with opener.open(document['data_origin'] + '/healthz', timeout=10) as response:
         if response.status != 200:
             raise ValueError('private health check failed')

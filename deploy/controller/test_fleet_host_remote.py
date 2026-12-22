@@ -13,6 +13,25 @@ from contextlib import redirect_stdout
 import fleet_host_remote
 
 class FleetHostRemoteTests(unittest.TestCase):
+    def test_public_probe_requires_the_runtime_data_challenge(self):
+        operation = '00000000-0000-4000-8000-000000000001'
+        origin = 'https://runtime.example'
+        url = f'{origin}/data/v1/sandboxes/{operation}/files'
+        document = {'operation_id': operation, 'data_origin': origin, 'endpoint_mode': 'public'}
+        for code, headers in [(401, {'WWW-Authenticate': 'DPoP error="invalid_token"'}), (401, {}), (404, {})]:
+            with self.subTest(code=code, headers=headers), patch.object(
+                fleet_host_remote, 'runtime'
+            ) as runtime, patch.object(fleet_host_remote, 'build_opener') as build:
+                opener = build.return_value
+                opener.open.side_effect = HTTPError(url, code, 'fixture', headers, io.BytesIO())
+                if headers:
+                    fleet_host_remote.check_endpoint(document)
+                else:
+                    with self.assertRaises(HTTPError):
+                        fleet_host_remote.check_endpoint(document)
+                opener.open.assert_called_once_with(url, timeout=10)
+                runtime.assert_called_once_with('GET', 'healthz')
+
     def test_reacquires_only_for_teardown_draining_conflicts(self):
         for code, reacquire in [('teardown_draining', True), ('ownership_mismatch', False)]:
             with self.subTest(code=code):
