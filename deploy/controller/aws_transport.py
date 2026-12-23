@@ -168,7 +168,12 @@ def http_exchange(connection, method, target, headers, body, limit):
             remaining_request_time()
             if len(payload) > limit:
                 raise OSError("response exceeds its size limit")
-            return response.status, {key.lower(): value for key, value in response.getheaders()}, payload
+            response_headers = {key.lower(): value for key, value in response.getheaders()}
+            length = response_headers.get("content-length")
+            if (method != "HEAD" and response.status >= 200 and response.status not in {204, 304} and length is not None
+                    and (not re.fullmatch(r"[0-9]{1,16}", length) or len(payload) != int(length))):
+                raise OSError("AWS response did not match its declared length")
+            return response.status, response_headers, payload
     finally:
         if timer is not None:
             timer.cancel()
@@ -453,7 +458,8 @@ class GuardedTransport:
                 raise GuardDenied("resource", "The S3 request targets a different Terraform state.")
             if operation == "ListBucket":
                 prefix = parameters["query"].get("prefix", "")
-                if prefix not in {state["key"], state["key"] + ".workspaces/"}:
+                prefixes = {state["key"] + ".tflock"} if self.phase == "host" else {state["key"], state["key"] + ".workspaces/"}
+                if prefix not in prefixes:
                     raise GuardDenied("resource", "The S3 listing must be scoped to this Terraform installation.")
             if operation in {"GetObjectVersion", "ListBucketVersions"}:
                 prefix = state["key"].rsplit("/", 1)[0] + "/"

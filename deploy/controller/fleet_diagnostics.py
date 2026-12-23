@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from http.client import HTTPException
 import json
 import os
+import re
 import socketserver
 import subprocess
 from threading import Lock
@@ -248,7 +249,7 @@ def network_limit(transport, service, code):
 def network_state_request(transport, deployment, method, *, list_lock=False):
     state = deployment["state"]
     bucket, key = state["bucket"], state["key"]
-    target = f"/{bucket}/" + ("?list-type=2&prefix=" + quote(key, safe="") if list_lock else quote(key, safe="/"))
+    target = f"/{bucket}/" + ("?list-type=2&prefix=" + quote(key + ".tflock", safe="") if list_lock else quote(key, safe="/"))
     status, headers, body = transport.dispatch("s3", method, target,
                                                {"x-amz-expected-bucket-owner": deployment["account_id"]}, b"")
     if status != 200:
@@ -268,6 +269,9 @@ def network_state(transport, deployment):
     version = headers.get("x-amz-version-id")
     if not version or version == "null":
         raise ValueError("AWS did not report a state object version")
+    length = headers.get("content-length", "")
+    if not re.fullmatch(r"[0-9]{1,16}", length) or len(body) != int(length):
+        raise ValueError("AWS did not return the complete state object")
     if body == b"":
         return version, {}
     snapshot = json.loads(body)
@@ -448,7 +452,7 @@ def checks(config, host_config, candidate=None):
     denial = STATE / "private/aws-guard-denial.json"
     if candidate is None and config.get("aws_guard") and denial.exists():
         last = read(denial)
-        if gate.current and gate.current["operation_id"] == last.get("operation_id"):
+        if gate.current and gate.current.get("phase") != "empty" and gate.current["operation_id"] == last.get("operation_id"):
             detail = f"{last['action']}: {last['message']}" if last.get("action") else last["message"]
             readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": detail,
                               "remediation": "Review the stack limits and the customer CloudWatch audit log."})

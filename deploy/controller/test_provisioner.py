@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
 from random import Random
 import subprocess
@@ -324,7 +325,7 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual(len(listings), 1)
         self.assertEqual(listings[0]["Resource"], {"Fn::Sub": "arn:aws:s3:::${StateBucket}"})
         self.assertEqual(listings[0]["Condition"]["StringEquals"]["s3:prefix"]["Fn::Sub"][0],
-                         "installations/${Installation}/terraform.tfstate")
+                         "installations/${Installation}/terraform.tfstate.tflock")
 
     def test_network_preflight_counts_zonal_capacity_and_reuses_only_live_state_resources(self):
         deployment = {"name": "fixture", "owner": "fixture-owner", "account_id": "fixture-account", "region": "us-east-2",
@@ -359,9 +360,11 @@ class ProvisionerTests(unittest.TestCase):
             if service == "s3":
                 self.assertEqual(headers, {"x-amz-expected-bucket-owner": "fixture-account"})
                 if "?list-type=2&prefix=" in path:
+                    self.assertTrue(path.endswith("terraform.tfstate.tflock"))
                     return 200, {}, UNLOCKED_STATE
                 self.assertEqual(path, "/fixture-state/installations/fixture/terraform.tfstate")
-                return 200, {"x-amz-version-id": "stable"}, encoded(snapshot).encode() if method == "GET" else b""
+                data = encoded(snapshot).encode()
+                return 200, {"x-amz-version-id": "stable", "content-length": str(len(data))}, data if method == "GET" else b""
             return applied()
 
         transport.dispatch.side_effect = dispatch
@@ -422,7 +425,8 @@ class ProvisionerTests(unittest.TestCase):
         }[op]
         locked = UNLOCKED_STATE.replace(b"</ListBucketResult>", b"<Contents><Key>state.tflock</Key></Contents></ListBucketResult>")
 
-        for case in ("seed", "stable", "read-error", "corrupt", "locked-at-start", "locked-at-end", "new-version"):
+        for case in ("seed", "stable", "read-error", "corrupt", "truncated", "missing-length",
+                     "locked-at-start", "locked-at-end", "new-version"):
             with self.subTest(case=case):
                 lock_reads = 0
 
@@ -436,8 +440,12 @@ class ProvisionerTests(unittest.TestCase):
                         return 200, {}, locked if active else UNLOCKED_STATE
                     if method == "HEAD":
                         return 200, {"x-amz-version-id": "changed" if case == "new-version" else "stable"}, b""
-                    state_data = {"seed": b"", "corrupt": b"corrupt"}.get(case, b'{"version":4,"resources":[]}')
-                    return 403 if case == "read-error" else 200, {"x-amz-version-id": "stable"}, state_data
+                    state_data = b"" if case in {"seed", "truncated", "missing-length"} else (
+                        b"corrupt" if case == "corrupt" else b'{"version":4,"resources":[]}')
+                    headers = {"x-amz-version-id": "stable"}
+                    if case != "missing-length":
+                        headers["content-length"] = str(612 if case == "truncated" else len(state_data))
+                    return 403 if case == "read-error" else 200, headers, state_data
 
                 transport = host.audit_guard.transport.return_value
                 transport.dispatch.side_effect = dispatch
@@ -463,7 +471,8 @@ class ProvisionerTests(unittest.TestCase):
             if service == "s3":
                 if "?list-type=2&prefix=" in path:
                     return 200, {}, UNLOCKED_STATE
-                return 200, {"x-amz-version-id": "stable"}, b'{"version":4,"resources":[]}'
+                data = b'{"version":4,"resources":[]}'
+                return 200, {"x-amz-version-id": "stable", "content-length": str(len(data))}, data
             code = json.loads(body)["QuotaCode"]
             if code == "L-F678F1CE" and headers["x-amz-target"].endswith(".GetServiceQuota"):
                 return 400, {}, b'{"__type":"NoSuchResourceException"}'
@@ -530,10 +539,13 @@ class ProvisionerTests(unittest.TestCase):
                   patch("fleet_diagnostics.terraform"), patch("fleet_diagnostics.approval_gate"), patch("fleet_diagnostics.trust"),
                   patch("aws_transport.GuardedTransport", side_effect=transport)):
                 report = checks(config, {})
+                write(base / "progress.json", {"operation_id": operation, "phase": "empty"})
+                completed = checks(config, {})
             self.assertTrue(callers)
             self.assertEqual(set(callers), {"controller"})
             host.assert_called_with(config, {}, caller="controller")
             self.assertIn(denial["action"] + ": " + denial["message"], [entry["detail"] for entry in report["readiness"]])
+            self.assertFalse(any(entry["id"].startswith("aws_guard:") for entry in completed["readiness"]))
             self.assertEqual(json.loads(path.read_text()), denial)
 
     def test_provider_warmup_uses_the_pinned_mirror_without_a_backend(self):
@@ -695,6 +707,84 @@ class ProvisionerTests(unittest.TestCase):
             subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
                             "import fleet_diagnostics, aws_transport, ssm_transport", str(library)],
                            cwd=root, check=True, timeout=10)
+
+    def test_public_spot_teardown_iam_and_broker_cover_the_provider_destroy_path(self):
+        from render_provisioner import transport_operations
+
+        # Use the real module policy when validating a reviewed runtime pin. CI
+        # uses the provider actions below as fixture input and checks role routing.
+        deletes = {
+            "ec2": ("TerminateInstances CancelSpotInstanceRequests DeleteKeyPair DeleteLaunchTemplate "
+                    "DeleteVpc DeleteSubnet DetachInternetGateway DeleteInternetGateway DeleteNatGateway "
+                    "ReleaseAddress DisassociateRouteTable DeleteRouteTable DeleteSecurityGroup "
+                    "RevokeSecurityGroupEgress RevokeSecurityGroupIngress"),
+            "iam": "DeleteRole DeleteRolePolicy RemoveRoleFromInstanceProfile DeleteInstanceProfile",
+            "elasticloadbalancing": "DeleteLoadBalancer DeregisterTargets DeleteTargetGroup DeleteListener DeleteRule",
+            "route53": "ChangeResourceRecordSets",
+            "logs": "DeleteLogGroup DeleteLogStream",
+        }
+        lookups = {
+            "ec2": ("DescribeInstances DescribeInstanceStatus DescribeSpotInstanceRequests DescribeKeyPairs "
+                    "DescribeLaunchTemplates DescribeLaunchTemplateVersions DescribeVpcs DescribeSubnets "
+                    "DescribeInternetGateways DescribeNatGateways DescribeAddresses DescribeAddressesAttribute "
+                    "DescribeRouteTables DescribeSecurityGroups DescribeSecurityGroupRules DescribeNetworkInterfaces DescribeVolumes"),
+            "iam": "GetRole GetRolePolicy GetInstanceProfile ListInstanceProfilesForRole ListRoleTags ListInstanceProfileTags",
+            "elasticloadbalancing": ("DescribeLoadBalancers DescribeLoadBalancerAttributes DescribeCapacityReservation "
+                                     "DescribeTargetHealth DescribeTargetGroups DescribeTargetGroupAttributes DescribeListeners "
+                                     "DescribeListenerAttributes DescribeListenerCertificates DescribeRules DescribeTags"),
+            "route53": "GetHostedZone ListHostedZones ListResourceRecordSets GetChange",
+            "acm": "ListCertificates DescribeCertificate ListTagsForCertificate",
+            "logs": "DescribeLogGroups DescribeLogStreams ListTagsForResource",
+            "cloudformation": "DescribeStacks ListStackResources",
+            "s3": "GetBucketLocation ListBucket ListBucketVersions GetObjectVersion GetObject",
+        }
+        def action_set(actions):
+            return {service + ":" + action for service, values in actions.items() for action in values.split()}
+
+        destroy = action_set(deletes)
+        required = destroy | action_set(lookups) | {"acm:DeleteCertificate", "s3:PutObject", "s3:DeleteObject"}
+
+        def runtime_fixture(deployment):
+            fixture = policy_fixture(deployment)
+            runner = fixture["provisioner"]["Statement"]
+            runner.append({"Effect": "Allow", "Action": sorted((destroy - {"route53:ChangeResourceRecordSets"}) | {
+                "ec2:Describe*", "elasticloadbalancing:Describe*",
+                "iam:GetRole", "iam:GetRolePolicy", "iam:GetInstanceProfile", "iam:ListInstanceProfilesForRole",
+                "route53:GetHostedZone", "route53:ListHostedZones", "route53:ListResourceRecordSets", "route53:GetChange",
+                "acm:ListTagsForCertificate", "logs:DescribeLogGroups", "logs:DescribeLogStreams", "logs:ListTagsForResource",
+            }), "Resource": "*"})
+            runner.append({"Effect": "Allow", "Action": ["route53:ChangeResourceRecordSets"], "Resource": "*",
+                           "Condition": {"ForAllValues:StringEquals": {"route53:ChangeResourceRecordSetsActions": ["UPSERT", "DELETE"]}}})
+            fixture["backend"]["Statement"].append({"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket"],
+                                                      "Resource": f"arn:aws:s3:::{BUCKET}"})
+            return fixture
+
+        runtime_policy_path = os.environ.get("PPR_TEST_RUNTIME_POLICY")
+        if runtime_policy_path:
+            from runpy import run_path
+            runtime_policies = run_path(runtime_policy_path)["policies"]
+        else:
+            runtime_policies = runtime_fixture
+        pins = {**PINS, "deployment": {**PINS["deployment"], "contract_version": 1, "purchase": "spot"}}
+        document = template(runtime_policies, pins, "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
+        broker = transport_operations(role_policies(runtime_policies, pins))
+        def iam_actions(role):
+            actions = set()
+            for logical, resource in document["Resources"].items():
+                if logical.startswith(role + "Policy"):
+                    for statement in resource["Properties"]["PolicyDocument"]["Statement"]:
+                        value = statement["Action"]
+                        actions.update(value if isinstance(value, list) else [value])
+            return actions
+
+        iam = {role: iam_actions(role) for role in ("Plan", "Bootstrap", "Apply", "Teardown", "Host")}
+        for role, actions in iam.items():
+            self.assertEqual(actions, set(broker[role.lower()]), role)
+            self.assertNotIn("ec2:DisassociateAddress", actions, role)
+        self.assertEqual(required - iam["Teardown"], set())
+        self.assertTrue({"ec2:TerminateInstances", "ec2:ReleaseAddress", "acm:DeleteCertificate"}
+                        .isdisjoint(iam["Plan"] | iam["Apply"] | iam["Host"] | iam["Bootstrap"]))
+        self.assertNotIn("ec2:RunInstances", iam["Teardown"])
 
     def test_rendered_stack_uses_a_pinned_bundle_and_scoped_customer_roles(self):
         document = template(policy_fixture, PINS, "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)

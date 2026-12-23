@@ -358,7 +358,7 @@ def role_policies(runtime_policies, pins):
                           "s3:GetBucketPolicy"], f"arn:aws:s3:::{BUCKET}"),
                    allow("s3:GetObject", f"arn:aws:s3:::{BUCKET}/{deployment['state']['key']}"),
                    allow("s3:ListBucket", f"arn:aws:s3:::{BUCKET}",
-                         {"StringEquals": {"s3:prefix": deployment["state"]["key"]}}),
+                         {"StringEquals": {"s3:prefix": deployment["state"]["key"] + ".tflock"}}),
                    allow("ssm:SendCommand", f"arn:aws:ec2:{REGION}:{ACCOUNT}:instance/*",
                          {"StringEquals": {"ssm:resourceTag/PaperplanesDeployment": NAME}}),
                    allow("ssm:SendCommand", f"arn:aws:ssm:{REGION}:{ACCOUNT}:document/ppr-host-document-fixture"),
@@ -443,6 +443,18 @@ def role_policies(runtime_policies, pins):
     return {"Plan": list(compact(plan)), "Bootstrap": list(compact(bootstrap)), "Apply": list(compact(apply)),
             "Teardown": list(compact(teardown)), "Host": list(compact(host_access)),
             "Boundary": substitute(rendered["runtime_boundary"])}
+
+
+def transport_operations(policies):
+    def actions(statement):
+        values = statement["Action"]
+        return values if isinstance(values, list) else [values]
+
+    return {
+        role.lower(): sorted({action for document in policies[role] for statement in document["Statement"]
+                              for action in actions(statement)})
+        for role in ("Plan", "Bootstrap", "Apply", "Teardown", "Host")
+    }
 
 
 def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN):
@@ -686,11 +698,7 @@ def main():
     else:
         module = with_public_readiness(module)
     policies = role_policies(runtime_policies, pins)
-    pins["aws_transport"] = {
-        role.lower(): sorted({action for document in policies[role] for statement in document["Statement"]
-                             for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])})
-        for role in ("Plan", "Bootstrap", "Apply", "Teardown", "Host")
-    }
+    pins["aws_transport"] = transport_operations(policies)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate)
     manifest = template(runtime_policies, pins, args.bundle_url, sha256(payload).hexdigest(), len(payload), args.test_origin)
