@@ -345,7 +345,8 @@ class ProvisionerTests(unittest.TestCase):
                     self.assertEqual(deployment_for(revision, document)["deployment"], local)
                     host = Host.__new__(Host)
                     host.config, host.gate, host.deployment, host.region = host_config, document, local, local["region"]
-                    with patch("fleet_host.protected", return_value=Path(host_config["trust_file"]).read_text()):
+                    with patch("fleet_host.protected", return_value=Path(host_config["trust_file"]).read_text()), \
+                            patch("fleet_host.run"):
                         self.assertEqual(json.loads(host.trust()[0])["max_sandboxes"], slots)
                     self.assertIn(f"max_concurrent_sandboxes = {slots}\n", host.pilot_config("fixture", "wss://console.example/pilot", ""))
                     revision["mappings"][0]["peak"] += 1
