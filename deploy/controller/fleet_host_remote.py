@@ -23,6 +23,8 @@ RUNTIME = ROOT.parent
 BOOTSTRAP_CONFIG = Path('/etc/paperplanes-bootstrap.json')
 SERVER_ENV = Path('/etc/paperplanes/server.env')
 PILOT_CONFIG = Path('/etc/pilot/pilot.toml')
+PILOT_BINARY = Path('/usr/local/bin/pilot')
+PILOT_VERSION = '0.1.0-alpha.8'
 PROBE_FILES = Path('/run/paperplanes-fleet-readiness')
 ENDPOINT_CHECK_SECONDS = 30
 
@@ -42,6 +44,11 @@ def write(path, contents):
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(stream.name, path)
+
+
+def check_host_pilot_version():
+    if command(str(PILOT_BINARY), 'version').strip() != f'pilot {PILOT_VERSION}':
+        raise ValueError('runtime host Pilot version does not match the reviewed release')
 
 
 def verify_installed_ceiling(slots):
@@ -73,6 +80,7 @@ def enroll(document):
                          f'Pilot {pilot_slots!r}, runtime {runtime_slots!r})')
     if PILOT_CONFIG.exists():
         verify_installed_ceiling(slots)
+    check_host_pilot_version()
     with tempfile.TemporaryDirectory(dir=ROOT) as staging:
         stage = Path(staging)
         manifest = document['enrollment']

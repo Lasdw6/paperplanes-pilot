@@ -1,6 +1,6 @@
 # AWS provisioner controller v2
 
-The deployment stack installs Pilot v0.1.0-alpha.7, Terraform 1.14.3, the pinned
+The deployment stack installs Pilot v0.1.0-alpha.8, Terraform 1.14.3, the pinned
 runtime module and the fleet approval gate. It creates a customer-owned
 SSE-S3 bucket with versioning, public access blocking, a TLS-only policy and
 native S3 state locking. The controller has no inbound access.
@@ -371,14 +371,14 @@ The currently published setup files are:
 
 ## Build a release
 
-Pilot `v0.1.0-alpha.7` must pass the release reliability gate and be publicly
-released before the template can go live. The renderer downloads the published
+Pilot `v0.1.0-alpha.8` and runtime `v0.1.0-alpha.18` must pass the release
+reliability gate and be publicly released before this template can go live. The renderer downloads the published
 archive anonymously from GitHub and verifies its exact size and SHA-256
 before rendering. Use a Git checkout containing the reviewed runtime module
 commit and stage the approved x86-64 AWS Session Manager plugin RPM. Supply
 a release pins JSON document with these fields:
 
-- `pilot_artifact` with `version` set to `v0.1.0-alpha.7`, exact `bytes` and
+- `pilot_artifact` with `version` set to `v0.1.0-alpha.8`, exact `bytes` and
   lowercase `sha256` from the reviewed release artifact.
 - `runtime_amis` mapping supported regions to reviewed Canonical Ubuntu AMI IDs.
 - Optional `instance_types` mapping reviewed instance types to `nested` or
@@ -394,6 +394,35 @@ a release pins JSON document with these fields:
   region, installation name, endpoint, state, zones, boundary and SSH public key.
 - `profile_ref` and `starter_profile` with the approved profile ID, label and
   resource limits. Set `spot_ceiling_hourly_usd` for a Spot release.
+
+The [capacity release pins example](release-pins.capacity.example.json) is
+an overlay for the last reviewed release pins. Fill these fields from
+verified public release assets.
+
+| Field | Source |
+| --- | --- |
+| `pilot_artifact.bytes` | Exact byte count of `pilot-linux-x86_64.tar.gz` in the Pilot alpha.8 release |
+| `pilot_artifact.sha256` and `deployment.pilot.archive_sha256` | The same lowercase SHA-256 of that archive |
+| `deployment.runtime.commit` | The full peeled commit SHA of the runtime alpha.18 release tag |
+| `deployment.runtime.checksums_sha256` | Lowercase SHA-256 of the runtime release's `SHA256SUMS` file |
+| `--runtime-commit` | The full reviewed runtime module commit containing `deploy/terraform/aws`. Use the alpha.18 tag commit when reviewing that module as shipped. |
+| `--bundle-url` | The publication URL for the exact rendered bundle |
+
+Carry forward the reviewed `runtime_amis`, `profile_ref`, `starter_profile`,
+`deployment.profile_revision` and `deployment.build_digest` when their
+inputs still match the new release. Re-verify any regenerated inputs. The
+renderer derives the bundle's size and SHA-256. Record the published template
+key, its object version ID, and the bundle's SHA-256 and object version ID
+after publication.
+
+Run the pinned Linux binary enrollment check against the verified archive
+and filled-in release pins before rendering. It checks the host version gate
+and runs Pilot's enrollment validation for both guided instance limits.
+
+```sh
+PPR_TEST_PILOT_ARCHIVE="$verified_pilot_archive" PPR_TEST_RELEASE_PINS="$verified_pins" \
+  python3 -B -m unittest discover -s deploy/controller -p test_pinned_pilot_enrollment.py
+```
 
 ```sh
 python3 deploy/controller/render_provisioner.py \

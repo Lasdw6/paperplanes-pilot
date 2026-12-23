@@ -796,6 +796,7 @@ class GateTests(unittest.TestCase):
 
 
             with patch.multiple(fleet_host_remote, ROOT=root, BOOTSTRAP_CONFIG=bootstrap, SERVER_ENV=runtime, PILOT_CONFIG=installed), \
+                    patch.object(fleet_host_remote, 'check_host_pilot_version'), \
                     patch.object(fleet_host_remote, 'command', side_effect=installer) as launch:
                 for mismatch in ({'trust': '{"max_sandboxes": 6}'},
                                  {'pilot_toml': '[policy]\nmax_concurrent_sandboxes=6\n'}):
