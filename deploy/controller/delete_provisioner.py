@@ -2,6 +2,7 @@
 """Remove a v2 connection after its independently approved fleet teardown."""
 import argparse
 from concurrent.futures import Future
+from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
@@ -31,6 +32,9 @@ from managed_dns import assert_parent_delegation_removed
 
 JOURNAL_SCHEMA_VERSION = 2
 CONSOLE_RETRY_SECONDS = 120
+CONSOLE_ATTEMPT_SECONDS = 10
+CONSOLE_BACKOFF_SECONDS = 2
+CONSOLE_MAX_BACKOFF_SECONDS = 10
 CONSOLE_RETRYABLE_STATUS = {429, 502, 503, 504}
 
 
@@ -60,62 +64,66 @@ def retry_after(value):
         return 0
 
 
-def read_console_status(opener, request):
-    deadline = time.monotonic() + CONSOLE_RETRY_SECONDS
-    expired = "The Console teardown status retry window expired."
+def read_console_attempt(open_response, deadline):
     result = Future()
 
     def read():
         try:
-            result.set_result(retry_console_status(opener, request, deadline, expired))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise FutureTimeout()
+            with open_response(remaining) as response:
+                payload = response.read(8193)
+            result.set_result(payload)
+        except HTTPError as error:
+            error.close()
+            result.set_exception(error)
         except Exception as error:
             result.set_exception(error)
 
     # Socket timeouts measure inactivity. Bound the entire read, including DNS
-    # and a response that keeps sending bytes. The worker only reads status.
+    # and a response that keeps sending bytes. A stalled read cannot hold up
+    # another attempt or prevent the process from exiting.
     Thread(target=read, daemon=True).start()
-    try:
-        payload = result.result(timeout=max(0, deadline - time.monotonic()))
-    except TimeoutError:
-        raise ValueError(expired) from None
+    payload = result.result(timeout=max(0, deadline - time.monotonic()))
     if time.monotonic() >= deadline:
-        raise ValueError(expired)
+        raise FutureTimeout()
     return payload
 
 
-def retry_console_status(opener, request, deadline, expired):
-    backoff = 2
+def read_console_status(open_response):
+    deadline = time.monotonic() + CONSOLE_RETRY_SECONDS
+    expired = "The Console teardown status retry window expired."
+    backoff = CONSOLE_BACKOFF_SECONDS
     notified = False
     while True:
         minimum_wait = 0
         try:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            now = time.monotonic()
+            if now >= deadline:
                 raise ValueError(expired)
-            with opener.open(request, timeout=min(20, remaining)) as response:
-                payload = response.read(8193)
-            if time.monotonic() >= deadline:
-                raise ValueError(expired)
-            return payload
+            return read_console_attempt(open_response, min(deadline, now + CONSOLE_ATTEMPT_SECONDS))
         except HTTPError as error:
             message = f"Console teardown status is unavailable (HTTP {error.code})."
             minimum_wait = retry_after(error.headers.get("Retry-After")) if error.headers else 0
-            error.close()
             if error.code not in CONSOLE_RETRYABLE_STATUS:
                 raise ValueError(message) from None
-        except (OSError, HTTPException) as error:
+        except (FutureTimeout, OSError, HTTPException) as error:
             message = "Console teardown status could not be reached."
             reason = error.reason if isinstance(error, URLError) else error
             if isinstance(reason, ssl.SSLError) and not isinstance(reason, ssl.SSLEOFError):
                 raise ValueError(message) from None
         wait = max(backoff, minimum_wait)
-        if wait >= deadline - time.monotonic():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError(expired)
+        if wait >= remaining:
             raise ValueError(message)
         if not notified:
             print("Console teardown status is temporarily unavailable. Retrying for up to two minutes.", file=sys.stderr, flush=True)
             notified = True
         time.sleep(wait)
-        backoff = min(backoff * 2, 10)
+        backoff = min(backoff * 2, CONSOLE_MAX_BACKOFF_SECONDS)
 
 
 def console_teardown_status(origin, access_key, attempt_id, installation):
@@ -127,10 +135,16 @@ def console_teardown_status(origin, access_key, attempt_id, installation):
     query = urlencode({"attempt_id": attempt_id, "installation": installation})
     # Keep urllib's environment proxy handling. HTTPS sends the bearer
     # inside origin TLS after establishing the proxy's CONNECT tunnel.
-    opener = build_opener(NoRedirects(), HTTPSHandler(context=ssl.create_default_context()))
-    request = Request(f"{origin}/api/setup/self-hosted/aws/managed-dns/teardown?{query}",
-                      headers={"Authorization": f"Bearer {access_key}"})
-    payload = read_console_status(opener, request)
+    context = ssl.create_default_context()
+
+    def open_response(timeout):
+        # ProxyHandler modifies the Request while preparing a CONNECT tunnel.
+        opener = build_opener(NoRedirects(), HTTPSHandler(context=context))
+        request = Request(f"{origin}/api/setup/self-hosted/aws/managed-dns/teardown?{query}",
+                          headers={"Authorization": f"Bearer {access_key}"})
+        return opener.open(request, timeout=timeout)
+
+    payload = read_console_status(open_response)
     if len(payload) > 8192:
         raise ValueError("Console teardown status returned an invalid payload")
     try:
@@ -462,25 +476,43 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         checkpoint(identities)
         empty_backend(call, bucket, account, name, page)
         checkpoint(identities, backend_purged=True)
-    protection_disabled = stack.get("EnableTerminationProtection")
-    if protection_disabled:
-        call("cloudformation", "update-termination-protection", "--no-enable-termination-protection", "--stack-name", stack_arn)
+    restore_protection = stack.get("EnableTerminationProtection")
+    deletion_requested = False
+    final_errors = (*INVENTORY_ERRORS, KeyboardInterrupt)
     try:
+        if restore_protection:
+            call("cloudformation", "update-termination-protection", "--no-enable-termination-protection", "--stack-name", stack_arn)
         assert_managed_clearance()
+        attachments.update(check_inventory(identities | attachments))
+        checkpoint(identities, backend_purged=True)
         assert_purged_backend()
-        final_attachments = check_inventory(identities | attachments) - attachments
-        if final_attachments:
-            attachments.update(final_attachments)
-            checkpoint(identities, backend_purged=True)
-    except INVENTORY_ERRORS as error:
-        detail = str(error) if isinstance(error, ValueError) else "The final AWS cleanup checks could not be completed."
-        if protection_disabled:
+        deletion_requested = True
+        call("cloudformation", "delete-stack", "--stack-name", stack_arn)
+    except final_errors as error:
+        if deletion_requested:
+            try:
+                current, = call("cloudformation", "describe-stacks", "--stack-name", stack_arn)["Stacks"]
+                status = current["StackStatus"]
+                if current["StackId"] != stack_arn or not isinstance(status, str) or not status:
+                    raise ValueError("Unexpected stack status response.")
+            except final_errors:
+                detail = "Could not verify whether stack deletion started. Check the exact stack in AWS and retain the cleanup journal."
+                if restore_protection:
+                    detail += " If deletion has not started, restore termination protection before retrying."
+                raise ValueError(detail) from None
+            if status.startswith("DELETE_"):
+                raise ValueError(f"CloudFormation reports {status}. Check the stack in AWS and retain the cleanup journal.") from None
+            detail = "CloudFormation did not start stack deletion."
+        elif isinstance(error, KeyboardInterrupt):
+            detail = "Cleanup was interrupted before stack deletion."
+        else:
+            detail = str(error) if isinstance(error, ValueError) else "The final AWS cleanup checks could not be completed."
+        if restore_protection:
             try:
                 call("cloudformation", "update-termination-protection", "--enable-termination-protection", "--stack-name", stack_arn)
-            except INVENTORY_ERRORS:
+            except final_errors:
                 raise ValueError(f"{detail} Restore termination protection in AWS before retrying.") from None
         raise ValueError(f"{detail} Resolve the reported condition and rerun with the same output path.") from None
-    call("cloudformation", "delete-stack", "--stack-name", stack_arn)
     call("cloudformation", "wait", "stack-delete-complete", "--stack-name", stack_arn)
     resources = stack_resources(call, stack_arn)
     allowed_retained = {"ControllerAuditLog": "AWS::Logs::LogGroup", "ControllerAuditStream": "AWS::Logs::LogStream"}
