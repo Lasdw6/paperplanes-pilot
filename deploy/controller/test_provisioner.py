@@ -2,20 +2,26 @@
 import ast
 from contextlib import nullcontext
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
 from random import Random
+from select import select
+import socket
+from socketserver import BaseRequestHandler, ThreadingTCPServer
+import ssl
 import subprocess
 import sys
 import tarfile
 import tempfile
-from threading import Event, Thread
+from threading import Event, Thread, Timer
 import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
+from urllib.error import HTTPError
 from uuid import uuid4
 from xml.etree import ElementTree
 
@@ -23,7 +29,10 @@ from fleet_diagnostics import Handler, candidate_for, checks, elastic_ip_invento
 from aws_guard import GuardDenied
 from aws_transport import request_deadline
 from cleanup_inventory import CONTROLLER_STACK_TAG, inspect_backend, live_inventory
-from delete_provisioner import JOURNAL_SCHEMA_VERSION, cleanup, journal_digest
+from delete_provisioner import (
+    JOURNAL_SCHEMA_VERSION, cleanup, console_teardown, console_teardown_status, journal_digest,
+    main as delete_provisioner,
+)
 from fleet_gate import Gate, digest, encoded, write
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
@@ -285,6 +294,248 @@ class CleanupAws:
 
 
 class ProvisionerTests(unittest.TestCase):
+    def test_cleanup_cli_rejects_scoped_tokens_in_arguments(self):
+        args = ["--profile", "customer", "--stack-arn", "fixture"]
+        with (patch("delete_provisioner.shutil.which", return_value=None) as which,
+              patch("delete_provisioner.cleanup") as cleanup_mock, patch("sys.stderr", new=io.StringIO()) as stderr):
+            with self.assertRaises(SystemExit):
+                delete_provisioner([*args, "--access-key", "ppr_cleanup_fixture"])
+            self.assertNotIn("ppr_cleanup_fixture", stderr.getvalue())
+            cleanup_mock.assert_not_called()
+            delete_provisioner(args)
+            cleanup_mock.assert_called_once()
+            which.assert_not_called()
+
+    def test_cleanup_requires_dig_only_for_managed_dns_and_before_changes(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = CleanupAws("managed")
+            report = Path(scratch) / "managed.json"
+            with self.assertRaisesRegex(ValueError, "Install dig"):
+                self.run_cleanup(fixture, report, dig=None)
+            self.assertNotIn("stop-instances", fixture.actions())
+            self.assertNotIn("delete-stack", fixture.actions())
+            self.assertFalse(report.exists())
+            self.run_cleanup(CleanupAws("private"), Path(scratch) / "private.json", dig=None)
+
+    def test_cleanup_console_status_uses_a_bearer_without_echoing_a_failed_response(self):
+        origin, token = "https://console.example.test", "ppr_cleanup_fixture"
+        url = origin + "/api/setup/self-hosted/aws/managed-dns/teardown?attempt_id=fixture&installation=installation"
+        with patch("delete_provisioner.build_opener") as build:
+            fetch = build.return_value.open
+            fetch.return_value.__enter__.return_value.read.return_value = b'{"attempt_id":"fixture","installation":"installation"}'
+            self.assertEqual(console_teardown_status(origin, token, "fixture", "installation")["attempt_id"], "fixture")
+            request, = fetch.call_args.args
+            self.assertEqual(request.full_url, url)
+            self.assertEqual(request.get_header("Authorization"), "Bearer " + token)
+            redirects, https = build.call_args.args
+            self.assertIsNone(redirects.redirect_request(request, None, 302, "", {}, "https://other.example.test"))
+            self.assertTrue(https._context.check_hostname)
+            fetch.side_effect = HTTPError(url, 401, token, {}, io.BytesIO(token.encode()))
+            with self.assertRaisesRegex(ValueError, r"unavailable \(HTTP 401\)") as result:
+                console_teardown_status(origin, token, "fixture", "installation")
+            self.assertNotIn(token, str(result.exception))
+            with self.assertRaisesRegex(ValueError, "HTTPS origin"):
+                console_teardown_status("http://console.example.test", token, "fixture", "installation")
+
+    def test_cleanup_proxy_tunnels_https_without_seeing_bearer_and_honors_no_proxy(self):
+        connects = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                connects.append((self.path, self.headers.get("Authorization")))
+                self.send_error(403)
+
+            def log_message(self, *_args):
+                pass
+
+        origin = "https://console.example.test"
+        with HTTPServer(("127.0.0.1", 0), Proxy) as server:
+            worker = Thread(target=lambda: server.serve_forever(poll_interval=0.05), daemon=True)
+            worker.start()
+            try:
+                env = {"HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}"}
+                with (patch.dict(os.environ, env, clear=True),
+                      patch("delete_provisioner.CONSOLE_RETRY_SECONDS", 2),
+                      self.assertRaisesRegex(ValueError, "could not be reached")):
+                    console_teardown_status(origin, "fixture", "attempt", "installation")
+                self.assertEqual(connects, [("console.example.test:443", None)])
+                with (patch.dict(os.environ, {**env, "NO_PROXY": "console.example.test"}, clear=True),
+                      patch("socket.create_connection", side_effect=OSError) as connect,
+                      patch("delete_provisioner.CONSOLE_RETRY_SECONDS", 2),
+                      self.assertRaisesRegex(ValueError, "could not be reached")):
+                    console_teardown_status(origin, "fixture", "attempt", "installation")
+                self.assertEqual(connect.call_args.args[0], ("console.example.test", 443))
+            finally:
+                server.shutdown()
+                worker.join()
+
+    def test_cleanup_status_retries_transport_and_busy_responses_but_not_definite_failures(self):
+        origin = "https://console.example.test"
+        with (patch("delete_provisioner.build_opener") as build,
+              patch("delete_provisioner.time.sleep") as pause,
+              patch("sys.stderr", new=io.StringIO()) as stderr):
+            fetch = build.return_value.open
+            response = Mock()
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            response.read.return_value = (
+                b'{"attempt_id":"fixture","installation":"installation","ready":false,'
+                b'"parent_delegation_clear_deadline":"2000-01-01T00:00:00Z"}'
+            )
+            fetch.side_effect = [
+                TimeoutError(),
+                HTTPError(origin, 429, "", {"Retry-After": "7"}, None),
+                HTTPError(origin, 502, "", {}, None),
+                HTTPError(origin, 503, "", {}, None),
+                HTTPError(origin, 504, "", {}, None),
+                response,
+            ]
+            with self.assertRaisesRegex(ValueError, "has not confirmed parent delegation clearance"):
+                console_teardown(origin, "fixture", "fixture", "installation")
+            self.assertEqual(fetch.call_count, 6)
+            self.assertEqual([args.args[0] for args in pause.call_args_list], [2, 7, 8, 10, 10])
+            self.assertIn("Retrying", stderr.getvalue())
+            for status in (401, 403, 404):
+                fetch.reset_mock()
+                pause.reset_mock()
+                fetch.side_effect = HTTPError(origin, status, "", {}, None)
+                with self.assertRaisesRegex(ValueError, str(status)):
+                    console_teardown_status(origin, "fixture", "fixture", "installation")
+                fetch.assert_called_once()
+                pause.assert_not_called()
+
+    def test_cleanup_recovers_from_refused_silent_and_rejected_connect_outages(self):
+        scale = 1 if os.environ.get("PPR_TEST_CONSOLE_REALTIME") else 0.08
+        outage = 25 * scale
+        token = "fixture-console-bearer"
+        payload = b'{"attempt_id":"attempt","installation":"installation","ready":true}'
+        with tempfile.TemporaryDirectory() as scratch:
+            cert, key = Path(scratch) / "cert.pem", Path(scratch) / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=console.example.test", "-addext",
+                            "subjectAltName=DNS:console.example.test,IP:127.0.0.1",
+                            "-keyout", str(key), "-out", str(cert)], check=True, capture_output=True)
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(cert, key)
+            for mode in ("connection refused", "silent CONNECT", "CONNECT 502 and 503"):
+                with self.subTest(mode=mode):
+                    self.check_console_outage(mode, outage, scale, tls, cert, token, payload)
+
+    def check_console_outage(self, mode, outage, scale, tls, cert, token, payload):
+        outside_tls, origin_auth = [], []
+        release = Event()
+
+        class Console(BaseHTTPRequestHandler):
+            def do_GET(self):
+                origin_auth.append(self.headers.get("Authorization"))
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def log_message(self, *_args):
+                pass
+
+        class Proxy(BaseRequestHandler):
+            def handle(self):
+                plaintext = bytearray()
+                outside_tls.append(plaintext)
+                self.request.settimeout(2)
+                try:
+                    while b"\r\n\r\n" not in plaintext:
+                        chunk = self.request.recv(4096)
+                        if not chunk:
+                            return
+                        plaintext.extend(chunk)
+                    if not plaintext.startswith(b"CONNECT "):
+                        self.request.shutdown(socket.SHUT_WR)
+                        while chunk := self.request.recv(4096):
+                            plaintext.extend(chunk)
+                        return
+                    if time.monotonic() < restored_at:
+                        if mode == "silent CONNECT":
+                            release.wait(125 * scale)
+                        else:
+                            code = b"502" if len(outside_tls) % 2 else b"503"
+                            self.request.sendall(b"HTTP/1.1 " + code + b" Unavailable\r\n\r\n")
+                        return
+                    with socket.create_connection(console.server_address, timeout=2) as upstream:
+                        self.request.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                        # CONNECT opens a TCP tunnel. A client can still send
+                        # plaintext through it instead of starting TLS.
+                        prefix = bytearray()
+                        while len(prefix) < 3:
+                            chunk = self.request.recv(4096)
+                            if not chunk:
+                                plaintext.extend(prefix)
+                                return
+                            prefix.extend(chunk)
+                        client_tls = prefix[:2] == b"\x16\x03"
+                        if not client_tls:
+                            plaintext.extend(prefix)
+                        upstream.sendall(prefix)
+                        peers = {self.request: upstream, upstream: self.request}
+                        while not release.is_set():
+                            readable, _, _ = select(peers, [], [], 0.1)
+                            for source in readable:
+                                data = source.recv(4096)
+                                if not data:
+                                    return
+                                if source is self.request and not client_tls:
+                                    plaintext.extend(data)
+                                peers[source].sendall(data)
+                except OSError:
+                    return
+
+        with ThreadingHTTPServer(("127.0.0.1", 0), Console, bind_and_activate=False) as console:
+            console.server_bind()
+            console.socket = tls.wrap_socket(console.socket, server_side=True)
+            console_worker = Thread(target=lambda: console.serve_forever(poll_interval=0.05), daemon=True)
+
+            def start_console():
+                console.server_activate()
+                console_worker.start()
+
+            with ThreadingTCPServer(("127.0.0.1", 0), Proxy) as proxy:
+                proxy.daemon_threads = True
+                proxy_worker = Thread(target=lambda: proxy.serve_forever(poll_interval=0.05), daemon=True)
+                proxy_worker.start()
+                env = {"SSL_CERT_FILE": str(cert)}
+                restored_at = time.monotonic() + outage
+                if mode == "connection refused":
+                    origin = f"https://127.0.0.1:{console.server_port}"
+                    recovery = Timer(outage, start_console)
+                    recovery.start()
+                else:
+                    start_console()
+                    recovery = None
+                    env["HTTPS_PROXY"] = f"http://127.0.0.1:{proxy.server_address[1]}"
+                    origin = "https://console.example.test"
+                try:
+                    with (patch.dict(os.environ, env, clear=True),
+                          patch("delete_provisioner.CONSOLE_RETRY_SECONDS", 120 * scale),
+                          patch("delete_provisioner.CONSOLE_ATTEMPT_SECONDS", 10 * scale, create=True),
+                          patch("delete_provisioner.CONSOLE_BACKOFF_SECONDS", 2 * scale, create=True),
+                          patch("delete_provisioner.CONSOLE_MAX_BACKOFF_SECONDS", 10 * scale, create=True)):
+                        document = console_teardown_status(origin, token, "attempt", "installation")
+                    self.assertTrue(document["ready"])
+                    self.assertLess(time.monotonic() - restored_at, 15 * scale)
+                    self.assertEqual(origin_auth, [f"Bearer {token}"])
+                finally:
+                    release.set()
+                    if recovery:
+                        recovery.cancel()
+                        recovery.join()
+                    if console_worker.is_alive():
+                        console.shutdown()
+                        console_worker.join()
+                    proxy.shutdown()
+                    proxy_worker.join()
+                    if mode == "CONNECT 502 and 503":
+                        self.assertGreaterEqual(len(outside_tls), 4)
+                    self.assertFalse(any(token.encode() in raw for raw in outside_tls),
+                                     "The CONNECT proxy received the Console credential outside TLS.")
+
     def test_elastic_ip_capacity_excludes_alb_and_keeps_other_service_addresses_advisory(self):
         transport = Mock()
 
@@ -1156,12 +1407,13 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn(b"add_header Cache-Control no-store always;", script)
         self.assertTrue(script.endswith(body))
 
-    def run_cleanup(self, fixture, output, *, abandoned=True, authorization=None):
+    def run_cleanup(self, fixture, output, *, abandoned=True, authorization=None, dig="/usr/bin/dig"):
         if authorization is None:
             authorization = {"abandoned": True, "abandonment_approved": True, "stack_arn": fixture.arn}
         with (
             patch("builtins.input", return_value=fixture.arn),
             patch("delete_provisioner.aws", side_effect=fixture),
+            patch("delete_provisioner.shutil.which", return_value=dig),
             patch("delete_provisioner.console_teardown_status", return_value=authorization),
             patch("delete_provisioner.console_teardown", side_effect=fixture.console_clearance),
             patch("delete_provisioner.assert_parent_delegation_removed", side_effect=fixture.authoritative),
@@ -1190,7 +1442,204 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("clearance", actions[:actions.index("stop-instances")])
         self.assertIn("clearance", actions[actions.index("delete-objects"):actions.index("delete-stack")])
         self.assertIn("clearance", actions[actions.index("delete-stack") + 1:])
-        self.assertEqual(actions.count("get-resources"), 4)
+        self.assertEqual(actions.count("get-resources"), 5)
+
+    def test_final_cleanup_rechecks_clearance_after_disabling_termination_protection(self):
+        fixture = CleanupAws("managed")
+        fixture.after["update-termination-protection"] = lambda: setattr(fixture, "clearance", False)
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "audit.json"
+            with self.assertRaisesRegex(ValueError, "withheld DNS clearance.*rerun with the same output"):
+                self.run_cleanup(fixture, output, abandoned=False)
+            self.assertTrue(json.loads(output.with_suffix(".json.pending").read_text())["backend_purged"])
+        self.assertNotIn("delete-stack", fixture.actions())
+        protection = [event[2] for event in fixture.events if event[1] == "update-termination-protection"]
+        self.assertEqual(protection, ["--no-enable-termination-protection", "--enable-termination-protection"])
+
+    def test_first_cleanup_rechecks_aws_after_the_final_console_read(self):
+        for change in ("controller restarted", "new tagged resource"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws("managed")
+                original_clearance = fixture.console_clearance
+
+                def clearance(*args):
+                    answer = original_clearance(*args)
+                    if not fixture.marker and not any(fixture.snapshots.values()):
+                        if change == "controller restarted":
+                            fixture.controller_state = "running"
+                        else:
+                            fixture.tagged.add(f"arn:aws:ec2:{fixture.region}:{fixture.account}:vpc/vpc-live")
+                    return answer
+
+                fixture.console_clearance = clearance
+                expected = "controller stopped" if change == "controller restarted" else "still carries the installation tag"
+                with self.assertRaisesRegex(ValueError, expected):
+                    self.run_cleanup(fixture, Path(scratch) / "audit.json")
+                self.assertNotIn("delete-stack", fixture.actions())
+                protection = [event[2] for event in fixture.events if event[1] == "update-termination-protection"]
+                self.assertEqual(protection, ["--no-enable-termination-protection", "--enable-termination-protection"])
+
+    def test_final_cleanup_rechecks_the_controller_and_bucket_after_inventory(self):
+        fixture = CleanupAws("managed")
+
+        def restart_after_scan():
+            if "update-termination-protection" in fixture.actions():
+                fixture.controller_state = "running"
+                fixture.old_markers.add(fixture.state_key)
+
+        fixture.after["get-resources"] = restart_after_scan
+        with tempfile.TemporaryDirectory() as scratch:
+            with self.assertRaisesRegex(ValueError, "bucket must still be empty and the controller stopped"):
+                self.run_cleanup(fixture, Path(scratch) / "audit.json", abandoned=False)
+        self.assertNotIn("delete-stack", fixture.actions())
+        protection = [event[2] for event in fixture.events if event[1] == "update-termination-protection"]
+        self.assertEqual(protection, ["--no-enable-termination-protection", "--enable-termination-protection"])
+
+    def test_final_cleanup_restores_protection_on_interrupt_or_delete_refusal(self):
+        for failure in ("protection interrupted", "inventory interrupted", "delete refused", "delete accepted"):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws("managed")
+
+                def interrupt():
+                    if fixture.actions().count("update-termination-protection") == 1:
+                        raise KeyboardInterrupt()
+
+                def lose_delete_response():
+                    raise TimeoutError()
+
+                if failure == "protection interrupted":
+                    fixture.after["update-termination-protection"] = interrupt
+                elif failure == "inventory interrupted":
+                    fixture.after["get-resources"] = interrupt
+                elif failure == "delete refused":
+                    fixture.unreadable.add("delete-stack")
+                else:
+                    fixture.after["delete-stack"] = lose_delete_response
+                expected = {"delete refused": "did not start stack deletion", "delete accepted": "DELETE_COMPLETE"}
+                with self.assertRaisesRegex(ValueError, expected.get(failure, "Cleanup was interrupted")):
+                    self.run_cleanup(fixture, Path(scratch) / "audit.json", abandoned=False)
+                protection = [event[2] for event in fixture.events if event[1] == "update-termination-protection"]
+                expected_protection = ["--no-enable-termination-protection"]
+                if failure != "delete accepted":
+                    expected_protection.append("--enable-termination-protection")
+                self.assertEqual(protection, expected_protection)
+                actions = fixture.actions()
+                if failure.startswith("delete"):
+                    deletion = actions.index("delete-stack")
+                    self.assertEqual(actions[deletion + 1], "describe-stacks")
+                else:
+                    self.assertNotIn("delete-stack", actions)
+
+    def test_cleanup_console_retry_deadline_includes_reading_the_response(self):
+        started, release, closed = Event(), Event(), Event()
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(side_effect=lambda *_: closed.set())
+
+        def read_body(_size):
+            started.set()
+            release.wait(5)
+            return b'{}'
+
+        response.read.side_effect = read_body
+        with (patch("delete_provisioner.build_opener") as build,
+              patch("delete_provisioner.CONSOLE_RETRY_SECONDS", 0.25)):
+            build.return_value.open.return_value = response
+            try:
+                with self.assertRaisesRegex(ValueError, "retry window expired"):
+                    console_teardown_status("https://console.example", "fixture", "attempt", "installation")
+                self.assertTrue(started.is_set())
+                self.assertFalse(closed.is_set())
+            finally:
+                release.set()
+                self.assertTrue(closed.wait(2))
+
+    def test_cleanup_console_retries_while_a_previous_read_is_still_blocked(self):
+        release, closed = Event(), Event()
+        slow, ready = Mock(), Mock()
+        slow.__enter__ = Mock(return_value=slow)
+        slow.__exit__ = Mock(side_effect=lambda *_: closed.set())
+        slow.read.side_effect = lambda _size: release.wait(5)
+        ready.__enter__ = Mock(return_value=ready)
+        ready.__exit__ = Mock(return_value=False)
+        ready.read.return_value = b'{"attempt_id":"attempt","installation":"installation"}'
+        with (patch("delete_provisioner.build_opener") as build,
+              patch("delete_provisioner.CONSOLE_RETRY_SECONDS", 2),
+              patch("delete_provisioner.CONSOLE_ATTEMPT_SECONDS", 0.15),
+              patch("delete_provisioner.CONSOLE_BACKOFF_SECONDS", 0.01)):
+            fetch = build.return_value.open
+            fetch.side_effect = [slow, ready]
+            try:
+                console_teardown_status("https://console.example", "fixture", "attempt", "installation")
+                first, second = fetch.call_args_list
+                self.assertIsNot(first.args[0], second.args[0])
+                self.assertFalse(closed.is_set())
+            finally:
+                release.set()
+                self.assertTrue(closed.wait(2))
+
+    def test_cleanup_retries_console_after_purge_and_can_resume_the_saved_checkpoint(self):
+        for resume in (False, True):
+            with (self.subTest(resume=resume), tempfile.TemporaryDirectory() as scratch,
+                  patch("builtins.input") as confirmation,
+                  patch("delete_provisioner.build_opener") as build,
+                  patch("delete_provisioner.shutil.which", return_value="/usr/bin/dig"),
+                  patch("delete_provisioner.CONSOLE_RETRY_SECONDS", 5),
+                  patch("delete_provisioner.time.monotonic") as monotonic,
+                  patch("delete_provisioner.time.sleep") as pause):
+                fixture = CleanupAws("managed")
+                output = Path(scratch) / "audit.json"
+                journal = output.with_suffix(".json.pending")
+                confirmation.return_value = fixture.arn
+                elapsed = [0]
+                monotonic.side_effect = lambda: elapsed[0]
+                pause.side_effect = lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)
+                response = Mock()
+                response.__enter__ = Mock(return_value=response)
+                response.__exit__ = Mock(return_value=False)
+                response.read.return_value = json.dumps({
+                    "attempt_id": fixture.attempt, "installation": fixture.name, "ready": True,
+                    "hostname": fixture.hostname, "parent_delegation_clear_deadline": "2000-01-01T00:00:00Z",
+                }).encode()
+                outage = [0]
+
+                def status(request, timeout):
+                    if fixture.status != "DELETE_COMPLETE" and not fixture.marker and not any(fixture.snapshots.values()):
+                        self.assertTrue(json.loads(journal.read_text())["backend_purged"])
+                        outage[0] += 1
+                        if resume or outage[0] == 1:
+                            fixture.events.append(("console", "unavailable"))
+                            raise TimeoutError()
+                    return response
+
+                fetch = build.return_value.open
+                fetch.side_effect = status
+                with (patch("delete_provisioner.aws", side_effect=fixture),
+                      patch("delete_provisioner.assert_parent_delegation_removed", side_effect=fixture.authoritative)):
+                    def run():
+                        cleanup("fixture", fixture.arn, output, "https://console.example", "fixture")
+
+                    if resume:
+                        with self.assertRaisesRegex(ValueError, "could not be reached"):
+                            run()
+                        self.assertNotIn("delete-stack", fixture.actions())
+                        fetch.side_effect = None
+                        fetch.return_value = response
+                        fixture.events.clear()
+                        fixture.controller_state = "running"
+                        with self.assertRaisesRegex(ValueError, "controller stopped"):
+                            run()
+                        fixture.controller_state = "stopped"
+                        fixture.old_markers.add(fixture.state_key)
+                        with self.assertRaisesRegex(ValueError, "bucket must still be empty"):
+                            run()
+                        fixture.old_markers.clear()
+                    run()
+                self.assertGreater(outage[0], 0)
+                self.assertLessEqual(fixture.actions().count("delete-objects"), 0 if resume else 1)
+                self.assertIn("clearance", fixture.actions()[fixture.actions().index("delete-stack") + 1:])
+                self.assertTrue(output.exists())
+                self.assertFalse(journal.exists())
 
     def test_abandoned_byo_checks_console_and_reports_exact_iam_and_route53_resources(self):
         fixture = CleanupAws()

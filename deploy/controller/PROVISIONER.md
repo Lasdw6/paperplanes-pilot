@@ -160,6 +160,10 @@ create a sandbox from an enrolled hosted profile.
 
 ## Remove an installation
 
+Install the AWS CLI. For managed DNS, install `dig` (`dnsutils` on Debian
+and Ubuntu or `bind-utils` on Amazon Linux). Update your Pilot checkout
+before running the cleanup tool so it can read `PPR_CLEANUP_TOKEN`.
+
 Empty the runtime and prepare a Fleet teardown in the console. Review the
 exact manifest and approve it with the owner passkey. Write the SHA-256 of the
 exact reviewed manifest to the stack's `TeardownApprovalParameter` using your
@@ -177,7 +181,12 @@ cleanup tool rechecks this) and allow the 60-second parent TTL to elapse
 before deleting the hosted zone. The console marks teardown in its
 delegation inventory, removes parent NS records, and exposes
 `/api/setup/self-hosted/aws/managed-dns/teardown` when public delegation is
-gone. Use the reviewed stack ARN with:
+gone. On the server's page, choose **Get AWS cleanup command**. Paste the
+command in Bash or zsh from the updated Pilot checkout. It prompts for your
+AWS CLI profile and reads the Console credential without echoing it.
+The credential expires in two hours and can only read this installation's DNS
+clearance and abandonment status. It is passed in `PPR_CLEANUP_TOKEN`.
+Operators can still use `PPR_ACCESS_KEY` with the reviewed stack ARN:
 
 ```sh
 python3 deploy/controller/delete_provisioner.py --profile customer --stack-arn "$stack_arn"
@@ -274,8 +283,11 @@ the current zone use the same DNS evidence window if that read is denied.
 Review and clean up the runtime resources in the customer account before
 removing the provisioner stack. Once the tagged inventory is empty, use the
 same reviewed stack ARN and append `--abandoned-fleet` to the cleanup command.
-Pass `--console-origin` and an account access key via `--access-key`, or set
-`PPR_CONSOLE_ORIGIN` and `PPR_ACCESS_KEY`. The console must confirm approved
+Use **Get AWS cleanup command** for the exact stack ARN and a scoped credential.
+For an archived installation, first open its exact stack in CloudFormation.
+Confirm in Servers that the stack still exists to get the command. When AWS
+shows the stack was deleted, confirm deletion in Servers to finish the entry.
+Operators can set `PPR_CONSOLE_ORIGIN` and `PPR_ACCESS_KEY`. The console must confirm approved
 abandonment for the exact stack. The tool checks tagged inventory and looks up
 recorded IDs directly using versioned Terraform state and the controller's
 launch and certificate ledgers. It also checks the exact runtime IAM role,
@@ -307,14 +319,20 @@ If cleanup stops before the purge, rerun it with the same output path. Cleanup
 can continue when the journal schema is supported, the S3 version history
 matches, and all saved identities pass live inventory. The journal digest
 binds the runtime, attachment, and stack identities to the backend version
-fingerprint. A missing journal requires manual review when the controller
+fingerprint. The tool also checkpoints a verified empty bucket. If interrupted
+after that checkpoint and before CloudFormation starts deleting the stack,
+rerun with the same output path. The tool verifies that the same bucket is
+still empty, the same controller is stopped, and the saved resources pass
+live inventory. An interrupted purge before its checkpoint needs manual review.
+A missing journal requires manual review when the controller
 is no longer running or pending, or CloudFormation shows a deletion. An
 older or unknown schema or a digest mismatch also requires manual review. If the controller still exists, the
 tool runs live discovery again and reports what it finds. Preserve the
 original journal and surviving AWS evidence. Managed DNS mode, hostname and
 zone come from CloudFormation. The Console must confirm clearance and the
 authoritative parent must have no remaining delegation for that hostname,
-including on resume.
+including on resume. Each Console status read retries temporary connection and
+service failures for up to two minutes, respecting `Retry-After`.
 
 ## Build a release
 
