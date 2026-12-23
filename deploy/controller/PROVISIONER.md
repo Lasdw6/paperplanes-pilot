@@ -352,9 +352,11 @@ bandwidth policy sizes each sandbox's share for four active sandboxes.
 At higher density, provisioned EBS bandwidth and IOPS still bound
 aggregate performance.
 
-Use a controller bundle with this trust passthrough before the Console
-chooses limits that differ from the published defaults. Existing enrolled
-servers retain their configured ceilings. Measured capacity becomes
+For this setup flow, pin Pilot alpha.8 for both the controller and host.
+The host installer checks the ceiling Pilot writes and rejects mismatches.
+Publish the updated controller bundle before the Console chooses limits
+that differ from the published defaults. Existing enrolled servers retain
+their configured ceilings. Measured capacity becomes
 available once the runtime implements `GET /hosted/v1/capacity`, the Console
 acknowledges `hosted.capacity.v1`, and Pilot supports both. Either host
 component can be upgraded first. Pilot uses legacy inventory for older
