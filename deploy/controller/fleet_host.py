@@ -46,7 +46,7 @@ def protected(path, limit=131_072, *, secret=False):
 
 
 class Host:
-    def __init__(self, gate, config):
+    def __init__(self, gate, config, *, caller=None):
         self.gate = gate
         self.config = config
         self.deployment = gate['deployment']
@@ -58,7 +58,7 @@ class Host:
         self.env = {'HOME': str(aws_files.parent), 'AWS_MAX_ATTEMPTS': '2', 'PATH': '/usr/local/bin:/usr/bin:/bin', 'AWS_CONFIG_FILE': str(aws_files / 'config'),
                     'AWS_SHARED_CREDENTIALS_FILE': str(aws_files / 'credentials'), 'AWS_PAGER': ''}
         self.cache = STATE / 'private/host-enrollment.json'
-        self.audit_guard = (AwsGuard(gate, STATE / 'private', os.environ.get('PPR_FLEET_CALLER', 'controller'))
+        self.audit_guard = (AwsGuard(gate, STATE / 'private', caller or os.environ.get('PPR_FLEET_CALLER', 'controller'))
                             if gate.get('aws_guard') else None)
         if self.audit_guard and gate.get('aws_transport'):
             identity = self.audit_guard.transport(config['profile']).identity()
@@ -296,7 +296,8 @@ class Host:
         if handoff['endpoint']['data_origin'] != origin or json.loads(trust)['placement']['zone'] != instance['Placement']['AvailabilityZone']:
             raise ValueError('host origin or zone differs from the pinned enrollment')
         context = {**handoff, 'instance_id': instance_id, 'data_origin': origin}
-        probe = {'operation_id': handoff['operation_id'], 'data_origin': origin, 'trust_ca': tls and tls['trust_ca']}
+        probe = {'operation_id': handoff['operation_id'], 'data_origin': origin,
+                 'endpoint_mode': handoff['endpoint']['mode'], 'trust_ca': tls and tls['trust_ca']}
         started = time.monotonic()
         enrollment_path = operation_dir / 'enrollment-response.json'
         bootstrap_path = operation_dir / 'bootstrap.json'

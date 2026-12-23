@@ -39,7 +39,10 @@ class BootstrapTests(unittest.TestCase):
         self.assertNotIn("Policies", resources["ControllerRole"]["Properties"])
         group = resources["ControllerSecurityGroup"]["Properties"]
         self.assertNotIn("SecurityGroupIngress", group)
-        self.assertEqual({rule["ToPort"] for rule in group["SecurityGroupEgress"]}, {443})
+        self.assertCountEqual(group["SecurityGroupEgress"], [
+            {"IpProtocol": protocol, "FromPort": port, "ToPort": port, "CidrIp": "0.0.0.0/0"}
+            for protocol, port in (("tcp", 443), ("udp", 53), ("tcp", 53))
+        ])
         launch = resources["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
         self.assertEqual(launch["MetadataOptions"]["HttpTokens"], "required")
         volume = launch["BlockDeviceMappings"][0]["Ebs"]

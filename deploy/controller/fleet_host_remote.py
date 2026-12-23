@@ -1,20 +1,26 @@
 """Fixed host commands sent over customer-authenticated SSH."""
 import base64
+import errno
 import json
 import os
 from pathlib import Path
+import secrets
+import signal
+import socket
 import ssl
 import subprocess
 import sys
 import tempfile
 import time
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 import uuid
 import zipfile
 
 ROOT = Path('/var/lib/paperplanes-bootstrap/fleet-handoff')
 RUNTIME = ROOT.parent
+PROBE_FILES = Path('/run/paperplanes-fleet-readiness')
+ENDPOINT_CHECK_SECONDS = 30
 
 
 class NoRedirects(HTTPRedirectHandler):
@@ -84,12 +90,74 @@ def runtime(method, path, purpose='admin', payload=None, **headers):
         return json.load(response) if response.status != 204 else None
 
 
+def check_public_endpoint(document, opener):
+    # A fresh value served by this host's nginx proves the public route reaches
+    # the host running the probe. Leave the file in place only during the request.
+    runtime('GET', 'healthz')
+    PROBE_FILES.mkdir(exist_ok=True)
+    PROBE_FILES.chmod(0o755)
+    expected = secrets.token_hex(32).encode('ascii')
+    origin = document['data_origin']
+    with tempfile.NamedTemporaryFile(dir=PROBE_FILES) as probe:
+        probe.write(expected)
+        probe.flush()
+        os.fchmod(probe.fileno(), 0o644)
+        with opener.open(f"{origin}/data/v1/fleet-readiness/{Path(probe.name).name}", timeout=5) as response:
+            if response.status != 200 or response.read(len(expected) + 1) != expected:
+                raise ValueError('public data endpoint did not reach this runtime')
+    probe_id = uuid.UUID(document['operation_id'])
+    try:
+        with opener.open(f"{origin}/data/v1/sandboxes/{probe_id}/files", timeout=5):
+            raise ValueError('public data endpoint did not require authentication')
+    except HTTPError as error:
+        with error:
+            if error.code != 401 or error.headers.get('WWW-Authenticate') != 'DPoP error="invalid_token"':
+                raise
+
+
+def retryable_endpoint_error(error):
+    if isinstance(error, HTTPError):
+        error.close()
+        return error.code in {502, 503, 504}
+    if isinstance(error, URLError):
+        error = error.reason
+    if isinstance(error, socket.gaierror):
+        return error.errno in {socket.EAI_AGAIN, socket.EAI_NONAME}
+    return (isinstance(error, (ConnectionError, TimeoutError)) or
+            isinstance(error, OSError) and error.errno in {errno.EHOSTUNREACH, errno.ENETUNREACH})
+
+
 def check_endpoint(document):
     context = ssl.create_default_context(cadata=document.get('trust_ca'))
     opener = build_opener(NoRedirects(), ProxyHandler({}), HTTPSHandler(context=context))
-    with opener.open(document['data_origin'] + '/healthz', timeout=10) as response:
-        if response.status != 200:
-            raise ValueError('private health check failed')
+    deadline = time.monotonic() + ENDPOINT_CHECK_SECONDS
+
+    def timed_out(*_):
+        raise TimeoutError('runtime endpoint readiness timed out')
+
+    # A socket timeout alone does not bound system DNS resolution.
+    previous = signal.signal(signal.SIGALRM, timed_out)
+    signal.setitimer(signal.ITIMER_REAL, ENDPOINT_CHECK_SECONDS)
+    try:
+        while True:
+            try:
+                if document['endpoint_mode'] == 'public':
+                    check_public_endpoint(document, opener)
+                else:
+                    with opener.open(document['data_origin'] + '/healthz', timeout=5) as response:
+                        if response.status != 200:
+                            raise ValueError('private health check failed')
+                return
+            except OSError as error:
+                if not retryable_endpoint_error(error):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out()
+                time.sleep(min(2, remaining))
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 FENCE_LEASE_MS = 120_000

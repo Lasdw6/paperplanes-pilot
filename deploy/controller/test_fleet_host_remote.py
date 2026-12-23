@@ -1,18 +1,84 @@
 import base64
 import io
 import json
+import socket
+import ssl
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
-from urllib.error import HTTPError
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError, URLError
 
 from contextlib import redirect_stdout
 
 import fleet_host_remote
 
 class FleetHostRemoteTests(unittest.TestCase):
+    def test_public_probe_requires_this_runtime_and_its_data_challenge(self):
+        operation = '00000000-0000-4000-8000-000000000001'
+        origin = 'https://runtime.example'
+        url = f'{origin}/data/v1/sandboxes/{operation}/files'
+        document = {'operation_id': operation, 'data_origin': origin, 'endpoint_mode': 'public'}
+        for reaches_runtime, authenticates in ((True, True), (False, True), (True, False)):
+            with (self.subTest(reaches_runtime=reaches_runtime, authenticates=authenticates),
+                  tempfile.TemporaryDirectory() as scratch, patch.object(fleet_host_remote, 'PROBE_FILES', Path(scratch)),
+                  patch.object(fleet_host_remote, 'runtime') as runtime,
+                  patch.object(fleet_host_remote, 'build_opener') as build):
+                opener = build.return_value
+
+                def request(target, timeout):
+                    self.assertEqual(timeout, 5)
+                    if target == url:
+                        headers = {'WWW-Authenticate': 'DPoP error="invalid_token"'} if authenticates else {}
+                        raise HTTPError(url, 401, 'fixture', headers, io.BytesIO())
+                    self.assertTrue(target.startswith(origin + '/data/v1/fleet-readiness/'))
+                    proof = Path(scratch) / target.rsplit('/', 1)[-1]
+                    response = io.BytesIO(proof.read_bytes() if reaches_runtime else b'previous-runtime')
+                    response.status = 200
+                    return response
+
+                opener.open.side_effect = request
+                if not reaches_runtime:
+                    with self.assertRaisesRegex(ValueError, 'did not reach this runtime'):
+                        fleet_host_remote.check_endpoint(document)
+                elif not authenticates:
+                    with self.assertRaises(HTTPError):
+                        fleet_host_remote.check_endpoint(document)
+                else:
+                    fleet_host_remote.check_endpoint(document)
+                self.assertEqual(opener.open.call_count, 2 if reaches_runtime else 1)
+                self.assertEqual(list(Path(scratch).iterdir()), [])
+                runtime.assert_called_once_with('GET', 'healthz')
+
+    def test_probe_retries_network_errors_and_gateway_failures_only(self):
+        document = {'endpoint_mode': 'public'}
+        transient = [URLError(socket.gaierror(socket.EAI_AGAIN, 'fixture')), ConnectionRefusedError(),
+                     *(HTTPError('https://runtime.example', code, 'fixture', {}, io.BytesIO())
+                       for code in (502, 503, 504))]
+        with (patch.object(fleet_host_remote, 'check_public_endpoint', side_effect=[*transient, None]) as probe,
+              patch.object(fleet_host_remote.time, 'sleep')):
+            fleet_host_remote.check_endpoint(document)
+            self.assertEqual(probe.call_count, len(transient) + 1)
+
+        for fatal in (URLError(ssl.SSLCertVerificationError('hostname mismatch')),
+                      HTTPError('https://runtime.example', 302, 'fixture', {}, io.BytesIO())):
+            with (self.subTest(fatal=fatal), patch.object(fleet_host_remote, 'check_public_endpoint', side_effect=fatal) as probe,
+                  patch.object(fleet_host_remote.time, 'sleep') as sleep, self.assertRaises(type(fatal))):
+                fleet_host_remote.check_endpoint(document)
+            probe.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_probe_stops_at_its_deadline(self):
+        deadline = fleet_host_remote.ENDPOINT_CHECK_SECONDS
+        with (patch.object(fleet_host_remote, 'check_public_endpoint', side_effect=ConnectionRefusedError()) as probe,
+              patch.object(fleet_host_remote.time, 'monotonic', side_effect=[0, deadline]),
+              patch.object(fleet_host_remote.time, 'sleep') as sleep,
+              self.assertRaisesRegex(TimeoutError, 'readiness timed out')):
+            fleet_host_remote.check_endpoint({'endpoint_mode': 'public'})
+        probe.assert_called_once()
+        sleep.assert_not_called()
+
     def test_reacquires_only_for_teardown_draining_conflicts(self):
         for code, reacquire in [('teardown_draining', True), ('ownership_mismatch', False)]:
             with self.subTest(code=code):

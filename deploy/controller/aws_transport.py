@@ -41,6 +41,12 @@ FORWARDED = {"content-type", "content-md5", "if-match", "if-none-match", "range"
              "x-amz-checksum-sha256", "x-amz-checksum-sha1", "x-amz-sdk-checksum-algorithm", "x-amz-checksum-mode"}
 RESPONSE_ID = {"requestid", "x-amzn-requestid", "x-amzn-request-id", "x-amz-request-id"}
 QUERY_SERVICES = {"cloudformation", "ec2", "sts", "iam", "elasticloadbalancing"}
+AUTHORIZATION_CODES = {
+    "AccessDenied", "AccessDeniedException", "AuthorizationError", "AuthorizationErrorException",
+    "Client.UnauthorizedOperation", "DependencyAccessDeniedException", "Forbidden", "ForbiddenException",
+    "NotAuthorized", "NotAuthorizedException", "Unauthorized", "UnauthorizedException", "UnauthorizedOperation",
+    "UnauthorizedOperationException",
+}
 READ_ACTION = re.compile(r"(?:Describe|Get|List|Head)[A-Z]")
 # Only the controller's scoped permission probe uses EC2 DryRun.
 EC2_DRY_RUN_ACTIONS = {"CreateVpc"}
@@ -162,7 +168,12 @@ def http_exchange(connection, method, target, headers, body, limit):
             remaining_request_time()
             if len(payload) > limit:
                 raise OSError("response exceeds its size limit")
-            return response.status, {key.lower(): value for key, value in response.getheaders()}, payload
+            response_headers = {key.lower(): value for key, value in response.getheaders()}
+            length = response_headers.get("content-length")
+            if (method != "HEAD" and response.status >= 200 and response.status not in {204, 304} and length is not None
+                    and (not re.fullmatch(r"[0-9]{1,16}", length) or len(payload) != int(length))):
+                raise OSError("AWS response did not match its declared length")
+            return response.status, response_headers, payload
     finally:
         if timer is not None:
             timer.cancel()
@@ -199,6 +210,25 @@ def instance_credentials():
     credentials = json.loads(metadata_request(base + role, 8192, headers=headers))
     credentials["SessionToken"] = credentials.pop("Token")
     return credentials
+
+
+def aws_error_code(service, headers, body):
+    code = (headers.get("x-amzn-errortype") or headers.get("x-amz-error-code", "")).split(":", 1)[0]
+    if not code and service in QUERY_SERVICES | {"s3", "route53"}:
+        try:
+            root = ElementTree.fromstring(body)
+            code = next((item.text for item in root.iter() if item.tag.split("}")[-1] == "Code"), "")
+        except ElementTree.ParseError:
+            pass
+    elif not code:
+        try:
+            error = json.loads(body)
+            code = error.get("__type", error.get("code", error.get("Code", "")))
+            if isinstance(code, str):
+                code = code.rsplit("#", 1)[-1]
+        except (AttributeError, ValueError):
+            pass
+    return code if isinstance(code, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,63}", code) else ""
 
 
 def read_operation(service, method, url, headers, body):
@@ -390,14 +420,8 @@ class GuardedTransport:
                                 if item.tag.split("}")[-1] in fields and item.text and EC2_RESOURCE.fullmatch(item.text)}
                     event["resource_ids"] = sorted(set(resources) | returned)[:100]
             if status >= 400:
-                code = response_headers.get("x-amzn-errortype", "").split(":", 1)[0]
-                if not code and service in QUERY_SERVICES | {"s3", "route53"}:
-                    try:
-                        root = ElementTree.fromstring(response_body)
-                        code = next((item.text for item in root.iter() if item.tag.split("}")[-1] == "Code"), "")
-                    except ElementTree.ParseError:
-                        pass
-                if code and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,63}", code):
+                code = aws_error_code(service, response_headers, response_body)
+                if code:
                     event["error_code"] = code
             elif service == "acm" and operation == "RequestCertificate":
                 try:
@@ -434,7 +458,8 @@ class GuardedTransport:
                 raise GuardDenied("resource", "The S3 request targets a different Terraform state.")
             if operation == "ListBucket":
                 prefix = parameters["query"].get("prefix", "")
-                if prefix not in {state["key"], state["key"] + ".workspaces/"}:
+                prefixes = {state["key"] + ".tflock"} if self.phase == "host" else {state["key"], state["key"] + ".workspaces/"}
+                if prefix not in prefixes:
                     raise GuardDenied("resource", "The S3 listing must be scoped to this Terraform installation.")
             if operation in {"GetObjectVersion", "ListBucketVersions"}:
                 prefix = state["key"].rsplit("/", 1)[0] + "/"
@@ -800,10 +825,12 @@ class GuardedTransport:
             ids.append("ssm-parameter-sha256:" + name_hash)
         elif service == "ssm" and operation == "TerminateSession":
             ids.append(parameters["SessionId"])
-        # Quota checks read the account-wide inventory to count usage. They do not need to log those IDs.
-        include_returned = operation != "DescribeInstances" or bool(ids) or any(
+        # Host quota diagnostics only need inventory counts.
+        include_returned = not (self.phase == "host" and operation in {
+            "DescribeVpcs", "DescribeInternetGateways", "DescribeAddresses", "DescribeNatGateways", "DescribeSubnets",
+        }) and (operation != "DescribeInstances" or bool(ids) or any(
             key.startswith("Filter.") and key.endswith(".Name") and value == "tag:PaperplanesDeployment"
-            for key, value in parameters.items())
+            for key, value in parameters.items()))
         try:
             response = self.forward(service, operation, self.role_credentials(), method, target, headers, body, ids,
                                     include_returned, mutation=not READ_ACTION.match(operation) and not dry_run,
@@ -811,6 +838,14 @@ class GuardedTransport:
         except GuardDenied as error:
             self.deny(service, operation, error, ids)
             raise
+        if response[0] >= 400:
+            code = aws_error_code(service, response[1], response[2])
+            if code in AUTHORIZATION_CODES or response[0] == 403 and not code:
+                # Background diagnostics have no fleet operation and should
+                # never replace the last operation's authorization failure.
+                if self.guard.caller != "controller":
+                    self.save_denial(service, operation, "aws_access_denied",
+                                     f"AWS denied this request ({code or 'HTTP 403'}). Review the role and account policies.")
         if complete:
             complete(response[0], response[2])
         if service == "ssm" and operation == "SendCommand" and response[0] == 200:
@@ -819,9 +854,14 @@ class GuardedTransport:
         return response
 
     def deny(self, service, operation, error, resources=()):
-        write(self.guard.private / "aws-guard-denial.json",
-              {"code": error.code, "message": str(error), "operation_id": self.guard.caller})
+        if self.guard.caller != "controller":
+            self.save_denial(service, operation, error.code, str(error))
         self.guard.audit(f"{service}:{operation}", "deny", resources=resources, error=error.code)
+
+    def save_denial(self, service, operation, code, message):
+        action = f"{service}:{operation}"
+        write(self.guard.private / "aws-guard-denial.json",
+              {"code": code, "message": message, "action": action, "operation_id": self.guard.caller})
 
 
 def tags_by_type(parameters):
@@ -830,13 +870,22 @@ def tags_by_type(parameters):
 
 
 def handler_for(transport, service, local_user):
+    deadline = request_deadline.get()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_arguments):
             return
 
         def exchange(self):
+            token = request_deadline.set(deadline)
             try:
-                self.connection.settimeout(45)
+                self.exchange_request()
+            finally:
+                request_deadline.reset(token)
+
+        def exchange_request(self):
+            try:
+                self.connection.settimeout(remaining_request_time(45))
                 authorization = self.headers.get("Authorization", "")
                 if not authorization.startswith("AWS4-HMAC-SHA256 Credential=" + local_user + "/"):
                     self.send_error(403)

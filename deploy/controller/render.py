@@ -112,8 +112,11 @@ def render(origin=ORIGIN):
                                                RouteTableId=ref("ManagementRoutes")),
         "ControllerSecurityGroup": resource("EC2::SecurityGroup", VpcId=ref("ManagementVpc"),
                                             GroupDescription="Pilot controller outbound HTTPS",
-                                            SecurityGroupEgress=[{"IpProtocol": "tcp", "FromPort": 443,
-                                                                  "ToPort": 443, "CidrIp": "0.0.0.0/0"}]),
+                                            SecurityGroupEgress=[
+                                                {"IpProtocol": protocol, "FromPort": port, "ToPort": port,
+                                                 "CidrIp": "0.0.0.0/0"}
+                                                for protocol, port in (("tcp", 443), ("udp", 53), ("tcp", 53))
+                                            ]),
         "ControllerLaunch": resource("EC2::LaunchTemplate", LaunchTemplateData={
             "ImageId": {"Fn::FindInMap": ["ControllerImages", ref("AWS::Region"), "ImageId"]},
             "InstanceType": "t3.nano", "CreditSpecification": {"CpuCredits": "standard"},

@@ -21,6 +21,13 @@ from provisioner_artifact import ARCHIVE, PILOT_VERSION, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
 
 REVISION = "pilot-controller-v2"
+READINESS_LOCATION = b"""    location ^~ /data/v1/fleet-readiness/ {
+        alias /run/paperplanes-fleet-readiness/;
+        autoindex off;
+        default_type text/plain;
+        add_header Cache-Control no-store always;
+    }
+"""
 NAME = "ppr-runtime-marker"
 ACCOUNT = "111122223333"
 REGION = "us-west-9"
@@ -31,14 +38,15 @@ OWNER = "local-owner-marker"
 AMI = "ami-aabcdef"
 INSTANCE_TYPE = "ppr-instance-type-marker"
 STACK = "ppr-controller-stack-marker"
-EC2_READS = ["DescribeAddresses", "DescribeAddressesAttribute", "DescribeAvailabilityZones", "DescribeImages", "DescribeInstances",
+EC2_READS = ["DescribeAddresses", "DescribeAddressesAttribute", "DescribeAvailabilityZones",
+             "DescribeImages", "DescribeInstances",
              "DescribeInstanceAttribute", "DescribeInstanceCreditSpecifications", "DescribeInstanceStatus",
              "DescribeInstanceTypeOfferings", "DescribeInstanceTypes", "DescribeInternetGateways", "DescribeKeyPairs",
              "DescribeLaunchTemplates", "DescribeLaunchTemplateVersions", "DescribeNatGateways",
              "DescribeNetworkAcls", "DescribeNetworkInterfaces", "DescribeRouteTables", "DescribeSecurityGroupRules", "DescribeSecurityGroups",
              "DescribeSpotInstanceRequests", "DescribeSpotPriceHistory", "DescribeSubnets", "DescribeTags",
              "DescribeVolumes", "DescribeVpcAttribute", "DescribeVpcs"]
-ELB_READS = ["DescribeListeners", "DescribeListenerAttributes", "DescribeListenerCertificates", "DescribeLoadBalancers",
+ELB_READS = ["DescribeCapacityReservation", "DescribeListeners", "DescribeListenerAttributes", "DescribeListenerCertificates", "DescribeLoadBalancers",
              "DescribeLoadBalancerAttributes", "DescribeRules", "DescribeSSLPolicies", "DescribeTags",
              "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth"]
 FILES = (
@@ -157,7 +165,7 @@ def with_small_profile(module_tar, default_profile):
 
 
 def with_private_test_endpoint(module_tar, run):
-    changes = {
+    return replace_module_files(module_tar, {
         "endpoint.tf": [
             (b'count = !local.public && var.deployment.endpoint.private_zone_id == null ? 1 : 0', b'count = 0'),
             (b'count   = local.public ? 0 : 1', b'count   = 0'),
@@ -174,7 +182,15 @@ def with_private_test_endpoint(module_tar, run):
             (b'for zone in aws(region, "route53", "list-hosted-zones")["HostedZones"]}',
              b'for zone in aws(region, "route53", "list-hosted-zones")["HostedZones"]} if ids.get("aws_route53_zone") or before["records"] else set()'),
         ],
-    }
+    })
+
+
+def with_public_readiness(module_tar):
+    marker = b"    location /data/v1/ {\n"
+    return replace_module_files(module_tar, {"host/enroll.sh": [(marker, READINESS_LOCATION + marker)]})
+
+
+def replace_module_files(module_tar, changes):
     result = io.BytesIO()
     with tarfile.open(fileobj=io.BytesIO(module_tar)) as source, tarfile.open(fileobj=result, mode="w") as target:
         for item in source:
@@ -182,12 +198,12 @@ def with_private_test_endpoint(module_tar, run):
             path = item.name.removeprefix("deploy/terraform/aws/")
             for before, after in changes.pop(path, ()):
                 if payload.count(before) != 1:
-                    raise ValueError("the reviewed runtime private endpoint module has changed")
+                    raise ValueError(f"the reviewed runtime module file {path} has changed")
                 payload = payload.replace(before, after)
                 item.size = len(payload)
             target.addfile(item, io.BytesIO(payload) if payload is not None else None)
     if changes:
-        raise ValueError("the reviewed runtime module lacks private endpoint files")
+        raise ValueError("the reviewed runtime module lacks expected files")
     return result.getvalue()
 
 
@@ -318,7 +334,10 @@ def role_policies(runtime_policies, pins):
         return re.fullmatch(r"[^:]+:(Get.*|List.*|Describe.*)", action) is not None
 
     rendered = runtime_policies(deployment)
-    runner = rendered["provisioner"]["Statement"]
+    runner = rendered["provisioner"]["Statement"] + [
+        allow("iam:ListRoleTags", f"arn:aws:iam::{ACCOUNT}:role/{NAME}-runtime"),
+        allow("iam:ListInstanceProfileTags", f"arn:aws:iam::{ACCOUNT}:instance-profile/{NAME}-runtime"),
+    ]
     if private:
         runner = subset(runner, lambda action: not action.startswith("route53:"))
     endpoint = rendered["public_endpoint"]["Statement"]
@@ -331,11 +350,15 @@ def role_policies(runtime_policies, pins):
     bootstrap = [allow("s3:PutObject", state_arn, {"StringEquals": {"s3:if-none-match": "*"}})]
     regional_reads = {"StringEquals": {"aws:RequestedRegion": REGION}}
     host_access = [allow(["ec2:DescribeAvailabilityZones", "ec2:DescribeInstances", "ec2:DescribeInstanceTypeOfferings",
-                          "ec2:DescribeInstanceTypes", "ec2:DescribeSpotPriceHistory"], "*", regional_reads),
-                   allow("servicequotas:GetServiceQuota", "*", regional_reads),
+                          "ec2:DescribeInstanceTypes", "ec2:DescribeSpotPriceHistory", "ec2:DescribeVpcs",
+                          "ec2:DescribeInternetGateways", "ec2:DescribeAddresses", "ec2:DescribeNatGateways",
+                          "ec2:DescribeSubnets"], "*", regional_reads),
+                   allow(["servicequotas:GetServiceQuota", "servicequotas:GetAWSDefaultServiceQuota"], "*", regional_reads),
                    allow(["s3:GetBucketVersioning", "s3:GetEncryptionConfiguration", "s3:GetBucketPublicAccessBlock",
                           "s3:GetBucketPolicy"], f"arn:aws:s3:::{BUCKET}"),
                    allow("s3:GetObject", f"arn:aws:s3:::{BUCKET}/{deployment['state']['key']}"),
+                   allow("s3:ListBucket", f"arn:aws:s3:::{BUCKET}",
+                         {"StringEquals": {"s3:prefix": deployment["state"]["key"] + ".tflock"}}),
                    allow("ssm:SendCommand", f"arn:aws:ec2:{REGION}:{ACCOUNT}:instance/*",
                          {"StringEquals": {"ssm:resourceTag/PaperplanesDeployment": NAME}}),
                    allow("ssm:SendCommand", f"arn:aws:ssm:{REGION}:{ACCOUNT}:document/ppr-host-document-fixture"),
@@ -420,6 +443,18 @@ def role_policies(runtime_policies, pins):
     return {"Plan": list(compact(plan)), "Bootstrap": list(compact(bootstrap)), "Apply": list(compact(apply)),
             "Teardown": list(compact(teardown)), "Host": list(compact(host_access)),
             "Boundary": substitute(rendered["runtime_boundary"])}
+
+
+def transport_operations(policies):
+    def actions(statement):
+        values = statement["Action"]
+        return values if isinstance(values, list) else [values]
+
+    return {
+        role.lower(): sorted({action for document in policies[role] for statement in document["Statement"]
+                              for action in actions(statement)})
+        for role in ("Plan", "Bootstrap", "Apply", "Teardown", "Host")
+    }
 
 
 def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN):
@@ -660,12 +695,10 @@ def main():
         pins["test_private_endpoint"] = {"hostname": hostname, "key_parameter": f"/paperplanes/acceptance/{args.test_run}/tls-key",
                                          "tag": args.test_run}
         module = with_private_test_endpoint(module, args.test_run)
+    else:
+        module = with_public_readiness(module)
     policies = role_policies(runtime_policies, pins)
-    pins["aws_transport"] = {
-        role.lower(): sorted({action for document in policies[role] for statement in document["Statement"]
-                             for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])})
-        for role in ("Plan", "Bootstrap", "Apply", "Teardown", "Host")
-    }
+    pins["aws_transport"] = transport_operations(policies)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate)
     manifest = template(runtime_policies, pins, args.bundle_url, sha256(payload).hexdigest(), len(payload), args.test_origin)

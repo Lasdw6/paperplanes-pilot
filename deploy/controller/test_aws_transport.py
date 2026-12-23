@@ -18,7 +18,7 @@ from uuid import UUID
 from xml.etree import ElementTree
 
 from aws_guard import AuditExpired, AwsGuard
-from aws_transport import DeadlineConnection, GuardDenied, GuardedTransport, deadline_addresses, metadata_request, request_deadline
+from aws_transport import DeadlineConnection, GuardDenied, GuardedTransport, deadline_addresses, http_exchange, metadata_request, request_deadline
 from fleet_gate import read, write
 
 
@@ -153,6 +153,44 @@ class GuardedTransportTests(unittest.TestCase):
                 self.assertEqual(self.transport.guard.audit.call_args.args[1], "deny")
         self.upstream.assert_not_called()
         self.transport.role_credentials.assert_not_called()
+
+    def test_bounded_transport_rejects_short_fixed_length_responses_but_allows_head(self):
+        for method, reported, payload in (("GET", 612, b""), ("GET", 6, b"part"), ("HEAD", 612, b""), ("GET", 0, b"")):
+            with self.subTest(method=method, reported=reported, received=len(payload)):
+                client, server = socket.socketpair()
+                with client, server:
+                    connection = HTTPConnection("fixture")
+                    connection.connect = lambda: setattr(connection, "sock", client)
+
+                    def reply():
+                        server.recv(4096)
+                        server.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {reported}\r\nConnection: close\r\n\r\n".encode() + payload)
+                        server.shutdown(socket.SHUT_WR)
+
+                    worker = Thread(target=reply)
+                    worker.start()
+                    try:
+                        if method == "GET" and reported != len(payload):
+                            with self.assertRaisesRegex(OSError, "declared length"):
+                                http_exchange(connection, method, "/", {}, None, 1024)
+                        else:
+                            self.assertEqual(http_exchange(connection, method, "/", {}, None, 1024)[2], payload)
+                    finally:
+                        worker.join(timeout=2)
+                        self.assertFalse(worker.is_alive())
+
+    def test_host_can_list_only_the_installations_lock_key(self):
+        transport = self.transport
+        transport.phase = "host"
+        transport.config["aws_transport"]["host"] = ["s3:ListBucket"]
+        bucket = "/test-customer-state/?list-type=2&prefix="
+        state = "installations%2Ftest%2Fterraform.tfstate"
+        transport.dispatch("s3", "GET", bucket + state + ".tflock", {}, b"")
+        self.upstream.assert_called_once()
+        for prefix in (state, state + ".workspaces%2F"):
+            with self.assertRaisesRegex(GuardDenied, "listing must be scoped"):
+                transport.dispatch("s3", "GET", bucket + prefix, {}, b"")
+        self.upstream.assert_called_once()
 
     def test_each_permitted_request_emits_one_audit_record(self):
         for service, method, target, body, operation, ids in (
@@ -671,6 +709,34 @@ class GuardedTransportTests(unittest.TestCase):
         self.transport.guard.flush()
         event, = self.transport.guard.deliver.call_args.args[0]
         self.assertEqual((event["phase"], event["guard_decision"], event["op"]), ("denial", "deny", "ec2:TerminateInstances"))
+        denial = read(self.private / "aws-guard-denial.json")
+        self.assertEqual(denial["action"], "ec2:TerminateInstances")
+
+    def test_allowlisted_calls_report_safe_operation_scoped_aws_authorization_failures(self):
+        denied = self.private / "aws-guard-denial.json"
+        self.transport.config["aws_transport"]["apply"].append("servicequotas:GetServiceQuota")
+        cases = [
+            ("ec2", {}, b"<Response><Errors><Error><Code>UnauthorizedOperation</Code>"
+                        b"<Message>RAW_PROVIDER_DETAIL</Message></Error></Errors></Response>", b"Action=DescribeInstances",
+             {}, "DescribeInstances", "UnauthorizedOperation"),
+            ("servicequotas", {}, b'{"__type":"com.amazonaws.servicequotas#AccessDeniedException","message":"RAW_PROVIDER_DETAIL"}',
+             b'{"ServiceCode":"vpc","QuotaCode":"L-F678F1CE"}', {"x-amz-target": "ServiceQuotasV20190624.GetServiceQuota"},
+             "GetServiceQuota", "AccessDeniedException"),
+        ]
+        for service, headers, response, body, request_headers, action, code in cases:
+            with self.subTest(service=service):
+                self.upstream.return_value = (400, headers, response)
+                self.transport.dispatch(service, "POST", "/", request_headers, body)
+                detail = read(denied)
+                self.assertEqual(detail, {"operation_id": "test-console-id", "action": f"{service}:{action}",
+                    "code": "aws_access_denied",
+                    "message": f"AWS denied this request ({code}). Review the role and account policies."})
+                self.assertNotIn("RAW_PROVIDER_DETAIL", encoded_denial := denied.read_text())
+                self.transport.guard.caller = "controller"
+                self.upstream.return_value = (403, {}, b"RAW_PROVIDER_DETAIL")
+                self.transport.dispatch(service, "POST", "/", request_headers, body)
+                self.assertEqual(denied.read_text(), encoded_denial)
+                self.transport.guard.caller = "test-console-id"
 
     def test_expired_audit_history_is_quarantined_but_a_new_intent_must_be_acknowledged(self):
         guard = self.transport.guard

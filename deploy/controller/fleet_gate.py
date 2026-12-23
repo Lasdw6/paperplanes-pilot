@@ -149,8 +149,9 @@ def deployment_for(revision, config):
 
 
 class Gate:
-    def __init__(self, config, base=STATE, *, verify_paths=True):
+    def __init__(self, config, base=STATE, *, verify_paths=True, caller=None):
         self.config = config
+        self.caller = caller
         self.base = base
         self.private = base / "private"
         self.inbox = base / "inbox"
@@ -329,8 +330,10 @@ class Gate:
             return nullcontext(env)
         from aws_transport import guarded_environment
 
-        caller = self.current["operation_id"] if self.current else "controller"
-        return guarded_environment(self.config, self.private, env, caller)
+        return guarded_environment(self.config, self.private, env, self.aws_caller())
+
+    def aws_caller(self):
+        return self.caller or (self.current["operation_id"] if self.current else "controller")
 
     def aws(self, env, *args, **options):
         with self.guarded_env(env) as scoped:
@@ -353,8 +356,7 @@ class Gate:
     def aws_transport(self, env):
         from aws_transport import GuardedTransport
 
-        caller = self.current["operation_id"] if self.current else "controller"
-        return GuardedTransport(self.config, self.private, env["AWS_PROFILE"], caller,
+        return GuardedTransport(self.config, self.private, env["AWS_PROFILE"], self.aws_caller(),
                                 env.get("PPR_AWS_SESSION", "ppr-controller"))
 
     def check_iam(self):
@@ -1192,8 +1194,11 @@ class Gate:
                 from aws_guard import GuardDenied
 
                 if isinstance(error, GuardDenied):
-                    write(self.private / "aws-guard-denial.json", {"code": error.code, "message": str(error),
-                                                                 "operation_id": frame["operation_id"]})
+                    denial = self.private / "aws-guard-denial.json"
+                    previous = read(denial) if denial.exists() else {}
+                    if previous.get("operation_id") != frame["operation_id"] or not previous.get("action"):
+                        write(denial, {"code": error.code, "message": str(error),
+                                       "operation_id": frame["operation_id"]})
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
                            "failure": type(error).__name__, "tool": tool}), flush=True)
             self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required")

@@ -18,6 +18,8 @@ HOST_OPERATIONS = {
     ("sts", "get-caller-identity"), ("ec2", "describe-instances"), ("ec2", "describe-availability-zones"),
     ("ec2", "describe-instance-type-offerings"), ("ec2", "describe-spot-price-history"),
     ("ec2", "describe-instance-types"), ("service-quotas", "get-service-quota"), ("route53", "get-hosted-zone"),
+    ("ec2", "describe-vpcs"), ("ec2", "describe-internet-gateways"), ("ec2", "describe-addresses"),
+    ("ec2", "describe-nat-gateways"), ("ec2", "describe-subnets"),
     ("s3api", "get-bucket-versioning"), ("s3api", "get-bucket-encryption"), ("s3api", "get-public-access-block"),
     ("s3api", "get-bucket-policy"), ("s3api", "head-object"),
     ("ssm", "send-command"), ("ssm", "get-command-invocation"),
@@ -337,7 +339,7 @@ class AwsGuard:
             with guarded_environment(self.config, self.private, env, self.caller, transport=transport) as scoped:
                 command = isolated_command(["aws", "--region", self.deployment["region"], service, operation, *args, "--output", "json"])
                 result = subprocess.run(command, env=scoped, check=False, capture_output=True,
-                                        text=True, timeout=45)
+                                        text=True, timeout=remaining_request_time(45))
             if result.returncode:
                 raise subprocess.CalledProcessError(result.returncode, [service, operation])
             return json.loads(result.stdout or "{}")
@@ -346,7 +348,7 @@ class AwsGuard:
         # request bodies and AWS responses and is never forwarded to a log sink.
         command = ["aws", "--region", self.deployment["region"], service, operation, *args, "--output", "json", "--debug"]
         try:
-            result = subprocess.run(command, check=False, timeout=15, capture_output=True, text=True,
+            result = subprocess.run(command, check=False, timeout=remaining_request_time(15), capture_output=True, text=True,
                                     env={**env, "AWS_MAX_ATTEMPTS": "1"})
         except subprocess.TimeoutExpired as error:
             self.audit(service + ":" + operation, "allow", resources=resources, result="timeout")

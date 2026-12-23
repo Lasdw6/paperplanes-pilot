@@ -4,17 +4,21 @@ from contextlib import nullcontext
 from hashlib import sha256
 import io
 import json
+import os
 from pathlib import Path
 from random import Random
 import subprocess
 import sys
+import tarfile
 import tempfile
 from threading import Event, Thread
+import time
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
+from xml.etree import ElementTree
 
-from fleet_diagnostics import candidate_for, checks, state_backend, supported
+from fleet_diagnostics import candidate_for, checks, elastic_ip_inventory, network_checks, network_quota, state_backend, supported
 from aws_transport import request_deadline
 from cleanup_inventory import CONTROLLER_STACK_TAG, inspect_backend, live_inventory
 from delete_provisioner import JOURNAL_SCHEMA_VERSION, cleanup, journal_digest
@@ -22,11 +26,12 @@ from fleet_gate import Gate, digest, encoded, write
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
 import provisioner_bootstrap
-from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, template
+from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, role_policies, template, with_public_readiness
 
 
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
         "deployment": {"instance_type": "c8i.4xlarge", "purchase": "on-demand"}}
+UNLOCKED_STATE = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
 
 
 def policy_fixture(deployment):
@@ -249,6 +254,300 @@ class CleanupAws:
 
 
 class ProvisionerTests(unittest.TestCase):
+    def test_elastic_ip_capacity_excludes_alb_and_keeps_other_service_addresses_advisory(self):
+        transport = Mock()
+
+        def addresses(services):
+            root = ElementTree.Element("DescribeAddressesResponse")
+            rows = ElementTree.SubElement(root, "addressesSet")
+            for index, service in enumerate(services):
+                row = ElementTree.SubElement(rows, "item")
+                ElementTree.SubElement(row, "allocationId").text = f"allocation-{index}"
+                ElementTree.SubElement(row, "publicIpv4Pool").text = "byo-pool" if service == "byo" else "amazon"
+                if service:
+                    ElementTree.SubElement(row, "serviceManaged").text = service
+            transport.query.return_value = (200, root)
+            return elastic_ip_inventory(transport)
+
+        def preflight(services):
+            inventory = addresses(services)
+            return network_quota("elastic-ips", "Elastic IPs", "us-east-2", inventory, (5, True), {}, {})
+
+        live = preflight([None, None, "alb", "ALB", "alb", "alb"])
+        self.assertTrue(live["ok"])
+        self.assertEqual(live["detail"], "Elastic IPs in us-east-2: 2 of 5 in use. The runtime needs 1 more.")
+        self.assertEqual(preflight([None, None, "alb", "ALB", "nlb", "NLB"]), live)
+        mixed = preflight([None, None, None, "Alb", "byo", "nlb", "rnat", "rds"])
+        self.assertTrue(mixed["ok"])
+        self.assertIn("3 of 5 in use", mixed["detail"])
+        self.assertIn("service-managed addresses is uncertain", mixed["detail"])
+        self.assertIn("Verify available capacity", mixed["remediation"])
+        self.assertFalse(preflight([None] * 5 + ["alb", "rnat"])["ok"])
+        transport.query.assert_called_with("ec2", "DescribeAddresses", "2016-11-15")
+
+    def test_pinned_provider_inventory_and_refresh_reads_are_allowed_in_each_phase(self):
+        def policies(deployment):
+            fixture = policy_fixture(deployment)
+            fixture["provisioner"]["Statement"].append({"Effect": "Allow", "Action": ["ec2:Describe*"], "Resource": "*"})
+            fixture["public_endpoint"]["Statement"] = [{"Effect": "Allow", "Action": ["elasticloadbalancing:Describe*"], "Resource": "*"}]
+            return fixture
+
+        # Read dependencies in AWS provider 6.33.0. Keep this list independent
+        # of the rendered expansions so dropped provider reads fail the test.
+        required = {
+            "ec2:DescribeVpcs", "ec2:DescribeVpcAttribute", "ec2:DescribeSubnets", "ec2:DescribeInternetGateways",
+            "ec2:DescribeAddresses", "ec2:DescribeNatGateways", "ec2:DescribeRouteTables", "ec2:DescribeSecurityGroups",
+            "ec2:DescribeSecurityGroupRules", "ec2:DescribeKeyPairs", "ec2:DescribeInstances", "ec2:DescribeInstanceAttribute",
+            "ec2:DescribeVolumes",
+            "ec2:DescribeLaunchTemplates", "ec2:DescribeLaunchTemplateVersions",
+            "elasticloadbalancing:DescribeLoadBalancers", "elasticloadbalancing:DescribeLoadBalancerAttributes",
+            "elasticloadbalancing:DescribeCapacityReservation", "elasticloadbalancing:DescribeListeners",
+            "elasticloadbalancing:DescribeListenerAttributes", "elasticloadbalancing:DescribeRules",
+            "elasticloadbalancing:DescribeTargetGroups", "elasticloadbalancing:DescribeTargetGroupAttributes",
+            "elasticloadbalancing:DescribeTargetHealth", "elasticloadbalancing:DescribeTags",
+            "iam:ListRoleTags", "iam:ListInstanceProfileTags",
+        }
+        rendered = role_policies(policies, PINS)
+        for phase in ("Plan", "Apply", "Teardown"):
+            with self.subTest(phase=phase):
+                actions = {action for policy in rendered[phase] for statement in policy["Statement"]
+                           for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])}
+                self.assertEqual(required - actions, set())
+                for unsupported in ("ModifyInstanceAttribute", "DescribeIamInstanceProfileAssociations", "DescribeVolumesModifications"):
+                    self.assertNotIn("ec2:" + unsupported, actions)
+        host = {action for policy in rendered["Host"] for statement in policy["Statement"]
+                for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])}
+        self.assertTrue({"ec2:DescribeVpcs", "ec2:DescribeInternetGateways", "ec2:DescribeAddresses",
+                         "ec2:DescribeNatGateways", "ec2:DescribeSubnets", "servicequotas:GetServiceQuota",
+                         "servicequotas:GetAWSDefaultServiceQuota"} <= host)
+        listings = [statement for policy in rendered["Host"] for statement in policy["Statement"]
+                    if statement["Action"] == "s3:ListBucket"]
+        self.assertEqual(len(listings), 1)
+        self.assertEqual(listings[0]["Resource"], {"Fn::Sub": "arn:aws:s3:::${StateBucket}"})
+        self.assertEqual(listings[0]["Condition"]["StringEquals"]["s3:prefix"]["Fn::Sub"][0],
+                         "installations/${Installation}/terraform.tfstate.tflock")
+
+    def test_network_preflight_counts_zonal_capacity_and_reuses_only_live_state_resources(self):
+        deployment = {"name": "fixture", "owner": "fixture-owner", "account_id": "fixture-account", "region": "us-east-2",
+                      "vpc_cidr": "fixture-cidr", "availability_zones": ["us-east-2b", "us-east-2a"],
+                      "state": {"bucket": "fixture-state", "key": "installations/fixture/terraform.tfstate"}}
+        host = Mock(account=deployment["account_id"], gate={"aws_transport": True}, config={"profile": "host"})
+        tags = [{"Key": "PaperplanesDeployment", "Value": deployment["name"]},
+                {"Key": "ppr.owner", "Value": deployment["owner"]}]
+        vpc = {"VpcId": "saved-vpc", "Tags": tags, "CidrBlock": deployment["vpc_cidr"]}
+        inventory = {
+            "describe-vpcs": {"Vpcs": [vpc, {}, {}, {}, {}, {"OwnerId": "another-account"}]},
+            "describe-internet-gateways": {"InternetGateways": [{}] * 4 + [{"OwnerId": "another-account"}]},
+            "describe-subnets": {"Subnets": [{"SubnetId": "selected"},
+                                              {"SubnetId": "shared", "OwnerId": "another-account"}]},
+            "describe-nat-gateways": {"NatGateways": [
+                {"SubnetId": "selected", "State": "available"}, {"SubnetId": "other", "State": "pending"},
+                {"SubnetId": "selected", "State": "deleting"}, {"SubnetId": "selected", "State": "deleted"},
+                {"SubnetId": "selected", "State": "failed"}, {"SubnetId": "shared", "State": "available"},
+                {"AvailabilityMode": "regional", "SubnetId": "selected", "State": "available",
+                 "NatGatewayAddresses": [{"AvailabilityZone": "us-east-2b"}]}]},
+        }
+        host.aws.side_effect = lambda _service, operation, *_args: inventory[operation]
+        snapshot = {"version": 4, "resources": []}
+        applied = lambda: (200, {}, b'{"Quota":{"Value":5}}')
+        transport = host.audit_guard.transport.return_value
+        transport.query.return_value = (200, ElementTree.fromstring(
+            "<DescribeAddressesResponse><addressesSet>" +
+            "".join(f"<item><allocationId>allocation-{index}</allocationId></item>" for index in range(4)) +
+            "</addressesSet></DescribeAddressesResponse>"))
+
+        def dispatch(service, method, path, headers, body):
+            if service == "s3":
+                self.assertEqual(headers, {"x-amz-expected-bucket-owner": "fixture-account"})
+                if "?list-type=2&prefix=" in path:
+                    self.assertTrue(path.endswith("terraform.tfstate.tflock"))
+                    return 200, {}, UNLOCKED_STATE
+                self.assertEqual(path, "/fixture-state/installations/fixture/terraform.tfstate")
+                data = encoded(snapshot).encode()
+                return 200, {"x-amz-version-id": "stable", "content-length": str(len(data))}, data if method == "GET" else b""
+            return applied()
+
+        transport.dispatch.side_effect = dispatch
+        results = network_checks(lambda: host, deployment)
+        self.assertEqual([result["ok"] for result in results], [False, True, True, True])
+        self.assertIn("5 of 5 in use. The runtime needs 1 more.", results[0]["detail"])
+        self.assertIn("request an increase", results[0]["remediation"])
+        self.assertIn("Internet gateways in us-east-2: 4 of 5", results[1]["detail"])
+        self.assertIn("Elastic IPs in us-east-2: 4 of 5", results[2]["detail"])
+        self.assertIn("NAT gateways in us-east-2b: 2 of 5", results[3]["detail"])
+        self.assertIn("regional gateways is uncertain", results[3]["detail"])
+        host.aws.assert_any_call("ec2", "describe-internet-gateways", "--filters", "Name=owner-id,Values=fixture-account")
+        host.aws.assert_any_call("ec2", "describe-subnets", "--filters", "Name=availability-zone,Values=us-east-2b",
+                                 "Name=owner-id,Values=fixture-account")
+        host.aws.assert_any_call("ec2", "describe-nat-gateways", "--filter", "Name=state,Values=pending,available,deleting")
+        instance = {"index_key": 0, "attributes": {"id": "saved-vpc"}}
+        snapshot["resources"] = [{"mode": "managed", "module": "module.host", "type": "aws_vpc", "name": "host",
+                                 "instances": [instance]}]
+        reused = network_checks(lambda: host, deployment)[0]
+        self.assertTrue(reused["ok"])
+        self.assertIn("5 of 5 in use. The runtime needs 0 more.", reused["detail"])
+        instance["status"] = "tainted"
+        self.assertFalse(network_checks(lambda: host, deployment)[0]["ok"])
+        del instance["status"]
+        vpc["Tags"] = []
+        self.assertFalse(network_checks(lambda: host, deployment)[0]["ok"])
+        vpc["Tags"] = tags
+        saved = [
+            ("aws_internet_gateway", "host", {"id": "saved-gateway"}),
+            ("aws_eip", "nat", {"id": "allocation-0"}),
+            ("aws_nat_gateway", "host", {"id": "saved-nat", "subnet_id": "selected"}),
+        ]
+        snapshot["resources"].extend(
+            {"mode": "managed", "module": "module.host", "type": kind, "name": name,
+             "instances": [{"index_key": 0, "attributes": attributes}]} for kind, name, attributes in saved)
+        inventory["describe-internet-gateways"]["InternetGateways"][0] = {
+            "InternetGatewayId": "saved-gateway", "Attachments": [{"VpcId": "saved-vpc"}], "Tags": tags,
+        }
+        inventory["describe-nat-gateways"]["NatGateways"][0].update(
+            NatGatewayId="saved-nat", VpcId="saved-vpc", NatGatewayAddresses=[{"AllocationId": "allocation-0"}], Tags=tags)
+        _, addresses = transport.query.return_value
+        tag_set = ElementTree.SubElement(addresses.find("addressesSet/item"), "tagSet")
+        for tag in tags:
+            element = ElementTree.SubElement(tag_set, "item")
+            ElementTree.SubElement(element, "key").text = tag["Key"]
+            ElementTree.SubElement(element, "value").text = tag["Value"]
+        self.assertTrue(all("The runtime needs 0 more." in row["detail"] for row in network_checks(lambda: host, deployment)))
+
+    def test_network_preflight_uses_zero_byte_seed_and_rejects_unstable_state(self):
+        deployment = {"name": "fixture", "owner": "owner", "account_id": "fixture", "region": "us-east-2",
+                      "availability_zones": ["us-east-2b"], "state": {"bucket": "fixture", "key": "state"}}
+        host = Mock(account=deployment["account_id"], gate={"aws_transport": True}, config={"profile": "host"})
+        host.aws.side_effect = lambda _service, op, *_args: {
+            "describe-vpcs": {"Vpcs": [{}] * 5},
+            "describe-internet-gateways": {"InternetGateways": []},
+            "describe-subnets": {"Subnets": []},
+            "describe-nat-gateways": {"NatGateways": []},
+        }[op]
+        locked = UNLOCKED_STATE.replace(b"</ListBucketResult>", b"<Contents><Key>state.tflock</Key></Contents></ListBucketResult>")
+
+        for case in ("seed", "stable", "read-error", "corrupt", "truncated", "missing-length",
+                     "locked-at-start", "locked-at-end", "new-version"):
+            with self.subTest(case=case):
+                lock_reads = 0
+
+                def dispatch(service, method, path, _headers, _body):
+                    nonlocal lock_reads
+                    if service != "s3":
+                        return 200, {}, b'{"Quota":{"Value":5}}'
+                    if "?list-type=2&prefix=" in path:
+                        lock_reads += 1
+                        active = (case == "locked-at-start" and lock_reads == 1 or case == "locked-at-end" and lock_reads == 2)
+                        return 200, {}, locked if active else UNLOCKED_STATE
+                    if method == "HEAD":
+                        return 200, {"x-amz-version-id": "changed" if case == "new-version" else "stable"}, b""
+                    state_data = b"" if case in {"seed", "truncated", "missing-length"} else (
+                        b"corrupt" if case == "corrupt" else b'{"version":4,"resources":[]}')
+                    headers = {"x-amz-version-id": "stable"}
+                    if case != "missing-length":
+                        headers["content-length"] = str(612 if case == "truncated" else len(state_data))
+                    return 403 if case == "read-error" else 200, headers, state_data
+
+                transport = host.audit_guard.transport.return_value
+                transport.dispatch.side_effect = dispatch
+                transport.query.return_value = (200, ElementTree.fromstring("<DescribeAddressesResponse/>"))
+                vpcs = network_checks(lambda: host, deployment)[0]
+                available = case in {"seed", "stable"}
+                self.assertIs(vpcs["ok"], not available)
+                self.assertIn("needs 1 more" if available else "Could not check whether", vpcs["detail"])
+
+    def test_network_preflight_falls_back_to_default_and_isolates_slow_and_failed_reads(self):
+        deployment = {"name": "fixture", "owner": "owner", "account_id": "fixture", "region": "us-east-2",
+                      "availability_zones": ["us-east-2b"], "state": {"bucket": "fixture", "key": "state"}}
+        host = Mock(account=deployment["account_id"], gate={"aws_transport": True}, config={"profile": "host"})
+        host.aws.side_effect = lambda _service, op, *_args: {
+            "describe-vpcs": {"Vpcs": [{}] * 5},
+            "describe-internet-gateways": {"InternetGateways": [{}] * 5},
+            "describe-subnets": {"Subnets": []},
+            "describe-nat-gateways": {"NatGateways": []},
+        }[op]
+        unblocked, stopped = Event(), Event()
+
+        def dispatch(service, method, path, headers, body):
+            if service == "s3":
+                if "?list-type=2&prefix=" in path:
+                    return 200, {}, UNLOCKED_STATE
+                data = b'{"version":4,"resources":[]}'
+                return 200, {"x-amz-version-id": "stable", "content-length": str(len(data))}, data
+            code = json.loads(body)["QuotaCode"]
+            if code == "L-F678F1CE" and headers["x-amz-target"].endswith(".GetServiceQuota"):
+                return 400, {}, b'{"__type":"NoSuchResourceException"}'
+            if code == "L-FE5A380F":
+                try:
+                    unblocked.wait(3)
+                    return 200, {}, b'{"Quota":{"Value":5}}'
+                finally:
+                    stopped.set()
+            if code == "L-0263D0A3":
+                raise OSError("quota unavailable")
+            return 200, {}, b'{"Quota":{"Value":5}}'
+
+        host.audit_guard.transport.return_value.dispatch.side_effect = dispatch
+        host.audit_guard.transport.return_value.query.return_value = (200, ElementTree.fromstring("<DescribeAddressesResponse/>"))
+        start = time.monotonic()
+        try:
+            with patch("fleet_diagnostics.NETWORK_CHECK_TIMEOUT", 0.25):
+                results = network_checks(lambda: host, deployment)
+            self.assertLess(time.monotonic() - start, 1.5)
+        finally:
+            unblocked.set()
+            self.assertTrue(stopped.wait(2))
+        self.assertEqual([row["ok"] for row in results], [True, False, True, True])
+        self.assertIn("AWS default estimate", results[0]["detail"])
+        self.assertIn("could not check", results[2]["detail"])
+        self.assertIn("could not check", results[3]["detail"])
+
+    def test_background_diagnostics_preserve_failed_operation_denial(self):
+        operation = str(uuid4())
+        denial = {"operation_id": operation, "action": "elasticloadbalancing:DescribeCapacityReservation",
+                  "code": "aws_access_denied", "message": "AWS denied the apply request."}
+        config = {"aws_guard": True, "aws_transport": True, "aws_home": "/fixture",
+                  "module_commit": "a" * 40, "host_id": "fixture",
+                  "authority": {phase: {"profile": phase, "session_arn_prefix": "runner"} for phase in ("plan", "apply")},
+                  "deployment": {"instance_type": "fixture", "account_id": "fixture", "vpc_cidr": "fixture", "name": "fixture"},
+                  "starter_profile": {"profile_id": "fixture", "label": "Fixture", "resources": {}}}
+        config["deployment"].update(host_count=1, purchase="on-demand", build_digest="fixture")
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / "inbox").mkdir()
+            (base / "private").mkdir()
+            write(base / "progress.json", {"operation_id": operation})
+            path = base / "private/aws-guard-denial.json"
+            write(path, denial)
+            callers = []
+
+            def transport(_config, private, phase, caller, _session):
+                callers.append(caller)
+                broker = Mock()
+                broker.identity.return_value = {"Account": "fixture", "Arn": "runner/probe"}
+
+                def unauthorized(*_args, **_kwargs):
+                    if caller != "controller":
+                        write(private / path.name, {"operation_id": caller, "action": "ec2:CreateVpc", "code": "aws_access_denied",
+                                                    "message": "AWS denied the background IAM probe."})
+                    return 403, ElementTree.fromstring("<Error><Code>UnauthorizedOperation</Code></Error>")
+
+                broker.query.side_effect = unauthorized
+                return broker
+
+            with (patch("fleet_diagnostics.STATE", base), patch("fleet_diagnostics.Gate", side_effect=lambda *a, **kw: Gate(*a, base=base, **kw)),
+                  patch("fleet_diagnostics.Host") as host, patch("fleet_diagnostics.state_backend"),
+                  patch("fleet_diagnostics.terraform"), patch("fleet_diagnostics.approval_gate"), patch("fleet_diagnostics.trust"),
+                  patch("aws_transport.GuardedTransport", side_effect=transport)):
+                report = checks(config, {})
+                write(base / "progress.json", {"operation_id": operation, "phase": "empty"})
+                completed = checks(config, {})
+            self.assertTrue(callers)
+            self.assertEqual(set(callers), {"controller"})
+            host.assert_called_with(config, {}, caller="controller")
+            self.assertIn(denial["action"] + ": " + denial["message"], [entry["detail"] for entry in report["readiness"]])
+            self.assertFalse(any(entry["id"].startswith("aws_guard:") for entry in completed["readiness"]))
+            self.assertEqual(json.loads(path.read_text()), denial)
+
     def test_provider_warmup_uses_the_pinned_mirror_without_a_backend(self):
         with tempfile.TemporaryDirectory() as folder:
             aws_home = Path(folder)
@@ -409,8 +708,92 @@ class ProvisionerTests(unittest.TestCase):
                             "import fleet_diagnostics, aws_transport, ssm_transport", str(library)],
                            cwd=root, check=True, timeout=10)
 
+    def test_public_spot_teardown_iam_and_broker_cover_the_provider_destroy_path(self):
+        from render_provisioner import transport_operations
+
+        # Use the real module policy when validating a reviewed runtime pin. CI
+        # uses the provider actions below as fixture input and checks role routing.
+        deletes = {
+            "ec2": ("TerminateInstances CancelSpotInstanceRequests DeleteKeyPair DeleteLaunchTemplate "
+                    "DeleteVpc DeleteSubnet DetachInternetGateway DeleteInternetGateway DeleteNatGateway "
+                    "ReleaseAddress DisassociateRouteTable DeleteRouteTable DeleteSecurityGroup "
+                    "RevokeSecurityGroupEgress RevokeSecurityGroupIngress"),
+            "iam": "DeleteRole DeleteRolePolicy RemoveRoleFromInstanceProfile DeleteInstanceProfile",
+            "elasticloadbalancing": "DeleteLoadBalancer DeregisterTargets DeleteTargetGroup DeleteListener DeleteRule",
+            "route53": "ChangeResourceRecordSets",
+            "logs": "DeleteLogGroup DeleteLogStream",
+        }
+        lookups = {
+            "ec2": ("DescribeInstances DescribeInstanceStatus DescribeSpotInstanceRequests DescribeKeyPairs "
+                    "DescribeLaunchTemplates DescribeLaunchTemplateVersions DescribeVpcs DescribeSubnets "
+                    "DescribeInternetGateways DescribeNatGateways DescribeAddresses DescribeAddressesAttribute "
+                    "DescribeRouteTables DescribeSecurityGroups DescribeSecurityGroupRules DescribeNetworkInterfaces DescribeVolumes"),
+            "iam": "GetRole GetRolePolicy GetInstanceProfile ListInstanceProfilesForRole ListRoleTags ListInstanceProfileTags",
+            "elasticloadbalancing": ("DescribeLoadBalancers DescribeLoadBalancerAttributes DescribeCapacityReservation "
+                                     "DescribeTargetHealth DescribeTargetGroups DescribeTargetGroupAttributes DescribeListeners "
+                                     "DescribeListenerAttributes DescribeListenerCertificates DescribeRules DescribeTags"),
+            "route53": "GetHostedZone ListHostedZones ListResourceRecordSets GetChange",
+            "acm": "ListCertificates DescribeCertificate ListTagsForCertificate",
+            "logs": "DescribeLogGroups DescribeLogStreams ListTagsForResource",
+            "cloudformation": "DescribeStacks ListStackResources",
+            "s3": "GetBucketLocation ListBucket ListBucketVersions GetObjectVersion GetObject",
+        }
+        def action_set(actions):
+            return {service + ":" + action for service, values in actions.items() for action in values.split()}
+
+        destroy = action_set(deletes)
+        required = destroy | action_set(lookups) | {"acm:DeleteCertificate", "s3:PutObject", "s3:DeleteObject"}
+
+        def runtime_fixture(deployment):
+            fixture = policy_fixture(deployment)
+            runner = fixture["provisioner"]["Statement"]
+            runner.append({"Effect": "Allow", "Action": sorted((destroy - {"route53:ChangeResourceRecordSets"}) | {
+                "ec2:Describe*", "elasticloadbalancing:Describe*",
+                "iam:GetRole", "iam:GetRolePolicy", "iam:GetInstanceProfile", "iam:ListInstanceProfilesForRole",
+                "route53:GetHostedZone", "route53:ListHostedZones", "route53:ListResourceRecordSets", "route53:GetChange",
+                "acm:ListTagsForCertificate", "logs:DescribeLogGroups", "logs:DescribeLogStreams", "logs:ListTagsForResource",
+            }), "Resource": "*"})
+            runner.append({"Effect": "Allow", "Action": ["route53:ChangeResourceRecordSets"], "Resource": "*",
+                           "Condition": {"ForAllValues:StringEquals": {"route53:ChangeResourceRecordSetsActions": ["UPSERT", "DELETE"]}}})
+            fixture["backend"]["Statement"].append({"Effect": "Allow", "Action": ["s3:GetBucketLocation", "s3:ListBucket"],
+                                                      "Resource": f"arn:aws:s3:::{BUCKET}"})
+            return fixture
+
+        runtime_policy_path = os.environ.get("PPR_TEST_RUNTIME_POLICY")
+        if runtime_policy_path:
+            from runpy import run_path
+            runtime_policies = run_path(runtime_policy_path)["policies"]
+        else:
+            runtime_policies = runtime_fixture
+        pins = {**PINS, "deployment": {**PINS["deployment"], "contract_version": 1, "purchase": "spot"}}
+        document = template(runtime_policies, pins, "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
+        broker = transport_operations(role_policies(runtime_policies, pins))
+        def iam_actions(role):
+            actions = set()
+            for logical, resource in document["Resources"].items():
+                if logical.startswith(role + "Policy"):
+                    for statement in resource["Properties"]["PolicyDocument"]["Statement"]:
+                        value = statement["Action"]
+                        actions.update(value if isinstance(value, list) else [value])
+            return actions
+
+        iam = {role: iam_actions(role) for role in ("Plan", "Bootstrap", "Apply", "Teardown", "Host")}
+        for role, actions in iam.items():
+            self.assertEqual(actions, set(broker[role.lower()]), role)
+            self.assertNotIn("ec2:DisassociateAddress", actions, role)
+        self.assertEqual(required - iam["Teardown"], set())
+        self.assertTrue({"ec2:TerminateInstances", "ec2:ReleaseAddress", "acm:DeleteCertificate"}
+                        .isdisjoint(iam["Plan"] | iam["Apply"] | iam["Host"] | iam["Bootstrap"]))
+        self.assertNotIn("ec2:RunInstances", iam["Teardown"])
+
     def test_rendered_stack_uses_a_pinned_bundle_and_scoped_customer_roles(self):
         document = template(policy_fixture, PINS, "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
+        group = document["Resources"]["ControllerSecurityGroup"]["Properties"]
+        self.assertNotIn("SecurityGroupIngress", group)
+        self.assertCountEqual(group["SecurityGroupEgress"], [
+            {"IpProtocol": protocol, "FromPort": port, "ToPort": port, "CidrIp": "0.0.0.0/0"}
+            for protocol, port in (("tcp", 443), ("udp", 53), ("tcp", 53))
+        ])
         result = document["Resources"]
         self.assertEqual(REVISION, document["Outputs"]["ControllerBootstrapRevision"]["Value"])
         self.assertEqual(result["StateBucket"]["Properties"]["VersioningConfiguration"], {"Status": "Enabled"})
@@ -569,23 +952,38 @@ class ProvisionerTests(unittest.TestCase):
 
         def resolver(*cmd, **kwargs):
             if apex(cmd):
-                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
+                return header + ";; ANSWER SECTION:\npaperplanes.sh. 300 IN NS parent-ns.example.net.\n"
             if any(arg.startswith("@") for arg in cmd):
-                return header + "\n".join(f"{hostname}. 60 IN NS {server}." for server in servers) + "\n"
+                return header + ";; AUTHORITY SECTION:\n" + "\n".join(f"{hostname}. 60 IN NS {server}." for server in servers) + "\n"
             return header
 
         self.assertIn("four", check_delegation(report, resolver))
         def partial(*cmd, **kwargs):
             if apex(cmd):
-                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
+                return header + ";; ANSWER SECTION:\npaperplanes.sh. 300 IN NS parent-ns.example.net.\n"
             if any(arg.startswith("@") for arg in cmd):
-                return header + f"{hostname}. 60 IN NS {servers[0]}.\n"
+                return header + f";; AUTHORITY SECTION:\n{hostname}. 60 IN NS {servers[0]}.\n"
             return header
         with self.assertRaisesRegex(ValueError, "exact nameservers"):
             check_delegation(report, partial)
         hosted_zone["Name"] = "other.run.paperplanes.sh"
         with self.assertRaisesRegex(ValueError, "did not match"):
             zone_report(host)
+
+    def test_bundle_adds_readiness_location_to_runtime_proxy(self):
+        path = "deploy/terraform/aws/host/enroll.sh"
+        body = b"    location /data/v1/ {\n        proxy_pass http://runtime;\n    }\n"
+        module = io.BytesIO()
+        with tarfile.open(fileobj=module, mode="w") as archive:
+            entry = tarfile.TarInfo(path)
+            entry.size = len(body)
+            archive.addfile(entry, io.BytesIO(body))
+        with tarfile.open(fileobj=io.BytesIO(with_public_readiness(module.getvalue()))) as archive:
+            script = archive.extractfile(path).read()
+        self.assertIn(b"location ^~ /data/v1/fleet-readiness/ {", script)
+        self.assertIn(b"alias /run/paperplanes-fleet-readiness/;", script)
+        self.assertIn(b"add_header Cache-Control no-store always;", script)
+        self.assertTrue(script.endswith(body))
 
     def run_cleanup(self, fixture, output, *, abandoned=True, authorization=None):
         if authorization is None:
@@ -1460,24 +1858,23 @@ class ProvisionerTests(unittest.TestCase):
 
         def resolver(*cmd, **kwargs):
             if apex(cmd):
-                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
+                return header + ";; ANSWER SECTION:\npaperplanes.sh. 300 IN NS parent-ns.example.net.\n"
             if any(arg.startswith("@") for arg in cmd):
-                return header + "\n".join(f"{hostname}. 60 IN NS {server}." for server in servers) + "\n"
+                return header + ";; AUTHORITY SECTION:\n" + "\n".join(f"{hostname}. 60 IN NS {server}." for server in servers) + "\n"
             return header
         with self.assertRaisesRegex(ValueError, "Parent delegation still"):
             assert_parent_delegation_removed(hostname, resolver, 0)
 
         def cleared(*cmd, **kwargs):
             if apex(cmd):
-                return header + "paperplanes.sh. 300 IN NS parent-ns.example.net.\n"
-            if any(arg.startswith("@") for arg in cmd):
-                return header
-            return header
+                return header + ";; ANSWER SECTION:\npaperplanes.sh. 300 IN NS parent-ns.example.net.\n"
+            return (header + ";; flags: qr aa;\n;; AUTHORITY SECTION:\n"
+                    "paperplanes.sh. 60 IN SOA parent-ns.example.net. dns.example.net. 1 2 3 4 5\n")
         assert_parent_delegation_removed(hostname, cleared, 0)
 
         def redelegated(*cmd, **kwargs):
             if any(arg.startswith("@") for arg in cmd):
-                return header + f"{hostname}. 60 IN NS replacement.example.net.\n"
+                return header + f";; AUTHORITY SECTION:\n{hostname}. 60 IN NS replacement.example.net.\n"
             return cleared(*cmd, **kwargs)
 
         with self.assertRaisesRegex(ValueError, "Parent delegation still"):

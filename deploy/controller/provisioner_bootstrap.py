@@ -216,13 +216,13 @@ def initialize_installation(config, document, host_config, manifest):
              "sys.exit(1 if s.connect_ex(('169.254.169.254', 80)) == 0 else 0)")
     subprocess.run(isolated_command([sys.executable, "-c", probe]), check=True, timeout=10)
 
-    gate = Gate(document)
+    gate = Gate(document, caller="controller")
     env = gate.environment("plan")
     gate.runtime(env, "compile-manifest", manifest)
     bootstrap_env = gate.environment("bootstrap")
     gate.runtime(bootstrap_env, "seed-state", manifest)
     gate.aws_transport(bootstrap_env).seed_control()
-    host = Host(document, host_config)
+    host = Host(document, host_config, caller="controller")
     if private_tls := host_config.get("private_tls"):
         name = document["test_runtime_key_parameter"]
         parameter = host.aws("ssm", "get-parameter", "--name", name, "--with-decryption")["Parameter"]
