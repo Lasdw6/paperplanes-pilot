@@ -366,8 +366,8 @@ The currently published setup files are:
 
 | File | Published identity | Version ID |
 | --- | --- | --- |
-| Controller template | `templates/v0.1.0-alpha.7/1abead20dfc425383efc1b8d7334af654ef9de4c19d01cb03ffffef49e1e0afa/controller.json` | `liCC9L1nV8dMZqvrtwWkYA_Y3xI00C6w` |
-| Controller bundle | SHA-256 `d30ed01d041b8d059aef05dfba18b6146a1e2995d5bd556dbc8ef407f5a7dcf9` | `0l3zYlCwV5Wm9SMN.1ybzletOCqLClHw` |
+| Controller template | `templates/v0.1.0-alpha.8/55b4c565f43e538084bdb3984822077fadee423071a2b8c0e0966d8649aaf879/controller.json` | `2k1WGn5Yvp7k8Kq_SyBu1s1InTPbVG3w` |
+| Controller bundle | SHA-256 `d1de3923c9bde276dcfb2c97730ff9908ba90e481255ac3706ecfa0fdc11ecc0` | `4Vn00HAmmR2dmDooJDufuwKovC6XnhsD` |
 
 ## Build a release
 
