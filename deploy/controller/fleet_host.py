@@ -117,7 +117,7 @@ class Host:
                 if not prices or float(prices[0]['SpotPrice']) > self.config['spot_ceiling_hourly_usd']:
                     raise ValueError('Spot exceeds the independently approved hourly ceiling')
 
-    def check_quota(self):
+    def check_quota(self, applied_quota=None):
         kind = self.deployment['instance_type']
         selected, = self.aws('ec2', 'describe-instance-types', '--instance-types', kind)['InstanceTypes']
         market = self.deployment['purchase']
@@ -127,7 +127,8 @@ class Host:
         if not standard.match(kind):
             raise ValueError('instance type is not in the standard EC2 quota group')
         quota_code = 'L-34B43A08' if market == 'spot' else 'L-1216C47A'
-        quota = self.aws('service-quotas', 'get-service-quota', '--service-code', 'ec2', '--quota-code', quota_code)['Quota']['Value']
+        quota = (applied_quota(quota_code) if applied_quota is not None else
+                 self.aws('service-quotas', 'get-service-quota', '--service-code', 'ec2', '--quota-code', quota_code)['Quota']['Value'])
         inventory = self.aws('ec2', 'describe-instances', '--filters', 'Name=instance-state-name,Values=pending,running')['Reservations']
         used = sum(item['CpuOptions']['CoreCount'] * item['CpuOptions']['ThreadsPerCore']
                    for reservation in inventory for item in reservation['Instances']

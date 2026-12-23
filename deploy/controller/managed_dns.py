@@ -118,7 +118,7 @@ def authoritative_delegation(hostname, parent_ns, run, *, parent_zone=ZONE_APEX,
 
 def managed_parent_for_hostname(hostname):
     host = _normalize(hostname)
-    for managed_parent in MANAGED_PARENTS:
+    for managed_parent in sorted(MANAGED_PARENTS, key=len, reverse=True):
         parent = _normalize(managed_parent)
         if host == parent or not host.endswith("." + parent):
             continue

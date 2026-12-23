@@ -62,6 +62,14 @@ capacity at launch.
 The `dns_delegation` check compares public DNS with the exact Route 53
 nameservers before the gate prepares or applies a managed endpoint.
 
+Network quota checks read through the guarded AWS transport and use fresh
+inventory. The local socket reserves a second for the reply. With Pilot
+alpha.7, it budgets 11 seconds for capabilities and 15 seconds for candidate
+preflight, including that reserve. To see the start time, duration and outcome of
+each network quota request, look for `network_preflight_call` records in
+`journalctl -u pilot-fleet-diagnostics.service`. These records omit request
+parameters and response contents.
+
 Preparation still compiles the locally pinned inputs and saves an exact
 Terraform plan. The customer approves the saved manifest with the enrolled
 passkey. The root gate verifies that assertion against its AWS-side trust pin
@@ -216,16 +224,31 @@ Use `intent`, `result` or `denial` for the phase. Preserve dead-letter records
 with your teardown evidence. Each new mutation still requires its own CloudWatch
 acknowledgement.
 
-For manual cleanup, use the Console's emergency revoke and approved
-abandoned-fleet flow below. In the AWS console, open the deployment's account
+### Take over cleanup after emergency revocation
+
+Use **Emergency revoke** in Settings when the controller must be disconnected
+immediately. The console requires a typed confirmation, a reason, and a
+passkey approval. This cuts off controller-driven teardown and can remove the
+managed DNS delegation while AWS resources remain. The console marks the fleet
+as abandoned and records the revocation. Open account setup to review the
+recorded resources, stack ARN, and `PaperplanesDeployment` inventory tag. Use
+**Abandon fleet and take over cleanup** and give a separate passkey approval
+before replacing the connection. Stack deletion also removes the status role
+the console uses to check that stack.
+
+In the AWS console, open the deployment's account
 and region. Compare the saved teardown manifest with Resource Groups Tag
 Editor and the individual service inventories. Match `PaperplanesDeployment`,
 `ppr.owner` and the recorded resource IDs before deleting resources. After
 reviewing sandbox data and retained disks, terminate the EC2 host, cancel its
 Spot request, and remove its EBS volumes and networking resources. Delete
 the installation's load balancer and target groups before deleting its
-ACM certificate, subnets or security groups. Remove its NAT gateway, release
-its Elastic IPs, detach the internet gateway, and clear its routes and VPC.
+ACM certificate, subnets or security groups. Remove its NAT gateway and release
+its Elastic IPs. In the EC2 console, filter **Network Interfaces** to the VPC
+and check **Elastic IPs** for addresses still associated with its resources.
+Wait until the VPC has no remaining network interfaces or public addresses
+before detaching the internet gateway. If AWS reports a dependency error,
+wait a couple of minutes and retry. Then clear the routes and delete the VPC.
 Remove the installation's runtime IAM instance profile and role, and review
 any runtime logs and exact DNS records listed in the manifest. For a BYO DNS
 zone, remove the installation's records and leave the zone in place.
@@ -247,16 +270,6 @@ When a stack update switches to BYO or replaces its hosted zone, the verifier
 uses `GetHostedZone` on the saved zone ID. The status role can read zone
 metadata by ID after those updates. Existing stacks whose role can only read
 the current zone use the same DNS evidence window if that read is denied.
-
-Use **Emergency revoke** in Settings when the controller must be disconnected
-immediately. The console requires a typed confirmation, a reason, and a
-passkey approval. This cuts off controller-driven teardown and can remove the
-managed DNS delegation while AWS resources remain. The console marks the fleet
-as abandoned and records the revocation. Open account setup to review the
-recorded resources, stack ARN, and `PaperplanesDeployment` inventory tag. Use
-**Abandon fleet and take over cleanup** and give a separate passkey approval
-before replacing the connection. Stack deletion also removes the status role
-the console uses to check that stack.
 
 Review and clean up the runtime resources in the customer account before
 removing the provisioner stack. Once the tagged inventory is empty, use the

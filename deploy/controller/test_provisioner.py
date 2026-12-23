@@ -15,10 +15,12 @@ from threading import Event, Thread
 import time
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import parse_qs
 from uuid import uuid4
 from xml.etree import ElementTree
 
-from fleet_diagnostics import candidate_for, checks, elastic_ip_inventory, network_checks, network_quota, state_backend, supported
+from fleet_diagnostics import Handler, candidate_for, checks, elastic_ip_inventory, network_checks, network_quota, network_request, state_backend, supported
+from aws_guard import GuardDenied
 from aws_transport import request_deadline
 from cleanup_inventory import CONTROLLER_STACK_TAG, inspect_backend, live_inventory
 from delete_provisioner import JOURNAL_SCHEMA_VERSION, cleanup, journal_digest
@@ -32,6 +34,35 @@ from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, rol
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
         "deployment": {"instance_type": "c8i.4xlarge", "purchase": "on-demand"}}
 UNLOCKED_STATE = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+EC2_INVENTORIES = {
+    "DescribeVpcs": ("vpcSet", "Vpcs"),
+    "DescribeInternetGateways": ("internetGatewaySet", "InternetGateways"),
+    "DescribeAddresses": ("addressesSet", "Addresses"),
+    "DescribeSubnets": ("subnetSet", "Subnets"),
+    "DescribeNatGateways": ("natGatewaySet", "NatGateways"),
+}
+
+
+def ec2_inventory_response(params, inventory, next_token=None):
+    operation, = params["Action"]
+    collection, key = EC2_INVENTORIES[operation]
+    root = ElementTree.Element(operation + "Response", xmlns="http://ec2.amazonaws.com/doc/2016-11-15/")
+
+    def add_rows(parent, name, rows):
+        group = ElementTree.SubElement(parent, name)
+        for entry in rows:
+            item = ElementTree.SubElement(group, "item")
+            for name, value in entry.items():
+                lists = {"Tags": "tagSet", "Attachments": "attachmentSet", "NatGatewayAddresses": "natGatewayAddressSet"}
+                if name in lists:
+                    add_rows(item, lists[name], value)
+                else:
+                    ElementTree.SubElement(item, name[0].lower() + name[1:]).text = value
+
+    add_rows(root, collection, inventory.get(key, []))
+    if next_token:
+        ElementTree.SubElement(root, "nextToken").text = next_token
+    return 200, {}, ElementTree.tostring(root)
 
 
 def policy_fixture(deployment):
@@ -266,7 +297,7 @@ class ProvisionerTests(unittest.TestCase):
                 ElementTree.SubElement(row, "publicIpv4Pool").text = "byo-pool" if service == "byo" else "amazon"
                 if service:
                     ElementTree.SubElement(row, "serviceManaged").text = service
-            transport.query.return_value = (200, root)
+            transport.dispatch.return_value = (200, {}, ElementTree.tostring(root))
             return elastic_ip_inventory(transport)
 
         def preflight(services):
@@ -283,7 +314,7 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("service-managed addresses is uncertain", mixed["detail"])
         self.assertIn("Verify available capacity", mixed["remediation"])
         self.assertFalse(preflight([None] * 5 + ["alb", "rnat"])["ok"])
-        transport.query.assert_called_with("ec2", "DescribeAddresses", "2016-11-15")
+        self.assertEqual(parse_qs(transport.dispatch.call_args.args[4].decode())["Action"], ["DescribeAddresses"])
 
     def test_pinned_provider_inventory_and_refresh_reads_are_allowed_in_each_phase(self):
         def policies(deployment):
@@ -336,27 +367,39 @@ class ProvisionerTests(unittest.TestCase):
                 {"Key": "ppr.owner", "Value": deployment["owner"]}]
         vpc = {"VpcId": "saved-vpc", "Tags": tags, "CidrBlock": deployment["vpc_cidr"]}
         inventory = {
-            "describe-vpcs": {"Vpcs": [vpc, {}, {}, {}, {}, {"OwnerId": "another-account"}]},
-            "describe-internet-gateways": {"InternetGateways": [{}] * 4 + [{"OwnerId": "another-account"}]},
-            "describe-subnets": {"Subnets": [{"SubnetId": "selected"},
-                                              {"SubnetId": "shared", "OwnerId": "another-account"}]},
-            "describe-nat-gateways": {"NatGateways": [
+            "Vpcs": [vpc, {}, {}, {}, {}, {"OwnerId": "another-account"}],
+            "InternetGateways": [{}] * 4 + [{"OwnerId": "another-account"}],
+            "Subnets": [{"SubnetId": "selected"},
+                        {"SubnetId": "shared", "OwnerId": "another-account"}],
+            "Addresses": [{"AllocationId": f"allocation-{index}"} for index in range(4)],
+            "NatGateways": [
                 {"SubnetId": "selected", "State": "available"}, {"SubnetId": "other", "State": "pending"},
                 {"SubnetId": "selected", "State": "deleting"}, {"SubnetId": "selected", "State": "deleted"},
                 {"SubnetId": "selected", "State": "failed"}, {"SubnetId": "shared", "State": "available"},
                 {"AvailabilityMode": "regional", "SubnetId": "selected", "State": "available",
-                 "NatGatewayAddresses": [{"AvailabilityZone": "us-east-2b"}]}]},
+                 "NatGatewayAddresses": [{"AvailabilityZone": "us-east-2b"}]}],
         }
-        host.aws.side_effect = lambda _service, operation, *_args: inventory[operation]
+        host.aws.side_effect = AssertionError("inventory must not start the AWS CLI")
         snapshot = {"version": 4, "resources": []}
         applied = lambda: (200, {}, b'{"Quota":{"Value":5}}')
         transport = host.audit_guard.transport.return_value
-        transport.query.return_value = (200, ElementTree.fromstring(
-            "<DescribeAddressesResponse><addressesSet>" +
-            "".join(f"<item><allocationId>allocation-{index}</allocationId></item>" for index in range(4)) +
-            "</addressesSet></DescribeAddressesResponse>"))
+        nat_calls = {operation: Event() for operation in ("DescribeSubnets", "DescribeNatGateways")}
+        ec2_requests = []
 
         def dispatch(service, method, path, headers, body):
+            if service == "ec2":
+                params = parse_qs(body.decode())
+                operation, = params["Action"]
+                ec2_requests.append(params)
+                if operation in nat_calls:
+                    nat_calls[operation].set()
+                    other = next(event for name, event in nat_calls.items() if name != operation)
+                    self.assertTrue(other.wait(1), "the two NAT inventory reads must overlap")
+                if operation == "DescribeVpcs":
+                    if "NextToken" not in params:
+                        return ec2_inventory_response(params, {"Vpcs": inventory["Vpcs"][:3]}, "last")
+                    return ec2_inventory_response(params, {"Vpcs": inventory["Vpcs"][3:]})
+                return ec2_inventory_response(params, inventory)
             if service == "s3":
                 self.assertEqual(headers, {"x-amz-expected-bucket-owner": "fixture-account"})
                 if "?list-type=2&prefix=" in path:
@@ -376,10 +419,10 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("Elastic IPs in us-east-2: 4 of 5", results[2]["detail"])
         self.assertIn("NAT gateways in us-east-2b: 2 of 5", results[3]["detail"])
         self.assertIn("regional gateways is uncertain", results[3]["detail"])
-        host.aws.assert_any_call("ec2", "describe-internet-gateways", "--filters", "Name=owner-id,Values=fixture-account")
-        host.aws.assert_any_call("ec2", "describe-subnets", "--filters", "Name=availability-zone,Values=us-east-2b",
-                                 "Name=owner-id,Values=fixture-account")
-        host.aws.assert_any_call("ec2", "describe-nat-gateways", "--filter", "Name=state,Values=pending,available,deleting")
+        host.aws.assert_not_called()
+        self.assertIn({"Action": ["DescribeSubnets"], "Version": ["2016-11-15"],
+                       "Filter.1.Name": ["availability-zone"], "Filter.1.Value.1": ["us-east-2b"],
+                       "Filter.2.Name": ["owner-id"], "Filter.2.Value.1": ["fixture-account"]}, ec2_requests)
         instance = {"index_key": 0, "attributes": {"id": "saved-vpc"}}
         snapshot["resources"] = [{"mode": "managed", "module": "module.host", "type": "aws_vpc", "name": "host",
                                  "instances": [instance]}]
@@ -400,29 +443,18 @@ class ProvisionerTests(unittest.TestCase):
         snapshot["resources"].extend(
             {"mode": "managed", "module": "module.host", "type": kind, "name": name,
              "instances": [{"index_key": 0, "attributes": attributes}]} for kind, name, attributes in saved)
-        inventory["describe-internet-gateways"]["InternetGateways"][0] = {
+        inventory["InternetGateways"][0] = {
             "InternetGatewayId": "saved-gateway", "Attachments": [{"VpcId": "saved-vpc"}], "Tags": tags,
         }
-        inventory["describe-nat-gateways"]["NatGateways"][0].update(
+        inventory["NatGateways"][0].update(
             NatGatewayId="saved-nat", VpcId="saved-vpc", NatGatewayAddresses=[{"AllocationId": "allocation-0"}], Tags=tags)
-        _, addresses = transport.query.return_value
-        tag_set = ElementTree.SubElement(addresses.find("addressesSet/item"), "tagSet")
-        for tag in tags:
-            element = ElementTree.SubElement(tag_set, "item")
-            ElementTree.SubElement(element, "key").text = tag["Key"]
-            ElementTree.SubElement(element, "value").text = tag["Value"]
+        inventory["Addresses"][0]["Tags"] = tags
         self.assertTrue(all("The runtime needs 0 more." in row["detail"] for row in network_checks(lambda: host, deployment)))
 
     def test_network_preflight_uses_zero_byte_seed_and_rejects_unstable_state(self):
         deployment = {"name": "fixture", "owner": "owner", "account_id": "fixture", "region": "us-east-2",
                       "availability_zones": ["us-east-2b"], "state": {"bucket": "fixture", "key": "state"}}
         host = Mock(account=deployment["account_id"], gate={"aws_transport": True}, config={"profile": "host"})
-        host.aws.side_effect = lambda _service, op, *_args: {
-            "describe-vpcs": {"Vpcs": [{}] * 5},
-            "describe-internet-gateways": {"InternetGateways": []},
-            "describe-subnets": {"Subnets": []},
-            "describe-nat-gateways": {"NatGateways": []},
-        }[op]
         locked = UNLOCKED_STATE.replace(b"</ListBucketResult>", b"<Contents><Key>state.tflock</Key></Contents></ListBucketResult>")
 
         for case in ("seed", "stable", "read-error", "corrupt", "truncated", "missing-length",
@@ -432,6 +464,8 @@ class ProvisionerTests(unittest.TestCase):
 
                 def dispatch(service, method, path, _headers, _body):
                     nonlocal lock_reads
+                    if service == "ec2":
+                        return ec2_inventory_response(parse_qs(_body.decode()), {"Vpcs": [{}] * 5})
                     if service != "s3":
                         return 200, {}, b'{"Quota":{"Value":5}}'
                     if "?list-type=2&prefix=" in path:
@@ -449,7 +483,6 @@ class ProvisionerTests(unittest.TestCase):
 
                 transport = host.audit_guard.transport.return_value
                 transport.dispatch.side_effect = dispatch
-                transport.query.return_value = (200, ElementTree.fromstring("<DescribeAddressesResponse/>"))
                 vpcs = network_checks(lambda: host, deployment)[0]
                 available = case in {"seed", "stable"}
                 self.assertIs(vpcs["ok"], not available)
@@ -459,15 +492,11 @@ class ProvisionerTests(unittest.TestCase):
         deployment = {"name": "fixture", "owner": "owner", "account_id": "fixture", "region": "us-east-2",
                       "availability_zones": ["us-east-2b"], "state": {"bucket": "fixture", "key": "state"}}
         host = Mock(account=deployment["account_id"], gate={"aws_transport": True}, config={"profile": "host"})
-        host.aws.side_effect = lambda _service, op, *_args: {
-            "describe-vpcs": {"Vpcs": [{}] * 5},
-            "describe-internet-gateways": {"InternetGateways": [{}] * 5},
-            "describe-subnets": {"Subnets": []},
-            "describe-nat-gateways": {"NatGateways": []},
-        }[op]
         unblocked, stopped = Event(), Event()
 
         def dispatch(service, method, path, headers, body):
+            if service == "ec2":
+                return ec2_inventory_response(parse_qs(body.decode()), {"Vpcs": [{}] * 5, "InternetGateways": [{}] * 5})
             if service == "s3":
                 if "?list-type=2&prefix=" in path:
                     return 200, {}, UNLOCKED_STATE
@@ -487,7 +516,6 @@ class ProvisionerTests(unittest.TestCase):
             return 200, {}, b'{"Quota":{"Value":5}}'
 
         host.audit_guard.transport.return_value.dispatch.side_effect = dispatch
-        host.audit_guard.transport.return_value.query.return_value = (200, ElementTree.fromstring("<DescribeAddressesResponse/>"))
         start = time.monotonic()
         try:
             with patch("fleet_diagnostics.NETWORK_CHECK_TIMEOUT", 0.25):
@@ -500,6 +528,149 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("AWS default estimate", results[0]["detail"])
         self.assertIn("could not check", results[2]["detail"])
         self.assertIn("could not check", results[3]["detail"])
+
+    def test_network_request_logs_redacted_timing_and_outcome(self):
+        for response, outcome in (
+            ((200, {}, b""), "ok"),
+            ((403, {}, b""), "denied"),
+            ((400, {"x-amzn-errortype": "ThrottlingException"}, b""), "throttled"),
+            ((504, {}, b""), "timeout"),
+            (TimeoutError("private endpoint"), "timeout"),
+            (GuardDenied("operation", "private detail"), "denied"),
+        ):
+            with self.subTest(outcome=outcome), patch("builtins.print") as journal:
+                transport = Mock()
+                if isinstance(response, Exception):
+                    transport.dispatch.side_effect = response
+                    with self.assertRaises(type(response)):
+                        network_request(transport, "servicequotas", "GetServiceQuota", "POST", "/private", {}, b"private")
+                else:
+                    transport.dispatch.return_value = response
+                    network_request(transport, "servicequotas", "GetServiceQuota", "POST", "/private", {}, b"private")
+                line, = journal.call_args.args
+                event = json.loads(line)
+                self.assertEqual(event["event"], "network_preflight_call")
+                self.assertEqual(event["operation"], "servicequotas:GetServiceQuota")
+                self.assertEqual(event["outcome"], outcome)
+                self.assertGreater(event["started_at_ms"], 0)
+                self.assertGreaterEqual(event["duration_ms"], 0)
+                self.assertNotIn("private", line)
+
+    def test_candidate_report_returns_when_a_required_check_stalls(self):
+        deployment = {"instance_type": "fixture", "purchase": "on-demand", "availability_zones": ["us-east-2b"],
+                      "region": "us-east-2"}
+        entered, release, finished = Event(), Event(), Event()
+
+        def wait_for_release():
+            entered.set()
+            try:
+                release.wait(3)
+            finally:
+                finished.set()
+
+        start = time.monotonic()
+        with (patch("fleet_diagnostics.Gate") as gate, patch("fleet_diagnostics.Host"),
+              patch("fleet_diagnostics.state_backend"), patch("fleet_diagnostics.terraform"),
+              patch("fleet_diagnostics.approval_gate"), patch("fleet_diagnostics.trust"),
+              patch("fleet_diagnostics.network_checks", return_value=[]), patch("fleet_diagnostics.DIAGNOSTICS_TIMEOUT", 0.25)):
+            gate.return_value.check_iam.side_effect = wait_for_release
+            try:
+                result = checks({"deployment": deployment}, {}, candidate_for(deployment))
+                self.assertTrue(entered.is_set())
+                self.assertLess(time.monotonic() - start, 1.5)
+            finally:
+                release.set()
+                self.assertTrue(finished.wait(1))
+        self.assertFalse(result["ready"])
+        self.assertEqual(result["readiness"][0]["detail"], "Provisioning permissions check timed out")
+
+    def test_socket_deadline_returns_required_rows_when_optional_quota_stalls(self):
+        deployment = {"instance_type": "fixture", "purchase": "on-demand", "availability_zones": ["us-east-2b"],
+                      "account_id": "fixture", "region": "us-east-2", "state": {"bucket": "fixture", "key": "state"}}
+        called, release, finished = Event(), Event(), Event()
+
+        def dispatch(service, method, path, _headers, body):
+            if service == "ec2":
+                return ec2_inventory_response(parse_qs(body.decode()), {"Vpcs": [{}] * 5})
+            if service == "s3":
+                if "list-type=2" in path:
+                    return 200, {}, UNLOCKED_STATE
+                return 200, {"x-amz-version-id": "stable", "content-length": "0"}, b""
+            if json.loads(body)["QuotaCode"] == "L-FE5A380F":
+                called.set()
+                try:
+                    release.wait(3)
+                finally:
+                    finished.set()
+            return 200, {}, b'{"Quota":{"Value":5}}'
+
+        handler = Handler.__new__(Handler)
+        handler.request = Mock()
+        handler.wfile = io.BytesIO()
+        handler.rfile = io.BytesIO(encoded({"op": "fleet.preflight.v1", "params": candidate_for(deployment),
+                                          "deadline_ms": time.time_ns() // 1_000_000 + 700}).encode())
+        start = time.monotonic()
+        with (patch("fleet_diagnostics.read", return_value={"deployment": deployment}),
+              patch("fleet_diagnostics.protected", return_value="{}"),
+              patch("fleet_diagnostics.Gate") as gate, patch("fleet_diagnostics.Host") as host_factory,
+              patch("fleet_diagnostics.state_backend", return_value=None), patch("fleet_diagnostics.terraform", return_value=None),
+              patch("fleet_diagnostics.approval_gate", return_value=None), patch("fleet_diagnostics.trust", return_value=None),
+              patch("fleet_diagnostics.SOCKET_REPLY_RESERVE", 0.2), patch("fleet_diagnostics.QUOTA_REPLY_RESERVE", 0.075)):
+            host = host_factory.return_value
+            host.gate = {"aws_transport": True}
+            host.config = {"profile": "host"}
+            host.check_offerings.return_value = host.check_quota.return_value = None
+            gate.return_value.check_iam.return_value = None
+            host.audit_guard.transport.return_value.dispatch.side_effect = dispatch
+            try:
+                handler.handle()
+                self.assertTrue(called.is_set())
+                self.assertLess(time.monotonic() - start, 0.65)
+            finally:
+                release.set()
+                finished.wait(1)
+        report = json.loads(handler.wfile.getvalue())
+        rows = {row["id"]: row for row in report["readiness"]}
+        self.assertEqual(host_factory.call_count, 1)
+        self.assertTrue(rows["az_availability"]["ok"])
+        self.assertFalse(rows["quota:vpcs"]["ok"])
+        self.assertTrue(rows["quota:nat-gateways"]["ok"])
+        self.assertIn("could not check capacity", rows["quota:nat-gateways"]["detail"])
+
+    def test_vcpu_diagnostics_reads_the_applied_quota_without_using_a_default_estimate(self):
+        from fleet_diagnostics import vcpu_quota
+
+        host = Mock(gate={"aws_transport": True}, config={"profile": "host"})
+        host.check_quota.side_effect = lambda read_quota: read_quota("L-1216C47A")
+        transport = host.audit_guard.transport.return_value
+        transport.dispatch.return_value = (200, {}, b'{"Quota":{"Value":16}}')
+        self.assertEqual(vcpu_quota(host), 16)
+        transport.dispatch.reset_mock()
+        transport.dispatch.return_value = (400, {}, b'{"__type":"NoSuchResourceException"}')
+        with self.assertRaisesRegex(ValueError, "quota unavailable"):
+            vcpu_quota(host)
+        transport.dispatch.assert_called_once()
+        self.assertEqual(transport.dispatch.call_args.args[3]["x-amz-target"],
+                         "ServiceQuotasV20190624.GetServiceQuota")
+
+    def test_alpha7_socket_fallback_leaves_room_for_one_capabilities_report(self):
+        started = time.monotonic()
+        deadline_by_op = {}
+
+        for request in ({"op": "fleet.capabilities.v1", "params": {}},
+                        {"op": "fleet.preflight.v1", "params": {"instance_type": "fixture"}}):
+            handler = Handler.__new__(Handler)
+            handler.request = Mock()
+            handler.wfile = io.BytesIO()
+            handler.rfile = io.BytesIO(encoded(request).encode())
+            with (patch("fleet_diagnostics.read"), patch("fleet_diagnostics.protected", return_value="{}"),
+                  patch("fleet_diagnostics.checks", return_value={"readiness": []}) as report):
+                handler.handle()
+                self.assertTrue(handler.wfile.getvalue())
+                deadline_by_op[request["op"]] = report.call_args.kwargs["deadline"] - started
+        self.assertGreater(deadline_by_op["fleet.capabilities.v1"], 0)
+        self.assertGreater(deadline_by_op["fleet.preflight.v1"], 0)
+        self.assertLess(sum(deadline_by_op.values()), 27)
 
     def test_background_diagnostics_preserve_failed_operation_denial(self):
         operation = str(uuid4())
@@ -724,7 +895,7 @@ class ProvisionerTests(unittest.TestCase):
             "logs": "DeleteLogGroup DeleteLogStream",
         }
         lookups = {
-            "ec2": ("DescribeInstances DescribeInstanceStatus DescribeSpotInstanceRequests DescribeKeyPairs "
+            "ec2": ("DescribeInstances DescribeInstanceAttribute DescribeInstanceStatus DescribeSpotInstanceRequests DescribeKeyPairs "
                     "DescribeLaunchTemplates DescribeLaunchTemplateVersions DescribeVpcs DescribeSubnets "
                     "DescribeInternetGateways DescribeNatGateways DescribeAddresses DescribeAddressesAttribute "
                     "DescribeRouteTables DescribeSecurityGroups DescribeSecurityGroupRules DescribeNetworkInterfaces DescribeVolumes"),

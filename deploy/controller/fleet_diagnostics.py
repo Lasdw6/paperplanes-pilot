@@ -8,14 +8,14 @@ import socketserver
 import subprocess
 from threading import Lock
 import time
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from xml.etree import ElementTree
 
 from fleet_gate import CONFIG, NETWORK_MODE, PILOT, STATE, Gate, encoded, read, run, strict_object
 from fleet_host import HOST_CONFIG, Host, protected
 from managed_dns import check_delegation, zone_report
-from aws_guard import remaining_request_time, request_deadline
-from aws_transport import aws_error_code
+from aws_guard import GuardDenied, remaining_request_time, request_deadline
+from aws_transport import AUTHORIZATION_CODES, aws_error_code
 
 
 TERRAFORM_VERSION = "1.14.3"
@@ -29,8 +29,13 @@ NETWORK_QUOTAS = (
     ("elastic-ips", "Elastic IPs", "ec2", "L-0263D0A3"),
     ("nat-gateways", "NAT gateways", "vpc", "L-FE5A380F"),
 )
-NETWORK_CHECK_TIMEOUT = 8
-network_check_pool = ThreadPoolExecutor(max_workers=2 * len(NETWORK_QUOTAS) + 2)
+NETWORK_CHECK_TIMEOUT = 12
+DIAGNOSTICS_TIMEOUT = 15
+CAPABILITIES_TIMEOUT = 11
+SOCKET_REPLY_RESERVE = 1
+QUOTA_REPLY_RESERVE = 0.25
+network_check_pool = ThreadPoolExecutor(max_workers=2 * len(NETWORK_QUOTAS) + 3)
+diagnostics_pool = ThreadPoolExecutor(max_workers=11)
 NETWORK_CHECK_ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError, AttributeError, StopIteration,
                         ElementTree.ParseError, subprocess.SubprocessError)
 NETWORK_RESOURCES = {
@@ -43,11 +48,29 @@ NETWORK_ADDRESSES = {spec[:2] for spec in NETWORK_RESOURCES.values()}
 
 
 def check(check_id, action, detail, remediation):
+    started = time.monotonic()
+    outcome = "failed"
     try:
         message = action()
+        outcome = "ok"
         return {"id": check_id, "ok": True, "detail": message or detail, "remediation": ""}
+    except (TimeoutError, subprocess.TimeoutExpired):
+        outcome = "timeout"
+        return {"id": check_id, "ok": False, "detail": detail + " check timed out", "remediation": remediation}
     except (OSError, HTTPException, KeyError, TypeError, ValueError, ElementTree.ParseError, subprocess.SubprocessError):
         return {"id": check_id, "ok": False, "detail": detail + " check failed", "remediation": remediation}
+    finally:
+        print(encoded({"event": "fleet_diagnostics_check", "check": check_id,
+                       "duration_ms": round((time.monotonic() - started) * 1000), "outcome": outcome}), flush=True)
+
+
+def within_deadline(deadline, call, *args):
+    token = request_deadline.set(deadline)
+    try:
+        remaining_request_time()
+        return call(*args)
+    finally:
+        request_deadline.reset(token)
 
 
 def supported(config):
@@ -78,7 +101,7 @@ def terraform():
 
 
 def state_backend(make_host):
-    deadline = time.monotonic() + STATE_CHECK_TIMEOUT
+    deadline = min(time.monotonic() + STATE_CHECK_TIMEOUT, request_deadline.get() or float("inf"))
     if not state_check_slot.acquire(timeout=max(0, deadline - time.monotonic())):
         raise TimeoutError("state backend diagnostics are busy")
     pending = {}
@@ -169,13 +192,76 @@ def trust(gate, host):
     host.trust()
 
 
+def network_request(transport, service, operation, method, target, headers, body):
+    started = time.monotonic()
+    started_at_ms = time.time_ns() // 1_000_000
+    outcome = "error"
+    try:
+        status, response_headers, response_body = transport.dispatch(service, method, target, headers, body)
+        code = aws_error_code(service, response_headers, response_body) if status >= 400 else ""
+        if status == 429 or code in {"RequestLimitExceeded", "TooManyRequestsException", "SlowDown"} or (
+                code and code.startswith("Throttl")):
+            outcome = "throttled"
+        elif status in {408, 504} or code in {"RequestTimeout", "RequestTimeoutException"}:
+            outcome = "timeout"
+        elif status == 403 or code in AUTHORIZATION_CODES:
+            outcome = "denied"
+        elif status == 200:
+            outcome = "ok"
+        return status, response_headers, response_body
+    except TimeoutError:
+        outcome = "timeout"
+        raise
+    except GuardDenied as error:
+        outcome = "denied" if error.code not in {"audit_unavailable", "aws_unavailable"} else "error"
+        raise
+    finally:
+        print(encoded({"event": "network_preflight_call", "operation": f"{service}:{operation}",
+                       "started_at_ms": started_at_ms, "duration_ms": round((time.monotonic() - started) * 1000),
+                       "outcome": outcome}), flush=True)
+
+
+def network_ec2_items(transport, operation, collection, *filters):
+    parameters = {"Action": operation, "Version": "2016-11-15"}
+    for index, (name, values) in enumerate(filters, 1):
+        parameters[f"Filter.{index}.Name"] = name
+        for number, value in enumerate(values, 1):
+            parameters[f"Filter.{index}.Value.{number}"] = value
+    items = []
+    for _ in range(20):
+        status, _, body = network_request(transport, "ec2", operation, "POST", "/",
+                                           {"content-type": "application/x-www-form-urlencoded"},
+                                           urlencode(parameters).encode())
+        if status != 200:
+            raise ValueError("EC2 inventory failed")
+        document = ElementTree.fromstring(body)
+        if document.tag.split("}")[-1] != operation + "Response":
+            raise ValueError("Invalid EC2 inventory response")
+        page = document.find("{*}" + collection)
+        if page is None:
+            raise ValueError("EC2 inventory response lacks its results")
+        items.extend(page.findall("{*}item"))
+        token = document.findtext("{*}nextToken")
+        if not token:
+            return items
+        if token == parameters.get("NextToken"):
+            break
+        parameters["NextToken"] = token
+    raise ValueError("EC2 inventory pagination did not complete")
+
+
+def inventory_fields(item, *fields):
+    return {field[0].upper() + field[1:]: item.findtext("{*}" + field) for field in fields}
+
+
+def inventory_tags(item):
+    return [inventory_fields(tag, "key", "value") for tag in item.findall("{*}tagSet/{*}item")]
+
+
 def elastic_ip_inventory(transport):
     # Older AWS CLI models omit serviceManaged from DescribeAddresses output.
-    status, response = transport.query("ec2", "DescribeAddresses", "2016-11-15")
-    if status != 200:
-        raise ValueError("Elastic IP inventory failed")
     customer, uncertain = [], 0
-    for item in response.findall("{*}addressesSet/{*}item"):
+    for item in network_ec2_items(transport, "DescribeAddresses", "addressesSet"):
         manager = item.findtext("{*}serviceManaged", "").lower()
         allocation = item.findtext("{*}allocationId")
         if (manager in {"alb", "nlb"} or not allocation or item.findtext("{*}publicIpv4Pool", "amazon") != "amazon"
@@ -184,36 +270,42 @@ def elastic_ip_inventory(transport):
         if manager:
             uncertain += 1
         else:
-            customer.append({"AllocationId": allocation, "Tags": [
-                {"Key": tag.findtext("{*}key"), "Value": tag.findtext("{*}value")}
-                for tag in item.findall("{*}tagSet/{*}item")]})
+            customer.append({"AllocationId": allocation, "Tags": inventory_tags(item)})
     return customer, uncertain
 
 
-def network_inventory(host, resource, zone):
-    owner = "Name=owner-id,Values=" + host.account
+def network_inventory(transport, resource, account):
+    owner = ("owner-id", (account,))
     if resource == "vpcs":
-        rows = host.aws("ec2", "describe-vpcs", "--filters", owner)["Vpcs"]
-        return [row for row in rows if row.get("OwnerId", host.account) == host.account], 0
+        rows = network_ec2_items(transport, "DescribeVpcs", "vpcSet", owner)
+        return [{**inventory_fields(row, "vpcId", "cidrBlock"), "Tags": inventory_tags(row)}
+                for row in rows if row.findtext("{*}ownerId", account) == account], 0
     if resource == "internet-gateways":
-        rows = host.aws("ec2", "describe-internet-gateways", "--filters", owner)["InternetGateways"]
-        return [row for row in rows if row.get("OwnerId", host.account) == host.account], 0
-    if resource == "elastic-ips":
-        return elastic_ip_inventory(network_transport(host))
-    subnets = {row["SubnetId"] for row in host.aws("ec2", "describe-subnets", "--filters",
-               "Name=availability-zone,Values=" + zone, owner)["Subnets"] if row.get("OwnerId", host.account) == host.account}
-    gateways = host.aws("ec2", "describe-nat-gateways", "--filter",
-                        "Name=state,Values=pending,available,deleting")["NatGateways"]
+        rows = network_ec2_items(transport, "DescribeInternetGateways", "internetGatewaySet", owner)
+        return [{**inventory_fields(row, "internetGatewayId"), "Tags": inventory_tags(row), "Attachments": [
+            inventory_fields(item, "vpcId") for item in row.findall("{*}attachmentSet/{*}item")]}
+                for row in rows if row.findtext("{*}ownerId", account) == account], 0
+    return elastic_ip_inventory(transport)
+
+
+def zonal_nat_inventory(subnet_rows, gateway_rows, account, zone):
+    if subnet_rows is None or gateway_rows is None:
+        return None
+    subnets = {row.findtext("{*}subnetId") for row in subnet_rows if row.findtext("{*}ownerId", account) == account}
     zonal, uncertain = [], 0
-    for gateway in gateways:
+    for row in gateway_rows:
+        gateway = inventory_fields(row, "natGatewayId", "state", "subnetId", "vpcId", "availabilityMode")
         if gateway.get("State") not in {"pending", "available", "deleting"}:
             continue
         if gateway.get("AvailabilityMode") == "regional" or not gateway.get("SubnetId"):
             # Regional gateways have a separate per-VPC limit. Placement
             # is an advisory signal, since they can expand between checks.
-            addresses = gateway.get("NatGatewayAddresses") or [{}]
-            uncertain += any(address.get("AvailabilityZone") in {None, zone} for address in addresses)
+            addresses = row.findall("{*}natGatewayAddressSet/{*}item")
+            uncertain += not addresses or any(address.findtext("{*}availabilityZone") in {None, zone} for address in addresses)
         elif gateway["SubnetId"] in subnets:
+            gateway["Tags"] = inventory_tags(row)
+            gateway["NatGatewayAddresses"] = [inventory_fields(item, "allocationId")
+                                               for item in row.findall("{*}natGatewayAddressSet/{*}item")]
             zonal.append(gateway)
     return zonal, uncertain
 
@@ -224,10 +316,11 @@ def network_transport(host):
     return host.audit_guard.transport(host.config["profile"])
 
 
-def network_limit(transport, service, code):
+def service_quota_limit(transport, service, code, *, allow_default=True):
     payload = encoded({"ServiceCode": service, "QuotaCode": code}).encode()
-    for operation in ("GetServiceQuota", "GetAWSDefaultServiceQuota"):
-        status, headers, body = transport.dispatch("servicequotas", "POST", "/", {
+    operations = ("GetServiceQuota", "GetAWSDefaultServiceQuota") if allow_default else ("GetServiceQuota",)
+    for operation in operations:
+        status, headers, body = network_request(transport, "servicequotas", operation, "POST", "/", {
             "content-type": "application/x-amz-json-1.1",
             "x-amz-target": "ServiceQuotasV20190624." + operation,
         }, payload)
@@ -246,12 +339,20 @@ def network_limit(transport, service, code):
     raise ValueError("quota unavailable")
 
 
+def vcpu_quota(host):
+    if not host.gate.get("aws_transport"):
+        return host.check_quota()
+    transport = network_transport(host)
+    return host.check_quota(lambda code: service_quota_limit(transport, "ec2", code, allow_default=False)[0])
+
+
 def network_state_request(transport, deployment, method, *, list_lock=False):
     state = deployment["state"]
     bucket, key = state["bucket"], state["key"]
     target = f"/{bucket}/" + ("?list-type=2&prefix=" + quote(key + ".tflock", safe="") if list_lock else quote(key, safe="/"))
-    status, headers, body = transport.dispatch("s3", method, target,
-                                               {"x-amz-expected-bucket-owner": deployment["account_id"]}, b"")
+    operation = "ListBucket" if list_lock else "HeadObject" if method == "HEAD" else "GetObject"
+    status, headers, body = network_request(transport, "s3", operation, method, target,
+                                            {"x-amz-expected-bucket-owner": deployment["account_id"]}, b"")
     if status != 200:
         raise ValueError("AWS could not read the installation state")
     if list_lock:
@@ -350,27 +451,21 @@ def network_quota(resource, label, location, inventory, measured, snapshot, depl
 
 
 def network_checks(make_host, deployment):
-    deadline = time.monotonic() + NETWORK_CHECK_TIMEOUT
+    budget = remaining_request_time(NETWORK_CHECK_TIMEOUT)
+    deadline = time.monotonic() + budget
     zone = deployment["availability_zones"][0]
-
-    def deadline_call(call, *args):
-        token = request_deadline.set(deadline)
-        try:
-            remaining_request_time()
-            return call(*args)
-        finally:
-            request_deadline.reset(token)
+    account = deployment["account_id"]
 
     def submit(call, *args):
-        return network_check_pool.submit(deadline_call, call, *args)
+        return network_check_pool.submit(within_deadline, deadline, call, *args)
 
-    host = submit(make_host)
+    host = submit(lambda: network_transport(make_host()))
 
     def transport():
-        return network_transport(host.result(timeout=remaining_request_time()))
+        return host.result(timeout=remaining_request_time())
 
     state = submit(lambda: network_state(transport(), deployment))
-    limits = [submit(lambda service, code: network_limit(transport(), service, code), item[2], item[3])
+    limits = [submit(lambda service, code: service_quota_limit(transport(), service, code), item[2], item[3])
               for item in NETWORK_QUOTAS]
 
     def result(future, timeout=0):
@@ -381,34 +476,47 @@ def network_checks(make_host, deployment):
 
     # Leave time for the inventory and the final lock/version checks even
     # when the initial state observation takes too long.
-    state_budget = NETWORK_CHECK_TIMEOUT / 4
+    state_budget = min(budget / 3, max(0, deadline - time.monotonic()))
     snapshot = result(state, state_budget)
-    inventories = [submit(lambda resource: network_inventory(host.result(timeout=remaining_request_time()), resource, zone), item[0])
-                   for item in NETWORK_QUOTAS]
-    final_read_budget = state_budget if snapshot is not None else 0
-    _, pending = wait([*inventories, *limits], timeout=max(0, deadline - time.monotonic() - final_read_budget))
+    inventories = [submit(lambda resource: network_inventory(transport(), resource, account), item[0])
+                   for item in NETWORK_QUOTAS if item[0] != "nat-gateways"]
+    subnets = submit(lambda: network_ec2_items(transport(), "DescribeSubnets", "subnetSet",
+                                             ("availability-zone", (zone,)), ("owner-id", (account,))))
+    gateways = submit(lambda: network_ec2_items(transport(), "DescribeNatGateways", "natGatewaySet",
+                                              ("state", ("pending", "available", "deleting"))))
+    final_read_budget = budget / 4 if snapshot is not None else 0
+    _, pending = wait([*inventories, subnets, gateways], timeout=max(0, deadline - time.monotonic() - final_read_budget))
     for future in pending:
         future.cancel()
-    verified = None
-    if snapshot is not None:
-        current = submit(lambda: unchanged_network_state(transport(), deployment, snapshot))
-        verified = result(current, max(0, deadline - time.monotonic()))
-        current.cancel()
+    rows = [None if future in pending else result(future) for future in [*inventories, subnets, gateways]]
+    inventory = [*rows[:-2], zonal_nat_inventory(*rows[-2:], account, zone)]
+    # Quota reads do not need to finish before we can recheck the state version.
+    current = submit(lambda: unchanged_network_state(transport(), deployment, snapshot)) if snapshot is not None else None
+    _, pending = wait([*limits, *([current] if current else [])], timeout=max(0, deadline - time.monotonic()))
+    for future in pending:
+        future.cancel()
+    state.cancel()
+    verified = result(current) if current and current not in pending else None
     return [network_quota(resource, label, zone if resource == "nat-gateways" else deployment["region"],
-                          None if inventory in pending else result(inventory),
-                          None if quota in pending else result(quota), verified, deployment)
-            for (resource, label, _, _), inventory, quota in zip(NETWORK_QUOTAS, inventories, limits)]
+                          rows, None if quota in pending else result(quota), verified, deployment)
+            for (resource, label, _, _), rows, quota in zip(NETWORK_QUOTAS, inventory, limits)]
 
 
-def checks(config, host_config, candidate=None):
+def checks(config, host_config, candidate=None, *, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + DIAGNOSTICS_TIMEOUT
     if candidate is not None and candidate != candidate_for(config["deployment"]):
         return {"ready": False, "readiness": [{
             "id": "candidate", "ok": False, "detail": "Candidate differs from the locally pinned deployment",
             "remediation": "Select the instance type, purchase option and ordered availability zones reviewed for this stack.",
         }]}
     gate = Gate(config, verify_paths=False, caller="controller")
+    # Every Host validates the scoped role with STS. Share that verified session
+    # within this report so parallel checks do not repeat the identity exchange.
+    host = diagnostics_pool.submit(within_deadline, deadline, lambda: Host(config, host_config, caller="controller"))
+
     def make_host():
-        return Host(config, host_config, caller="controller")
+        return host.result(timeout=remaining_request_time())
 
     kind = config["deployment"]["instance_type"]
     pending = [
@@ -417,9 +525,8 @@ def checks(config, host_config, candidate=None):
         ("terraform", terraform, "Terraform installation", "Restore the checksum-pinned Terraform installation."),
         ("approval_gate", approval_gate, "Local approval gate", "Check the approval gate service on the controller."),
         ("trust", lambda: trust(gate, make_host()), "Customer trust", "Verify the owner passkey and hosted data trust enrolled in this stack."),
-        ("quota:" + kind, lambda: make_host().check_quota(), "EC2 regional vCPU quota", "Request the required EC2 quota or free capacity."),
+        ("quota:" + kind, lambda: vcpu_quota(make_host()), "EC2 regional vCPU quota", "Request the required EC2 quota or free capacity."),
     ]
-    report = None
     endpoint = config["deployment"].get("endpoint", {})
     def managed_zone():
         try:
@@ -427,15 +534,14 @@ def checks(config, host_config, candidate=None):
         except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
             return None
 
+    zone = None
     if endpoint.get("managed_public_zone"):
-        if candidate is None:
-            report = managed_zone()
-
+        zone = diagnostics_pool.submit(within_deadline, deadline, managed_zone)
         def delegation():
-            zone = managed_zone() if candidate is not None else report
-            if zone is None:
+            report = zone.result(timeout=remaining_request_time())
+            if report is None:
                 raise ValueError("The AWS zone is unavailable.")
-            return check_delegation(zone, run)
+            return check_delegation(report, run)
 
         pending.append(("dns_delegation", delegation, "Managed runtime DNS",
                         "Wait for the console to verify and delegate the customer Route 53 zone."))
@@ -444,10 +550,28 @@ def checks(config, host_config, candidate=None):
     if candidate is not None:
         pending.append(("az_availability", lambda: make_host().check_offerings(), "EC2 availability zone offering",
                         "Use a supported zone or retry once the offering is available."))
-    with ThreadPoolExecutor() as pool:
-        network = pool.submit(network_checks, make_host, config["deployment"]) if candidate is not None else None
-        readiness = list(pool.map(lambda args: check(*args), pending))
-        if network:
+    network = (diagnostics_pool.submit(within_deadline, deadline - QUOTA_REPLY_RESERVE, network_checks, make_host, config["deployment"])
+               if candidate is not None else None)
+    required = [diagnostics_pool.submit(within_deadline, deadline, check, *args) for args in pending]
+    optional = [future for future in (host, zone, network) if future is not None]
+    # Return before Pilot's 30-second socket deadline even when a check stalls.
+    # Workers share the deadline and get no fresh budget when queued.
+    _, overdue = wait([*required, *optional], timeout=max(0, deadline - time.monotonic()))
+    for future in overdue:
+        future.cancel()
+    readiness = []
+    for (check_id, _, detail, remediation), future in zip(pending, required):
+        if future in overdue or isinstance(future.exception(), TimeoutError):
+            readiness.append({"id": check_id, "ok": False, "detail": detail + " check timed out", "remediation": remediation})
+        else:
+            readiness.append(future.result())
+    if network:
+        if network in overdue or isinstance(network.exception(), TimeoutError):
+            readiness.extend(network_quota(resource, label,
+                                            config["deployment"]["availability_zones"][0] if resource == "nat-gateways"
+                                            else config["deployment"]["region"], None, None, None, config["deployment"])
+                             for resource, label, _, _ in NETWORK_QUOTAS)
+        else:
             readiness.extend(network.result())
     denial = STATE / "private/aws-guard-denial.json"
     if candidate is None and config.get("aws_guard") and denial.exists():
@@ -459,6 +583,7 @@ def checks(config, host_config, candidate=None):
     if candidate is not None:
         return {"ready": all(entry["ok"] for entry in readiness), "readiness": readiness}
     result = {"readiness": readiness, "supported": supported(config)}
+    report = zone.result() if zone and zone not in overdue and zone.exception() is None else None
     if report is not None:
         result["dns_delegation"] = report
     return result
@@ -466,20 +591,32 @@ def checks(config, host_config, candidate=None):
 
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
+        received_at = time.monotonic()
         self.request.settimeout(2)
         try:
             data = json.loads(self.rfile.readline(4096), object_pairs_hook=strict_object)
-            if set(data) != {"op", "params"}:
+            if not isinstance(data, dict) or set(data) not in ({"op", "params"}, {"op", "params", "deadline_ms"}):
+                return
+            caller_deadline = data.get("deadline_ms")
+            if "deadline_ms" in data and (type(caller_deadline) is not int or not 0 < caller_deadline < 2**53):
                 return
             if data["op"] == "fleet.capabilities.v1" and data["params"] == {}:
                 candidate = None
+                budget = CAPABILITIES_TIMEOUT
             elif data["op"] == "fleet.preflight.v1" and isinstance(data["params"], dict):
                 candidate = data["params"]
+                budget = DIAGNOSTICS_TIMEOUT
             else:
                 return
+            deadline = received_at + budget
+            if caller_deadline is not None:
+                deadline = min(deadline, time.monotonic() + (caller_deadline - time.time_ns() // 1_000_000) / 1000)
+            # Alpha.7 forwards no deadline on this socket. The fallback allows
+            # time for one capabilities report before an older Console's preflight.
+            deadline -= SOCKET_REPLY_RESERVE
             config = read(CONFIG)
             host = json.loads(protected(str(HOST_CONFIG)))
-            self.wfile.write(encoded(checks(config, host, candidate)).encode())
+            self.wfile.write(encoded(checks(config, host, candidate, deadline=deadline)).encode())
         except (OSError, ValueError, KeyError, TypeError):
             return
 

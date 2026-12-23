@@ -13,12 +13,20 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: Lasdw6/Paperplanes
+          ref: 7a54124fa7c670dc8df1b61e1d6027dbf4c1f7ec
+          path: pinned-runtime
+          persist-credentials: false
+          sparse-checkout: deploy/terraform/aws
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
       - run: python -m unittest discover -s deploy/controller
         env:
           PPR_TEST_PINNED_TERRAFORM: '1'
+          PPR_TEST_RUNTIME_POLICY: ${{ github.workspace }}/pinned-runtime/deploy/terraform/aws/provisioning_policy.py
       - run: pip install cfn-lint==1.61.0
       - run: cfn-lint -r us-east-1 us-east-2 -t deploy/controller/controller.json
       - name: Lint the v2 controller template with fixture pins
