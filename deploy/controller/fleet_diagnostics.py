@@ -167,20 +167,59 @@ def trust(gate, host):
     host.trust()
 
 
+def elastic_ip_inventory(transport):
+    # Older AWS CLI models omit serviceManaged from DescribeAddresses output.
+    status, response = transport.query("ec2", "DescribeAddresses", "2016-11-15")
+    if status != 200:
+        raise ValueError("Elastic IP inventory failed")
+    customer, uncertain = [], 0
+    for item in response.findall("{*}addressesSet/{*}item"):
+        manager = item.findtext("{*}serviceManaged", "").lower()
+        allocation = item.findtext("{*}allocationId")
+        if (manager == "alb" or not allocation or item.findtext("{*}publicIpv4Pool", "amazon") != "amazon"
+                or item.findtext("{*}customerOwnedIpv4Pool") or item.findtext("{*}carrierIp")):
+            continue
+        if manager:
+            uncertain += 1
+        else:
+            customer.append({"AllocationId": allocation, "Tags": [
+                {"Key": tag.findtext("{*}key"), "Value": tag.findtext("{*}value")}
+                for tag in item.findall("{*}tagSet/{*}item")]})
+    return customer, uncertain
+
+
 def network_inventory(host, resource, zone):
+    owner = "Name=owner-id,Values=" + host.account
     if resource == "vpcs":
-        return host.aws("ec2", "describe-vpcs", "--filters", "Name=owner-id,Values=" + host.account)["Vpcs"]
+        rows = host.aws("ec2", "describe-vpcs", "--filters", owner)["Vpcs"]
+        return [row for row in rows if row.get("OwnerId", host.account) == host.account], 0
     if resource == "internet-gateways":
-        return host.aws("ec2", "describe-internet-gateways")["InternetGateways"]
+        rows = host.aws("ec2", "describe-internet-gateways", "--filters", owner)["InternetGateways"]
+        return [row for row in rows if row.get("OwnerId", host.account) == host.account], 0
     if resource == "elastic-ips":
-        addresses = host.aws("ec2", "describe-addresses")["Addresses"]
-        return [address for address in addresses if address.get("PublicIpv4Pool", "amazon") == "amazon"]
+        return elastic_ip_inventory(network_transport(host))
     subnets = {row["SubnetId"] for row in host.aws("ec2", "describe-subnets", "--filters",
-               "Name=availability-zone,Values=" + zone)["Subnets"]}
+               "Name=availability-zone,Values=" + zone, owner)["Subnets"] if row.get("OwnerId", host.account) == host.account}
     gateways = host.aws("ec2", "describe-nat-gateways", "--filter",
                         "Name=state,Values=pending,available,deleting")["NatGateways"]
-    return [gateway for gateway in gateways
-            if gateway.get("AvailabilityMode", "zonal") == "zonal" and gateway.get("SubnetId") in subnets]
+    zonal, uncertain = [], 0
+    for gateway in gateways:
+        if gateway.get("State") not in {"pending", "available", "deleting"}:
+            continue
+        if gateway.get("AvailabilityMode") == "regional" or not gateway.get("SubnetId"):
+            # Regional gateways can count in zones they serve. Address
+            # placement is an advisory signal, since they can expand between checks.
+            addresses = gateway.get("NatGatewayAddresses") or [{}]
+            uncertain += any(address.get("AvailabilityZone") in {None, zone} for address in addresses)
+        elif gateway["SubnetId"] in subnets:
+            zonal.append(gateway)
+    return zonal, uncertain
+
+
+def network_transport(host):
+    if not host.gate.get("aws_transport"):
+        raise ValueError("guarded quota transport is unavailable")
+    return host.audit_guard.transport(host.config["profile"])
 
 
 def network_limit(transport, service, code):
@@ -252,23 +291,29 @@ def reusable_resource(resource, rows, state, deployment):
     return True
 
 
-def network_quota(resource, label, location, rows, measured, snapshot, deployment):
+def network_quota(resource, label, location, inventory, measured, snapshot, deployment):
     entry = {"id": "quota:" + resource, "ok": True, "detail": f"{label} in {location}: could not check capacity.",
              "remediation": "Check AWS Service Quotas and the controller's read permissions."}
-    if rows is None or measured is None:
+    if inventory is None or measured is None:
         return entry
+    rows, uncertain = inventory
     limit, applied = measured
     needed = 0 if snapshot is not None and reusable_resource(resource, rows, snapshot, deployment) else 1
     source = f"{limit:g}" if applied else f"{limit:g} (AWS default estimate)"
     detail = f"{label} in {location}: {len(rows)} of {source} in use."
+    if uncertain:
+        kind = "service-managed addresses" if resource == "elastic-ips" else "regional gateways"
+        detail += f" Additional usage from {kind} is uncertain."
     if snapshot is None:
         entry["detail"] = detail + " Could not check whether the runtime can reuse an existing resource."
         return entry
     shortage = needed > 0 and len(rows) + needed > limit
+    possible_shortage = needed > 0 and len(rows) + uncertain + needed > limit
     return {**entry, "ok": not (applied and shortage),
             "detail": detail + f" The runtime needs {needed} more.",
             "remediation": "Verify the applied limit, free capacity, or request an increase in AWS Service Quotas."
-                           if shortage else "Verify the applied limit in AWS Service Quotas." if not applied else ""}
+                           if shortage else "Verify available capacity in AWS Service Quotas."
+                           if possible_shortage or not applied else ""}
 
 
 def network_checks(make_host, deployment):
@@ -289,10 +334,7 @@ def network_checks(make_host, deployment):
     host = submit(make_host)
 
     def transport():
-        runner = host.result(timeout=remaining_request_time())
-        if not runner.gate.get("aws_transport"):
-            raise ValueError("guarded quota transport is unavailable")
-        return runner.audit_guard.transport(runner.config["profile"])
+        return network_transport(host.result(timeout=remaining_request_time()))
 
     state = submit(lambda: network_state(transport(), deployment))
     inventories = [submit(lambda resource: network_inventory(host.result(timeout=remaining_request_time()), resource, zone), item[0])

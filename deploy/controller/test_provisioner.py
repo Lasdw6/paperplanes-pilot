@@ -15,8 +15,9 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
+from xml.etree import ElementTree
 
-from fleet_diagnostics import candidate_for, checks, network_checks, state_backend, supported
+from fleet_diagnostics import candidate_for, checks, elastic_ip_inventory, network_checks, network_quota, state_backend, supported
 from aws_transport import request_deadline
 from cleanup_inventory import CONTROLLER_STACK_TAG, inspect_backend, live_inventory
 from delete_provisioner import JOURNAL_SCHEMA_VERSION, cleanup, journal_digest
@@ -251,6 +252,36 @@ class CleanupAws:
 
 
 class ProvisionerTests(unittest.TestCase):
+    def test_elastic_ip_capacity_excludes_alb_and_keeps_other_service_addresses_advisory(self):
+        transport = Mock()
+
+        def addresses(services):
+            root = ElementTree.Element("DescribeAddressesResponse")
+            rows = ElementTree.SubElement(root, "addressesSet")
+            for index, service in enumerate(services):
+                row = ElementTree.SubElement(rows, "item")
+                ElementTree.SubElement(row, "allocationId").text = f"allocation-{index}"
+                ElementTree.SubElement(row, "publicIpv4Pool").text = "byo-pool" if service == "byo" else "amazon"
+                if service:
+                    ElementTree.SubElement(row, "serviceManaged").text = service
+            transport.query.return_value = (200, root)
+            return elastic_ip_inventory(transport)
+
+        def preflight(services):
+            inventory = addresses(services)
+            return network_quota("elastic-ips", "Elastic IPs", "us-east-2", inventory, (5, True), {}, {})
+
+        live = preflight([None, None, "alb", "ALB", "alb", "alb"])
+        self.assertTrue(live["ok"])
+        self.assertEqual(live["detail"], "Elastic IPs in us-east-2: 2 of 5 in use. The runtime needs 1 more.")
+        mixed = preflight([None, None, "Alb", "byo", "nlb", "rnat", "rds"])
+        self.assertTrue(mixed["ok"])
+        self.assertIn("2 of 5 in use", mixed["detail"])
+        self.assertIn("service-managed addresses is uncertain", mixed["detail"])
+        self.assertIn("Verify available capacity", mixed["remediation"])
+        self.assertFalse(preflight([None] * 5 + ["alb", "rnat"])["ok"])
+        transport.query.assert_called_with("ec2", "DescribeAddresses", "2016-11-15")
+
     def test_pinned_provider_inventory_and_refresh_reads_are_allowed_in_each_phase(self):
         def policies(deployment):
             fixture = policy_fixture(deployment)
@@ -296,18 +327,25 @@ class ProvisionerTests(unittest.TestCase):
                 {"Key": "ppr.owner", "Value": deployment["owner"]}]
         vpc = {"VpcId": "saved-vpc", "Tags": tags, "CidrBlock": deployment["vpc_cidr"]}
         inventory = {
-            "describe-vpcs": {"Vpcs": [vpc, {}, {}, {}, {}]},
-            "describe-internet-gateways": {"InternetGateways": [{}] * 4},
-            "describe-addresses": {"Addresses": [{"PublicIpv4Pool": "amazon"}] * 4 + [{"PublicIpv4Pool": "byo"}]},
-            "describe-subnets": {"Subnets": [{"SubnetId": "selected"}]},
-            "describe-nat-gateways": {"NatGateways": [{"SubnetId": "selected"}, {"SubnetId": "other"},
-                {"AvailabilityMode": "regional", "SubnetId": "selected",
+            "describe-vpcs": {"Vpcs": [vpc, {}, {}, {}, {}, {"OwnerId": "another-account"}]},
+            "describe-internet-gateways": {"InternetGateways": [{}] * 4 + [{"OwnerId": "another-account"}]},
+            "describe-subnets": {"Subnets": [{"SubnetId": "selected"},
+                                              {"SubnetId": "shared", "OwnerId": "another-account"}]},
+            "describe-nat-gateways": {"NatGateways": [
+                {"SubnetId": "selected", "State": "available"}, {"SubnetId": "other", "State": "pending"},
+                {"SubnetId": "selected", "State": "deleting"}, {"SubnetId": "selected", "State": "deleted"},
+                {"SubnetId": "selected", "State": "failed"}, {"SubnetId": "shared", "State": "available"},
+                {"AvailabilityMode": "regional", "SubnetId": "selected", "State": "available",
                  "NatGatewayAddresses": [{"AvailabilityZone": "us-east-2b"}]}]},
         }
         host.aws.side_effect = lambda _service, operation, *_args: inventory[operation]
         snapshot = {"version": 4, "resources": []}
         applied = lambda: (200, {}, b'{"Quota":{"Value":5}}')
         transport = host.audit_guard.transport.return_value
+        transport.query.return_value = (200, ElementTree.fromstring(
+            "<DescribeAddressesResponse><addressesSet>" +
+            "".join(f"<item><allocationId>allocation-{index}</allocationId></item>" for index in range(4)) +
+            "</addressesSet></DescribeAddressesResponse>"))
 
         def dispatch(service, method, path, headers, body):
             if service == "s3":
@@ -321,9 +359,13 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual([result["ok"] for result in results], [False, True, True, True])
         self.assertIn("5 of 5 in use. The runtime needs 1 more.", results[0]["detail"])
         self.assertIn("request an increase", results[0]["remediation"])
+        self.assertIn("Internet gateways in us-east-2: 4 of 5", results[1]["detail"])
         self.assertIn("Elastic IPs in us-east-2: 4 of 5", results[2]["detail"])
-        self.assertIn("NAT gateways in us-east-2b: 1 of 5", results[3]["detail"])
-        host.aws.assert_any_call("ec2", "describe-subnets", "--filters", "Name=availability-zone,Values=us-east-2b")
+        self.assertIn("NAT gateways in us-east-2b: 2 of 5", results[3]["detail"])
+        self.assertIn("regional gateways is uncertain", results[3]["detail"])
+        host.aws.assert_any_call("ec2", "describe-internet-gateways", "--filters", "Name=owner-id,Values=fixture-account")
+        host.aws.assert_any_call("ec2", "describe-subnets", "--filters", "Name=availability-zone,Values=us-east-2b",
+                                 "Name=owner-id,Values=fixture-account")
         host.aws.assert_any_call("ec2", "describe-nat-gateways", "--filter", "Name=state,Values=pending,available,deleting")
         instance = {"index_key": 0, "attributes": {"id": "saved-vpc"}}
         snapshot["resources"] = [{"mode": "managed", "module": "module.host", "type": "aws_vpc", "name": "host",
@@ -336,6 +378,27 @@ class ProvisionerTests(unittest.TestCase):
         del instance["status"]
         vpc["Tags"] = []
         self.assertFalse(network_checks(lambda: host, deployment)[0]["ok"])
+        vpc["Tags"] = tags
+        saved = [
+            ("aws_internet_gateway", "host", {"id": "saved-gateway"}),
+            ("aws_eip", "nat", {"id": "allocation-0"}),
+            ("aws_nat_gateway", "host", {"id": "saved-nat", "subnet_id": "selected"}),
+        ]
+        snapshot["resources"].extend(
+            {"mode": "managed", "module": "module.host", "type": kind, "name": name,
+             "instances": [{"index_key": 0, "attributes": attributes}]} for kind, name, attributes in saved)
+        inventory["describe-internet-gateways"]["InternetGateways"][0] = {
+            "InternetGatewayId": "saved-gateway", "Attachments": [{"VpcId": "saved-vpc"}], "Tags": tags,
+        }
+        inventory["describe-nat-gateways"]["NatGateways"][0].update(
+            NatGatewayId="saved-nat", VpcId="saved-vpc", NatGatewayAddresses=[{"AllocationId": "allocation-0"}], Tags=tags)
+        _, addresses = transport.query.return_value
+        tag_set = ElementTree.SubElement(addresses.find("addressesSet/item"), "tagSet")
+        for tag in tags:
+            element = ElementTree.SubElement(tag_set, "item")
+            ElementTree.SubElement(element, "key").text = tag["Key"]
+            ElementTree.SubElement(element, "value").text = tag["Value"]
+        self.assertTrue(all("The runtime needs 0 more." in row["detail"] for row in network_checks(lambda: host, deployment)))
 
     def test_network_preflight_falls_back_to_default_and_isolates_slow_and_failed_reads(self):
         deployment = {"name": "fixture", "owner": "owner", "account_id": "fixture", "region": "us-east-2",
@@ -344,7 +407,6 @@ class ProvisionerTests(unittest.TestCase):
         host.aws.side_effect = lambda _service, op, *_args: {
             "describe-vpcs": {"Vpcs": [{}] * 5},
             "describe-internet-gateways": {"InternetGateways": [{}] * 5},
-            "describe-addresses": {"Addresses": []},
             "describe-subnets": {"Subnets": []},
             "describe-nat-gateways": {"NatGateways": []},
         }[op]
@@ -367,6 +429,7 @@ class ProvisionerTests(unittest.TestCase):
             return 200, {}, b'{"Quota":{"Value":5}}'
 
         host.audit_guard.transport.return_value.dispatch.side_effect = dispatch
+        host.audit_guard.transport.return_value.query.return_value = (200, ElementTree.fromstring("<DescribeAddressesResponse/>"))
         start = time.monotonic()
         try:
             with patch("fleet_diagnostics.NETWORK_CHECK_TIMEOUT", 0.25):
