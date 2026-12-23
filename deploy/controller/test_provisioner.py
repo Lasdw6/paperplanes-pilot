@@ -422,7 +422,7 @@ class ProvisionerTests(unittest.TestCase):
         }[op]
         locked = UNLOCKED_STATE.replace(b"</ListBucketResult>", b"<Contents><Key>state.tflock</Key></Contents></ListBucketResult>")
 
-        for case in ("seed", "read-error", "corrupt", "locked-at-start", "locked-at-end", "new-version"):
+        for case in ("seed", "stable", "read-error", "corrupt", "locked-at-start", "locked-at-end", "new-version"):
             with self.subTest(case=case):
                 lock_reads = 0
 
@@ -436,15 +436,16 @@ class ProvisionerTests(unittest.TestCase):
                         return 200, {}, locked if active else UNLOCKED_STATE
                     if method == "HEAD":
                         return 200, {"x-amz-version-id": "changed" if case == "new-version" else "stable"}, b""
-                    return (403 if case == "read-error" else 200, {"x-amz-version-id": "stable"},
-                            b"corrupt" if case == "corrupt" else b"")
+                    state_data = {"seed": b"", "corrupt": b"corrupt"}.get(case, b'{"version":4,"resources":[]}')
+                    return 403 if case == "read-error" else 200, {"x-amz-version-id": "stable"}, state_data
 
                 transport = host.audit_guard.transport.return_value
                 transport.dispatch.side_effect = dispatch
                 transport.query.return_value = (200, ElementTree.fromstring("<DescribeAddressesResponse/>"))
                 vpcs = network_checks(lambda: host, deployment)[0]
-                self.assertIs(vpcs["ok"], case != "seed")
-                self.assertIn("needs 1 more" if case == "seed" else "Could not check whether", vpcs["detail"])
+                available = case in {"seed", "stable"}
+                self.assertIs(vpcs["ok"], not available)
+                self.assertIn("needs 1 more" if available else "Could not check whether", vpcs["detail"])
 
     def test_network_preflight_falls_back_to_default_and_isolates_slow_and_failed_reads(self):
         deployment = {"name": "fixture", "owner": "owner", "account_id": "fixture", "region": "us-east-2",
