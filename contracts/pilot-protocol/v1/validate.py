@@ -53,6 +53,12 @@ snapshot, delta = messages["inventory_snapshot"], messages["inventory_delta"]
 assert snapshot["sequence"] == delta["base_sequence"] == messages["ready"]["inventory_sequence"]
 assert delta["sequence"] == snapshot["sequence"] + 1
 
+measured = messages["inventory_snapshot_with_capacity"]
+assert "hosted.capacity.v1" in hello["capabilities"] and "hosted.capacity.v1" in ack["capabilities"]
+assert "capacity" not in snapshot
+assert set(measured["capacity"]) == set(measured["headroom"])
+assert all(measured["headroom"][key] <= total for key, total in measured["capacity"].items())
+
 v0_messages = read(V0 / "conformance.json")
 for message in v0_messages["pilot"] + v0_messages["console"]:
     kind = message["type"].split("_", 1)[0]

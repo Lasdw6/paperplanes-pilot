@@ -1,4 +1,5 @@
 mod authority;
+pub(crate) mod capacity;
 mod enrollment;
 pub(crate) mod health;
 pub(crate) mod operations;
@@ -9,8 +10,9 @@ mod state_authorization;
 pub use enrollment::EnrollmentError;
 use enrollment::{Enrollment, verified_claims};
 use pilot_link::{
-    BACKUP_CAPABILITY, Cancellation, HEALTH_CAPABILITY, HostAuthorityChallenge, HostedHello,
-    HostedOp, HostedOutcome, HostedRequest, OPERATIONS_CAPABILITY,
+    BACKUP_CAPABILITY, CAPACITY_CAPABILITY, Cancellation, HEALTH_CAPABILITY,
+    HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
+    OPERATIONS_CAPABILITY,
 };
 use pilot_proto::{ErrorCode, Identity, MAX_SAFE_JSON_INTEGER, Op, Params, unix_ms};
 use reqwest::{Method, StatusCode};
@@ -48,6 +50,7 @@ const CAPABILITIES: &[&str] = &[
     pilot_link::SIGNER_FENCE_CAPABILITY,
     HEALTH_CAPABILITY,
     BACKUP_CAPABILITY,
+    CAPACITY_CAPABILITY,
     OPERATIONS_CAPABILITY,
 ];
 
@@ -375,6 +378,7 @@ impl Hosted {
         sequence: u64,
         runtime_healthy: bool,
         active: u64,
+        capacity: Option<capacity::Report>,
     ) -> Value {
         let now = time::OffsetDateTime::now_utc()
             .format(&time::format_description::well_known::Rfc3339)
@@ -387,7 +391,7 @@ impl Hosted {
             .ok()
             .and_then(|file| file.get().map(|state| state.draining))
             .unwrap_or(true);
-        json!({
+        let mut report = json!({
             "type": "host.inventory.report",
             "kind": "snapshot",
             "host_id": self.enrollment.host_id,
@@ -408,7 +412,16 @@ impl Hosted {
                 "disk_bytes": 0
             },
             "active_reservations": active,
-        })
+        });
+        if healthy && let Some(capacity) = capacity {
+            report["capacity"] = json!(capacity.capacity);
+            report["headroom"] = json!(capacity.headroom);
+        }
+        report
+    }
+
+    pub(crate) async fn capacity(&self) -> Option<capacity::Report> {
+        capacity::read(&self.runtime).await
     }
 
     pub(crate) fn active_signer_set(&self) -> Option<String> {

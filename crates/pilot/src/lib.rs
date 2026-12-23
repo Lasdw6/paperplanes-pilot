@@ -551,12 +551,20 @@ impl<R: Runtime> Handler for Pilot<R> {
         epoch: u64,
         sequence: u64,
         health: Option<pilot_link::HealthReport>,
+        capacity: bool,
     ) -> Result<Value, HandlerError> {
         let hosted = self.hosted.as_ref().ok_or(HandlerError)?;
-        let (_, active, runtime_health) = tokio::join!(
+        let (_, active, runtime_health, capacity) = tokio::join!(
             hosted.prepare_data(),
             self.runtime.list_sandboxes(),
             self.runtime.health(),
+            async {
+                if capacity {
+                    hosted.capacity().await
+                } else {
+                    None
+                }
+            },
         );
         let active = active.ok().map(|items| {
             items
@@ -569,6 +577,7 @@ impl<R: Runtime> Handler for Pilot<R> {
             sequence,
             runtime_health.is_ok() && active.is_some(),
             active.unwrap_or_default(),
+            capacity,
         );
         if let Some(health) = health {
             report["telemetry"] = hosted::health::report(health, runtime_health.is_ok(), active);

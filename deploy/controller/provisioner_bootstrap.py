@@ -130,9 +130,14 @@ def configure_installation(config, bundle, pins, aws_home):
     write_json(passkeys, [registration])
     run("/usr/local/bin/pilot", "check-fleet-trust", "--trust", str(passkeys))
     trust = base64.b64decode(config["host_trust"], validate=True)
-    atomic_write(link_trust, trust)
     if digest(trust) != config["host_trust_sha256"]:
         raise ValueError("runtime trust does not match the owner-reviewed fingerprint")
+    slots = json.loads(trust).get("max_sandboxes")
+    # Keep these bounds aligned with the bundled Terraform deployment contract.
+    if (type(slots) is not int or not 1 <= slots <= 16
+            or pins["deployment"].get("sandbox_volume_gib", 128) < slots * 4 + 16):
+        raise ValueError("runtime trust sandbox limit exceeds the deployment bounds")
+    atomic_write(link_trust, trust)
 
     account, region, name = (config[key] for key in ("aws_account", "region", "name"))
     aws = aws_home / ".aws"
@@ -148,6 +153,7 @@ def configure_installation(config, bundle, pins, aws_home):
 
     deployment = pins["deployment"] | {
         "name": name, "owner": config["console_account"], "account_id": account, "region": region,
+        "max_sandboxes": slots,
         "instance_type": config["instance_type"], "virtualization": config["virtualization"], "vpc_cidr": config["vpc_cidr"],
         "ami_id": pins["runtime_amis"][region], "ssh_public_key": ssh_public_key,
         "availability_zones": config["zones"].split(","),

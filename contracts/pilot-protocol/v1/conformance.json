@@ -19,7 +19,8 @@
         "hosted.signers.v1",
         "hosted.usage.v1",
         "hosted.customer_binding.v1",
-        "future.feature.v5"
+        "future.feature.v5",
+        "hosted.capacity.v1"
       ],
       "runtime_contract_revision": "bdc863237429a74bfb66d07bfd24c2e756e0073c",
       "reconciliation_nonce": "10000000-0000-4000-8000-000000000001",
@@ -40,7 +41,8 @@
         "hosted.customer_delete.v1",
         "hosted.signers.v1",
         "hosted.usage.v1",
-        "hosted.customer_binding.v1"
+        "hosted.customer_binding.v1",
+        "hosted.capacity.v1"
       ],
       "create_credit": 4,
       "usage_event_credit": 32,
@@ -154,6 +156,65 @@
       "last_unavailable_sequence": 9,
       "from_at": "2026-12-03T18:50:00Z",
       "to_at": "2026-12-03T19:10:00Z"
+    },
+    "inventory_snapshot_with_capacity": {
+      "type": "host.inventory.report",
+      "host_id": "host-1",
+      "session_epoch": 3,
+      "kind": "snapshot",
+      "sequence": 1,
+      "observed_at": "2026-12-03T17:59:50Z",
+      "incarnation": "boot-1",
+      "placement": {
+        "region": "us-east-2",
+        "zone": "us-east-2a",
+        "labels": {
+          "network": "ci"
+        }
+      },
+      "endpoint": {
+        "data_origin": "https://h1.sandboxes.example.net",
+        "ready": true,
+        "certificate_expires_at": "2027-01-03T00:00:00Z"
+      },
+      "profiles": [
+        {
+          "profile_id": "agent",
+          "profile_revision": "rev-1",
+          "lease_policy": {
+            "default_seconds": 1800,
+            "maximum_seconds": 14400
+          },
+          "resources": {
+            "slots": 1,
+            "cpu_millis": 1000,
+            "memory_bytes": 536870912,
+            "disk_bytes": 1073741824
+          },
+          "warm_slots": 1,
+          "binding_tier": "hosted",
+          "data_operations": [
+            "exec",
+            "files:read"
+          ]
+        }
+      ],
+      "health": "ready",
+      "draining": false,
+      "clock_skew_ms": -22,
+      "headroom": {
+        "slots": 6,
+        "cpu_millis": 6000,
+        "memory_bytes": 8000000000,
+        "disk_bytes": 72000000000
+      },
+      "active_reservations": 0,
+      "capacity": {
+        "slots": 8,
+        "cpu_millis": 8000,
+        "memory_bytes": 12000000000,
+        "disk_bytes": 80000000000
+      }
     }
   },
   "runtime_forwarding": {

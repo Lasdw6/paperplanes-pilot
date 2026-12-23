@@ -138,7 +138,8 @@
         "hosted.authority_proof.v1",
         "hosted.health.v1",
         "hosted.operations.v1",
-        "hosted.backup.v1"
+        "hosted.backup.v1",
+        "hosted.capacity.v1"
       ]
     },
     "Hello": {
@@ -1431,6 +1432,9 @@
           "type": "integer",
           "minimum": -9007199254740991,
           "maximum": 9007199254740991
+        },
+        "capacity": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Resources"
         },
         "headroom": {
           "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Resources"

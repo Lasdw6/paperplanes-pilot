@@ -334,6 +334,38 @@ authoritative parent must have no remaining delegation for that hostname,
 including on resume. Each Console status read retries temporary connection and
 service failures for up to two minutes, respecting `Retry-After`.
 
+## Guided host capacity
+
+The controller reads `max_sandboxes` from the Console's digest-verified
+`HostedTrust` document. The selected instance type and that limit travel
+through the controller deployment manifest to Terraform, the runtime server,
+and the host Pilot configuration. The bundled Terraform contract allows
+1 through 16 sandboxes and requires a sandbox volume of at least
+`4 * max_sandboxes + 16` GiB. The pinned `agent` profile also caps
+admission at 16 per node. The warm pool size controls prelaunching, and
+Firecracker has 4,096 network slots per host. Pilot's 60 requests/minute
+policy applies to legacy RPCs. The hosted gateway and runtime separately
+limit create concurrency. The runtime retains disk commitments after
+sandbox retirement until authorized deletion. The node's default disk
+bandwidth policy sizes each sandbox's share for four active sandboxes.
+At higher density, provisioned EBS bandwidth and IOPS still bound
+aggregate performance.
+
+Use a controller bundle with this trust passthrough before the Console
+chooses limits that differ from the published defaults. Existing enrolled
+servers retain their configured ceilings. Measured capacity becomes
+available once the runtime implements `GET /hosted/v1/capacity`, the Console
+acknowledges `hosted.capacity.v1`, and Pilot supports both. Either host
+component can be upgraded first. Pilot uses legacy inventory for older
+runtime or Console versions.
+
+The currently published setup files are:
+
+| File | Published identity | Version ID |
+| --- | --- | --- |
+| Controller template | `templates/v0.1.0-alpha.7/1abead20dfc425383efc1b8d7334af654ef9de4c19d01cb03ffffef49e1e0afa/controller.json` | `liCC9L1nV8dMZqvrtwWkYA_Y3xI00C6w` |
+| Controller bundle | SHA-256 `d30ed01d041b8d059aef05dfba18b6146a1e2995d5bd556dbc8ef407f5a7dcf9` | `0l3zYlCwV5Wm9SMN.1ybzletOCqLClHw` |
+
 ## Build a release
 
 Pilot `v0.1.0-alpha.7` must pass the release reliability gate and be publicly

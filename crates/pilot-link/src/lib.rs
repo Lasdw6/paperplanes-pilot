@@ -38,9 +38,9 @@ use x509_parser::{extensions::GeneralName, prelude::*};
 mod hosted;
 mod renewal;
 pub use hosted::{
-    BACKUP_CAPABILITY, HEALTH_CAPABILITY, HealthReport, HostAuthorityChallenge, HostedHello,
-    HostedOp, HostedOutcome, HostedRequest, OPERATIONS_CAPABILITY, SIGNER_FENCE_CAPABILITY,
-    SIGNER_REPORT_CAPABILITY,
+    BACKUP_CAPABILITY, CAPACITY_CAPABILITY, HEALTH_CAPABILITY, HealthReport,
+    HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
+    OPERATIONS_CAPABILITY, SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -375,6 +375,7 @@ pub trait Handler: Sync {
         _epoch: u64,
         _sequence: u64,
         _health: Option<HealthReport>,
+        _capacity: bool,
     ) -> Result<Value, HandlerError> {
         Err(HandlerError)
     }
@@ -1059,10 +1060,13 @@ async fn session<'a>(
             operations: session.has_capability(OPERATIONS_CAPABILITY),
             recovery: session.has_capability(BACKUP_CAPABILITY),
         });
+    let capacity = hosted
+        .as_ref()
+        .is_some_and(|session| session.has_capability(CAPACITY_CAPABILITY));
     let mut report = hosted
         .as_ref()
         .filter(|session| session.supports(HostedOp::List))
-        .map(|session| handler.hosted_report(session.epoch, 1, health));
+        .map(|session| handler.hosted_report(session.epoch, 1, health, capacity));
 
     loop {
         tokio::select! {
@@ -1071,7 +1075,7 @@ async fn session<'a>(
             _ = ingress_tick.tick() => ingress.finish_window(handler)?,
             _ = tick.tick() => {
                 if let Some(session) = &hosted && session.supports(HostedOp::List) && report.is_none() {
-                    report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health));
+                    report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity));
                 }
                 if let Some((_, sent)) = heartbeat {
                     if Instant::now() - sent >= HEARTBEAT_TIMEOUT {

@@ -1,5 +1,6 @@
 """Offline checks for the rendered v2 controller and its diagnostics."""
 import ast
+import base64
 from contextlib import nullcontext
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
@@ -33,7 +34,8 @@ from delete_provisioner import (
     JOURNAL_SCHEMA_VERSION, cleanup, console_teardown, console_teardown_status, journal_digest,
     main as delete_provisioner,
 )
-from fleet_gate import Gate, digest, encoded, write
+from fleet_gate import Gate, deployment_for, digest, encoded, write
+from fleet_host import Host
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
 import provisioner_bootstrap
@@ -294,6 +296,63 @@ class CleanupAws:
 
 
 class ProvisionerTests(unittest.TestCase):
+    def test_guided_limits_follow_the_reviewed_trust_for_both_instance_sizes(self):
+        config = {key: "fixture" for key in (
+            "aws_account", "console_account", "attempt", "state_bucket", "runtime_boundary", "zone_id",
+            "stack_arn", "teardown_parameter", "host_document", "ami_owners", "audit_log",
+        )}
+        config.update(region="us-east-2", name="fixture-host", virtualization="nested",
+                      vpc_cidr="10.50.0.0/16", zones="us-east-2a,us-east-2b", hostname="sandbox.example",
+                      endpoint_mode="byo", applies_per_hour="2", mutations_per_minute="10",
+                      origin="https://console.example")
+        config.update({phase + "_role": "role/fixture" for phase in ("plan", "bootstrap", "apply", "teardown", "host")})
+        config["approval_passkey"] = base64.b64encode(json.dumps({
+            "format": "paperplanes.passkey-registration.v1", "credential_id": "fixture",
+            "public_key_cose": "fixture", "rp_id": "fixture", "origin": "https://console.example",
+        }).encode()).decode()
+        pins = PINS | {"profile_ref": "agent@1", "starter_profile": None,
+                       "module_commit": "a" * 40, "aws_transport": {}}
+        pins["deployment"] = pins["deployment"] | {
+            "max_sandboxes": 3, "sandbox_volume_gib": 128, "host_count": 1,
+            "build_digest": "sha256:" + "a" * 64, "profile_revision": "sha256:" + "b" * 64,
+        }
+        trust = {"account_id": config["console_account"], "host_id": config["name"],
+                 "data_origin": "https://sandbox.example", "placement": {"region": config["region"], "zone": "us-east-2a"},
+                 "profiles": [{"profile_revision": "sha256-" + "b" * 64}]}
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            for instance, slots in (("c8i.2xlarge", 8), ("c8i.4xlarge", 16)):
+                with self.subTest(instance=instance), patch.object(provisioner_bootstrap, "CONF", root), \
+                        patch.object(provisioner_bootstrap, "run", return_value=b"fixture-public-key"), \
+                        patch.object(provisioner_bootstrap.os, "fchown"), \
+                        patch.object(provisioner_bootstrap.os, "chown"):
+                    raw_trust = json.dumps(trust | {"max_sandboxes": slots}).encode()
+                    config.update(instance_type=instance, host_trust=base64.b64encode(raw_trust).decode(),
+                                  host_trust_sha256=digest(raw_trust))
+                    document, host_config, manifest = provisioner_bootstrap.configure_installation(config, root, pins, root)
+                    local = json.loads(manifest.read_text())["deployment"]
+                    self.assertEqual((local["instance_type"], local["max_sandboxes"]), (instance, slots))
+
+                    revision = {
+                        "aws": {"aws_account_id": local["account_id"], "stack_arn": config["stack_arn"]},
+                        "host": {"region": local["region"], "instance": instance, "market": "on-demand",
+                                 "type": "nested", "count": 1, "zones": local["availability_zones"]},
+                        "network": {"mode": "new-vpc", "egress": "nat", "vpcCidr": local["vpc_cidr"]},
+                        "endpoint": {"mode": "public", "clientReachable": True, "domain": config["hostname"]},
+                        "blockers": [], "awsChecksConfirmed": True,
+                        "mappings": [{"imageDigest": local["build_digest"], "profile": "agent@1", "peak": slots}],
+                    }
+                    self.assertEqual(deployment_for(revision, document)["deployment"], local)
+                    host = Host.__new__(Host)
+                    host.config, host.gate, host.deployment, host.region = host_config, document, local, local["region"]
+                    with patch("fleet_host.protected", return_value=Path(host_config["trust_file"]).read_text()):
+                        self.assertEqual(json.loads(host.trust()[0])["max_sandboxes"], slots)
+                    self.assertIn(f"max_concurrent_sandboxes = {slots}\n", host.pilot_config("fixture", "wss://console.example/pilot", ""))
+                    revision["mappings"][0]["peak"] += 1
+                    with self.assertRaises(ValueError):
+                        deployment_for(revision, document)
+
+
     def test_cleanup_cli_rejects_scoped_tokens_in_arguments(self):
         args = ["--profile", "customer", "--stack-arn", "fixture"]
         with (patch("delete_provisioner.shutil.which", return_value=None) as which,
