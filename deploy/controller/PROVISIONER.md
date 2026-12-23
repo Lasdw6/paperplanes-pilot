@@ -284,6 +284,9 @@ Review and clean up the runtime resources in the customer account before
 removing the provisioner stack. Once the tagged inventory is empty, use the
 same reviewed stack ARN and append `--abandoned-fleet` to the cleanup command.
 Use **Get AWS cleanup command** for the exact stack ARN and a scoped credential.
+For an archived installation, first open its exact stack in CloudFormation.
+Confirm in Servers that the stack still exists to get the command. When AWS
+shows the stack was deleted, confirm deletion in Servers to finish the entry.
 Operators can set `PPR_CONSOLE_ORIGIN` and `PPR_ACCESS_KEY`. The console must confirm approved
 abandonment for the exact stack. The tool checks tagged inventory and looks up
 recorded IDs directly using versioned Terraform state and the controller's
@@ -316,14 +319,20 @@ If cleanup stops before the purge, rerun it with the same output path. Cleanup
 can continue when the journal schema is supported, the S3 version history
 matches, and all saved identities pass live inventory. The journal digest
 binds the runtime, attachment, and stack identities to the backend version
-fingerprint. A missing journal requires manual review when the controller
+fingerprint. The tool also checkpoints a verified empty bucket. If interrupted
+after that checkpoint and before CloudFormation starts deleting the stack,
+rerun with the same output path. The tool verifies that the same bucket is
+still empty, the same controller is stopped, and the saved resources pass
+live inventory. An interrupted purge before its checkpoint needs manual review.
+A missing journal requires manual review when the controller
 is no longer running or pending, or CloudFormation shows a deletion. An
 older or unknown schema or a digest mismatch also requires manual review. If the controller still exists, the
 tool runs live discovery again and reports what it finds. Preserve the
 original journal and surviving AWS evidence. Managed DNS mode, hostname and
 zone come from CloudFormation. The Console must confirm clearance and the
 authoritative parent must have no remaining delegation for that hostname,
-including on resume.
+including on resume. Each Console status read retries temporary connection and
+service failures for up to two minutes, respecting `Retry-After`.
 
 ## Build a release
 

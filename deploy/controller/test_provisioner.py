@@ -25,7 +25,10 @@ from fleet_diagnostics import Handler, candidate_for, checks, elastic_ip_invento
 from aws_guard import GuardDenied
 from aws_transport import request_deadline
 from cleanup_inventory import CONTROLLER_STACK_TAG, inspect_backend, live_inventory
-from delete_provisioner import JOURNAL_SCHEMA_VERSION, cleanup, console_teardown_status, journal_digest, main as delete_provisioner
+from delete_provisioner import (
+    JOURNAL_SCHEMA_VERSION, cleanup, console_teardown, console_teardown_status, journal_digest,
+    main as delete_provisioner,
+)
 from fleet_gate import Gate, digest, encoded, write
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
@@ -347,17 +350,55 @@ class ProvisionerTests(unittest.TestCase):
             worker.start()
             try:
                 env = {"HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}"}
-                with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(ValueError, "could not be reached"):
+                with (patch.dict(os.environ, env, clear=True),
+                      patch("delete_provisioner.CONSOLE_RETRY_SECONDS", 2),
+                      self.assertRaisesRegex(ValueError, "could not be reached")):
                     console_teardown_status(origin, "fixture", "attempt", "installation")
                 self.assertEqual(connects, [("console.example.test:443", None)])
                 with (patch.dict(os.environ, {**env, "NO_PROXY": "console.example.test"}, clear=True),
                       patch("socket.create_connection", side_effect=OSError) as connect,
+                      patch("delete_provisioner.CONSOLE_RETRY_SECONDS", 2),
                       self.assertRaisesRegex(ValueError, "could not be reached")):
                     console_teardown_status(origin, "fixture", "attempt", "installation")
                 self.assertEqual(connect.call_args.args[0], ("console.example.test", 443))
             finally:
                 server.shutdown()
                 worker.join()
+
+    def test_cleanup_status_retries_transport_and_busy_responses_but_not_definite_failures(self):
+        origin = "https://console.example.test"
+        with (patch("delete_provisioner.build_opener") as build,
+              patch("delete_provisioner.time.sleep") as pause,
+              patch("sys.stderr", new=io.StringIO()) as stderr):
+            fetch = build.return_value.open
+            response = Mock()
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            response.read.return_value = (
+                b'{"attempt_id":"fixture","installation":"installation","ready":false,'
+                b'"parent_delegation_clear_deadline":"2000-01-01T00:00:00Z"}'
+            )
+            fetch.side_effect = [
+                TimeoutError(),
+                HTTPError(origin, 429, "", {"Retry-After": "7"}, None),
+                HTTPError(origin, 502, "", {}, None),
+                HTTPError(origin, 503, "", {}, None),
+                HTTPError(origin, 504, "", {}, None),
+                response,
+            ]
+            with self.assertRaisesRegex(ValueError, "has not confirmed parent delegation clearance"):
+                console_teardown(origin, "fixture", "fixture", "installation")
+            self.assertEqual(fetch.call_count, 6)
+            self.assertEqual([args.args[0] for args in pause.call_args_list], [2, 7, 8, 10, 10])
+            self.assertIn("Retrying", stderr.getvalue())
+            for status in (401, 403, 404):
+                fetch.reset_mock()
+                pause.reset_mock()
+                fetch.side_effect = HTTPError(origin, status, "", {}, None)
+                with self.assertRaisesRegex(ValueError, str(status)):
+                    console_teardown_status(origin, "fixture", "fixture", "installation")
+                fetch.assert_called_once()
+                pause.assert_not_called()
 
     def test_elastic_ip_capacity_excludes_alb_and_keeps_other_service_addresses_advisory(self):
         transport = Mock()
@@ -1266,6 +1307,69 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("clearance", actions[actions.index("delete-objects"):actions.index("delete-stack")])
         self.assertIn("clearance", actions[actions.index("delete-stack") + 1:])
         self.assertEqual(actions.count("get-resources"), 4)
+
+    def test_cleanup_retries_console_after_purge_and_can_resume_the_saved_checkpoint(self):
+        for resume in (False, True):
+            with (self.subTest(resume=resume), tempfile.TemporaryDirectory() as scratch,
+                  patch("builtins.input") as confirmation,
+                  patch("delete_provisioner.build_opener") as build,
+                  patch("delete_provisioner.shutil.which", return_value="/usr/bin/dig"),
+                  patch("delete_provisioner.CONSOLE_RETRY_SECONDS", 5),
+                  patch("delete_provisioner.time.monotonic") as monotonic,
+                  patch("delete_provisioner.time.sleep") as pause):
+                fixture = CleanupAws("managed")
+                output = Path(scratch) / "audit.json"
+                journal = output.with_suffix(".json.pending")
+                confirmation.return_value = fixture.arn
+                elapsed = [0]
+                monotonic.side_effect = lambda: elapsed[0]
+                pause.side_effect = lambda seconds: elapsed.__setitem__(0, elapsed[0] + seconds)
+                response = Mock()
+                response.__enter__ = Mock(return_value=response)
+                response.__exit__ = Mock(return_value=False)
+                response.read.return_value = json.dumps({
+                    "attempt_id": fixture.attempt, "installation": fixture.name, "ready": True,
+                    "hostname": fixture.hostname, "parent_delegation_clear_deadline": "2000-01-01T00:00:00Z",
+                }).encode()
+                outage = [0]
+
+                def status(request, timeout):
+                    if fixture.status != "DELETE_COMPLETE" and not fixture.marker and not any(fixture.snapshots.values()):
+                        self.assertTrue(json.loads(journal.read_text())["backend_purged"])
+                        outage[0] += 1
+                        if resume or outage[0] == 1:
+                            fixture.events.append(("console", "unavailable"))
+                            raise TimeoutError()
+                    return response
+
+                fetch = build.return_value.open
+                fetch.side_effect = status
+                with (patch("delete_provisioner.aws", side_effect=fixture),
+                      patch("delete_provisioner.assert_parent_delegation_removed", side_effect=fixture.authoritative)):
+                    def run():
+                        cleanup("fixture", fixture.arn, output, "https://console.example", "fixture")
+
+                    if resume:
+                        with self.assertRaisesRegex(ValueError, "could not be reached"):
+                            run()
+                        self.assertNotIn("delete-stack", fixture.actions())
+                        fetch.side_effect = None
+                        fetch.return_value = response
+                        fixture.events.clear()
+                        fixture.controller_state = "running"
+                        with self.assertRaisesRegex(ValueError, "controller stopped"):
+                            run()
+                        fixture.controller_state = "stopped"
+                        fixture.old_markers.add(fixture.state_key)
+                        with self.assertRaisesRegex(ValueError, "bucket must still be empty"):
+                            run()
+                        fixture.old_markers.clear()
+                    run()
+                self.assertGreater(outage[0], 0)
+                self.assertLessEqual(fixture.actions().count("delete-objects"), 0 if resume else 1)
+                self.assertIn("clearance", fixture.actions()[fixture.actions().index("delete-stack") + 1:])
+                self.assertTrue(output.exists())
+                self.assertFalse(journal.exists())
 
     def test_abandoned_byo_checks_console_and_reports_exact_iam_and_route53_resources(self):
         fixture = CleanupAws()

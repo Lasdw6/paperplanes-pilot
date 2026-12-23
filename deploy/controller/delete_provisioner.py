@@ -2,6 +2,8 @@
 """Remove a v2 connection after its independently approved fleet teardown."""
 import argparse
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 import json
 import os
 from pathlib import Path
@@ -9,7 +11,9 @@ import re
 import shutil
 import ssl
 import subprocess
-from urllib.error import HTTPError
+import sys
+import time
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPSHandler, Request, build_opener
 
@@ -24,6 +28,8 @@ from managed_dns import assert_parent_delegation_removed
 
 
 JOURNAL_SCHEMA_VERSION = 2
+CONSOLE_RETRY_SECONDS = 120
+CONSOLE_RETRYABLE_STATUS = {429, 502, 503, 504}
 
 
 def subprocess_environment():
@@ -37,6 +43,54 @@ def aws(profile, region, *command):
     return json.loads(result.stdout or "null")
 
 
+def retry_after(value):
+    if not value:
+        return 0
+    try:
+        value = value.strip()
+        if re.fullmatch(r"[0-9]+", value):
+            return int(value) if len(value) <= 10 else CONSOLE_RETRY_SECONDS
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0, (when - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def read_console_status(opener, request):
+    deadline = time.monotonic() + CONSOLE_RETRY_SECONDS
+    backoff = 2
+    notified = False
+    while True:
+        minimum_wait = 0
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("The Console teardown status retry window expired.")
+            with opener.open(request, timeout=min(20, remaining)) as response:
+                return response.read(8193)
+        except HTTPError as error:
+            message = f"Console teardown status is unavailable (HTTP {error.code})."
+            minimum_wait = retry_after(error.headers.get("Retry-After")) if error.headers else 0
+            error.close()
+            if error.code not in CONSOLE_RETRYABLE_STATUS:
+                raise ValueError(message) from None
+        except (OSError, HTTPException) as error:
+            message = "Console teardown status could not be reached."
+            reason = error.reason if isinstance(error, URLError) else error
+            if isinstance(reason, ssl.SSLError) and not isinstance(reason, ssl.SSLEOFError):
+                raise ValueError(message) from None
+        wait = max(backoff, minimum_wait)
+        if wait >= deadline - time.monotonic():
+            raise ValueError(message)
+        if not notified:
+            print("Console teardown status is temporarily unavailable. Retrying for up to two minutes.", file=sys.stderr, flush=True)
+            notified = True
+        time.sleep(wait)
+        backoff = min(backoff * 2, 10)
+
+
 def console_teardown_status(origin, access_key, attempt_id, installation):
     origin = origin.rstrip("/")
     parts = urlsplit(origin)
@@ -44,18 +98,12 @@ def console_teardown_status(origin, access_key, attempt_id, installation):
             or parts.path or parts.query or parts.fragment):
         raise ValueError("Set PPR_CONSOLE_ORIGIN to the Console HTTPS origin.")
     query = urlencode({"attempt_id": attempt_id, "installation": installation})
-    try:
-        # Keep urllib's environment proxy handling. HTTPS sends the bearer
-        # inside origin TLS after establishing the proxy's CONNECT tunnel.
-        opener = build_opener(NoRedirects(), HTTPSHandler(context=ssl.create_default_context()))
-        request = Request(f"{origin}/api/setup/self-hosted/aws/managed-dns/teardown?{query}",
-                          headers={"Authorization": f"Bearer {access_key}"})
-        with opener.open(request, timeout=20) as response:
-            payload = response.read(8193)
-    except HTTPError as error:
-        raise ValueError(f"Console teardown status is unavailable (HTTP {error.code}).") from None
-    except OSError:
-        raise ValueError("Console teardown status could not be reached.") from None
+    # Keep urllib's environment proxy handling. HTTPS sends the bearer
+    # inside origin TLS after establishing the proxy's CONNECT tunnel.
+    opener = build_opener(NoRedirects(), HTTPSHandler(context=ssl.create_default_context()))
+    request = Request(f"{origin}/api/setup/self-hosted/aws/managed-dns/teardown?{query}",
+                      headers={"Authorization": f"Bearer {access_key}"})
+    payload = read_console_status(opener, request)
     if len(payload) > 8192:
         raise ValueError("Console teardown status returned an invalid payload")
     try:
@@ -333,37 +381,65 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     expected_fingerprint = (reviewed or {}).get("backend_fingerprint")
     if required and (not isinstance(expected_fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_fingerprint)):
         check_inventory(set(), "Manual review required. The cleanup journal has no valid backend fingerprint.")
-    _, recorded, fingerprint = verified_backend(expected_fingerprint)
+    purged = required and reviewed.get("backend_purged") is True
+    if purged:
+        if reviewed.get("backend_bucket") != bucket or reviewed.get("controller_instance_id") != controller:
+            raise ValueError("Manual review required. The stack backend or controller no longer matches the purge journal.")
+        recorded, fingerprint = set(cached_runtime), expected_fingerprint
+    else:
+        _, recorded, fingerprint = verified_backend(expected_fingerprint)
     if stack.get("StackStatus") in {"DELETE_IN_PROGRESS", "DELETE_COMPLETE"}:
         check_inventory(recorded, "Stack deletion already started.", before_stack_removal=False)
+
+    def assert_purged_backend(*, require_stopped=True):
+        try:
+            page = backend_versions(call, bucket, account)
+            instance = controller_instance(call, controller) if require_stopped else None
+            stopped = not require_stopped or instance is not None and instance["State"]["Name"] == "stopped"
+        except INVENTORY_ERRORS as error:
+            raise ValueError("Manual review required. The purged bucket or stopped controller could not be verified.") from error
+        if page.get("Versions") or page.get("DeleteMarkers") or not stopped:
+            raise ValueError("Manual review required. The purged bucket must still be empty and the controller stopped.")
+
+    if purged:
+        assert_purged_backend()
     attachments = cached_attachments | check_inventory(recorded)
     if input("Enter the full reviewed stack ARN to stop and delete the controller and its state: ").strip() != stack_arn:
         raise ValueError("Stack ARN confirmation did not match.")
     assert_managed_clearance()
     stack_ids = prior_stack_ids | stack_identity_candidates(tracked)
 
-    def checkpoint(identities):
+    def checkpoint(identities, *, backend_purged=False):
         document = {**identity, "schema_version": JOURNAL_SCHEMA_VERSION,
                     "abandoned_fleet": abandoned_fleet, "backend_fingerprint": fingerprint,
                     "runtime_identities": sorted(identities), "attachment_identities": sorted(attachments),
                     "stack_identities": sorted(stack_ids)}
+        if backend_purged:
+            document.update(backend_purged=True, backend_bucket=bucket, controller_instance_id=controller)
         write(journal, {**document, "evidence_sha256": journal_digest(document)})
 
     # Confirm the previously reviewed evidence is intact and durably record
     # every observed identity before the first AWS mutation.
-    _, recorded, fingerprint = verified_backend(fingerprint)
-    attachments.update(check_inventory(recorded | attachments))
-    checkpoint(recorded | cached_runtime)
-    stop_controller(call, controller)
-    page, identities, fingerprint = verified_backend(fingerprint)
-    attachments.update(check_inventory(identities | attachments))
-    identities |= cached_runtime
-    checkpoint(identities)
+    if purged:
+        identities = cached_runtime
+        attachments.update(check_inventory(identities | attachments))
+        checkpoint(identities, backend_purged=True)
+    else:
+        _, recorded, fingerprint = verified_backend(fingerprint)
+        attachments.update(check_inventory(recorded | attachments))
+        checkpoint(recorded | cached_runtime)
+        stop_controller(call, controller)
+        page, identities, fingerprint = verified_backend(fingerprint)
+        attachments.update(check_inventory(identities | attachments))
+        identities |= cached_runtime
+        checkpoint(identities)
+        empty_backend(call, bucket, account, name, page)
+        checkpoint(identities, backend_purged=True)
     identities |= attachments
-    empty_backend(call, bucket, account, name, page)
+    assert_managed_clearance()
+    assert_purged_backend(require_stopped=purged)
     if stack.get("EnableTerminationProtection"):
         call("cloudformation", "update-termination-protection", "--no-enable-termination-protection", "--stack-name", stack_arn)
-    assert_managed_clearance()
     call("cloudformation", "delete-stack", "--stack-name", stack_arn)
     call("cloudformation", "wait", "stack-delete-complete", "--stack-name", stack_arn)
     resources = stack_resources(call, stack_arn)
