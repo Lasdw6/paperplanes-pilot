@@ -1,6 +1,6 @@
 # Install Pilot on Ubuntu 24.04
 
-Use an x86-64 Ubuntu 24.04 host with systemd and outbound access to the console gateway. Install [Paperplanes runtime v0.1.0-alpha.17](https://github.com/Lasdw6/Paperplanes/blob/main/docs/install.md) and issue distinct `operate` and `admin` tokens. Keep the runtime on loopback when both services share a host.
+Use an x86-64 Ubuntu 24.04 host with systemd and outbound access to the console gateway. Install [Paperplanes runtime v0.1.0-alpha.18](https://github.com/Lasdw6/Paperplanes/blob/main/docs/install.md) and issue distinct `operate` and `admin` tokens. Keep the runtime on loopback when both services share a host.
 
 Pilot release operators can follow the [release reliability checklist](reliability/README.md) to validate a staged candidate.
 
@@ -9,15 +9,15 @@ If this host will serve the hosted sandbox API, prepare the independently verifi
 ## 1. Verify and install the Pilot binary
 
 From a private staging directory, download the published
-[Pilot v0.1.0-alpha.7 release](https://github.com/Lasdw6/paperplanes-pilot/releases/tag/v0.1.0-alpha.7)
+[Pilot v0.1.0-alpha.8 release](https://github.com/Lasdw6/paperplanes-pilot/releases/tag/v0.1.0-alpha.8)
 with an authenticated [GitHub CLI](https://cli.github.com/manual/gh_auth_login).
-Pilot v0.1.0-alpha.7 pairs with
-[runtime v0.1.0-alpha.17](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.17).
+Pilot v0.1.0-alpha.8 pairs with
+[runtime v0.1.0-alpha.18](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.18).
 
 ```sh
 set -eu
 umask 077
-version='v0.1.0-alpha.7'
+version='v0.1.0-alpha.8'
 repo=Lasdw6/paperplanes-pilot
 archive=pilot-linux-x86_64.tar.gz
 gh release download "$version" --repo "$repo" --pattern "$archive" --pattern SHA256SUMS
@@ -34,7 +34,7 @@ If the Pilot host has no GitHub CLI credentials, run the download, checksum and 
 (
 set -euo pipefail
 umask 077
-version='v0.1.0-alpha.7'
+version='v0.1.0-alpha.8'
 archive=pilot-linux-x86_64.tar.gz
 verified_sha256='REPLACE_WITH_VERIFIED_SHA256'
 curl --fail --silent --show-error --location --proto '=https' \
