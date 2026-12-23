@@ -357,6 +357,8 @@ def role_policies(runtime_policies, pins):
                    allow(["s3:GetBucketVersioning", "s3:GetEncryptionConfiguration", "s3:GetBucketPublicAccessBlock",
                           "s3:GetBucketPolicy"], f"arn:aws:s3:::{BUCKET}"),
                    allow("s3:GetObject", f"arn:aws:s3:::{BUCKET}/{deployment['state']['key']}"),
+                   allow("s3:ListBucket", f"arn:aws:s3:::{BUCKET}",
+                         {"StringEquals": {"s3:prefix": deployment["state"]["key"]}}),
                    allow("ssm:SendCommand", f"arn:aws:ec2:{REGION}:{ACCOUNT}:instance/*",
                          {"StringEquals": {"ssm:resourceTag/PaperplanesDeployment": NAME}}),
                    allow("ssm:SendCommand", f"arn:aws:ssm:{REGION}:{ACCOUNT}:document/ppr-host-document-fixture"),

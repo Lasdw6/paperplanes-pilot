@@ -30,6 +30,7 @@ from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, rol
 
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
         "deployment": {"instance_type": "c8i.4xlarge", "purchase": "on-demand"}}
+UNLOCKED_STATE = b"<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
 
 
 def policy_fixture(deployment):
@@ -274,9 +275,10 @@ class ProvisionerTests(unittest.TestCase):
         live = preflight([None, None, "alb", "ALB", "alb", "alb"])
         self.assertTrue(live["ok"])
         self.assertEqual(live["detail"], "Elastic IPs in us-east-2: 2 of 5 in use. The runtime needs 1 more.")
-        mixed = preflight([None, None, "Alb", "byo", "nlb", "rnat", "rds"])
+        self.assertEqual(preflight([None, None, "alb", "ALB", "nlb", "NLB"]), live)
+        mixed = preflight([None, None, None, "Alb", "byo", "nlb", "rnat", "rds"])
         self.assertTrue(mixed["ok"])
-        self.assertIn("2 of 5 in use", mixed["detail"])
+        self.assertIn("3 of 5 in use", mixed["detail"])
         self.assertIn("service-managed addresses is uncertain", mixed["detail"])
         self.assertIn("Verify available capacity", mixed["remediation"])
         self.assertFalse(preflight([None] * 5 + ["alb", "rnat"])["ok"])
@@ -317,6 +319,12 @@ class ProvisionerTests(unittest.TestCase):
         self.assertTrue({"ec2:DescribeVpcs", "ec2:DescribeInternetGateways", "ec2:DescribeAddresses",
                          "ec2:DescribeNatGateways", "ec2:DescribeSubnets", "servicequotas:GetServiceQuota",
                          "servicequotas:GetAWSDefaultServiceQuota"} <= host)
+        listings = [statement for policy in rendered["Host"] for statement in policy["Statement"]
+                    if statement["Action"] == "s3:ListBucket"]
+        self.assertEqual(len(listings), 1)
+        self.assertEqual(listings[0]["Resource"], {"Fn::Sub": "arn:aws:s3:::${StateBucket}"})
+        self.assertEqual(listings[0]["Condition"]["StringEquals"]["s3:prefix"]["Fn::Sub"][0],
+                         "installations/${Installation}/terraform.tfstate")
 
     def test_network_preflight_counts_zonal_capacity_and_reuses_only_live_state_resources(self):
         deployment = {"name": "fixture", "owner": "fixture-owner", "account_id": "fixture-account", "region": "us-east-2",
@@ -349,9 +357,11 @@ class ProvisionerTests(unittest.TestCase):
 
         def dispatch(service, method, path, headers, body):
             if service == "s3":
-                self.assertEqual((method, path, headers), ("GET", "/fixture-state/installations/fixture/terraform.tfstate",
-                                                          {"x-amz-expected-bucket-owner": "fixture-account"}))
-                return 200, {}, encoded(snapshot).encode()
+                self.assertEqual(headers, {"x-amz-expected-bucket-owner": "fixture-account"})
+                if "?list-type=2&prefix=" in path:
+                    return 200, {}, UNLOCKED_STATE
+                self.assertEqual(path, "/fixture-state/installations/fixture/terraform.tfstate")
+                return 200, {"x-amz-version-id": "stable"}, encoded(snapshot).encode() if method == "GET" else b""
             return applied()
 
         transport.dispatch.side_effect = dispatch
@@ -400,6 +410,42 @@ class ProvisionerTests(unittest.TestCase):
             ElementTree.SubElement(element, "value").text = tag["Value"]
         self.assertTrue(all("The runtime needs 0 more." in row["detail"] for row in network_checks(lambda: host, deployment)))
 
+    def test_network_preflight_uses_zero_byte_seed_and_rejects_unstable_state(self):
+        deployment = {"name": "fixture", "owner": "owner", "account_id": "fixture", "region": "us-east-2",
+                      "availability_zones": ["us-east-2b"], "state": {"bucket": "fixture", "key": "state"}}
+        host = Mock(account=deployment["account_id"], gate={"aws_transport": True}, config={"profile": "host"})
+        host.aws.side_effect = lambda _service, op, *_args: {
+            "describe-vpcs": {"Vpcs": [{}] * 5},
+            "describe-internet-gateways": {"InternetGateways": []},
+            "describe-subnets": {"Subnets": []},
+            "describe-nat-gateways": {"NatGateways": []},
+        }[op]
+        locked = UNLOCKED_STATE.replace(b"</ListBucketResult>", b"<Contents><Key>state.tflock</Key></Contents></ListBucketResult>")
+
+        for case in ("seed", "read-error", "corrupt", "locked-at-start", "locked-at-end", "new-version"):
+            with self.subTest(case=case):
+                lock_reads = 0
+
+                def dispatch(service, method, path, _headers, _body):
+                    nonlocal lock_reads
+                    if service != "s3":
+                        return 200, {}, b'{"Quota":{"Value":5}}'
+                    if "?list-type=2&prefix=" in path:
+                        lock_reads += 1
+                        active = (case == "locked-at-start" and lock_reads == 1 or case == "locked-at-end" and lock_reads == 2)
+                        return 200, {}, locked if active else UNLOCKED_STATE
+                    if method == "HEAD":
+                        return 200, {"x-amz-version-id": "changed" if case == "new-version" else "stable"}, b""
+                    return (403 if case == "read-error" else 200, {"x-amz-version-id": "stable"},
+                            b"corrupt" if case == "corrupt" else b"")
+
+                transport = host.audit_guard.transport.return_value
+                transport.dispatch.side_effect = dispatch
+                transport.query.return_value = (200, ElementTree.fromstring("<DescribeAddressesResponse/>"))
+                vpcs = network_checks(lambda: host, deployment)[0]
+                self.assertIs(vpcs["ok"], case != "seed")
+                self.assertIn("needs 1 more" if case == "seed" else "Could not check whether", vpcs["detail"])
+
     def test_network_preflight_falls_back_to_default_and_isolates_slow_and_failed_reads(self):
         deployment = {"name": "fixture", "owner": "owner", "account_id": "fixture", "region": "us-east-2",
                       "availability_zones": ["us-east-2b"], "state": {"bucket": "fixture", "key": "state"}}
@@ -414,7 +460,9 @@ class ProvisionerTests(unittest.TestCase):
 
         def dispatch(service, method, path, headers, body):
             if service == "s3":
-                return 200, {}, b'{"version":4,"resources":[]}'
+                if "?list-type=2&prefix=" in path:
+                    return 200, {}, UNLOCKED_STATE
+                return 200, {"x-amz-version-id": "stable"}, b'{"version":4,"resources":[]}'
             code = json.loads(body)["QuotaCode"]
             if code == "L-F678F1CE" and headers["x-amz-target"].endswith(".GetServiceQuota"):
                 return 400, {}, b'{"__type":"NoSuchResourceException"}'
@@ -442,6 +490,50 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("AWS default estimate", results[0]["detail"])
         self.assertIn("could not check", results[2]["detail"])
         self.assertIn("could not check", results[3]["detail"])
+
+    def test_background_diagnostics_preserve_failed_operation_denial(self):
+        operation = str(uuid4())
+        denial = {"operation_id": operation, "action": "elasticloadbalancing:DescribeCapacityReservation",
+                  "code": "aws_access_denied", "message": "AWS denied the apply request."}
+        config = {"aws_guard": True, "aws_transport": True, "aws_home": "/fixture",
+                  "module_commit": "a" * 40, "host_id": "fixture",
+                  "authority": {phase: {"profile": phase, "session_arn_prefix": "runner"} for phase in ("plan", "apply")},
+                  "deployment": {"instance_type": "fixture", "account_id": "fixture", "vpc_cidr": "fixture", "name": "fixture"},
+                  "starter_profile": {"profile_id": "fixture", "label": "Fixture", "resources": {}}}
+        config["deployment"].update(host_count=1, purchase="on-demand", build_digest="fixture")
+        with tempfile.TemporaryDirectory() as folder:
+            base = Path(folder)
+            (base / "inbox").mkdir()
+            (base / "private").mkdir()
+            write(base / "progress.json", {"operation_id": operation})
+            path = base / "private/aws-guard-denial.json"
+            write(path, denial)
+            callers = []
+
+            def transport(_config, private, phase, caller, _session):
+                callers.append(caller)
+                broker = Mock()
+                broker.identity.return_value = {"Account": "fixture", "Arn": "runner/probe"}
+
+                def unauthorized(*_args, **_kwargs):
+                    if caller != "controller":
+                        write(private / path.name, {"operation_id": caller, "action": "ec2:CreateVpc", "code": "aws_access_denied",
+                                                    "message": "AWS denied the background IAM probe."})
+                    return 403, ElementTree.fromstring("<Error><Code>UnauthorizedOperation</Code></Error>")
+
+                broker.query.side_effect = unauthorized
+                return broker
+
+            with (patch("fleet_diagnostics.STATE", base), patch("fleet_diagnostics.Gate", side_effect=lambda *a, **kw: Gate(*a, base=base, **kw)),
+                  patch("fleet_diagnostics.Host") as host, patch("fleet_diagnostics.state_backend"),
+                  patch("fleet_diagnostics.terraform"), patch("fleet_diagnostics.approval_gate"), patch("fleet_diagnostics.trust"),
+                  patch("aws_transport.GuardedTransport", side_effect=transport)):
+                report = checks(config, {})
+            self.assertTrue(callers)
+            self.assertEqual(set(callers), {"controller"})
+            host.assert_called_with(config, {}, caller="controller")
+            self.assertIn(denial["action"] + ": " + denial["message"], [entry["detail"] for entry in report["readiness"]])
+            self.assertEqual(json.loads(path.read_text()), denial)
 
     def test_provider_warmup_uses_the_pinned_mirror_without_a_backend(self):
         with tempfile.TemporaryDirectory() as folder:

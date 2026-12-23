@@ -30,7 +30,8 @@ NETWORK_QUOTAS = (
 )
 NETWORK_CHECK_TIMEOUT = 8
 network_check_pool = ThreadPoolExecutor(max_workers=2 * len(NETWORK_QUOTAS) + 2)
-NETWORK_CHECK_ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError, StopIteration, subprocess.SubprocessError)
+NETWORK_CHECK_ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError, AttributeError, StopIteration,
+                        ElementTree.ParseError, subprocess.SubprocessError)
 NETWORK_RESOURCES = {
     "vpcs": ("aws_vpc", "host", "VpcId"),
     "internet-gateways": ("aws_internet_gateway", "host", "InternetGatewayId"),
@@ -176,7 +177,7 @@ def elastic_ip_inventory(transport):
     for item in response.findall("{*}addressesSet/{*}item"):
         manager = item.findtext("{*}serviceManaged", "").lower()
         allocation = item.findtext("{*}allocationId")
-        if (manager == "alb" or not allocation or item.findtext("{*}publicIpv4Pool", "amazon") != "amazon"
+        if (manager in {"alb", "nlb"} or not allocation or item.findtext("{*}publicIpv4Pool", "amazon") != "amazon"
                 or item.findtext("{*}customerOwnedIpv4Pool") or item.findtext("{*}carrierIp")):
             continue
         if manager:
@@ -207,8 +208,8 @@ def network_inventory(host, resource, zone):
         if gateway.get("State") not in {"pending", "available", "deleting"}:
             continue
         if gateway.get("AvailabilityMode") == "regional" or not gateway.get("SubnetId"):
-            # Regional gateways can count in zones they serve. Address
-            # placement is an advisory signal, since they can expand between checks.
+            # Regional gateways have a separate per-VPC limit. Placement
+            # is an advisory signal, since they can expand between checks.
             addresses = gateway.get("NatGatewayAddresses") or [{}]
             uncertain += any(address.get("AvailabilityZone") in {None, zone} for address in addresses)
         elif gateway["SubnetId"] in subnets:
@@ -244,14 +245,33 @@ def network_limit(transport, service, code):
     raise ValueError("quota unavailable")
 
 
-def network_state(transport, deployment):
+def network_state_request(transport, deployment, method, *, list_lock=False):
     state = deployment["state"]
-    status, _, body = transport.dispatch("s3", "GET", f"/{state['bucket']}/" + quote(state["key"], safe="/"),
-                                         {"x-amz-expected-bucket-owner": deployment["account_id"]}, b"")
+    bucket, key = state["bucket"], state["key"]
+    target = f"/{bucket}/" + ("?list-type=2&prefix=" + quote(key, safe="") if list_lock else quote(key, safe="/"))
+    status, headers, body = transport.dispatch("s3", method, target,
+                                               {"x-amz-expected-bucket-owner": deployment["account_id"]}, b"")
     if status != 200:
         raise ValueError("AWS could not read the installation state")
+    if list_lock:
+        listing = ElementTree.fromstring(body)
+        if (listing.tag.split("}")[-1] != "ListBucketResult"
+                or listing.findtext("{*}IsTruncated") != "false"
+                or any(item.text == key + ".tflock" for item in listing.findall("{*}Contents/{*}Key"))):
+            raise ValueError("Terraform state may be locked")
+    return headers, body
+
+
+def network_state(transport, deployment):
+    network_state_request(transport, deployment, "GET", list_lock=True)
+    headers, body = network_state_request(transport, deployment, "GET")
+    version = headers.get("x-amz-version-id")
+    if not version or version == "null":
+        raise ValueError("AWS did not report a state object version")
+    if body == b"":
+        return version, {}
     snapshot = json.loads(body)
-    if snapshot["version"] != 4 or not isinstance(snapshot["resources"], list):
+    if not isinstance(snapshot, dict) or snapshot.get("version") != 4 or not isinstance(snapshot.get("resources"), list):
         raise ValueError("unsupported Terraform state")
     resources = {}
     for item in snapshot["resources"]:
@@ -263,8 +283,17 @@ def network_state(transport, deployment):
         active = [instance["attributes"] for instance in item["instances"]
                   if instance.get("index_key") == 0 and not instance.get("deposed") and not instance.get("status")]
         if len(active) == 1:
+            if not isinstance(active[0], dict) or not isinstance(active[0].get("id"), str):
+                raise ValueError("invalid Terraform network resource")
             resources[address] = active[0]
-    return resources
+    return version, resources
+
+
+def unchanged_network_state(transport, deployment, snapshot):
+    version, resources = snapshot
+    network_state_request(transport, deployment, "GET", list_lock=True)
+    headers, _ = network_state_request(transport, deployment, "HEAD")
+    return resources if headers.get("x-amz-version-id") == version else None
 
 
 def reusable_resource(resource, rows, state, deployment):
@@ -337,25 +366,33 @@ def network_checks(make_host, deployment):
         return network_transport(host.result(timeout=remaining_request_time()))
 
     state = submit(lambda: network_state(transport(), deployment))
-    inventories = [submit(lambda resource: network_inventory(host.result(timeout=remaining_request_time()), resource, zone), item[0])
-                   for item in NETWORK_QUOTAS]
     limits = [submit(lambda service, code: network_limit(transport(), service, code), item[2], item[3])
               for item in NETWORK_QUOTAS]
-    done, pending = wait([state, *inventories, *limits], timeout=max(0, deadline - time.monotonic()))
+
+    def result(future, timeout=0):
+        try:
+            return future.result(timeout=timeout)
+        except NETWORK_CHECK_ERRORS:
+            return None
+
+    # Leave time for the inventory and the final lock/version checks even
+    # when the initial state observation takes too long.
+    state_budget = NETWORK_CHECK_TIMEOUT / 4
+    snapshot = result(state, state_budget)
+    inventories = [submit(lambda resource: network_inventory(host.result(timeout=remaining_request_time()), resource, zone), item[0])
+                   for item in NETWORK_QUOTAS]
+    final_read_budget = state_budget if snapshot is not None else 0
+    _, pending = wait([*inventories, *limits], timeout=max(0, deadline - time.monotonic() - final_read_budget))
     for future in pending:
         future.cancel()
-
-    def result(future):
-        if future in done:
-            try:
-                return future.result()
-            except NETWORK_CHECK_ERRORS:
-                pass
-        return None
-
-    snapshot = result(state)
+    verified = None
+    if snapshot is not None:
+        current = submit(lambda: unchanged_network_state(transport(), deployment, snapshot))
+        verified = result(current, max(0, deadline - time.monotonic()))
+        current.cancel()
     return [network_quota(resource, label, zone if resource == "nat-gateways" else deployment["region"],
-                          result(inventory), result(quota), snapshot, deployment)
+                          None if inventory in pending else result(inventory),
+                          None if quota in pending else result(quota), verified, deployment)
             for (resource, label, _, _), inventory, quota in zip(NETWORK_QUOTAS, inventories, limits)]
 
 
@@ -365,9 +402,9 @@ def checks(config, host_config, candidate=None):
             "id": "candidate", "ok": False, "detail": "Candidate differs from the locally pinned deployment",
             "remediation": "Select the instance type, purchase option and ordered availability zones reviewed for this stack.",
         }]}
-    gate = Gate(config, verify_paths=False)
+    gate = Gate(config, verify_paths=False, caller="controller")
     def make_host():
-        return Host(config, host_config)
+        return Host(config, host_config, caller="controller")
 
     kind = config["deployment"]["instance_type"]
     pending = [
