@@ -1,6 +1,6 @@
 import unittest
 
-from managed_dns import assert_parent_delegation_removed, authoritative_delegation, parent_zone_nameservers
+from managed_dns import assert_parent_delegation_removed, authoritative_delegation, managed_parent_for_hostname, parent_zone_nameservers
 
 
 def apex_query(cmd):
@@ -15,6 +15,16 @@ PARENT_SOA = "paperplanes.sh. 60 IN SOA ns-parent.example. dns.example. 1 2 3 4 
 
 
 class ManagedDnsTests(unittest.TestCase):
+    def test_managed_hostname_uses_the_most_specific_parent(self):
+        label = "p-" + "a" * 32
+        for parent in ("run.paperplanes.sh", "test.run.paperplanes.sh"):
+            with self.subTest(parent=parent):
+                self.assertEqual(managed_parent_for_hostname(f"{label}.{parent}".upper() + "."), parent)
+        for host in ("run.paperplanes.sh", "test.run.paperplanes.sh", f"{label}.other.run.paperplanes.sh",
+                     "p-" + "g" * 32 + ".test.run.paperplanes.sh", f"{label}.test.run.paperplanes.sh.example"):
+            with self.subTest(host=host), self.assertRaisesRegex(ValueError, "invalid label"):
+                managed_parent_for_hostname(host)
+
     def test_referral_is_not_treated_as_live_delegation(self):
         def run(*cmd, timeout=4):
             if apex_query(cmd):

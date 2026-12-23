@@ -62,6 +62,13 @@ capacity at launch.
 The `dns_delegation` check compares public DNS with the exact Route 53
 nameservers before the gate prepares or applies a managed endpoint.
 
+Network quota checks read through the guarded AWS transport and use fresh
+inventory. The controller caps the diagnostics report at 25 seconds to leave
+time for Pilot to return it. To see the start time, duration and outcome of
+each network quota request, look for `network_preflight_call` records in
+`journalctl -u pilot-fleet-diagnostics.service`. These records omit request
+parameters and response contents.
+
 Preparation still compiles the locally pinned inputs and saves an exact
 Terraform plan. The customer approves the saved manifest with the enrolled
 passkey. The root gate verifies that assertion against its AWS-side trust pin
@@ -224,8 +231,12 @@ Editor and the individual service inventories. Match `PaperplanesDeployment`,
 reviewing sandbox data and retained disks, terminate the EC2 host, cancel its
 Spot request, and remove its EBS volumes and networking resources. Delete
 the installation's load balancer and target groups before deleting its
-ACM certificate, subnets or security groups. Remove its NAT gateway, release
-its Elastic IPs, detach the internet gateway, and clear its routes and VPC.
+ACM certificate, subnets or security groups. Remove its NAT gateway and release
+its Elastic IPs. In the EC2 console, filter **Network Interfaces** to the VPC
+and check **Elastic IPs** for addresses still associated with its resources.
+Wait until the VPC has no remaining network interfaces or public addresses
+before detaching the internet gateway. If AWS reports a dependency error,
+wait a couple of minutes and retry. Then clear the routes and delete the VPC.
 Remove the installation's runtime IAM instance profile and role, and review
 any runtime logs and exact DNS records listed in the manifest. For a BYO DNS
 zone, remove the installation's records and leave the zone in place.
