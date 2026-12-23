@@ -1306,7 +1306,66 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("clearance", actions[:actions.index("stop-instances")])
         self.assertIn("clearance", actions[actions.index("delete-objects"):actions.index("delete-stack")])
         self.assertIn("clearance", actions[actions.index("delete-stack") + 1:])
-        self.assertEqual(actions.count("get-resources"), 4)
+        self.assertEqual(actions.count("get-resources"), 5)
+
+    def test_final_cleanup_rechecks_clearance_after_disabling_termination_protection(self):
+        fixture = CleanupAws("managed")
+        fixture.after["update-termination-protection"] = lambda: setattr(fixture, "clearance", False)
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "audit.json"
+            with self.assertRaisesRegex(ValueError, "withheld DNS clearance.*rerun with the same output"):
+                self.run_cleanup(fixture, output, abandoned=False)
+            self.assertTrue(json.loads(output.with_suffix(".json.pending").read_text())["backend_purged"])
+        self.assertNotIn("delete-stack", fixture.actions())
+        protection = [event[2] for event in fixture.events if event[1] == "update-termination-protection"]
+        self.assertEqual(protection, ["--no-enable-termination-protection", "--enable-termination-protection"])
+
+    def test_first_cleanup_rechecks_aws_after_the_final_console_read(self):
+        for change in ("controller restarted", "new tagged resource"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws("managed")
+                original_clearance = fixture.console_clearance
+
+                def clearance(*args):
+                    answer = original_clearance(*args)
+                    if not fixture.marker and not any(fixture.snapshots.values()):
+                        if change == "controller restarted":
+                            fixture.controller_state = "running"
+                        else:
+                            fixture.tagged.add(f"arn:aws:ec2:{fixture.region}:{fixture.account}:vpc/vpc-live")
+                    return answer
+
+                fixture.console_clearance = clearance
+                expected = "controller stopped" if change == "controller restarted" else "still carries the installation tag"
+                with self.assertRaisesRegex(ValueError, expected):
+                    self.run_cleanup(fixture, Path(scratch) / "audit.json")
+                self.assertNotIn("delete-stack", fixture.actions())
+                protection = [event[2] for event in fixture.events if event[1] == "update-termination-protection"]
+                self.assertEqual(protection, ["--no-enable-termination-protection", "--enable-termination-protection"])
+
+    def test_cleanup_console_retry_deadline_includes_reading_the_response(self):
+        started, release, closed = Event(), Event(), Event()
+        response = Mock()
+        response.__enter__ = Mock(return_value=response)
+        response.__exit__ = Mock(side_effect=lambda *_: closed.set())
+
+        def read_body(_size):
+            started.set()
+            release.wait(5)
+            return b'{}'
+
+        response.read.side_effect = read_body
+        with (patch("delete_provisioner.build_opener") as build,
+              patch("delete_provisioner.CONSOLE_RETRY_SECONDS", 0.25)):
+            build.return_value.open.return_value = response
+            try:
+                with self.assertRaisesRegex(ValueError, "retry window expired"):
+                    console_teardown_status("https://console.example", "fixture", "attempt", "installation")
+                self.assertTrue(started.is_set())
+                self.assertFalse(closed.is_set())
+            finally:
+                release.set()
+                self.assertTrue(closed.wait(2))
 
     def test_cleanup_retries_console_after_purge_and_can_resume_the_saved_checkpoint(self):
         for resume in (False, True):

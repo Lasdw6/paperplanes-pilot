@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Remove a v2 connection after its independently approved fleet teardown."""
 import argparse
+from concurrent.futures import Future
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
@@ -12,6 +13,7 @@ import shutil
 import ssl
 import subprocess
 import sys
+from threading import Thread
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -60,6 +62,28 @@ def retry_after(value):
 
 def read_console_status(opener, request):
     deadline = time.monotonic() + CONSOLE_RETRY_SECONDS
+    expired = "The Console teardown status retry window expired."
+    result = Future()
+
+    def read():
+        try:
+            result.set_result(retry_console_status(opener, request, deadline, expired))
+        except Exception as error:
+            result.set_exception(error)
+
+    # Socket timeouts measure inactivity. Bound the entire read, including DNS
+    # and a response that keeps sending bytes. The worker only reads status.
+    Thread(target=read, daemon=True).start()
+    try:
+        payload = result.result(timeout=max(0, deadline - time.monotonic()))
+    except TimeoutError:
+        raise ValueError(expired) from None
+    if time.monotonic() >= deadline:
+        raise ValueError(expired)
+    return payload
+
+
+def retry_console_status(opener, request, deadline, expired):
     backoff = 2
     notified = False
     while True:
@@ -67,9 +91,12 @@ def read_console_status(opener, request):
         try:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ValueError("The Console teardown status retry window expired.")
+                raise ValueError(expired)
             with opener.open(request, timeout=min(20, remaining)) as response:
-                return response.read(8193)
+                payload = response.read(8193)
+            if time.monotonic() >= deadline:
+                raise ValueError(expired)
+            return payload
         except HTTPError as error:
             message = f"Console teardown status is unavailable (HTTP {error.code})."
             minimum_wait = retry_after(error.headers.get("Retry-After")) if error.headers else 0
@@ -391,11 +418,11 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     if stack.get("StackStatus") in {"DELETE_IN_PROGRESS", "DELETE_COMPLETE"}:
         check_inventory(recorded, "Stack deletion already started.", before_stack_removal=False)
 
-    def assert_purged_backend(*, require_stopped=True):
+    def assert_purged_backend():
         try:
+            instance = controller_instance(call, controller)
+            stopped = instance is not None and instance["State"]["Name"] == "stopped"
             page = backend_versions(call, bucket, account)
-            instance = controller_instance(call, controller) if require_stopped else None
-            stopped = not require_stopped or instance is not None and instance["State"]["Name"] == "stopped"
         except INVENTORY_ERRORS as error:
             raise ValueError("Manual review required. The purged bucket or stopped controller could not be verified.") from error
         if page.get("Versions") or page.get("DeleteMarkers") or not stopped:
@@ -435,11 +462,24 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         checkpoint(identities)
         empty_backend(call, bucket, account, name, page)
         checkpoint(identities, backend_purged=True)
-    identities |= attachments
-    assert_managed_clearance()
-    assert_purged_backend(require_stopped=purged)
-    if stack.get("EnableTerminationProtection"):
+    protection_disabled = stack.get("EnableTerminationProtection")
+    if protection_disabled:
         call("cloudformation", "update-termination-protection", "--no-enable-termination-protection", "--stack-name", stack_arn)
+    try:
+        assert_managed_clearance()
+        assert_purged_backend()
+        final_attachments = check_inventory(identities | attachments) - attachments
+        if final_attachments:
+            attachments.update(final_attachments)
+            checkpoint(identities, backend_purged=True)
+    except INVENTORY_ERRORS as error:
+        detail = str(error) if isinstance(error, ValueError) else "The final AWS cleanup checks could not be completed."
+        if protection_disabled:
+            try:
+                call("cloudformation", "update-termination-protection", "--enable-termination-protection", "--stack-name", stack_arn)
+            except INVENTORY_ERRORS:
+                raise ValueError(f"{detail} Restore termination protection in AWS before retrying.") from None
+        raise ValueError(f"{detail} Resolve the reported condition and rerun with the same output path.") from None
     call("cloudformation", "delete-stack", "--stack-name", stack_arn)
     call("cloudformation", "wait", "stack-delete-complete", "--stack-name", stack_arn)
     resources = stack_resources(call, stack_arn)
@@ -450,6 +490,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             row["ResourceStatus"] != "DELETE_COMPLETE" and row not in retained for row in resources):
         raise ValueError("CloudFormation did not verify deletion of every tracked stack resource.")
     assert_managed_clearance()
+    identities |= attachments
     check_inventory(identities, before_stack_removal=False)
     audit = {"account_id": account, "region": region, "stack_arn": stack_arn, "installation": name,
              "abandoned_fleet": abandoned_fleet,
