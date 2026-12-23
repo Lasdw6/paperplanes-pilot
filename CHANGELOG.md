@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.0-alpha.8
+
+- Report the runtime's measured default-profile capacity and remaining resources
+  after Console acknowledges `hosted.capacity.v1`. Continue to send legacy
+  inventory when Console or the runtime lacks support.
+- Carry the reviewed guided sandbox ceiling through deployment and host enrollment.
+
 ## v0.1.0-alpha.3
 
 - Hosted enrollment now requires a provisioned per-host Ed25519 authority key at

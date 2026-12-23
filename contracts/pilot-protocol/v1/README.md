@@ -187,6 +187,16 @@ pinned ingress authorizer keys and include the pinned issuer, `iat` and
 `exp` with a maximum lifetime of 30 seconds.
 ### Host health and operations
 
+Pilot advertises `hosted.capacity.v1` in `hello`. The Console acknowledges it
+in `hello_ack.capabilities` after it can validate and consume the optional
+`capacity` field in an inventory snapshot. The field holds total slots,
+CPU millicores, memory bytes, and disk bytes. With it, `headroom` reports
+the remaining amounts in the same units. Slots measure the runtime's
+default profile and include the runtime's server and profile ceilings.
+A snapshot without `capacity` uses the legacy enrollment-based headroom.
+This includes sessions without the negotiated capability, measurements
+that are unavailable or invalid, and degraded hosts.
+
 Pilot advertises `hosted.health.v1` and includes the optional `telemetry`
 object in inventory snapshots when the console selects it. Runtime liveness
 comes from the local health endpoint, VM count comes from runtime inventory,

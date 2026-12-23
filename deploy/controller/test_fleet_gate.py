@@ -772,7 +772,13 @@ class GateTests(unittest.TestCase):
             systemctl.write_text('#!/bin/sh\n[ "$*" = "is-active --quiet pilot.service" ]\n')
             for executable in (pilot, systemctl):
                 executable.chmod(0o700)
-            document = {'operation_id': str(uuid.uuid4()), 'pilot_toml': 'config', 'trust': 'trust',
+            bootstrap = root / 'bootstrap.json'
+            bootstrap.write_text('{"max_sandboxes": 7}')
+            runtime = root / 'server.env'
+            runtime.write_text('MAX_SANDBOXES=7\n')
+            installed = root / 'installed-pilot.toml'
+            document = {'operation_id': str(uuid.uuid4()), 'pilot_toml': '[policy]\nmax_concurrent_sandboxes=7\n',
+                        'trust': '{"max_sandboxes": 7}',
                         'trust_sha256': 'digest', 'gateway': 'wss://fixture/pilot',
                         'console_ca': 'ca', 'enrollment': {'certificate': 'cert', 'client_ca': 'ca'}}
 
@@ -783,16 +789,47 @@ class GateTests(unittest.TestCase):
                 fixture = shim.read_text().replace('/usr/local/bin/pilot', str(pilot)).replace('systemctl ', f'{systemctl} ')
                 subprocess.run(['sh', '-c', fixture, 'pilot', 'status'], check=True, env=env)
                 self.assertEqual(Path(env['PPR_FLEET_GATEWAY_CA']).read_text(), 'ca')
+                if not installed.exists():
+                    installed.write_text(document['pilot_toml'])
+                    raise subprocess.CalledProcessError(124, ['/usr/bin/timeout'])
+                self.assertEqual(installed.read_text(), document['pilot_toml'])
 
-            failure = subprocess.CalledProcessError(124, ['/usr/bin/timeout'])
-            with patch.object(fleet_host_remote, 'ROOT', root), patch.object(fleet_host_remote, 'command', side_effect=[failure]) as launch:
+
+            with patch.multiple(fleet_host_remote, ROOT=root, BOOTSTRAP_CONFIG=bootstrap, SERVER_ENV=runtime, PILOT_CONFIG=installed), \
+                    patch.object(fleet_host_remote, 'command', side_effect=installer) as launch:
+                for mismatch in ({'trust': '{"max_sandboxes": 6}'},
+                                 {'pilot_toml': '[policy]\nmax_concurrent_sandboxes=6\n'}):
+                    with self.assertRaisesRegex(ValueError, 'sandbox limit differs'):
+                        fleet_host_remote.enroll(document | mismatch)
+                for path, contents in ((bootstrap, '{"max_sandboxes": 6}'), (runtime, 'MAX_SANDBOXES=6\n')):
+                    original = path.read_text()
+                    path.write_text(contents)
+                    with self.assertRaisesRegex(ValueError, 'sandbox limit differs'):
+                        fleet_host_remote.enroll(document)
+                    path.write_text(original)
+                launch.assert_not_called()
                 with self.assertRaises(subprocess.CalledProcessError):
                     fleet_host_remote.enroll(document)
                 self.assertFalse((root / 'installed').exists())
-                launch.side_effect = installer
+                self.assertEqual(installed.read_text(), document['pilot_toml'])
+                for found in ('0', '6', 'missing'):
+                    original = ('[policy]\n' if found == 'missing' else f'[policy]\nmax_concurrent_sandboxes={found}\n')
+                    installed.write_text(original)
+                    expected = repr(found) if found == 'missing' else found
+                    with self.assertRaisesRegex(ValueError, f'expected 7, found {expected}'):
+                        fleet_host_remote.enroll(document)
+                    self.assertEqual(installed.read_text(), original)
+                    self.assertFalse((root / 'installed').exists())
+                self.assertEqual(launch.call_count, 1)
+
+                # Restore the file from the interrupted alpha.8 setup. Its
+                # ordinary retry keeps the installed policy and completes.
+                installed.write_text(document['pilot_toml'])
                 fleet_host_remote.enroll(document)
                 fleet_host_remote.enroll(document)
+                self.assertEqual((root / 'installed').read_text(), document['operation_id'])
                 self.assertEqual(launch.call_count, 2)
+                self.assertEqual(installed.read_text(), document['pilot_toml'])
                 self.assertEqual((root / 'client.key').read_text(), 'test key')
 
     def test_teardown_recovers_only_the_approved_detached_nat_allocation(self):

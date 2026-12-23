@@ -5,6 +5,7 @@ use serde_json::{Value, json, value::RawValue};
 pub(crate) const SUBPROTOCOL: &str = "paperplanes.pilot.v1";
 pub(crate) const AUTHORITY_CAPABILITY: &str = "hosted.authority_proof.v1";
 pub const BACKUP_CAPABILITY: &str = "hosted.backup.v1";
+pub const CAPACITY_CAPABILITY: &str = "hosted.capacity.v1";
 pub const HEALTH_CAPABILITY: &str = "hosted.health.v1";
 pub const OPERATIONS_CAPABILITY: &str = "hosted.operations.v1";
 pub const SIGNER_FENCE_CAPABILITY: &str = "hosted.signer-fence.v1";
