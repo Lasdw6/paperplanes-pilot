@@ -339,7 +339,7 @@ class AwsGuard:
             with guarded_environment(self.config, self.private, env, self.caller, transport=transport) as scoped:
                 command = isolated_command(["aws", "--region", self.deployment["region"], service, operation, *args, "--output", "json"])
                 result = subprocess.run(command, env=scoped, check=False, capture_output=True,
-                                        text=True, timeout=45)
+                                        text=True, timeout=remaining_request_time(45))
             if result.returncode:
                 raise subprocess.CalledProcessError(result.returncode, [service, operation])
             return json.loads(result.stdout or "{}")
@@ -348,7 +348,7 @@ class AwsGuard:
         # request bodies and AWS responses and is never forwarded to a log sink.
         command = ["aws", "--region", self.deployment["region"], service, operation, *args, "--output", "json", "--debug"]
         try:
-            result = subprocess.run(command, check=False, timeout=15, capture_output=True, text=True,
+            result = subprocess.run(command, check=False, timeout=remaining_request_time(15), capture_output=True, text=True,
                                     env={**env, "AWS_MAX_ATTEMPTS": "1"})
         except subprocess.TimeoutExpired as error:
             self.audit(service + ":" + operation, "allow", resources=resources, result="timeout")

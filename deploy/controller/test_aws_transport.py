@@ -674,6 +674,32 @@ class GuardedTransportTests(unittest.TestCase):
         denial = read(self.private / "aws-guard-denial.json")
         self.assertEqual(denial["action"], "ec2:TerminateInstances")
 
+    def test_allowlisted_calls_report_safe_operation_scoped_aws_authorization_failures(self):
+        denied = self.private / "aws-guard-denial.json"
+        self.transport.config["aws_transport"]["apply"].append("servicequotas:GetServiceQuota")
+        cases = [
+            ("ec2", {}, b"<Response><Errors><Error><Code>UnauthorizedOperation</Code>"
+                        b"<Message>RAW_PROVIDER_DETAIL</Message></Error></Errors></Response>", b"Action=DescribeInstances",
+             {}, "DescribeInstances", "UnauthorizedOperation"),
+            ("servicequotas", {}, b'{"__type":"com.amazonaws.servicequotas#AccessDeniedException","message":"RAW_PROVIDER_DETAIL"}',
+             b'{"ServiceCode":"vpc","QuotaCode":"L-F678F1CE"}', {"x-amz-target": "ServiceQuotasV20190624.GetServiceQuota"},
+             "GetServiceQuota", "AccessDeniedException"),
+        ]
+        for service, headers, response, body, request_headers, action, code in cases:
+            with self.subTest(service=service):
+                self.upstream.return_value = (400, headers, response)
+                self.transport.dispatch(service, "POST", "/", request_headers, body)
+                detail = read(denied)
+                self.assertEqual(detail, {"operation_id": "test-console-id", "action": f"{service}:{action}",
+                    "code": "aws_access_denied",
+                    "message": f"AWS denied this request ({code}). Review the role and account policies."})
+                self.assertNotIn("RAW_PROVIDER_DETAIL", encoded_denial := denied.read_text())
+                self.transport.guard.caller = "controller"
+                self.upstream.return_value = (403, {}, b"RAW_PROVIDER_DETAIL")
+                self.transport.dispatch(service, "POST", "/", request_headers, body)
+                self.assertEqual(denied.read_text(), encoded_denial)
+                self.transport.guard.caller = "test-console-id"
+
     def test_expired_audit_history_is_quarantined_but_a_new_intent_must_be_acknowledged(self):
         guard = self.transport.guard
         event = guard.record("ec2:CreateVpc", "allow", result="response")

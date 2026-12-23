@@ -11,11 +11,12 @@ import sys
 import tarfile
 import tempfile
 from threading import Event, Thread
+import time
 import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from fleet_diagnostics import NETWORK_QUOTAS, candidate_for, checks, network_quota, state_backend, supported
+from fleet_diagnostics import candidate_for, checks, network_checks, state_backend, supported
 from aws_transport import request_deadline
 from cleanup_inventory import CONTROLLER_STACK_TAG, inspect_backend, live_inventory
 from delete_provisioner import JOURNAL_SCHEMA_VERSION, cleanup, journal_digest
@@ -263,7 +264,7 @@ class ProvisionerTests(unittest.TestCase):
             "ec2:DescribeVpcs", "ec2:DescribeVpcAttribute", "ec2:DescribeSubnets", "ec2:DescribeInternetGateways",
             "ec2:DescribeAddresses", "ec2:DescribeNatGateways", "ec2:DescribeRouteTables", "ec2:DescribeSecurityGroups",
             "ec2:DescribeSecurityGroupRules", "ec2:DescribeKeyPairs", "ec2:DescribeInstances", "ec2:DescribeInstanceAttribute",
-            "ec2:DescribeIamInstanceProfileAssociations", "ec2:DescribeVolumes", "ec2:DescribeVolumesModifications",
+            "ec2:DescribeVolumes",
             "ec2:DescribeLaunchTemplates", "ec2:DescribeLaunchTemplateVersions",
             "elasticloadbalancing:DescribeLoadBalancers", "elasticloadbalancing:DescribeLoadBalancerAttributes",
             "elasticloadbalancing:DescribeCapacityReservation", "elasticloadbalancing:DescribeListeners",
@@ -278,35 +279,106 @@ class ProvisionerTests(unittest.TestCase):
                 actions = {action for policy in rendered[phase] for statement in policy["Statement"]
                            for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])}
                 self.assertEqual(required - actions, set())
-                self.assertNotIn("ec2:ModifyInstanceAttribute", actions)
+                for unsupported in ("ModifyInstanceAttribute", "DescribeIamInstanceProfileAssociations", "DescribeVolumesModifications"):
+                    self.assertNotIn("ec2:" + unsupported, actions)
         host = {action for policy in rendered["Host"] for statement in policy["Statement"]
                 for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])}
         self.assertTrue({"ec2:DescribeVpcs", "ec2:DescribeInternetGateways", "ec2:DescribeAddresses",
-                         "ec2:DescribeNatGateways", "ec2:DescribeSubnets", "servicequotas:GetServiceQuota"} <= host)
+                         "ec2:DescribeNatGateways", "ec2:DescribeSubnets", "servicequotas:GetServiceQuota",
+                         "servicequotas:GetAWSDefaultServiceQuota"} <= host)
 
-    def test_network_preflight_reports_runtime_capacity_and_uses_the_nat_subnet_zone(self):
-        host = Mock(region="us-east-2", account="fixture", deployment={"availability_zones": ["us-east-2b", "us-east-2a"]})
+    def test_network_preflight_counts_zonal_capacity_and_reuses_only_live_state_resources(self):
+        deployment = {"name": "fixture", "owner": "fixture-owner", "account_id": "fixture-account", "region": "us-east-2",
+                      "vpc_cidr": "fixture-cidr", "availability_zones": ["us-east-2b", "us-east-2a"],
+                      "state": {"bucket": "fixture-state", "key": "installations/fixture/terraform.tfstate"}}
+        host = Mock(account=deployment["account_id"], gate={"aws_transport": True}, config={"profile": "host"})
+        tags = [{"Key": "PaperplanesDeployment", "Value": deployment["name"]},
+                {"Key": "ppr.owner", "Value": deployment["owner"]}]
+        vpc = {"VpcId": "saved-vpc", "Tags": tags, "CidrBlock": deployment["vpc_cidr"]}
         inventory = {
-            "describe-vpcs": {"Vpcs": [{}] * 5},
+            "describe-vpcs": {"Vpcs": [vpc, {}, {}, {}, {}]},
             "describe-internet-gateways": {"InternetGateways": [{}] * 4},
             "describe-addresses": {"Addresses": [{"PublicIpv4Pool": "amazon"}] * 4 + [{"PublicIpv4Pool": "byo"}]},
             "describe-subnets": {"Subnets": [{"SubnetId": "selected"}]},
             "describe-nat-gateways": {"NatGateways": [{"SubnetId": "selected"}, {"SubnetId": "other"},
-                {"NatGatewayAddresses": [{"AvailabilityZone": "us-east-2b"}, {"AvailabilityZone": "us-east-2b"}]}]},
-            "get-service-quota": {"Quota": {"Value": 5}},
+                {"AvailabilityMode": "regional", "SubnetId": "selected",
+                 "NatGatewayAddresses": [{"AvailabilityZone": "us-east-2b"}]}]},
         }
         host.aws.side_effect = lambda _service, operation, *_args: inventory[operation]
-        results = [network_quota(lambda: host, *quota) for quota in NETWORK_QUOTAS]
+        snapshot = {"version": 4, "resources": []}
+        applied = lambda: (200, {}, b'{"Quota":{"Value":5}}')
+        transport = host.audit_guard.transport.return_value
+
+        def dispatch(service, method, path, headers, body):
+            if service == "s3":
+                self.assertEqual((method, path, headers), ("GET", "/fixture-state/installations/fixture/terraform.tfstate",
+                                                          {"x-amz-expected-bucket-owner": "fixture-account"}))
+                return 200, {}, encoded(snapshot).encode()
+            return applied()
+
+        transport.dispatch.side_effect = dispatch
+        results = network_checks(lambda: host, deployment)
         self.assertEqual([result["ok"] for result in results], [False, True, True, True])
         self.assertIn("5 of 5 in use. The runtime needs 1 more.", results[0]["detail"])
-        self.assertIn("request a quota increase", results[0]["remediation"])
+        self.assertIn("request an increase", results[0]["remediation"])
         self.assertIn("Elastic IPs in us-east-2: 4 of 5", results[2]["detail"])
-        self.assertIn("NAT gateways in us-east-2b: 2 of 5", results[3]["detail"])
+        self.assertIn("NAT gateways in us-east-2b: 1 of 5", results[3]["detail"])
         host.aws.assert_any_call("ec2", "describe-subnets", "--filters", "Name=availability-zone,Values=us-east-2b")
         host.aws.assert_any_call("ec2", "describe-nat-gateways", "--filter", "Name=state,Values=pending,available,deleting")
-        host.aws.assert_any_call("service-quotas", "get-service-quota", "--service-code", "ec2", "--quota-code", "L-0263D0A3")
-        host.aws.side_effect = OSError("request failed")
-        self.assertFalse(network_quota(lambda: host, *NETWORK_QUOTAS[0])["ok"])
+        instance = {"index_key": 0, "attributes": {"id": "saved-vpc"}}
+        snapshot["resources"] = [{"mode": "managed", "module": "module.host", "type": "aws_vpc", "name": "host",
+                                 "instances": [instance]}]
+        reused = network_checks(lambda: host, deployment)[0]
+        self.assertTrue(reused["ok"])
+        self.assertIn("5 of 5 in use. The runtime needs 0 more.", reused["detail"])
+        instance["status"] = "tainted"
+        self.assertFalse(network_checks(lambda: host, deployment)[0]["ok"])
+        del instance["status"]
+        vpc["Tags"] = []
+        self.assertFalse(network_checks(lambda: host, deployment)[0]["ok"])
+
+    def test_network_preflight_falls_back_to_default_and_isolates_slow_and_failed_reads(self):
+        deployment = {"name": "fixture", "owner": "owner", "account_id": "fixture", "region": "us-east-2",
+                      "availability_zones": ["us-east-2b"], "state": {"bucket": "fixture", "key": "state"}}
+        host = Mock(account=deployment["account_id"], gate={"aws_transport": True}, config={"profile": "host"})
+        host.aws.side_effect = lambda _service, op, *_args: {
+            "describe-vpcs": {"Vpcs": [{}] * 5},
+            "describe-internet-gateways": {"InternetGateways": [{}] * 5},
+            "describe-addresses": {"Addresses": []},
+            "describe-subnets": {"Subnets": []},
+            "describe-nat-gateways": {"NatGateways": []},
+        }[op]
+        unblocked, stopped = Event(), Event()
+
+        def dispatch(service, method, path, headers, body):
+            if service == "s3":
+                return 200, {}, b'{"version":4,"resources":[]}'
+            code = json.loads(body)["QuotaCode"]
+            if code == "L-F678F1CE" and headers["x-amz-target"].endswith(".GetServiceQuota"):
+                return 400, {}, b'{"__type":"NoSuchResourceException"}'
+            if code == "L-FE5A380F":
+                try:
+                    unblocked.wait(3)
+                    return 200, {}, b'{"Quota":{"Value":5}}'
+                finally:
+                    stopped.set()
+            if code == "L-0263D0A3":
+                raise OSError("quota unavailable")
+            return 200, {}, b'{"Quota":{"Value":5}}'
+
+        host.audit_guard.transport.return_value.dispatch.side_effect = dispatch
+        start = time.monotonic()
+        try:
+            with patch("fleet_diagnostics.NETWORK_CHECK_TIMEOUT", 0.25):
+                results = network_checks(lambda: host, deployment)
+            self.assertLess(time.monotonic() - start, 1.5)
+        finally:
+            unblocked.set()
+            self.assertTrue(stopped.wait(2))
+        self.assertEqual([row["ok"] for row in results], [True, False, True, True])
+        self.assertIn("AWS default estimate", results[0]["detail"])
+        self.assertIn("could not check", results[2]["detail"])
+        self.assertIn("could not check", results[3]["detail"])
 
     def test_provider_warmup_uses_the_pinned_mirror_without_a_backend(self):
         with tempfile.TemporaryDirectory() as folder:

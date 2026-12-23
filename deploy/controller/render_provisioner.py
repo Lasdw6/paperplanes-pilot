@@ -38,14 +38,14 @@ OWNER = "local-owner-marker"
 AMI = "ami-aabcdef"
 INSTANCE_TYPE = "ppr-instance-type-marker"
 STACK = "ppr-controller-stack-marker"
-EC2_READS = ["DescribeAddresses", "DescribeAddressesAttribute", "DescribeAvailabilityZones", "DescribeIamInstanceProfileAssociations",
+EC2_READS = ["DescribeAddresses", "DescribeAddressesAttribute", "DescribeAvailabilityZones",
              "DescribeImages", "DescribeInstances",
              "DescribeInstanceAttribute", "DescribeInstanceCreditSpecifications", "DescribeInstanceStatus",
              "DescribeInstanceTypeOfferings", "DescribeInstanceTypes", "DescribeInternetGateways", "DescribeKeyPairs",
              "DescribeLaunchTemplates", "DescribeLaunchTemplateVersions", "DescribeNatGateways",
              "DescribeNetworkAcls", "DescribeNetworkInterfaces", "DescribeRouteTables", "DescribeSecurityGroupRules", "DescribeSecurityGroups",
              "DescribeSpotInstanceRequests", "DescribeSpotPriceHistory", "DescribeSubnets", "DescribeTags",
-             "DescribeVolumes", "DescribeVolumesModifications", "DescribeVpcAttribute", "DescribeVpcs"]
+             "DescribeVolumes", "DescribeVpcAttribute", "DescribeVpcs"]
 ELB_READS = ["DescribeCapacityReservation", "DescribeListeners", "DescribeListenerAttributes", "DescribeListenerCertificates", "DescribeLoadBalancers",
              "DescribeLoadBalancerAttributes", "DescribeRules", "DescribeSSLPolicies", "DescribeTags",
              "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth"]
@@ -353,7 +353,7 @@ def role_policies(runtime_policies, pins):
                           "ec2:DescribeInstanceTypes", "ec2:DescribeSpotPriceHistory", "ec2:DescribeVpcs",
                           "ec2:DescribeInternetGateways", "ec2:DescribeAddresses", "ec2:DescribeNatGateways",
                           "ec2:DescribeSubnets"], "*", regional_reads),
-                   allow("servicequotas:GetServiceQuota", "*", regional_reads),
+                   allow(["servicequotas:GetServiceQuota", "servicequotas:GetAWSDefaultServiceQuota"], "*", regional_reads),
                    allow(["s3:GetBucketVersioning", "s3:GetEncryptionConfiguration", "s3:GetBucketPublicAccessBlock",
                           "s3:GetBucketPolicy"], f"arn:aws:s3:::{BUCKET}"),
                    allow("s3:GetObject", f"arn:aws:s3:::{BUCKET}/{deployment['state']['key']}"),

@@ -1192,8 +1192,11 @@ class Gate:
                 from aws_guard import GuardDenied
 
                 if isinstance(error, GuardDenied):
-                    write(self.private / "aws-guard-denial.json", {"code": error.code, "message": str(error),
-                                                                 "operation_id": frame["operation_id"]})
+                    denial = self.private / "aws-guard-denial.json"
+                    previous = read(denial) if denial.exists() else {}
+                    if previous.get("operation_id") != frame["operation_id"] or not previous.get("action"):
+                        write(denial, {"code": error.code, "message": str(error),
+                                       "operation_id": frame["operation_id"]})
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
                            "failure": type(error).__name__, "tool": tool}), flush=True)
             self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required")

@@ -41,6 +41,12 @@ FORWARDED = {"content-type", "content-md5", "if-match", "if-none-match", "range"
              "x-amz-checksum-sha256", "x-amz-checksum-sha1", "x-amz-sdk-checksum-algorithm", "x-amz-checksum-mode"}
 RESPONSE_ID = {"requestid", "x-amzn-requestid", "x-amzn-request-id", "x-amz-request-id"}
 QUERY_SERVICES = {"cloudformation", "ec2", "sts", "iam", "elasticloadbalancing"}
+AUTHORIZATION_CODES = {
+    "AccessDenied", "AccessDeniedException", "AuthorizationError", "AuthorizationErrorException",
+    "Client.UnauthorizedOperation", "DependencyAccessDeniedException", "Forbidden", "ForbiddenException",
+    "NotAuthorized", "NotAuthorizedException", "Unauthorized", "UnauthorizedException", "UnauthorizedOperation",
+    "UnauthorizedOperationException",
+}
 READ_ACTION = re.compile(r"(?:Describe|Get|List|Head)[A-Z]")
 # Only the controller's scoped permission probe uses EC2 DryRun.
 EC2_DRY_RUN_ACTIONS = {"CreateVpc"}
@@ -199,6 +205,25 @@ def instance_credentials():
     credentials = json.loads(metadata_request(base + role, 8192, headers=headers))
     credentials["SessionToken"] = credentials.pop("Token")
     return credentials
+
+
+def aws_error_code(service, headers, body):
+    code = (headers.get("x-amzn-errortype") or headers.get("x-amz-error-code", "")).split(":", 1)[0]
+    if not code and service in QUERY_SERVICES | {"s3", "route53"}:
+        try:
+            root = ElementTree.fromstring(body)
+            code = next((item.text for item in root.iter() if item.tag.split("}")[-1] == "Code"), "")
+        except ElementTree.ParseError:
+            pass
+    elif not code:
+        try:
+            error = json.loads(body)
+            code = error.get("__type", error.get("code", error.get("Code", "")))
+            if isinstance(code, str):
+                code = code.rsplit("#", 1)[-1]
+        except (AttributeError, ValueError):
+            pass
+    return code if isinstance(code, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,63}", code) else ""
 
 
 def read_operation(service, method, url, headers, body):
@@ -390,14 +415,8 @@ class GuardedTransport:
                                 if item.tag.split("}")[-1] in fields and item.text and EC2_RESOURCE.fullmatch(item.text)}
                     event["resource_ids"] = sorted(set(resources) | returned)[:100]
             if status >= 400:
-                code = response_headers.get("x-amzn-errortype", "").split(":", 1)[0]
-                if not code and service in QUERY_SERVICES | {"s3", "route53"}:
-                    try:
-                        root = ElementTree.fromstring(response_body)
-                        code = next((item.text for item in root.iter() if item.tag.split("}")[-1] == "Code"), "")
-                    except ElementTree.ParseError:
-                        pass
-                if code and re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]{0,63}", code):
+                code = aws_error_code(service, response_headers, response_body)
+                if code:
                     event["error_code"] = code
             elif service == "acm" and operation == "RequestCertificate":
                 try:
@@ -813,6 +832,14 @@ class GuardedTransport:
         except GuardDenied as error:
             self.deny(service, operation, error, ids)
             raise
+        if response[0] >= 400:
+            code = aws_error_code(service, response[1], response[2])
+            if code in AUTHORIZATION_CODES or response[0] == 403 and not code:
+                # Background diagnostics have no fleet operation and should
+                # never replace the last operation's authorization failure.
+                if self.guard.caller != "controller":
+                    self.save_denial(service, operation, "aws_access_denied",
+                                     f"AWS denied this request ({code or 'HTTP 403'}). Review the role and account policies.")
         if complete:
             complete(response[0], response[2])
         if service == "ssm" and operation == "SendCommand" and response[0] == 200:
@@ -821,10 +848,14 @@ class GuardedTransport:
         return response
 
     def deny(self, service, operation, error, resources=()):
+        if self.guard.caller != "controller":
+            self.save_denial(service, operation, error.code, str(error))
+        self.guard.audit(f"{service}:{operation}", "deny", resources=resources, error=error.code)
+
+    def save_denial(self, service, operation, code, message):
         action = f"{service}:{operation}"
         write(self.guard.private / "aws-guard-denial.json",
-              {"code": error.code, "message": str(error), "action": action, "operation_id": self.guard.caller})
-        self.guard.audit(action, "deny", resources=resources, error=error.code)
+              {"code": code, "message": message, "action": action, "operation_id": self.guard.caller})
 
 
 def tags_by_type(parameters):
@@ -833,13 +864,22 @@ def tags_by_type(parameters):
 
 
 def handler_for(transport, service, local_user):
+    deadline = request_deadline.get()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_arguments):
             return
 
         def exchange(self):
+            token = request_deadline.set(deadline)
             try:
-                self.connection.settimeout(45)
+                self.exchange_request()
+            finally:
+                request_deadline.reset(token)
+
+        def exchange_request(self):
+            try:
+                self.connection.settimeout(remaining_request_time(45))
                 authorization = self.headers.get("Authorization", "")
                 if not authorization.startswith("AWS4-HMAC-SHA256 Credential=" + local_user + "/"):
                     self.send_error(403)
