@@ -6,10 +6,12 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from urllib.error import HTTPError
-from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode, urlsplit
+
+from bootstrap import request
 
 from fleet_gate import digest, encoded, read, write
 from cleanup_inventory import (
@@ -22,23 +24,35 @@ from managed_dns import assert_parent_delegation_removed
 JOURNAL_SCHEMA_VERSION = 2
 
 
+def subprocess_environment():
+    return {key: value for key, value in os.environ.items() if key not in {"PPR_CLEANUP_TOKEN", "PPR_ACCESS_KEY"}}
+
+
 def aws(profile, region, *command):
     result = subprocess.run(["aws", "--profile", profile, "--region", region, "--no-cli-pager",
-                             "--output", "json", *command], check=True, capture_output=True, text=True)
+                             "--output", "json", *command], check=True, capture_output=True, text=True,
+                            env=subprocess_environment())
     return json.loads(result.stdout or "null")
 
 
 def console_teardown_status(origin, access_key, attempt_id, installation):
     origin = origin.rstrip("/")
+    parts = urlsplit(origin)
+    if (parts.scheme != "https" or not parts.hostname or parts.username is not None or parts.password is not None
+            or parts.path or parts.query or parts.fragment):
+        raise ValueError("Set PPR_CONSOLE_ORIGIN to the Console HTTPS origin.")
     query = urlencode({"attempt_id": attempt_id, "installation": installation})
-    request = Request(f"{origin}/api/setup/self-hosted/aws/managed-dns/teardown?{query}",
-                      headers={"Authorization": f"Bearer {access_key}"})
     try:
-        with urlopen(request, timeout=30) as response:
-            body = json.loads(response.read().decode() or "null")
+        payload = request(f"{origin}/api/setup/self-hosted/aws/managed-dns/teardown?{query}", 8192,
+                          headers={"Authorization": f"Bearer {access_key}"})
     except HTTPError as error:
-        detail = error.read().decode().strip() or error.reason
-        raise ValueError(f"Console teardown status is unavailable: {detail}") from error
+        raise ValueError(f"Console teardown status is unavailable (HTTP {error.code}).") from None
+    except OSError:
+        raise ValueError("Console teardown status could not be reached.") from None
+    try:
+        body = json.loads(payload)
+    except ValueError:
+        raise ValueError("Console teardown status returned an invalid payload") from None
     if not isinstance(body, dict):
         raise ValueError("Console teardown status returned an invalid payload")
     if body.get("attempt_id") != attempt_id or body.get("installation") != installation:
@@ -253,9 +267,9 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     if not cidr or cidr != outputs.get("RuntimeVpcCidr", cidr):
         check_inventory(set(), "The stack's runtime VPC CIDR is missing or inconsistent.")
     origin = console_origin or os.environ.get("PPR_CONSOLE_ORIGIN")
-    key = access_key or os.environ.get("PPR_ACCESS_KEY")
+    key = access_key or os.environ.get("PPR_CLEANUP_TOKEN") or os.environ.get("PPR_ACCESS_KEY")
     if (abandoned_fleet or managed_hostname) and (not origin or not key):
-        raise ValueError("Set PPR_CONSOLE_ORIGIN and PPR_ACCESS_KEY to read teardown status from the console.")
+        raise ValueError("Get the AWS cleanup command in Servers, or set PPR_CONSOLE_ORIGIN and an operator PPR_ACCESS_KEY.")
     if abandoned_fleet:
         authorization = console_teardown_status(origin, key, attempt_id, name)
         if (authorization.get("abandoned") is not True or authorization.get("abandonment_approved") is not True
@@ -269,7 +283,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
                 raise ValueError("Console teardown hostname does not match this stack.")
 
             def dig(*cmd, timeout=4):
-                return subprocess.check_output(list(cmd), text=True, timeout=timeout)
+                return subprocess.check_output(list(cmd), text=True, timeout=timeout, env=subprocess_environment())
 
             assert_parent_delegation_removed(hostname, dig, deadline)
 
@@ -363,7 +377,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     journal.unlink()
 
 
-if __name__ == "__main__":
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", required=True)
     parser.add_argument("--stack-arn", required=True)
@@ -372,7 +386,11 @@ if __name__ == "__main__":
     parser.add_argument("--access-key")
     parser.add_argument("--abandoned-fleet", action="store_true",
                         help="Verify recorded runtime IDs and tagged inventory after manual fleet cleanup.")
-    arguments = parser.parse_args()
+    arguments = parser.parse_args(argv)
+    if arguments.access_key and arguments.access_key.startswith("ppr_cleanup_"):
+        parser.error("read the cleanup credential through PPR_CLEANUP_TOKEN")
+    if not shutil.which("dig"):
+        parser.error("install dig (dnsutils or bind-utils) before starting cleanup")
     if arguments.output.exists():
         parser.error("choose an unused audit file path")
     try:
@@ -380,4 +398,8 @@ if __name__ == "__main__":
                 arguments.console_origin, arguments.access_key, abandoned_fleet=arguments.abandoned_fleet)
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
+
+
+if __name__ == "__main__":
+    main()
 

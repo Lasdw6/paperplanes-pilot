@@ -160,6 +160,9 @@ create a sandbox from an enrolled hosted profile.
 
 ## Remove an installation
 
+Install the AWS CLI and `dig` (`dnsutils` on Debian and Ubuntu or
+`bind-utils` on Amazon Linux). Run the cleanup tool from your Pilot checkout.
+
 Empty the runtime and prepare a Fleet teardown in the console. Review the
 exact manifest and approve it with the owner passkey. Write the SHA-256 of the
 exact reviewed manifest to the stack's `TeardownApprovalParameter` using your
@@ -177,7 +180,11 @@ cleanup tool rechecks this) and allow the 60-second parent TTL to elapse
 before deleting the hosted zone. The console marks teardown in its
 delegation inventory, removes parent NS records, and exposes
 `/api/setup/self-hosted/aws/managed-dns/teardown` when public delegation is
-gone. Use the reviewed stack ARN with:
+gone. On the server's page, choose **Get AWS cleanup command**. The command
+prompts for your AWS CLI profile and the Console credential without echoing it.
+The credential expires in two hours and can only read this installation's DNS
+clearance and abandonment status. It is passed in `PPR_CLEANUP_TOKEN`.
+Operators can still use `PPR_ACCESS_KEY` with the reviewed stack ARN:
 
 ```sh
 python3 deploy/controller/delete_provisioner.py --profile customer --stack-arn "$stack_arn"
@@ -274,8 +281,8 @@ the current zone use the same DNS evidence window if that read is denied.
 Review and clean up the runtime resources in the customer account before
 removing the provisioner stack. Once the tagged inventory is empty, use the
 same reviewed stack ARN and append `--abandoned-fleet` to the cleanup command.
-Pass `--console-origin` and an account access key via `--access-key`, or set
-`PPR_CONSOLE_ORIGIN` and `PPR_ACCESS_KEY`. The console must confirm approved
+Use **Get AWS cleanup command** for the exact stack ARN and a scoped credential.
+Operators can set `PPR_CONSOLE_ORIGIN` and `PPR_ACCESS_KEY`. The console must confirm approved
 abandonment for the exact stack. The tool checks tagged inventory and looks up
 recorded IDs directly using versioned Terraform state and the controller's
 launch and certificate ledgers. It also checks the exact runtime IAM role,

@@ -16,6 +16,7 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs
+from urllib.error import HTTPError
 from uuid import uuid4
 from xml.etree import ElementTree
 
@@ -23,7 +24,7 @@ from fleet_diagnostics import Handler, candidate_for, checks, elastic_ip_invento
 from aws_guard import GuardDenied
 from aws_transport import request_deadline
 from cleanup_inventory import CONTROLLER_STACK_TAG, inspect_backend, live_inventory
-from delete_provisioner import JOURNAL_SCHEMA_VERSION, cleanup, journal_digest
+from delete_provisioner import JOURNAL_SCHEMA_VERSION, cleanup, console_teardown_status, journal_digest, main as delete_provisioner
 from fleet_gate import Gate, digest, encoded, write
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
@@ -285,6 +286,32 @@ class CleanupAws:
 
 
 class ProvisionerTests(unittest.TestCase):
+    def test_cleanup_cli_checks_for_dig_before_aws_and_rejects_scoped_tokens_in_arguments(self):
+        args = ["--profile", "customer", "--stack-arn", "fixture"]
+        with (patch("delete_provisioner.shutil.which", return_value=None) as which,
+              patch("delete_provisioner.cleanup") as cleanup_mock, patch("sys.stderr", new=io.StringIO()) as stderr):
+            with self.assertRaises(SystemExit):
+                delete_provisioner(args)
+            which.assert_called_once_with("dig")
+            self.assertIn("install dig", stderr.getvalue())
+            with self.assertRaises(SystemExit):
+                delete_provisioner([*args, "--access-key", "ppr_cleanup_fixture"])
+            self.assertNotIn("ppr_cleanup_fixture", stderr.getvalue())
+            cleanup_mock.assert_not_called()
+
+    def test_cleanup_console_status_uses_a_bearer_without_echoing_a_failed_response(self):
+        origin, token = "https://console.example.test", "ppr_cleanup_fixture"
+        url = origin + "/api/setup/self-hosted/aws/managed-dns/teardown?attempt_id=fixture&installation=installation"
+        with patch("delete_provisioner.request", return_value=b'{"attempt_id":"fixture","installation":"installation"}') as fetch:
+            self.assertEqual(console_teardown_status(origin, token, "fixture", "installation")["attempt_id"], "fixture")
+            fetch.assert_called_once_with(url, 8192, headers={"Authorization": "Bearer " + token})
+            fetch.side_effect = HTTPError(url, 401, token, {}, io.BytesIO(token.encode()))
+            with self.assertRaisesRegex(ValueError, r"unavailable \(HTTP 401\)") as result:
+                console_teardown_status(origin, token, "fixture", "installation")
+            self.assertNotIn(token, str(result.exception))
+            with self.assertRaisesRegex(ValueError, "HTTPS origin"):
+                console_teardown_status("http://console.example.test", token, "fixture", "installation")
+
     def test_elastic_ip_capacity_excludes_alb_and_keeps_other_service_addresses_advisory(self):
         transport = Mock()
 
