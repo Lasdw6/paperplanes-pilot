@@ -290,7 +290,7 @@ pub fn install(options: Options) -> Result<()> {
         .as_deref()
         .map(Hosted::checked_authority_key)
         .transpose()?;
-    if let (Some((config, _)), Some(hosted)) = (&installed, &hosted)
+    if let (Some((config, _)), Some((hosted, _))) = (&installed, &hosted)
         && config
             .hosted_enrollment
             .as_ref()
@@ -332,7 +332,14 @@ pub fn install(options: Options) -> Result<()> {
             ca.as_deref(),
         )?;
         show_suggestion(&mut output, &bundled)?;
-        select_policy(&mut config.policy, &options, terminal, &mut output, prompt)?;
+        select_policy(
+            &mut config.policy,
+            &options,
+            hosted.as_ref().map(|(_, slots)| *slots),
+            terminal,
+            &mut output,
+            prompt,
+        )?;
         config.validate()?;
         (Some(config), ca)
     };
@@ -390,7 +397,7 @@ pub fn install(options: Options) -> Result<()> {
         if let Some(ca) = &console_ca {
             fs::write(staging.path().join(CONSOLE_CA), ca)?;
         }
-        if let Some(hosted) = &hosted {
+        if let Some((hosted, _)) = &hosted {
             fs::write(staging.path().join(HOSTED_ENROLLMENT), hosted)?;
         }
         let staged = staging.path().join(BUNDLED_CONFIG);
@@ -406,7 +413,7 @@ pub fn install(options: Options) -> Result<()> {
         if let Some(ca) = &console_ca {
             ensure_file(&config_dir.join(CONSOLE_CA), ca, 0, gid, 0o640)?;
         }
-        if let Some(hosted) = &hosted {
+        if let Some((hosted, _)) = &hosted {
             ensure_file(&config_dir.join(HOSTED_ENROLLMENT), hosted, 0, gid, 0o640)?;
         }
         ensure_tokens(&config.runtime, options.tokens_stdin, false)?;
@@ -740,6 +747,7 @@ fn parse_op(value: &str) -> std::result::Result<Op, &'static str> {
 fn select_policy(
     policy: &mut Policy,
     options: &Options,
+    hosted_slots: Option<usize>,
     terminal: bool,
     out: &mut impl Write,
     mut ask: impl FnMut(&str) -> io::Result<String>,
@@ -805,6 +813,16 @@ fn select_policy(
                 policy.max_concurrent_sandboxes = 0;
             }
         }
+    }
+    if let Some(slots) = hosted_slots {
+        if policy.allowed_ops.contains(&Op::SandboxesCreate)
+            && policy.max_concurrent_sandboxes != slots
+        {
+            return Err(SetupError::Invalid(
+                "local create limit must match hosted enrollment",
+            ));
+        }
+        policy.max_concurrent_sandboxes = slots;
     }
     describe_policy(out, "Effective policy", policy)?;
     Ok(())
@@ -1071,6 +1089,50 @@ attestation_policy = "any"
     }
 
     #[test]
+    fn read_only_setup_records_the_hosted_ceiling_without_granting_create() {
+        for slots in [7, 16] {
+            let options = options(&["--tokens-stdin", "--read-only"]);
+            let mut config = enrollment_config(&options, identity());
+            select_policy(
+                &mut config.policy,
+                &options,
+                Some(slots),
+                false,
+                &mut Vec::new(),
+                |_| unreachable!(),
+            )
+            .unwrap();
+            assert_eq!(config.policy.max_concurrent_sandboxes, slots);
+            assert!(!config.policy.allowed_ops.contains(&Op::SandboxesCreate));
+            let text = toml::to_string(&config).unwrap();
+            let installed: Config = toml::from_str(&text).unwrap();
+            assert_eq!(installed.policy.max_concurrent_sandboxes, slots);
+        }
+
+        let options = options(&[
+            "--tokens-stdin",
+            "--allow-ops",
+            "runtime.sandboxes.create",
+            "--allow-profiles",
+            "agent",
+            "--max-sandboxes",
+            "6",
+        ]);
+        let mut config = enrollment_config(&options, identity());
+        assert!(
+            select_policy(
+                &mut config.policy,
+                &options,
+                Some(7),
+                false,
+                &mut Vec::new(),
+                |_| unreachable!()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn bundle_trust_and_standard_lifecycle_policy_are_only_suggestions() {
         let files = HashMap::from([
             (BUNDLED_CONFIG.into(), TEMPLATE.as_bytes().to_vec()),
@@ -1090,9 +1152,14 @@ attestation_policy = "any"
         )
         .unwrap();
         show_suggestion(&mut output, &bundle).unwrap();
-        select_policy(&mut config.policy, &options, false, &mut output, |_| {
-            panic!("piped setup must not prompt")
-        })
+        select_policy(
+            &mut config.policy,
+            &options,
+            None,
+            false,
+            &mut output,
+            |_| panic!("piped setup must not prompt"),
+        )
         .unwrap();
         config.validate().unwrap();
 
@@ -1188,9 +1255,14 @@ attestation_policy = "any"
             None,
         )
         .unwrap();
-        select_policy(&mut config.policy, &options, false, &mut output, |_| {
-            panic!("explicit flags must not prompt")
-        })
+        select_policy(
+            &mut config.policy,
+            &options,
+            None,
+            false,
+            &mut output,
+            |_| panic!("explicit flags must not prompt"),
+        )
         .unwrap();
         config.validate().unwrap();
         assert_eq!(
@@ -1219,6 +1291,7 @@ attestation_policy = "any"
             select_policy(
                 &mut config.policy,
                 &incomplete,
+                None,
                 false,
                 &mut Vec::new(),
                 |_| unreachable!()
@@ -1240,12 +1313,19 @@ attestation_policy = "any"
                 if accepted { "yes" } else { "" },
             ]
             .into_iter();
-            select_policy(&mut config.policy, &options, true, &mut output, |prompt| {
-                if prompt.starts_with("Install") {
-                    assert!(prompt.contains("[y/N]"));
-                }
-                Ok(responses.next().unwrap().into())
-            })
+            select_policy(
+                &mut config.policy,
+                &options,
+                None,
+                true,
+                &mut output,
+                |prompt| {
+                    if prompt.starts_with("Install") {
+                        assert!(prompt.contains("[y/N]"));
+                    }
+                    Ok(responses.next().unwrap().into())
+                },
+            )
             .unwrap();
             assert!(responses.next().is_none());
             let output = String::from_utf8(output).unwrap();

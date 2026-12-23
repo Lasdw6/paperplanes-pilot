@@ -203,14 +203,14 @@
       "draining": false,
       "clock_skew_ms": -22,
       "headroom": {
-        "slots": 6,
+        "slots": 5,
         "cpu_millis": 6000,
         "memory_bytes": 8000000000,
         "disk_bytes": 72000000000
       },
       "active_reservations": 0,
       "capacity": {
-        "slots": 8,
+        "slots": 7,
         "cpu_millis": 8000,
         "memory_bytes": 12000000000,
         "disk_bytes": 80000000000

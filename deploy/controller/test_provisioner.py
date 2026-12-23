@@ -321,7 +321,7 @@ class ProvisionerTests(unittest.TestCase):
                  "profiles": [{"profile_revision": "sha256-" + "b" * 64}]}
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
-            for instance, slots in (("c8i.2xlarge", 8), ("c8i.4xlarge", 16)):
+            for instance, slots in (("c8i.2xlarge", 7), ("c8i.4xlarge", 16)):
                 with self.subTest(instance=instance), patch.object(provisioner_bootstrap, "CONF", root), \
                         patch.object(provisioner_bootstrap, "run", return_value=b"fixture-public-key"), \
                         patch.object(provisioner_bootstrap.os, "fchown"), \

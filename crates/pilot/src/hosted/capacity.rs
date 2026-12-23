@@ -35,6 +35,14 @@ pub(crate) struct Report {
 impl Report {
     fn parse(value: Value) -> Option<Self> {
         let report: Self = serde_json::from_value(value).ok()?;
+        let totals = report.capacity;
+        if totals.cpu_millis == 0
+            || totals.memory_bytes == 0
+            || totals.disk_bytes == 0
+            || totals.slots > totals.cpu_millis / 1000
+        {
+            return None;
+        }
         report
             .capacity
             .values()
@@ -70,7 +78,7 @@ mod tests {
 
     fn full_server() -> Value {
         json!({
-            "capacity": { "slots": 8, "cpu_millis": 8000, "memory_bytes": 16_000_000_000u64, "disk_bytes": 120_000_000_000u64 },
+            "capacity": { "slots": 7, "cpu_millis": 8000, "memory_bytes": 16_000_000_000u64, "disk_bytes": 120_000_000_000u64 },
             "headroom": { "slots": 0, "cpu_millis": 0, "memory_bytes": 0, "disk_bytes": 0 }
         })
     }
@@ -116,8 +124,25 @@ mod tests {
     #[tokio::test]
     async fn new_runtime_can_report_a_full_server() {
         let report = read_response("200 OK", full_server()).await.unwrap();
-        assert_eq!(report.capacity.slots, 8);
+        assert_eq!(report.capacity.slots, 7);
         assert_eq!(report.headroom.values(), [0; 4]);
+    }
+
+    #[test]
+    fn rejects_impossible_totals_but_accepts_zero_total_slots() {
+        for field in ["cpu_millis", "memory_bytes", "disk_bytes"] {
+            let mut response = full_server();
+            response["capacity"][field] = json!(0);
+            assert!(Report::parse(response).is_none());
+        }
+        let mut response = full_server();
+        response["capacity"]["cpu_millis"] = json!(6_000);
+        assert!(Report::parse(response.clone()).is_none());
+        response["capacity"]["slots"] = json!(0);
+        assert!(Report::parse(response).is_some());
+        let mut response = full_server();
+        response["capacity"] = response["headroom"].clone();
+        assert!(Report::parse(response).is_none());
     }
 
     #[test]

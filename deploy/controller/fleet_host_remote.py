@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import tomllib
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 from urllib.error import HTTPError, URLError
 import uuid
@@ -19,6 +20,9 @@ import zipfile
 
 ROOT = Path('/var/lib/paperplanes-bootstrap/fleet-handoff')
 RUNTIME = ROOT.parent
+BOOTSTRAP_CONFIG = Path('/etc/paperplanes-bootstrap.json')
+SERVER_ENV = Path('/etc/paperplanes/server.env')
+PILOT_CONFIG = Path('/etc/pilot/pilot.toml')
 PROBE_FILES = Path('/run/paperplanes-fleet-readiness')
 ENDPOINT_CHECK_SECONDS = 30
 
@@ -45,6 +49,13 @@ def enroll(document):
         if (ROOT / 'installed').read_text() != document['operation_id']:
             raise ValueError('host already belongs to a different fleet operation')
         return
+    slots = json.loads(document['trust'])['max_sandboxes']
+    deployment_slots = json.loads(BOOTSTRAP_CONFIG.read_text())['max_sandboxes']
+    pilot_slots = tomllib.loads(document['pilot_toml'])['policy']['max_concurrent_sandboxes']
+    runtime_slots = [line for line in SERVER_ENV.read_text().splitlines() if line.startswith('MAX_SANDBOXES=')]
+    if (type(slots) is not int or slots < 1 or type(deployment_slots) is not int or type(pilot_slots) is not int
+            or not slots == deployment_slots == pilot_slots or runtime_slots != [f'MAX_SANDBOXES={slots}']):
+        raise ValueError('sandbox limit differs between the trust, deployment, Pilot and runtime')
     with tempfile.TemporaryDirectory(dir=ROOT) as staging:
         stage = Path(staging)
         manifest = document['enrollment']
@@ -78,6 +89,9 @@ def enroll(document):
         command(*args, env={**os.environ, 'PATH': f'{stage}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
                             'PPR_FLEET_HOST_KEY': str(ROOT / 'authority.der'), 'PPR_FLEET_GATEWAY': document['gateway'],
                             'PPR_FLEET_GATEWAY_CA': str(console_ca)})
+    installed_slots = tomllib.loads(PILOT_CONFIG.read_text())['policy']['max_concurrent_sandboxes']
+    if type(installed_slots) is not int or installed_slots != slots:
+        raise ValueError('installed Pilot sandbox limit differs from the reviewed trust')
     write(ROOT / 'installed', document['operation_id'])
 
 

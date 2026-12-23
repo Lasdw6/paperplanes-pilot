@@ -674,26 +674,9 @@ impl Link {
                     let hello = hosted.as_ref().expect("hosted hello");
                     let ack: hosted::HelloAck =
                         serde_json::from_str(&text).map_err(|_| ConnectionError::Negotiation)?;
-                    if !ack.valid(hello)
-                        || !hello.capabilities.contains(&hosted::AUTHORITY_CAPABILITY)
-                    {
-                        return Err(ConnectionError::Negotiation);
-                    }
-                    return Ok((
-                        socket,
-                        ack.cert_renewal,
-                        Some(HostedSession {
-                            host_id: hello.host_id.to_owned(),
-                            epoch: ack.session_epoch,
-                            capabilities: ack.capabilities,
-                            inventory_sequence: 0,
-                            reconciliation_nonce,
-                            reconciled: false,
-                            signed_watermark: false,
-                            busy: [false; 4],
-                        }),
-                        false,
-                    ));
+                    let renewal = ack.cert_renewal;
+                    let session = HostedSession::negotiated(hello, ack, reconciliation_nonce)?;
+                    return Ok((socket, renewal, Some(session), false));
                 }
                 Some(Ok(Message::Text(text))) => match serde_json::from_str(&text) {
                     Ok(FromConsole::HelloAck {
@@ -901,6 +884,26 @@ struct HostedSession {
 }
 
 impl HostedSession {
+    fn negotiated(
+        hello: &HostedHello<'_>,
+        ack: hosted::HelloAck,
+        nonce: String,
+    ) -> Result<Self, ConnectionError> {
+        if !ack.valid(hello) || !hello.capabilities.contains(&hosted::AUTHORITY_CAPABILITY) {
+            return Err(ConnectionError::Negotiation);
+        }
+        Ok(Self {
+            host_id: hello.host_id.to_owned(),
+            epoch: ack.session_epoch,
+            capabilities: ack.capabilities,
+            inventory_sequence: 0,
+            reconciliation_nonce: nonce,
+            reconciled: false,
+            signed_watermark: false,
+            busy: [false; 4],
+        })
+    }
+
     fn supports(&self, op: HostedOp) -> bool {
         self.has_capability(op.capability())
     }
@@ -1278,6 +1281,161 @@ mod tests {
     }
 
     use super::*;
+
+    #[tokio::test]
+    async fn rolled_back_console_gets_legacy_inventory_and_heartbeats() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        struct InventoryHandler;
+        #[async_trait]
+        impl Handler for InventoryHandler {
+            async fn handle(
+                &self,
+                _: Received,
+                _: &Cancellation,
+            ) -> Result<Response, HandlerError> {
+                panic!("unexpected request")
+            }
+
+            fn busy(&self, _: Received) -> Response {
+                panic!("unexpected busy response")
+            }
+
+            fn ingress(&self, _: IngressCounts, _: bool) -> Result<(), HandlerError> {
+                Ok(())
+            }
+
+            async fn hosted_report(
+                &self,
+                epoch: u64,
+                sequence: u64,
+                _: Option<HealthReport>,
+                capacity: bool,
+            ) -> Result<Value, HandlerError> {
+                let mut report = json!({
+                    "type": "host.inventory.report", "session_epoch": epoch, "sequence": sequence,
+                    "headroom": { "slots": 3, "cpu_millis": 0, "memory_bytes": 0, "disk_bytes": 0 }
+                });
+                if capacity {
+                    report["capacity"] = json!({"slots": 7});
+                    report["headroom"]["slots"] = json!(5);
+                }
+                Ok(report)
+            }
+        }
+
+        let hello = HostedHello {
+            host_id: "host",
+            runtime_revision: "revision",
+            revocation_sequence: 0,
+            capabilities: &[
+                hosted::AUTHORITY_CAPABILITY,
+                "hosted.inventory.v1",
+                CAPACITY_CAPABILITY,
+            ],
+        };
+        let handler = InventoryHandler;
+        for epoch in [1_u64, 2] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let (pilot, (console, _)) = tokio::try_join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept(),
+            )
+            .unwrap();
+            let mut pilot =
+                WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(pilot), Role::Client, None)
+                    .await;
+            let mut console = WebSocketStream::from_raw_socket(console, Role::Server, None).await;
+            let mut capabilities = vec!["hosted.inventory.v1"];
+            if epoch == 1 {
+                capabilities.push(CAPACITY_CAPABILITY);
+            }
+            console.send(Message::Text(json!({
+                "type": "hello_ack", "version": "v1", "session_epoch": epoch, "capabilities": capabilities,
+                "create_credit": 1, "usage_event_credit": 32,
+            }).to_string().into())).await.unwrap();
+            let ack = pilot.next().await.unwrap().unwrap().into_text().unwrap();
+            let hosted = HostedSession::negotiated(
+                &hello,
+                serde_json::from_str(&ack).unwrap(),
+                "nonce".into(),
+            )
+            .unwrap();
+
+            let (_shutdown, mut shutdown) = watch::channel(false);
+            let (_disconnect, disconnected) = watch::channel(());
+            let cancellation = Cancellation {
+                disconnected,
+                shutdown: shutdown.clone(),
+            };
+            let mut pending = PendingRequests::default();
+            let mut ingress = Ingress::default();
+            let mut heartbeat = FleetHeartbeat::default();
+            let (_renew, mut requests) = mpsc::channel(1);
+            let mut forced = None;
+            heartbeat.request(Uuid::from_u128(epoch.into()), Instant::now());
+            let expected_heartbeats = if epoch == 1 { 1 } else { 2 };
+            let (result, ()) = timeout(Duration::from_secs(30), async {
+                tokio::join!(
+                    session(
+                        &mut pilot,
+                        &handler,
+                        &mut pending,
+                        &mut shutdown,
+                        &cancellation,
+                        &mut ingress,
+                        &mut heartbeat,
+                        Some(hosted),
+                        false,
+                        None,
+                        SessionRenewal {
+                            session: None,
+                            requests: &mut requests,
+                            forced: &mut forced
+                        }
+                    ),
+                    async {
+                        let mut heartbeats = 0;
+                        let mut snapshots = 0;
+                        while heartbeats < expected_heartbeats || snapshots < 2 {
+                            let message =
+                                console.next().await.unwrap().unwrap().into_text().unwrap();
+                            let frame: Value = serde_json::from_str(&message).unwrap();
+                            match frame["type"].as_str().unwrap() {
+                                "heartbeat" => {
+                                    assert_eq!(frame["seq"], json!(heartbeats));
+                                    console
+                                        .send(Message::Text(
+                                            json!({"type": "heartbeat_ack", "seq": heartbeats})
+                                                .to_string()
+                                                .into(),
+                                        ))
+                                        .await
+                                        .unwrap();
+                                    heartbeats += 1;
+                                }
+                                "host.inventory.report" => {
+                                    assert_eq!(frame["session_epoch"], json!(epoch));
+                                    assert_eq!(frame.get("capacity").is_some(), epoch == 1);
+                                    assert_eq!(
+                                        frame["headroom"]["slots"],
+                                        json!(if epoch == 1 { 5 } else { 3 })
+                                    );
+                                    snapshots += 1;
+                                }
+                                kind => panic!("unexpected message {kind}"),
+                            }
+                        }
+                        console.close(None).await.unwrap();
+                    },
+                )
+            })
+            .await
+            .unwrap();
+            assert!(matches!(result, Err(ConnectionError::Closed)));
+        }
+    }
 
     #[tokio::test]
     async fn fleet_heartbeat_grace_survives_replayed_requests_on_reconnect() {

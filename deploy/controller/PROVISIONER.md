@@ -337,7 +337,8 @@ service failures for up to two minutes, respecting `Retry-After`.
 ## Guided host capacity
 
 The controller reads `max_sandboxes` from the Console's digest-verified
-`HostedTrust` document. The selected instance type and that limit travel
+`HostedTrust` document. The Console's hardware fallback is seven sandboxes on `c8i.2xlarge` and 16 on
+`c8i.4xlarge`. The selected instance type and that limit travel
 through the controller deployment manifest to Terraform, the runtime server,
 and the host Pilot configuration. The bundled Terraform contract allows
 1 through 16 sandboxes and requires a sandbox volume of at least

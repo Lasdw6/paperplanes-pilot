@@ -772,7 +772,13 @@ class GateTests(unittest.TestCase):
             systemctl.write_text('#!/bin/sh\n[ "$*" = "is-active --quiet pilot.service" ]\n')
             for executable in (pilot, systemctl):
                 executable.chmod(0o700)
-            document = {'operation_id': str(uuid.uuid4()), 'pilot_toml': 'config', 'trust': 'trust',
+            bootstrap = root / 'bootstrap.json'
+            bootstrap.write_text('{"max_sandboxes": 7}')
+            runtime = root / 'server.env'
+            runtime.write_text('MAX_SANDBOXES=7\n')
+            installed = root / 'installed-pilot.toml'
+            document = {'operation_id': str(uuid.uuid4()), 'pilot_toml': '[policy]\nmax_concurrent_sandboxes=7\n',
+                        'trust': '{"max_sandboxes": 7}',
                         'trust_sha256': 'digest', 'gateway': 'wss://fixture/pilot',
                         'console_ca': 'ca', 'enrollment': {'certificate': 'cert', 'client_ca': 'ca'}}
 
@@ -783,16 +789,37 @@ class GateTests(unittest.TestCase):
                 fixture = shim.read_text().replace('/usr/local/bin/pilot', str(pilot)).replace('systemctl ', f'{systemctl} ')
                 subprocess.run(['sh', '-c', fixture, 'pilot', 'status'], check=True, env=env)
                 self.assertEqual(Path(env['PPR_FLEET_GATEWAY_CA']).read_text(), 'ca')
+                installed.write_text(document['pilot_toml'])
 
             failure = subprocess.CalledProcessError(124, ['/usr/bin/timeout'])
-            with patch.object(fleet_host_remote, 'ROOT', root), patch.object(fleet_host_remote, 'command', side_effect=[failure]) as launch:
+            with patch.multiple(fleet_host_remote, ROOT=root, BOOTSTRAP_CONFIG=bootstrap, SERVER_ENV=runtime, PILOT_CONFIG=installed), \
+                    patch.object(fleet_host_remote, 'command', side_effect=[failure]) as launch:
+                for mismatch in ({'trust': '{"max_sandboxes": 6}'},
+                                 {'pilot_toml': '[policy]\nmax_concurrent_sandboxes=6\n'}):
+                    with self.assertRaisesRegex(ValueError, 'sandbox limit differs'):
+                        fleet_host_remote.enroll(document | mismatch)
+                for path, contents in ((bootstrap, '{"max_sandboxes": 6}'), (runtime, 'MAX_SANDBOXES=6\n')):
+                    original = path.read_text()
+                    path.write_text(contents)
+                    with self.assertRaisesRegex(ValueError, 'sandbox limit differs'):
+                        fleet_host_remote.enroll(document)
+                    path.write_text(original)
+                launch.assert_not_called()
                 with self.assertRaises(subprocess.CalledProcessError):
+                    fleet_host_remote.enroll(document)
+                self.assertFalse((root / 'installed').exists())
+                def installed_with_wrong_limit(*args, **kwargs):
+                    installer(*args, **kwargs)
+                    installed.write_text('[policy]\nmax_concurrent_sandboxes=0\n')
+
+                launch.side_effect = installed_with_wrong_limit
+                with self.assertRaisesRegex(ValueError, 'installed Pilot sandbox limit differs'):
                     fleet_host_remote.enroll(document)
                 self.assertFalse((root / 'installed').exists())
                 launch.side_effect = installer
                 fleet_host_remote.enroll(document)
                 fleet_host_remote.enroll(document)
-                self.assertEqual(launch.call_count, 2)
+                self.assertEqual(launch.call_count, 3)
                 self.assertEqual((root / 'client.key').read_text(), 'test key')
 
     def test_teardown_recovers_only_the_approved_detached_nat_allocation(self):

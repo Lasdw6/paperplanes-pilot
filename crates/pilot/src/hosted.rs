@@ -220,10 +220,10 @@ impl Hosted {
         path: &Path,
         identity: &Identity,
         pin: &str,
-    ) -> Result<Vec<u8>, EnrollmentError> {
+    ) -> Result<(Vec<u8>, usize), EnrollmentError> {
         let (enrollment, bytes) = Enrollment::read(path, identity, Some(pin))?;
         enrollment.http(None)?;
-        Ok(bytes)
+        Ok((bytes, enrollment.max_sandboxes as usize))
     }
 
     pub fn load(
