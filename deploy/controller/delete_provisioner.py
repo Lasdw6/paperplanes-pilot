@@ -7,11 +7,13 @@ import os
 from pathlib import Path
 import re
 import shutil
+import ssl
 import subprocess
 from urllib.error import HTTPError
 from urllib.parse import urlencode, urlsplit
+from urllib.request import HTTPSHandler, Request, build_opener
 
-from bootstrap import request
+from bootstrap import NoRedirects
 
 from fleet_gate import digest, encoded, read, write
 from cleanup_inventory import (
@@ -43,12 +45,19 @@ def console_teardown_status(origin, access_key, attempt_id, installation):
         raise ValueError("Set PPR_CONSOLE_ORIGIN to the Console HTTPS origin.")
     query = urlencode({"attempt_id": attempt_id, "installation": installation})
     try:
-        payload = request(f"{origin}/api/setup/self-hosted/aws/managed-dns/teardown?{query}", 8192,
+        # Keep urllib's environment proxy handling. HTTPS sends the bearer
+        # inside origin TLS after establishing the proxy's CONNECT tunnel.
+        opener = build_opener(NoRedirects(), HTTPSHandler(context=ssl.create_default_context()))
+        request = Request(f"{origin}/api/setup/self-hosted/aws/managed-dns/teardown?{query}",
                           headers={"Authorization": f"Bearer {access_key}"})
+        with opener.open(request, timeout=20) as response:
+            payload = response.read(8193)
     except HTTPError as error:
         raise ValueError(f"Console teardown status is unavailable (HTTP {error.code}).") from None
     except OSError:
         raise ValueError("Console teardown status could not be reached.") from None
+    if len(payload) > 8192:
+        raise ValueError("Console teardown status returned an invalid payload")
     try:
         body = json.loads(payload)
     except ValueError:
@@ -259,6 +268,8 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         if state not in {"running", "pending"}:
             raise ValueError(reason + f" and the controller is {state or 'absent'}.")
     managed_hostname = managed_dns_identity(parameters, outputs, tracked, attempt_id)
+    if managed_hostname and not shutil.which("dig"):
+        raise ValueError("Install dig (dnsutils or bind-utils) before cleaning up managed DNS.")
     byo_dns = byo_dns_evidence(parameters)
     hostname = parameters.get("RuntimeHostname")
     cidr = parameters.get("RuntimeVpcCidr")
@@ -389,8 +400,6 @@ def main(argv=None):
     arguments = parser.parse_args(argv)
     if arguments.access_key and arguments.access_key.startswith("ppr_cleanup_"):
         parser.error("read the cleanup credential through PPR_CLEANUP_TOKEN")
-    if not shutil.which("dig"):
-        parser.error("install dig (dnsutils or bind-utils) before starting cleanup")
     if arguments.output.exists():
         parser.error("choose an unused audit file path")
     try:

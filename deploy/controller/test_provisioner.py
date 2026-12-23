@@ -2,6 +2,7 @@
 import ast
 from contextlib import nullcontext
 from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 import os
@@ -286,31 +287,77 @@ class CleanupAws:
 
 
 class ProvisionerTests(unittest.TestCase):
-    def test_cleanup_cli_checks_for_dig_before_aws_and_rejects_scoped_tokens_in_arguments(self):
+    def test_cleanup_cli_rejects_scoped_tokens_in_arguments(self):
         args = ["--profile", "customer", "--stack-arn", "fixture"]
         with (patch("delete_provisioner.shutil.which", return_value=None) as which,
               patch("delete_provisioner.cleanup") as cleanup_mock, patch("sys.stderr", new=io.StringIO()) as stderr):
             with self.assertRaises(SystemExit):
-                delete_provisioner(args)
-            which.assert_called_once_with("dig")
-            self.assertIn("install dig", stderr.getvalue())
-            with self.assertRaises(SystemExit):
                 delete_provisioner([*args, "--access-key", "ppr_cleanup_fixture"])
             self.assertNotIn("ppr_cleanup_fixture", stderr.getvalue())
             cleanup_mock.assert_not_called()
+            delete_provisioner(args)
+            cleanup_mock.assert_called_once()
+            which.assert_not_called()
+
+    def test_cleanup_requires_dig_only_for_managed_dns_and_before_changes(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture = CleanupAws("managed")
+            report = Path(scratch) / "managed.json"
+            with self.assertRaisesRegex(ValueError, "Install dig"):
+                self.run_cleanup(fixture, report, dig=None)
+            self.assertNotIn("stop-instances", fixture.actions())
+            self.assertNotIn("delete-stack", fixture.actions())
+            self.assertFalse(report.exists())
+            self.run_cleanup(CleanupAws("private"), Path(scratch) / "private.json", dig=None)
 
     def test_cleanup_console_status_uses_a_bearer_without_echoing_a_failed_response(self):
         origin, token = "https://console.example.test", "ppr_cleanup_fixture"
         url = origin + "/api/setup/self-hosted/aws/managed-dns/teardown?attempt_id=fixture&installation=installation"
-        with patch("delete_provisioner.request", return_value=b'{"attempt_id":"fixture","installation":"installation"}') as fetch:
+        with patch("delete_provisioner.build_opener") as build:
+            fetch = build.return_value.open
+            fetch.return_value.__enter__.return_value.read.return_value = b'{"attempt_id":"fixture","installation":"installation"}'
             self.assertEqual(console_teardown_status(origin, token, "fixture", "installation")["attempt_id"], "fixture")
-            fetch.assert_called_once_with(url, 8192, headers={"Authorization": "Bearer " + token})
+            request, = fetch.call_args.args
+            self.assertEqual(request.full_url, url)
+            self.assertEqual(request.get_header("Authorization"), "Bearer " + token)
+            redirects, https = build.call_args.args
+            self.assertIsNone(redirects.redirect_request(request, None, 302, "", {}, "https://other.example.test"))
+            self.assertTrue(https._context.check_hostname)
             fetch.side_effect = HTTPError(url, 401, token, {}, io.BytesIO(token.encode()))
             with self.assertRaisesRegex(ValueError, r"unavailable \(HTTP 401\)") as result:
                 console_teardown_status(origin, token, "fixture", "installation")
             self.assertNotIn(token, str(result.exception))
             with self.assertRaisesRegex(ValueError, "HTTPS origin"):
                 console_teardown_status("http://console.example.test", token, "fixture", "installation")
+
+    def test_cleanup_proxy_tunnels_https_without_seeing_bearer_and_honors_no_proxy(self):
+        connects = []
+
+        class Proxy(BaseHTTPRequestHandler):
+            def do_CONNECT(self):
+                connects.append((self.path, self.headers.get("Authorization")))
+                self.send_error(403)
+
+            def log_message(self, *_args):
+                pass
+
+        origin = "https://console.example.test"
+        with HTTPServer(("127.0.0.1", 0), Proxy) as server:
+            worker = Thread(target=lambda: server.serve_forever(poll_interval=0.05), daemon=True)
+            worker.start()
+            try:
+                env = {"HTTPS_PROXY": f"http://127.0.0.1:{server.server_port}"}
+                with patch.dict(os.environ, env, clear=True), self.assertRaisesRegex(ValueError, "could not be reached"):
+                    console_teardown_status(origin, "fixture", "attempt", "installation")
+                self.assertEqual(connects, [("console.example.test:443", None)])
+                with (patch.dict(os.environ, {**env, "NO_PROXY": "console.example.test"}, clear=True),
+                      patch("socket.create_connection", side_effect=OSError) as connect,
+                      self.assertRaisesRegex(ValueError, "could not be reached")):
+                    console_teardown_status(origin, "fixture", "attempt", "installation")
+                self.assertEqual(connect.call_args.args[0], ("console.example.test", 443))
+            finally:
+                server.shutdown()
+                worker.join()
 
     def test_elastic_ip_capacity_excludes_alb_and_keeps_other_service_addresses_advisory(self):
         transport = Mock()
@@ -1183,12 +1230,13 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn(b"add_header Cache-Control no-store always;", script)
         self.assertTrue(script.endswith(body))
 
-    def run_cleanup(self, fixture, output, *, abandoned=True, authorization=None):
+    def run_cleanup(self, fixture, output, *, abandoned=True, authorization=None, dig="/usr/bin/dig"):
         if authorization is None:
             authorization = {"abandoned": True, "abandonment_approved": True, "stack_arn": fixture.arn}
         with (
             patch("builtins.input", return_value=fixture.arn),
             patch("delete_provisioner.aws", side_effect=fixture),
+            patch("delete_provisioner.shutil.which", return_value=dig),
             patch("delete_provisioner.console_teardown_status", return_value=authorization),
             patch("delete_provisioner.console_teardown", side_effect=fixture.console_clearance),
             patch("delete_provisioner.assert_parent_delegation_removed", side_effect=fixture.authoritative),

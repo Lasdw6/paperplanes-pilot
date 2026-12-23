@@ -160,8 +160,9 @@ create a sandbox from an enrolled hosted profile.
 
 ## Remove an installation
 
-Install the AWS CLI and `dig` (`dnsutils` on Debian and Ubuntu or
-`bind-utils` on Amazon Linux). Run the cleanup tool from your Pilot checkout.
+Install the AWS CLI. For managed DNS, install `dig` (`dnsutils` on Debian
+and Ubuntu or `bind-utils` on Amazon Linux). Update your Pilot checkout
+before running the cleanup tool so it can read `PPR_CLEANUP_TOKEN`.
 
 Empty the runtime and prepare a Fleet teardown in the console. Review the
 exact manifest and approve it with the owner passkey. Write the SHA-256 of the
@@ -180,8 +181,9 @@ cleanup tool rechecks this) and allow the 60-second parent TTL to elapse
 before deleting the hosted zone. The console marks teardown in its
 delegation inventory, removes parent NS records, and exposes
 `/api/setup/self-hosted/aws/managed-dns/teardown` when public delegation is
-gone. On the server's page, choose **Get AWS cleanup command**. The command
-prompts for your AWS CLI profile and the Console credential without echoing it.
+gone. On the server's page, choose **Get AWS cleanup command**. Paste the
+command in Bash or zsh from the updated Pilot checkout. It prompts for your
+AWS CLI profile and reads the Console credential without echoing it.
 The credential expires in two hours and can only read this installation's DNS
 clearance and abandonment status. It is passed in `PPR_CLEANUP_TOKEN`.
 Operators can still use `PPR_ACCESS_KEY` with the reviewed stack ARN:
