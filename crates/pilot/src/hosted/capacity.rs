@@ -33,13 +33,17 @@ pub(crate) struct Report {
 }
 
 impl Report {
-    fn parse(value: Value) -> Option<Self> {
+    fn parse(value: Value, profile: Resources) -> Option<Self> {
         let report: Self = serde_json::from_value(value).ok()?;
         let totals = report.capacity;
         if totals.cpu_millis == 0
             || totals.memory_bytes == 0
             || totals.disk_bytes == 0
-            || totals.slots > totals.cpu_millis / 1000
+            || profile.memory_bytes == 0
+            || profile.disk_bytes == 0
+            || totals.slots > totals.cpu_millis / profile.cpu_millis.max(1000)
+            || totals.slots > totals.memory_bytes / profile.memory_bytes
+            || totals.slots > totals.disk_bytes / profile.disk_bytes
         {
             return None;
         }
@@ -53,7 +57,7 @@ impl Report {
     }
 }
 
-pub(super) async fn read(runtime: &HostedHttp) -> Option<Report> {
+pub(super) async fn read(runtime: &HostedHttp, profile: Resources) -> Option<Report> {
     let response = runtime
         .send(
             Method::GET,
@@ -64,7 +68,7 @@ pub(super) async fn read(runtime: &HostedHttp) -> Option<Report> {
         )
         .await
         .ok()?;
-    Report::parse(response)
+    Report::parse(response, profile)
 }
 
 #[cfg(test)]
@@ -74,6 +78,13 @@ mod tests {
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
+    };
+
+    const PROFILE: Resources = Resources {
+        slots: 1,
+        cpu_millis: 1000,
+        memory_bytes: 1_073_741_824,
+        disk_bytes: 4_294_967_296,
     };
 
     fn full_server() -> Value {
@@ -103,9 +114,16 @@ mod tests {
             let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
             assert!(request.starts_with("get /hosted/v1/capacity http/1.1"));
             assert!(request.contains("authorization: bearer test-lifecycle"));
+            let length = request
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .map_or(0, |value| value.trim().parse().unwrap());
+            let mut body = vec![0; length];
+            stream.read_exact(&mut body).await.unwrap();
             stream.write_all(response.as_bytes()).await.unwrap();
+            stream.shutdown().await.unwrap();
         });
-        let result = read(&runtime).await;
+        let result = read(&runtime, PROFILE).await;
         server.await.unwrap();
         result
     }
@@ -133,16 +151,30 @@ mod tests {
         for field in ["cpu_millis", "memory_bytes", "disk_bytes"] {
             let mut response = full_server();
             response["capacity"][field] = json!(0);
-            assert!(Report::parse(response).is_none());
+            assert!(Report::parse(response, PROFILE).is_none());
         }
         let mut response = full_server();
         response["capacity"]["cpu_millis"] = json!(6_000);
-        assert!(Report::parse(response.clone()).is_none());
+        assert!(Report::parse(response.clone(), PROFILE).is_none());
         response["capacity"]["slots"] = json!(0);
-        assert!(Report::parse(response).is_some());
+        assert!(Report::parse(response, PROFILE).is_some());
         let mut response = full_server();
         response["capacity"] = response["headroom"].clone();
-        assert!(Report::parse(response).is_none());
+        assert!(Report::parse(response, PROFILE).is_none());
+    }
+
+    #[test]
+    fn rejects_slots_beyond_the_enrolled_profile_budget() {
+        for (resource, per_slot) in [
+            ("memory_bytes", PROFILE.memory_bytes),
+            ("disk_bytes", PROFILE.disk_bytes),
+        ] {
+            let mut response = full_server();
+            response["capacity"][resource] = json!(7 * per_slot - 1);
+            assert!(Report::parse(response.clone(), PROFILE).is_none());
+            response["capacity"][resource] = json!(7 * per_slot);
+            assert!(Report::parse(response, PROFILE).is_some());
+        }
     }
 
     #[test]
@@ -156,10 +188,10 @@ mod tests {
         ] {
             let mut response = full_server();
             response["capacity"]["cpu_millis"] = invalid;
-            assert!(Report::parse(response).is_none());
+            assert!(Report::parse(response, PROFILE).is_none());
         }
         let mut response = full_server();
         response["headroom"]["slots"] = json!(9);
-        assert!(Report::parse(response).is_none());
+        assert!(Report::parse(response, PROFILE).is_none());
     }
 }

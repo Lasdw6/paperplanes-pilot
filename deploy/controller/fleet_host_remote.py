@@ -1,9 +1,11 @@
 """Fixed host commands sent over customer-authenticated SSH."""
 import base64
 import errno
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import socket
@@ -23,6 +25,8 @@ RUNTIME = ROOT.parent
 BOOTSTRAP_CONFIG = Path('/etc/paperplanes-bootstrap.json')
 SERVER_ENV = Path('/etc/paperplanes/server.env')
 PILOT_CONFIG = Path('/etc/pilot/pilot.toml')
+PILOT_ENROLLMENT = 'hosted-enrollment.json'
+READ_ONLY_OPS = {'runtime.health', 'runtime.sandboxes.list', 'runtime.sandboxes.get', 'runtime.profiles.list', 'pilot.info'}
 PROBE_FILES = Path('/run/paperplanes-fleet-readiness')
 ENDPOINT_CHECK_SECONDS = 30
 
@@ -36,12 +40,53 @@ def command(*args, env=None):
     return subprocess.check_output(args, stderr=subprocess.DEVNULL, env=env, text=True)
 
 
-def write(path, contents):
+def write(path, contents, *, preserve=None):
     with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         stream.write(contents.encode())
+        if preserve is not None:
+            os.fchown(stream.fileno(), preserve.st_uid, preserve.st_gid)
+            os.fchmod(stream.fileno(), preserve.st_mode & 0o777)
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(stream.name, path)
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def verify_installed_ceiling(slots, fresh_enrollment, expected_identity, trust_sha256):
+    raw = PILOT_CONFIG.read_text()
+    config = tomllib.loads(raw)
+    policy = config['policy']
+    installed_slots = policy.get('max_concurrent_sandboxes', 0)
+    if type(installed_slots) is int and installed_slots == slots:
+        return
+    # The published alpha.7 ignores suggested limits in read-only setup. Repair
+    # only a fresh installation that this operation started with no config.
+    if (not fresh_enrollment or type(installed_slots) is not int or installed_slots != 0
+            or config.get('identity') != expected_identity
+            or config.get('hosted_enrollment') != PILOT_ENROLLMENT
+            or set(policy.get('allowed_ops', [])) != READ_ONLY_OPS or policy.get('allowed_profiles')
+            or hashlib.sha256(PILOT_CONFIG.with_name(PILOT_ENROLLMENT).read_bytes()).hexdigest() != trust_sha256):
+        raise ValueError('installed Pilot sandbox limit differs from the reviewed trust')
+    prefix, header, section = raw.partition('[policy]\n')
+    if not header:
+        raise ValueError('installed Pilot policy is not in the expected setup format')
+    if 'max_concurrent_sandboxes' in policy:
+        section, replacements = re.subn(r'^max_concurrent_sandboxes[ \t]*=[ \t]*0[ \t]*$',
+                                        f'max_concurrent_sandboxes = {slots}', section, count=1, flags=re.MULTILINE)
+        if replacements != 1:
+            raise ValueError('installed Pilot ceiling is not in the expected setup format')
+    else:
+        section = f'max_concurrent_sandboxes = {slots}\n' + section
+    rendered = prefix + header + section
+    policy['max_concurrent_sandboxes'] = slots
+    if tomllib.loads(rendered) != config or PILOT_CONFIG.read_text() != raw:
+        raise ValueError('installed Pilot config changed during guided setup')
+    write(PILOT_CONFIG, rendered, preserve=PILOT_CONFIG.stat())
+    command('systemctl', 'restart', 'pilot.service')
 
 
 def enroll(document):
@@ -51,11 +96,17 @@ def enroll(document):
         return
     slots = json.loads(document['trust'])['max_sandboxes']
     deployment_slots = json.loads(BOOTSTRAP_CONFIG.read_text())['max_sandboxes']
-    pilot_slots = tomllib.loads(document['pilot_toml'])['policy']['max_concurrent_sandboxes']
+    pilot = tomllib.loads(document['pilot_toml'])
+    pilot_slots = pilot['policy']['max_concurrent_sandboxes']
     runtime_slots = [line for line in SERVER_ENV.read_text().splitlines() if line.startswith('MAX_SANDBOXES=')]
     if (type(slots) is not int or slots < 1 or type(deployment_slots) is not int or type(pilot_slots) is not int
             or not slots == deployment_slots == pilot_slots or runtime_slots != [f'MAX_SANDBOXES={slots}']):
         raise ValueError('sandbox limit differs between the trust, deployment, Pilot and runtime')
+    pending = ROOT / 'pilot-config-pending'
+    provenance = json.dumps([document['operation_id'], document['trust_sha256']])
+    if not pending.exists() and not PILOT_CONFIG.exists() and not PILOT_CONFIG.with_name(PILOT_ENROLLMENT).exists():
+        write(pending, provenance)
+    fresh_enrollment = pending.exists() and pending.read_text() == provenance
     with tempfile.TemporaryDirectory(dir=ROOT) as staging:
         stage = Path(staging)
         manifest = document['enrollment']
@@ -89,10 +140,10 @@ def enroll(document):
         command(*args, env={**os.environ, 'PATH': f'{stage}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
                             'PPR_FLEET_HOST_KEY': str(ROOT / 'authority.der'), 'PPR_FLEET_GATEWAY': document['gateway'],
                             'PPR_FLEET_GATEWAY_CA': str(console_ca)})
-    installed_slots = tomllib.loads(PILOT_CONFIG.read_text())['policy']['max_concurrent_sandboxes']
-    if type(installed_slots) is not int or installed_slots != slots:
-        raise ValueError('installed Pilot sandbox limit differs from the reviewed trust')
+    verify_installed_ceiling(slots, fresh_enrollment, pilot.get('identity'), document['trust_sha256'])
     write(ROOT / 'installed', document['operation_id'])
+    if fresh_enrollment:
+        pending.unlink(missing_ok=True)
 
 
 def runtime(method, path, purpose='admin', payload=None, **headers):

@@ -421,7 +421,12 @@ impl Hosted {
     }
 
     pub(crate) async fn capacity(&self) -> Option<capacity::Report> {
-        capacity::read(&self.runtime).await
+        let profile = match self.enrollment.profiles.as_slice() {
+            [profile] => profile,
+            _ => self.profile("default")?,
+        };
+        let resources = serde_json::from_value(profile.get("resources")?.clone()).ok()?;
+        capacity::read(&self.runtime, resources).await
     }
 
     pub(crate) fn active_signer_set(&self) -> Option<String> {

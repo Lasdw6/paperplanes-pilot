@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+import tomllib
 from threading import Thread
 import unittest
 from urllib.error import HTTPError
@@ -821,6 +822,71 @@ class GateTests(unittest.TestCase):
                 fleet_host_remote.enroll(document)
                 self.assertEqual(launch.call_count, 3)
                 self.assertEqual((root / 'client.key').read_text(), 'test key')
+
+    def test_retries_repair_only_our_fresh_guided_pilot_config(self):
+        for old_ceiling in ("max_concurrent_sandboxes=0\n", ""):
+            with self.subTest(old_ceiling=old_ceiling), tempfile.TemporaryDirectory() as scratch:
+                root = Path(scratch)
+                (root / 'client.key').write_text('test key')
+                bootstrap = root / 'bootstrap.json'
+                bootstrap.write_text('{"max_sandboxes": 7}')
+                server = root / 'server.env'
+                server.write_text('MAX_SANDBOXES=7\n')
+                trust = '{"max_sandboxes": 7}'
+                config = root / 'pilot.toml'
+                identity = '[identity]\naccount_id="fixture"\npilot_id="pilot-test"\n'
+                expected_ops = sorted(fleet_host_remote.READ_ONLY_OPS)
+                document = {
+                    'operation_id': str(uuid.uuid4()), 'trust': trust, 'trust_sha256': digest(trust),
+                    'pilot_toml': identity + '[policy]\nmax_concurrent_sandboxes=7\n',
+                    'gateway': 'wss://fixture/pilot',
+                    'enrollment': {'certificate': 'cert', 'client_ca': 'ca'},
+                }
+                previous = 'hosted_enrollment="hosted-enrollment.json"\n' + identity + '[policy]\n' + (
+                    'allowed_ops=' + json.dumps(expected_ops) + '\nrequests_per_minute=60\n'
+                ) + old_ceiling
+                failure = subprocess.CalledProcessError(124, ['/usr/bin/timeout'])
+
+                def installer(*args, env=None):
+                    if args[:2] == ('systemctl', 'restart'):
+                        return ''
+                    if not config.exists():
+                        config.write_text(previous)
+                        config.with_name(fleet_host_remote.PILOT_ENROLLMENT).write_text(trust)
+                        raise failure
+                    return ''
+
+                with patch.multiple(fleet_host_remote, ROOT=root, BOOTSTRAP_CONFIG=bootstrap,
+                                    SERVER_ENV=server, PILOT_CONFIG=config), \
+                        patch.object(fleet_host_remote, 'command', side_effect=installer) as launch:
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        fleet_host_remote.enroll(document)
+                    self.assertEqual(config.read_text(), previous)
+                    operator_config = previous.replace('requests_per_minute=60', 'requests_per_minute=20')
+                    # A host with an already installed policy has no fresh-installation marker.
+                    marker = root / 'pilot-config-pending'
+                    provenance = marker.read_text()
+                    marker.unlink()
+                    config.write_text(operator_config)
+                    with self.assertRaisesRegex(ValueError, 'installed Pilot sandbox limit differs'):
+                        fleet_host_remote.enroll(document)
+                    self.assertEqual(config.read_text(), operator_config)
+
+                    marker.write_text(provenance)
+                    operator_config = previous.replace(
+                        json.dumps(expected_ops), json.dumps(expected_ops + ['runtime.sandboxes.create']))
+                    config.write_text(operator_config)
+                    with self.assertRaisesRegex(ValueError, 'installed Pilot sandbox limit differs'):
+                        fleet_host_remote.enroll(document)
+                    self.assertEqual(config.read_text(), operator_config)
+
+                    config.write_text(previous)
+                    fleet_host_remote.enroll(document)
+                    policy = tomllib.loads(config.read_text())['policy']
+                    self.assertEqual(policy, {'allowed_ops': expected_ops, 'requests_per_minute': 60,
+                                              'max_concurrent_sandboxes': 7})
+                    launch.assert_called_with('systemctl', 'restart', 'pilot.service')
+                    self.assertFalse(marker.exists())
 
     def test_teardown_recovers_only_the_approved_detached_nat_allocation(self):
         with tempfile.TemporaryDirectory() as scratch:
