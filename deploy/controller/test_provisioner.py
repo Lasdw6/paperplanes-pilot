@@ -15,7 +15,7 @@ import unittest
 from unittest.mock import Mock, patch
 from uuid import uuid4
 
-from fleet_diagnostics import candidate_for, checks, state_backend, supported
+from fleet_diagnostics import NETWORK_QUOTAS, candidate_for, checks, network_quota, state_backend, supported
 from aws_transport import request_deadline
 from cleanup_inventory import CONTROLLER_STACK_TAG, inspect_backend, live_inventory
 from delete_provisioner import JOURNAL_SCHEMA_VERSION, cleanup, journal_digest
@@ -23,7 +23,7 @@ from fleet_gate import Gate, digest, encoded, write
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
 import provisioner_bootstrap
-from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, template, with_public_readiness
+from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, role_policies, template, with_public_readiness
 
 
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
@@ -250,6 +250,64 @@ class CleanupAws:
 
 
 class ProvisionerTests(unittest.TestCase):
+    def test_pinned_provider_inventory_and_refresh_reads_are_allowed_in_each_phase(self):
+        def policies(deployment):
+            fixture = policy_fixture(deployment)
+            fixture["provisioner"]["Statement"].append({"Effect": "Allow", "Action": ["ec2:Describe*"], "Resource": "*"})
+            fixture["public_endpoint"]["Statement"] = [{"Effect": "Allow", "Action": ["elasticloadbalancing:Describe*"], "Resource": "*"}]
+            return fixture
+
+        # Read dependencies in AWS provider 6.33.0. Keep this list independent
+        # of the rendered expansions so dropped provider reads fail the test.
+        required = {
+            "ec2:DescribeVpcs", "ec2:DescribeVpcAttribute", "ec2:DescribeSubnets", "ec2:DescribeInternetGateways",
+            "ec2:DescribeAddresses", "ec2:DescribeNatGateways", "ec2:DescribeRouteTables", "ec2:DescribeSecurityGroups",
+            "ec2:DescribeSecurityGroupRules", "ec2:DescribeKeyPairs", "ec2:DescribeInstances", "ec2:DescribeInstanceAttribute",
+            "ec2:DescribeIamInstanceProfileAssociations", "ec2:DescribeVolumes", "ec2:DescribeVolumesModifications",
+            "ec2:DescribeLaunchTemplates", "ec2:DescribeLaunchTemplateVersions",
+            "elasticloadbalancing:DescribeLoadBalancers", "elasticloadbalancing:DescribeLoadBalancerAttributes",
+            "elasticloadbalancing:DescribeCapacityReservation", "elasticloadbalancing:DescribeListeners",
+            "elasticloadbalancing:DescribeListenerAttributes", "elasticloadbalancing:DescribeRules",
+            "elasticloadbalancing:DescribeTargetGroups", "elasticloadbalancing:DescribeTargetGroupAttributes",
+            "elasticloadbalancing:DescribeTargetHealth", "elasticloadbalancing:DescribeTags",
+            "iam:ListRoleTags", "iam:ListInstanceProfileTags",
+        }
+        rendered = role_policies(policies, PINS)
+        for phase in ("Plan", "Apply", "Teardown"):
+            with self.subTest(phase=phase):
+                actions = {action for policy in rendered[phase] for statement in policy["Statement"]
+                           for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])}
+                self.assertEqual(required - actions, set())
+                self.assertNotIn("ec2:ModifyInstanceAttribute", actions)
+        host = {action for policy in rendered["Host"] for statement in policy["Statement"]
+                for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])}
+        self.assertTrue({"ec2:DescribeVpcs", "ec2:DescribeInternetGateways", "ec2:DescribeAddresses",
+                         "ec2:DescribeNatGateways", "ec2:DescribeSubnets", "servicequotas:GetServiceQuota"} <= host)
+
+    def test_network_preflight_reports_runtime_capacity_and_uses_the_nat_subnet_zone(self):
+        host = Mock(region="us-east-2", account="fixture", deployment={"availability_zones": ["us-east-2b", "us-east-2a"]})
+        inventory = {
+            "describe-vpcs": {"Vpcs": [{}] * 5},
+            "describe-internet-gateways": {"InternetGateways": [{}] * 4},
+            "describe-addresses": {"Addresses": [{"PublicIpv4Pool": "amazon"}] * 4 + [{"PublicIpv4Pool": "byo"}]},
+            "describe-subnets": {"Subnets": [{"SubnetId": "selected"}]},
+            "describe-nat-gateways": {"NatGateways": [{"SubnetId": "selected"}, {"SubnetId": "other"},
+                {"NatGatewayAddresses": [{"AvailabilityZone": "us-east-2b"}, {"AvailabilityZone": "us-east-2b"}]}]},
+            "get-service-quota": {"Quota": {"Value": 5}},
+        }
+        host.aws.side_effect = lambda _service, operation, *_args: inventory[operation]
+        results = [network_quota(lambda: host, *quota) for quota in NETWORK_QUOTAS]
+        self.assertEqual([result["ok"] for result in results], [False, True, True, True])
+        self.assertIn("5 of 5 in use. The runtime needs 1 more.", results[0]["detail"])
+        self.assertIn("request a quota increase", results[0]["remediation"])
+        self.assertIn("Elastic IPs in us-east-2: 4 of 5", results[2]["detail"])
+        self.assertIn("NAT gateways in us-east-2b: 2 of 5", results[3]["detail"])
+        host.aws.assert_any_call("ec2", "describe-subnets", "--filters", "Name=availability-zone,Values=us-east-2b")
+        host.aws.assert_any_call("ec2", "describe-nat-gateways", "--filter", "Name=state,Values=pending,available,deleting")
+        host.aws.assert_any_call("service-quotas", "get-service-quota", "--service-code", "ec2", "--quota-code", "L-0263D0A3")
+        host.aws.side_effect = OSError("request failed")
+        self.assertFalse(network_quota(lambda: host, *NETWORK_QUOTAS[0])["ok"])
+
     def test_provider_warmup_uses_the_pinned_mirror_without_a_backend(self):
         with tempfile.TemporaryDirectory() as folder:
             aws_home = Path(folder)

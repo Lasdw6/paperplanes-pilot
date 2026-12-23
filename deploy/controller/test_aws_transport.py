@@ -671,6 +671,8 @@ class GuardedTransportTests(unittest.TestCase):
         self.transport.guard.flush()
         event, = self.transport.guard.deliver.call_args.args[0]
         self.assertEqual((event["phase"], event["guard_decision"], event["op"]), ("denial", "deny", "ec2:TerminateInstances"))
+        denial = read(self.private / "aws-guard-denial.json")
+        self.assertEqual(denial["action"], "ec2:TerminateInstances")
 
     def test_expired_audit_history_is_quarantined_but_a_new_intent_must_be_acknowledged(self):
         guard = self.transport.guard

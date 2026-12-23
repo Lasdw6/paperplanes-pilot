@@ -21,6 +21,12 @@ STATE_CHECK_REQUESTS = [("GET", "?versioning"), ("GET", "?encryption"), ("GET", 
 STATE_CHECK_TIMEOUT = 8
 state_check_pool = ThreadPoolExecutor(max_workers=len(STATE_CHECK_REQUESTS) + 1)
 state_check_slot = Lock()
+NETWORK_QUOTAS = (
+    ("vpcs", "VPCs", "vpc", "L-F678F1CE"),
+    ("internet-gateways", "Internet gateways", "vpc", "L-A4707A72"),
+    ("elastic-ips", "Elastic IPs", "ec2", "L-0263D0A3"),
+    ("nat-gateways", "NAT gateways", "vpc", "L-FE5A380F"),
+)
 
 
 def check(check_id, action, detail, remediation):
@@ -150,6 +156,45 @@ def trust(gate, host):
     host.trust()
 
 
+def network_usage(host, resource, zone):
+    if resource == "vpcs":
+        return len(host.aws("ec2", "describe-vpcs", "--filters", "Name=owner-id,Values=" + host.account)["Vpcs"])
+    if resource == "internet-gateways":
+        return len(host.aws("ec2", "describe-internet-gateways")["InternetGateways"])
+    if resource == "elastic-ips":
+        addresses = host.aws("ec2", "describe-addresses")["Addresses"]
+        return sum(address.get("PublicIpv4Pool", "amazon") == "amazon" for address in addresses)
+    subnets = {row["SubnetId"] for row in host.aws("ec2", "describe-subnets", "--filters",
+               "Name=availability-zone,Values=" + zone)["Subnets"]}
+    gateways = host.aws("ec2", "describe-nat-gateways", "--filter",
+                        "Name=state,Values=pending,available,deleting")["NatGateways"]
+    # A zonal gateway is placed in a subnet. Regional gateways report the AZ
+    # on their addresses. Count an unplaced regional gateway conservatively.
+    return sum(gateway.get("SubnetId") in subnets or not gateway.get("SubnetId") and (
+        not gateway.get("NatGatewayAddresses") or
+        any(address.get("AvailabilityZone") in {zone, None} for address in gateway["NatGatewayAddresses"])
+    ) for gateway in gateways)
+
+
+def network_quota(make_host, resource, label, service, code):
+    check_id = "quota:" + resource
+    try:
+        host = make_host()
+        zone = host.deployment["availability_zones"][0]
+        used = network_usage(host, resource, zone)
+        limit = host.aws("service-quotas", "get-service-quota", "--service-code", service,
+                         "--quota-code", code)["Quota"]["Value"]
+        if type(limit) not in {int, float} or not 0 < limit < float("inf"):
+            raise ValueError("invalid quota")
+    except (OSError, HTTPException, KeyError, TypeError, ValueError, subprocess.SubprocessError):
+        return {"id": check_id, "ok": False, "detail": f"{label} quota could not be verified.",
+                "remediation": "Check AWS Service Quotas and the controller's read permissions, then retry."}
+    location = zone if resource == "nat-gateways" else host.region
+    ok = used + 1 <= limit
+    return {"id": check_id, "ok": ok, "detail": f"{label} in {location}: {used} of {limit:g} in use. The runtime needs 1 more.",
+            "remediation": "" if ok else "Free enough capacity or request a quota increase in AWS Service Quotas, then run preflight again."}
+
+
 def checks(config, host_config, candidate=None):
     if candidate is not None and candidate != candidate_for(config["deployment"]):
         return {"ready": False, "readiness": [{
@@ -190,11 +235,17 @@ def checks(config, host_config, candidate=None):
         pending.append(("az_availability", lambda: make_host().check_offerings(), "EC2 availability zone offering",
                         "Use a supported zone or retry once the offering is available."))
     with ThreadPoolExecutor() as pool:
+        network = []
+        if candidate is not None:
+            host = pool.submit(make_host)
+            network = [pool.submit(network_quota, host.result, *quota) for quota in NETWORK_QUOTAS]
         readiness = list(pool.map(lambda args: check(*args), pending))
+        readiness += [result.result() for result in network]
     denial = STATE / "private/aws-guard-denial.json"
     if candidate is None and config.get("aws_guard") and denial.exists():
         last = read(denial)
-        readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": last["message"],
+        detail = f"{last['action']}: {last['message']}" if last.get("action") else last["message"]
+        readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": detail,
                           "remediation": "Review the stack limits and the customer CloudWatch audit log."})
     if candidate is not None:
         return {"ready": all(entry["ok"] for entry in readiness), "readiness": readiness}

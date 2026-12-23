@@ -38,14 +38,15 @@ OWNER = "local-owner-marker"
 AMI = "ami-aabcdef"
 INSTANCE_TYPE = "ppr-instance-type-marker"
 STACK = "ppr-controller-stack-marker"
-EC2_READS = ["DescribeAddresses", "DescribeAddressesAttribute", "DescribeAvailabilityZones", "DescribeImages", "DescribeInstances",
+EC2_READS = ["DescribeAddresses", "DescribeAddressesAttribute", "DescribeAvailabilityZones", "DescribeIamInstanceProfileAssociations",
+             "DescribeImages", "DescribeInstances",
              "DescribeInstanceAttribute", "DescribeInstanceCreditSpecifications", "DescribeInstanceStatus",
              "DescribeInstanceTypeOfferings", "DescribeInstanceTypes", "DescribeInternetGateways", "DescribeKeyPairs",
              "DescribeLaunchTemplates", "DescribeLaunchTemplateVersions", "DescribeNatGateways",
              "DescribeNetworkAcls", "DescribeNetworkInterfaces", "DescribeRouteTables", "DescribeSecurityGroupRules", "DescribeSecurityGroups",
              "DescribeSpotInstanceRequests", "DescribeSpotPriceHistory", "DescribeSubnets", "DescribeTags",
-             "DescribeVolumes", "DescribeVpcAttribute", "DescribeVpcs"]
-ELB_READS = ["DescribeListeners", "DescribeListenerAttributes", "DescribeListenerCertificates", "DescribeLoadBalancers",
+             "DescribeVolumes", "DescribeVolumesModifications", "DescribeVpcAttribute", "DescribeVpcs"]
+ELB_READS = ["DescribeCapacityReservation", "DescribeListeners", "DescribeListenerAttributes", "DescribeListenerCertificates", "DescribeLoadBalancers",
              "DescribeLoadBalancerAttributes", "DescribeRules", "DescribeSSLPolicies", "DescribeTags",
              "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth"]
 FILES = (
@@ -333,7 +334,10 @@ def role_policies(runtime_policies, pins):
         return re.fullmatch(r"[^:]+:(Get.*|List.*|Describe.*)", action) is not None
 
     rendered = runtime_policies(deployment)
-    runner = rendered["provisioner"]["Statement"]
+    runner = rendered["provisioner"]["Statement"] + [
+        allow("iam:ListRoleTags", f"arn:aws:iam::{ACCOUNT}:role/{NAME}-runtime"),
+        allow("iam:ListInstanceProfileTags", f"arn:aws:iam::{ACCOUNT}:instance-profile/{NAME}-runtime"),
+    ]
     if private:
         runner = subset(runner, lambda action: not action.startswith("route53:"))
     endpoint = rendered["public_endpoint"]["Statement"]
@@ -346,7 +350,9 @@ def role_policies(runtime_policies, pins):
     bootstrap = [allow("s3:PutObject", state_arn, {"StringEquals": {"s3:if-none-match": "*"}})]
     regional_reads = {"StringEquals": {"aws:RequestedRegion": REGION}}
     host_access = [allow(["ec2:DescribeAvailabilityZones", "ec2:DescribeInstances", "ec2:DescribeInstanceTypeOfferings",
-                          "ec2:DescribeInstanceTypes", "ec2:DescribeSpotPriceHistory"], "*", regional_reads),
+                          "ec2:DescribeInstanceTypes", "ec2:DescribeSpotPriceHistory", "ec2:DescribeVpcs",
+                          "ec2:DescribeInternetGateways", "ec2:DescribeAddresses", "ec2:DescribeNatGateways",
+                          "ec2:DescribeSubnets"], "*", regional_reads),
                    allow("servicequotas:GetServiceQuota", "*", regional_reads),
                    allow(["s3:GetBucketVersioning", "s3:GetEncryptionConfiguration", "s3:GetBucketPublicAccessBlock",
                           "s3:GetBucketPolicy"], f"arn:aws:s3:::{BUCKET}"),

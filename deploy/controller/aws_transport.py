@@ -800,10 +800,12 @@ class GuardedTransport:
             ids.append("ssm-parameter-sha256:" + name_hash)
         elif service == "ssm" and operation == "TerminateSession":
             ids.append(parameters["SessionId"])
-        # Quota checks read the account-wide inventory to count usage. They do not need to log those IDs.
-        include_returned = operation != "DescribeInstances" or bool(ids) or any(
+        # Host quota diagnostics only need inventory counts.
+        include_returned = not (self.phase == "host" and operation in {
+            "DescribeVpcs", "DescribeInternetGateways", "DescribeAddresses", "DescribeNatGateways", "DescribeSubnets",
+        }) and (operation != "DescribeInstances" or bool(ids) or any(
             key.startswith("Filter.") and key.endswith(".Name") and value == "tag:PaperplanesDeployment"
-            for key, value in parameters.items())
+            for key, value in parameters.items()))
         try:
             response = self.forward(service, operation, self.role_credentials(), method, target, headers, body, ids,
                                     include_returned, mutation=not READ_ACTION.match(operation) and not dry_run,
@@ -819,9 +821,10 @@ class GuardedTransport:
         return response
 
     def deny(self, service, operation, error, resources=()):
+        action = f"{service}:{operation}"
         write(self.guard.private / "aws-guard-denial.json",
-              {"code": error.code, "message": str(error), "operation_id": self.guard.caller})
-        self.guard.audit(f"{service}:{operation}", "deny", resources=resources, error=error.code)
+              {"code": error.code, "message": str(error), "action": action, "operation_id": self.guard.caller})
+        self.guard.audit(action, "deny", resources=resources, error=error.code)
 
 
 def tags_by_type(parameters):

@@ -18,6 +18,8 @@ HOST_OPERATIONS = {
     ("sts", "get-caller-identity"), ("ec2", "describe-instances"), ("ec2", "describe-availability-zones"),
     ("ec2", "describe-instance-type-offerings"), ("ec2", "describe-spot-price-history"),
     ("ec2", "describe-instance-types"), ("service-quotas", "get-service-quota"), ("route53", "get-hosted-zone"),
+    ("ec2", "describe-vpcs"), ("ec2", "describe-internet-gateways"), ("ec2", "describe-addresses"),
+    ("ec2", "describe-nat-gateways"), ("ec2", "describe-subnets"),
     ("s3api", "get-bucket-versioning"), ("s3api", "get-bucket-encryption"), ("s3api", "get-public-access-block"),
     ("s3api", "get-bucket-policy"), ("s3api", "head-object"),
     ("ssm", "send-command"), ("ssm", "get-command-invocation"),
