@@ -63,8 +63,9 @@ The `dns_delegation` check compares public DNS with the exact Route 53
 nameservers before the gate prepares or applies a managed endpoint.
 
 Network quota checks read through the guarded AWS transport and use fresh
-inventory. The controller caps the diagnostics report at 25 seconds to leave
-time for Pilot to return it. To see the start time, duration and outcome of
+inventory. The local socket reserves a second for the reply. With Pilot
+alpha.7, it budgets 11 seconds for capabilities and 15 seconds for candidate
+preflight, including that reserve. To see the start time, duration and outcome of
 each network quota request, look for `network_preflight_call` records in
 `journalctl -u pilot-fleet-diagnostics.service`. These records omit request
 parameters and response contents.
@@ -223,8 +224,19 @@ Use `intent`, `result` or `denial` for the phase. Preserve dead-letter records
 with your teardown evidence. Each new mutation still requires its own CloudWatch
 acknowledgement.
 
-For manual cleanup, use the Console's emergency revoke and approved
-abandoned-fleet flow below. In the AWS console, open the deployment's account
+### Take over cleanup after emergency revocation
+
+Use **Emergency revoke** in Settings when the controller must be disconnected
+immediately. The console requires a typed confirmation, a reason, and a
+passkey approval. This cuts off controller-driven teardown and can remove the
+managed DNS delegation while AWS resources remain. The console marks the fleet
+as abandoned and records the revocation. Open account setup to review the
+recorded resources, stack ARN, and `PaperplanesDeployment` inventory tag. Use
+**Abandon fleet and take over cleanup** and give a separate passkey approval
+before replacing the connection. Stack deletion also removes the status role
+the console uses to check that stack.
+
+In the AWS console, open the deployment's account
 and region. Compare the saved teardown manifest with Resource Groups Tag
 Editor and the individual service inventories. Match `PaperplanesDeployment`,
 `ppr.owner` and the recorded resource IDs before deleting resources. After
@@ -258,16 +270,6 @@ When a stack update switches to BYO or replaces its hosted zone, the verifier
 uses `GetHostedZone` on the saved zone ID. The status role can read zone
 metadata by ID after those updates. Existing stacks whose role can only read
 the current zone use the same DNS evidence window if that read is denied.
-
-Use **Emergency revoke** in Settings when the controller must be disconnected
-immediately. The console requires a typed confirmation, a reason, and a
-passkey approval. This cuts off controller-driven teardown and can remove the
-managed DNS delegation while AWS resources remain. The console marks the fleet
-as abandoned and records the revocation. Open account setup to review the
-recorded resources, stack ARN, and `PaperplanesDeployment` inventory tag. Use
-**Abandon fleet and take over cleanup** and give a separate passkey approval
-before replacing the connection. Stack deletion also removes the status role
-the console uses to check that stack.
 
 Review and clean up the runtime resources in the customer account before
 removing the provisioner stack. Once the tagged inventory is empty, use the

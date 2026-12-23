@@ -19,7 +19,7 @@ from urllib.parse import parse_qs
 from uuid import uuid4
 from xml.etree import ElementTree
 
-from fleet_diagnostics import candidate_for, checks, elastic_ip_inventory, network_checks, network_quota, network_request, state_backend, supported
+from fleet_diagnostics import Handler, candidate_for, checks, elastic_ip_inventory, network_checks, network_quota, network_request, state_backend, supported
 from aws_guard import GuardDenied
 from aws_transport import request_deadline
 from cleanup_inventory import CONTROLLER_STACK_TAG, inspect_backend, live_inventory
@@ -583,6 +583,94 @@ class ProvisionerTests(unittest.TestCase):
                 self.assertTrue(finished.wait(1))
         self.assertFalse(result["ready"])
         self.assertEqual(result["readiness"][0]["detail"], "Provisioning permissions check timed out")
+
+    def test_socket_deadline_returns_required_rows_when_optional_quota_stalls(self):
+        deployment = {"instance_type": "fixture", "purchase": "on-demand", "availability_zones": ["us-east-2b"],
+                      "account_id": "fixture", "region": "us-east-2", "state": {"bucket": "fixture", "key": "state"}}
+        called, release, finished = Event(), Event(), Event()
+
+        def dispatch(service, method, path, _headers, body):
+            if service == "ec2":
+                return ec2_inventory_response(parse_qs(body.decode()), {"Vpcs": [{}] * 5})
+            if service == "s3":
+                if "list-type=2" in path:
+                    return 200, {}, UNLOCKED_STATE
+                return 200, {"x-amz-version-id": "stable", "content-length": "0"}, b""
+            if json.loads(body)["QuotaCode"] == "L-FE5A380F":
+                called.set()
+                try:
+                    release.wait(3)
+                finally:
+                    finished.set()
+            return 200, {}, b'{"Quota":{"Value":5}}'
+
+        handler = Handler.__new__(Handler)
+        handler.request = Mock()
+        handler.wfile = io.BytesIO()
+        handler.rfile = io.BytesIO(encoded({"op": "fleet.preflight.v1", "params": candidate_for(deployment),
+                                          "deadline_ms": time.time_ns() // 1_000_000 + 700}).encode())
+        start = time.monotonic()
+        with (patch("fleet_diagnostics.read", return_value={"deployment": deployment}),
+              patch("fleet_diagnostics.protected", return_value="{}"),
+              patch("fleet_diagnostics.Gate") as gate, patch("fleet_diagnostics.Host") as host_factory,
+              patch("fleet_diagnostics.state_backend", return_value=None), patch("fleet_diagnostics.terraform", return_value=None),
+              patch("fleet_diagnostics.approval_gate", return_value=None), patch("fleet_diagnostics.trust", return_value=None),
+              patch("fleet_diagnostics.SOCKET_REPLY_RESERVE", 0.2), patch("fleet_diagnostics.QUOTA_REPLY_RESERVE", 0.075)):
+            host = host_factory.return_value
+            host.gate = {"aws_transport": True}
+            host.config = {"profile": "host"}
+            host.check_offerings.return_value = host.check_quota.return_value = None
+            gate.return_value.check_iam.return_value = None
+            host.audit_guard.transport.return_value.dispatch.side_effect = dispatch
+            try:
+                handler.handle()
+                self.assertTrue(called.is_set())
+                self.assertLess(time.monotonic() - start, 0.65)
+            finally:
+                release.set()
+                finished.wait(1)
+        report = json.loads(handler.wfile.getvalue())
+        rows = {row["id"]: row for row in report["readiness"]}
+        self.assertEqual(host_factory.call_count, 1)
+        self.assertTrue(rows["az_availability"]["ok"])
+        self.assertFalse(rows["quota:vpcs"]["ok"])
+        self.assertTrue(rows["quota:nat-gateways"]["ok"])
+        self.assertIn("could not check capacity", rows["quota:nat-gateways"]["detail"])
+
+    def test_vcpu_diagnostics_reads_the_applied_quota_without_using_a_default_estimate(self):
+        from fleet_diagnostics import vcpu_quota
+
+        host = Mock(gate={"aws_transport": True}, config={"profile": "host"})
+        host.check_quota.side_effect = lambda read_quota: read_quota("L-1216C47A")
+        transport = host.audit_guard.transport.return_value
+        transport.dispatch.return_value = (200, {}, b'{"Quota":{"Value":16}}')
+        self.assertEqual(vcpu_quota(host), 16)
+        transport.dispatch.reset_mock()
+        transport.dispatch.return_value = (400, {}, b'{"__type":"NoSuchResourceException"}')
+        with self.assertRaisesRegex(ValueError, "quota unavailable"):
+            vcpu_quota(host)
+        transport.dispatch.assert_called_once()
+        self.assertEqual(transport.dispatch.call_args.args[3]["x-amz-target"],
+                         "ServiceQuotasV20190624.GetServiceQuota")
+
+    def test_alpha7_socket_fallback_leaves_room_for_one_capabilities_report(self):
+        started = time.monotonic()
+        deadline_by_op = {}
+
+        for request in ({"op": "fleet.capabilities.v1", "params": {}},
+                        {"op": "fleet.preflight.v1", "params": {"instance_type": "fixture"}}):
+            handler = Handler.__new__(Handler)
+            handler.request = Mock()
+            handler.wfile = io.BytesIO()
+            handler.rfile = io.BytesIO(encoded(request).encode())
+            with (patch("fleet_diagnostics.read"), patch("fleet_diagnostics.protected", return_value="{}"),
+                  patch("fleet_diagnostics.checks", return_value={"readiness": []}) as report):
+                handler.handle()
+                self.assertTrue(handler.wfile.getvalue())
+                deadline_by_op[request["op"]] = report.call_args.kwargs["deadline"] - started
+        self.assertGreater(deadline_by_op["fleet.capabilities.v1"], 0)
+        self.assertGreater(deadline_by_op["fleet.preflight.v1"], 0)
+        self.assertLess(sum(deadline_by_op.values()), 27)
 
     def test_background_diagnostics_preserve_failed_operation_denial(self):
         operation = str(uuid4())

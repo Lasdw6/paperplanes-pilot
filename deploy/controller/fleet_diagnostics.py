@@ -30,9 +30,12 @@ NETWORK_QUOTAS = (
     ("nat-gateways", "NAT gateways", "vpc", "L-FE5A380F"),
 )
 NETWORK_CHECK_TIMEOUT = 12
-DIAGNOSTICS_TIMEOUT = 25
+DIAGNOSTICS_TIMEOUT = 15
+CAPABILITIES_TIMEOUT = 11
+SOCKET_REPLY_RESERVE = 1
+QUOTA_REPLY_RESERVE = 0.25
 network_check_pool = ThreadPoolExecutor(max_workers=2 * len(NETWORK_QUOTAS) + 3)
-diagnostics_pool = ThreadPoolExecutor(max_workers=10)
+diagnostics_pool = ThreadPoolExecutor(max_workers=11)
 NETWORK_CHECK_ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError, AttributeError, StopIteration,
                         ElementTree.ParseError, subprocess.SubprocessError)
 NETWORK_RESOURCES = {
@@ -45,11 +48,20 @@ NETWORK_ADDRESSES = {spec[:2] for spec in NETWORK_RESOURCES.values()}
 
 
 def check(check_id, action, detail, remediation):
+    started = time.monotonic()
+    outcome = "failed"
     try:
         message = action()
+        outcome = "ok"
         return {"id": check_id, "ok": True, "detail": message or detail, "remediation": ""}
+    except (TimeoutError, subprocess.TimeoutExpired):
+        outcome = "timeout"
+        return {"id": check_id, "ok": False, "detail": detail + " check timed out", "remediation": remediation}
     except (OSError, HTTPException, KeyError, TypeError, ValueError, ElementTree.ParseError, subprocess.SubprocessError):
         return {"id": check_id, "ok": False, "detail": detail + " check failed", "remediation": remediation}
+    finally:
+        print(encoded({"event": "fleet_diagnostics_check", "check": check_id,
+                       "duration_ms": round((time.monotonic() - started) * 1000), "outcome": outcome}), flush=True)
 
 
 def within_deadline(deadline, call, *args):
@@ -304,9 +316,10 @@ def network_transport(host):
     return host.audit_guard.transport(host.config["profile"])
 
 
-def network_limit(transport, service, code):
+def service_quota_limit(transport, service, code, *, allow_default=True):
     payload = encoded({"ServiceCode": service, "QuotaCode": code}).encode()
-    for operation in ("GetServiceQuota", "GetAWSDefaultServiceQuota"):
+    operations = ("GetServiceQuota", "GetAWSDefaultServiceQuota") if allow_default else ("GetServiceQuota",)
+    for operation in operations:
         status, headers, body = network_request(transport, "servicequotas", operation, "POST", "/", {
             "content-type": "application/x-amz-json-1.1",
             "x-amz-target": "ServiceQuotasV20190624." + operation,
@@ -324,6 +337,13 @@ def network_limit(transport, service, code):
             raise ValueError("invalid quota")
         return limit, applied
     raise ValueError("quota unavailable")
+
+
+def vcpu_quota(host):
+    if not host.gate.get("aws_transport"):
+        return host.check_quota()
+    transport = network_transport(host)
+    return host.check_quota(lambda code: service_quota_limit(transport, "ec2", code, allow_default=False)[0])
 
 
 def network_state_request(transport, deployment, method, *, list_lock=False):
@@ -431,7 +451,8 @@ def network_quota(resource, label, location, inventory, measured, snapshot, depl
 
 
 def network_checks(make_host, deployment):
-    deadline = min(time.monotonic() + NETWORK_CHECK_TIMEOUT, request_deadline.get() or float("inf"))
+    budget = remaining_request_time(NETWORK_CHECK_TIMEOUT)
+    deadline = time.monotonic() + budget
     zone = deployment["availability_zones"][0]
     account = deployment["account_id"]
 
@@ -444,7 +465,7 @@ def network_checks(make_host, deployment):
         return host.result(timeout=remaining_request_time())
 
     state = submit(lambda: network_state(transport(), deployment))
-    limits = [submit(lambda service, code: network_limit(transport(), service, code), item[2], item[3])
+    limits = [submit(lambda service, code: service_quota_limit(transport(), service, code), item[2], item[3])
               for item in NETWORK_QUOTAS]
 
     def result(future, timeout=0):
@@ -455,7 +476,7 @@ def network_checks(make_host, deployment):
 
     # Leave time for the inventory and the final lock/version checks even
     # when the initial state observation takes too long.
-    state_budget = min(NETWORK_CHECK_TIMEOUT / 3, max(0, deadline - time.monotonic()))
+    state_budget = min(budget / 3, max(0, deadline - time.monotonic()))
     snapshot = result(state, state_budget)
     inventories = [submit(lambda resource: network_inventory(transport(), resource, account), item[0])
                    for item in NETWORK_QUOTAS if item[0] != "nat-gateways"]
@@ -463,7 +484,7 @@ def network_checks(make_host, deployment):
                                              ("availability-zone", (zone,)), ("owner-id", (account,))))
     gateways = submit(lambda: network_ec2_items(transport(), "DescribeNatGateways", "natGatewaySet",
                                               ("state", ("pending", "available", "deleting"))))
-    final_read_budget = NETWORK_CHECK_TIMEOUT / 4 if snapshot is not None else 0
+    final_read_budget = budget / 4 if snapshot is not None else 0
     _, pending = wait([*inventories, subnets, gateways], timeout=max(0, deadline - time.monotonic() - final_read_budget))
     for future in pending:
         future.cancel()
@@ -481,16 +502,21 @@ def network_checks(make_host, deployment):
             for (resource, label, _, _), rows, quota in zip(NETWORK_QUOTAS, inventory, limits)]
 
 
-def checks(config, host_config, candidate=None):
-    deadline = time.monotonic() + DIAGNOSTICS_TIMEOUT
+def checks(config, host_config, candidate=None, *, deadline=None):
+    if deadline is None:
+        deadline = time.monotonic() + DIAGNOSTICS_TIMEOUT
     if candidate is not None and candidate != candidate_for(config["deployment"]):
         return {"ready": False, "readiness": [{
             "id": "candidate", "ok": False, "detail": "Candidate differs from the locally pinned deployment",
             "remediation": "Select the instance type, purchase option and ordered availability zones reviewed for this stack.",
         }]}
     gate = Gate(config, verify_paths=False, caller="controller")
+    # Every Host validates the scoped role with STS. Share that verified session
+    # within this report so parallel checks do not repeat the identity exchange.
+    host = diagnostics_pool.submit(within_deadline, deadline, lambda: Host(config, host_config, caller="controller"))
+
     def make_host():
-        return Host(config, host_config, caller="controller")
+        return host.result(timeout=remaining_request_time())
 
     kind = config["deployment"]["instance_type"]
     pending = [
@@ -499,7 +525,7 @@ def checks(config, host_config, candidate=None):
         ("terraform", terraform, "Terraform installation", "Restore the checksum-pinned Terraform installation."),
         ("approval_gate", approval_gate, "Local approval gate", "Check the approval gate service on the controller."),
         ("trust", lambda: trust(gate, make_host()), "Customer trust", "Verify the owner passkey and hosted data trust enrolled in this stack."),
-        ("quota:" + kind, lambda: make_host().check_quota(), "EC2 regional vCPU quota", "Request the required EC2 quota or free capacity."),
+        ("quota:" + kind, lambda: vcpu_quota(make_host()), "EC2 regional vCPU quota", "Request the required EC2 quota or free capacity."),
     ]
     endpoint = config["deployment"].get("endpoint", {})
     def managed_zone():
@@ -524,10 +550,10 @@ def checks(config, host_config, candidate=None):
     if candidate is not None:
         pending.append(("az_availability", lambda: make_host().check_offerings(), "EC2 availability zone offering",
                         "Use a supported zone or retry once the offering is available."))
-    network = (diagnostics_pool.submit(within_deadline, deadline, network_checks, make_host, config["deployment"])
+    network = (diagnostics_pool.submit(within_deadline, deadline - QUOTA_REPLY_RESERVE, network_checks, make_host, config["deployment"])
                if candidate is not None else None)
     required = [diagnostics_pool.submit(within_deadline, deadline, check, *args) for args in pending]
-    optional = [future for future in (zone, network) if future is not None]
+    optional = [future for future in (host, zone, network) if future is not None]
     # Return before Pilot's 30-second socket deadline even when a check stalls.
     # Workers share the deadline and get no fresh budget when queued.
     _, overdue = wait([*required, *optional], timeout=max(0, deadline - time.monotonic()))
@@ -565,20 +591,32 @@ def checks(config, host_config, candidate=None):
 
 class Handler(socketserver.StreamRequestHandler):
     def handle(self):
+        received_at = time.monotonic()
         self.request.settimeout(2)
         try:
             data = json.loads(self.rfile.readline(4096), object_pairs_hook=strict_object)
-            if set(data) != {"op", "params"}:
+            if not isinstance(data, dict) or set(data) not in ({"op", "params"}, {"op", "params", "deadline_ms"}):
+                return
+            caller_deadline = data.get("deadline_ms")
+            if "deadline_ms" in data and (type(caller_deadline) is not int or not 0 < caller_deadline < 2**53):
                 return
             if data["op"] == "fleet.capabilities.v1" and data["params"] == {}:
                 candidate = None
+                budget = CAPABILITIES_TIMEOUT
             elif data["op"] == "fleet.preflight.v1" and isinstance(data["params"], dict):
                 candidate = data["params"]
+                budget = DIAGNOSTICS_TIMEOUT
             else:
                 return
+            deadline = received_at + budget
+            if caller_deadline is not None:
+                deadline = min(deadline, time.monotonic() + (caller_deadline - time.time_ns() // 1_000_000) / 1000)
+            # Alpha.7 forwards no deadline on this socket. The fallback allows
+            # time for one capabilities report before an older Console's preflight.
+            deadline -= SOCKET_REPLY_RESERVE
             config = read(CONFIG)
             host = json.loads(protected(str(HOST_CONFIG)))
-            self.wfile.write(encoded(checks(config, host, candidate)).encode())
+            self.wfile.write(encoded(checks(config, host, candidate, deadline=deadline)).encode())
         except (OSError, ValueError, KeyError, TypeError):
             return
 
