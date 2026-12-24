@@ -16,6 +16,9 @@ ops.STATE = Path(state)
 ops.BIN = ops.STATE / "bin"
 ops.PILOT_SOCKET = ops.STATE / "admin.sock"
 ops.HOST_CONFIG = ops.STATE / "hosted.json"
+ops.RELEASE_KEYS = ops.STATE / "release-keys.json"
+ops.SPOT = ops.STATE / "spot"
+ops.SPOT_LOCK = ops.STATE / "spot.lock"
 ops.HOST_CONFIG.write_text(json.dumps({"enrollment": {"account_id": "account", "host_id": "host"}}))
 ops.pwd.getpwnam = lambda _: SimpleNamespace(pw_uid=os.getuid())
 identity = {"account_id": "account", "pilot_id": "pilot"}
@@ -43,7 +46,15 @@ if not (ops.BIN / "pilot").exists():
     (ops.BIN / "pilot").write_text("old")
 ops.time.time = lambda: 1100 if action == "early" else 1400
 ops.local_pins = lambda: {"pilot": {"v1.2.3": "a" * 64, "v0.9.9": "c" * 64}}
-def stage(work, releases):
+# The subprocess runs as the CI user. Supply fixture public keys while using
+# the production statement parser, OpenSSL verification and inbox reader.
+vectors = json.loads((Path(installer) / "host-release-statement-vectors.json").read_bytes())
+ops.RELEASE_KEYS.write_text(json.dumps(vectors["public_keys"]))
+ops.root_json = lambda path, limit: json.loads(path.read_bytes())
+
+def stage(work, releases, signed=()):
+    if action == "apply":
+        assert signed == {"pilot"} and releases["pilot"] == vectors["release"]
     assert action not in ("unpinned", "downgrade"), "a refused release must never reach staging"
     (work / "pilot").write_text("new")
 

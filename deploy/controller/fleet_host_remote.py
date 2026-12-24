@@ -24,9 +24,14 @@ BOOTSTRAP_CONFIG = Path('/etc/paperplanes-bootstrap.json')
 SERVER_ENV = Path('/etc/paperplanes/server.env')
 PILOT_CONFIG = Path('/etc/pilot/pilot.toml')
 PILOT_BINARY = Path('/usr/local/bin/pilot')
+HOST_OPS = '/usr/local/sbin/paperplanes-host-ops'
 PILOT_VERSION = '0.1.0-alpha.8'
 PROBE_FILES = Path('/run/paperplanes-fleet-readiness')
 ENDPOINT_CHECK_SECONDS = 30
+
+
+class HostOperationsSetupError(ValueError):
+    pass
 
 
 class NoRedirects(HTTPRedirectHandler):
@@ -46,8 +51,8 @@ def write(path, contents):
     os.replace(stream.name, path)
 
 
-def check_host_pilot_version():
-    if command(str(PILOT_BINARY), 'version').strip() != f'pilot {PILOT_VERSION}':
+def check_host_pilot_version(version=PILOT_VERSION):
+    if command(str(PILOT_BINARY), 'version').strip() != f'pilot {version}':
         raise ValueError('runtime host Pilot version does not match the reviewed release')
 
 
@@ -80,7 +85,13 @@ def enroll(document):
                          f'Pilot {pilot_slots!r}, runtime {runtime_slots!r})')
     if PILOT_CONFIG.exists():
         verify_installed_ceiling(slots)
-    check_host_pilot_version()
+    if 'host_operations' in document:
+        try:
+            check_host_pilot_version(document['host_operations']['releases']['pilot']['tag'][1:])
+        except (ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            raise HostOperationsSetupError("Host upgrades require the exact pinned Pilot release.") from error
+    else:
+        check_host_pilot_version()
     with tempfile.TemporaryDirectory(dir=ROOT) as staging:
         stage = Path(staging)
         manifest = document['enrollment']
@@ -115,6 +126,14 @@ def enroll(document):
                             'PPR_FLEET_HOST_KEY': str(ROOT / 'authority.der'), 'PPR_FLEET_GATEWAY': document['gateway'],
                             'PPR_FLEET_GATEWAY_CA': str(console_ca)})
     verify_installed_ceiling(slots)
+    if 'host_operations' in document:
+        try:
+            subprocess.run([HOST_OPS, '--enable', '--guided'], input=json.dumps(document['host_operations']),
+                           text=True, check=True, timeout=120, capture_output=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            # The payload uses the authenticated setup channel. Never print its contents.
+            raise HostOperationsSetupError('Host upgrades could not be enabled. Check the pinned releases, '
+                                           'owner passkey, release keys and installed host operations units.') from error
     write(ROOT / 'installed', document['operation_id'])
 
 
@@ -377,5 +396,7 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except HostOperationsSetupError as error:
+        print(json.dumps({'verified': False, 'error': str(error)}))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         sys.exit('Fleet host check failed')

@@ -9,15 +9,17 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
 PILOT_VERSION = "0.1.0-alpha.8"
 ARCHIVE = "pilot-linux-x86_64.tar.gz"
-PUBLIC_URL = f"https://github.com/Lasdw6/paperplanes-pilot/releases/download/v{PILOT_VERSION}/{ARCHIVE}"
+def public_url(pin):
+    return f"https://github.com/Lasdw6/paperplanes-pilot/releases/download/{pin['version']}/{ARCHIVE}"
 
 
 def pin_from(pins):
     pin = pins["pilot_artifact"]
-    if (pin["version"] != f"v{PILOT_VERSION}" or type(pin["bytes"]) is not int
+    if (not re.fullmatch(r"v[0-9][A-Za-z0-9.-]{0,78}", pin["version"])
+            or type(pin["bytes"]) is not int
             or not 0 < pin["bytes"] <= 32 * 1024 * 1024
             or not re.fullmatch(r"[a-f0-9]{64}", pin["sha256"])):
-        raise ValueError(f"Supply the exact v{PILOT_VERSION} archive size and SHA-256 in the release pins.")
+        raise ValueError("Supply the exact Pilot tag, archive size and SHA-256 in the release pins.")
     return pin
 
 
@@ -39,7 +41,7 @@ class ReleaseRedirects(HTTPRedirectHandler):
 
 def download(pin):
     opener = build_opener(ProxyHandler({}), ReleaseRedirects())
-    with opener.open(PUBLIC_URL, timeout=30) as response:
+    with opener.open(public_url(pin), timeout=30) as response:
         return verify(response, pin)
 
 
@@ -48,7 +50,8 @@ if __name__ == "__main__":
     parser.add_argument("release_pins", type=Path)
     args = parser.parse_args()
     try:
-        download(pin_from(json.loads(args.release_pins.read_bytes())))
+        pin = pin_from(json.loads(args.release_pins.read_bytes()))
+        download(pin)
     except (OSError, ValueError, KeyError, TypeError) as error:
-        parser.exit(1, f"Public Pilot v{PILOT_VERSION} release check failed: {error}\n")
-    print(f"Verified {PUBLIC_URL}")
+        parser.exit(1, f"Public Pilot release check failed: {error}\n")
+    print(f"Verified {public_url(pin)}")

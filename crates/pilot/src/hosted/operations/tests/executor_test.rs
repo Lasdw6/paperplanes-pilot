@@ -6,7 +6,7 @@ use pilot_audit::{Audit, IngressCounts};
 use pilot_guard::{Guard, Policy};
 use pilot_link::{
     Cancellation, Handler, HandlerError, HostAuthorityChallenge, HostedHello, Link, LinkControl,
-    OPERATIONS_CAPABILITY, Received,
+    OPERATIONS_CAPABILITY, Received, SIGNED_RELEASES_CAPABILITY,
 };
 use pilot_proto::Response as PilotResponse;
 use runtime_client::HttpRuntime;
@@ -35,6 +35,7 @@ impl HostedHandler {
         "hosted.inventory.v1",
         "hosted.health.v1",
         OPERATIONS_CAPABILITY,
+        SIGNED_RELEASES_CAPABILITY,
     ];
 }
 
@@ -263,7 +264,11 @@ async fn signed_inbox_and_reconciled_admin_socket_drive_real_executor() {
         .as_object_mut()
         .unwrap()
         .remove("runtime");
+    let vectors = release_statement_vectors().expect("missing shared release statement fixture");
+    manifest["releases"]["pilot"] = vectors["release"].clone();
     let mut frame = fixture.frame(&manifest);
+    frame["command"]["release_statements"] =
+        vectors["message"]["command"]["release_statements"].clone();
 
     let (mut console, _) = connect(&listener, &tls, 1, false).await;
     send(&mut console, frame.clone()).await;

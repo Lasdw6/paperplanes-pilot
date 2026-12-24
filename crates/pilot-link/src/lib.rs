@@ -40,7 +40,8 @@ mod renewal;
 pub use hosted::{
     BACKUP_CAPABILITY, CAPACITY_CAPABILITY, HEALTH_CAPABILITY, HealthReport,
     HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
-    OPERATIONS_CAPABILITY, SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY,
+    OPERATIONS_CAPABILITY, SIGNED_RELEASES_CAPABILITY, SIGNER_FENCE_CAPABILITY,
+    SIGNER_REPORT_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -958,14 +959,20 @@ impl HostedSession {
         match frame.kind.as_str() {
             "host.operation.request" => return Err(ConnectionError::LegacyHostOperation),
             "host.operation.request.v2" => {
-                let id = serde_json::from_str::<Value>(text)
-                    .ok()
+                let message = serde_json::from_str::<Value>(text).ok();
+                let id = message
+                    .as_ref()
                     .and_then(|frame| Uuid::parse_str(frame["command"]["id"].as_str()?).ok());
+                let has_statements = message
+                    .as_ref()
+                    .is_some_and(|frame| frame["command"].get("release_statements").is_some());
                 let outcome = if !self.has_capability(OPERATIONS_CAPABILITY)
                     || !self.has_capability(HEALTH_CAPABILITY)
                     || !self.supports(HostedOp::List)
                 {
                     Err("host_operations_not_negotiated")
+                } else if has_statements && !self.has_capability(SIGNED_RELEASES_CAPABILITY) {
+                    Err("signed_releases_not_negotiated")
                 } else if !self.reconciled {
                     Err("host_not_reconciled")
                 } else {

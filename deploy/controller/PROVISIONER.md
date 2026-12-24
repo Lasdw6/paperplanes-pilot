@@ -378,16 +378,41 @@ The currently published setup files are:
 | Controller template | `templates/v0.1.0-alpha.8/55b4c565f43e538084bdb3984822077fadee423071a2b8c0e0966d8649aaf879/controller.json` | `2k1WGn5Yvp7k8Kq_SyBu1s1InTPbVG3w` |
 | Controller bundle | SHA-256 `d1de3923c9bde276dcfb2c97730ff9908ba90e481255ac3706ecfa0fdc11ecc0` | `4Vn00HAmmR2dmDooJDufuwKovC6XnhsD` |
 
+## Guided host upgrades
+
+New setups enable owner-approved upgrades during the receipt-bound host
+handoff. [Provisioner bootstrap](provisioner_bootstrap.py#L124) checks the
+owner registration from the reviewed CloudFormation parameters and writes
+the controller's root-only `fleet-passkeys.json`.
+[The gate](fleet_gate.py#L793) uses that same file to verify the passkey
+assertion over the exact prepared plan.
+[The handoff](fleet_host.py#L364) reads the pins from that protected local
+file and sends their public credential data over the existing host-key-pinned
+setup channel. [The host helper](fleet_host_remote.py#L130) passes it to the
+root executor, which writes `approval-passkeys.json` and checks that Pilot
+can read and validate it before enabling the timer.
+
+The reviewed controller bundle carries the publisher's public release
+keys. The host pins its installed digests and advertises
+`hosted.operations.signed-releases.v1` once the executor is enabled. Setup
+reports `host_operations_setup_failed` before its installed receipt if
+validation or enable fails. Older
+setup bundles keep their existing behavior. Later upgrades use the outbound
+Pilot connection and local executor.
+See the [Console protocol](../../contracts/pilot-protocol/v1/README.md#console-handoff-for-signed-upgrades)
+and [release signing instructions](https://github.com/Lasdw6/Paperplanes/blob/main/docs/host-release-signing.md).
+
 ## Build a release
 
-Pilot `v0.1.0-alpha.8` and runtime `v0.1.0-alpha.18` must pass the release
-reliability gate and be publicly released before this template can go live. The renderer downloads the published
+Use a newly tagged Pilot build and a runtime installer from these changes.
+The selected Pilot and runtime must pass the release reliability gate and
+be publicly released before the template goes live. The renderer downloads the published
 archive anonymously from GitHub and verifies its exact size and SHA-256
 before rendering. Use a Git checkout containing the reviewed runtime module
 commit and stage the approved x86-64 AWS Session Manager plugin RPM. Supply
 a release pins JSON document with these fields:
 
-- `pilot_artifact` with `version` set to `v0.1.0-alpha.8`, exact `bytes` and
+- `pilot_artifact` with the new release tag in `version`, exact `bytes` and
   lowercase `sha256` from the reviewed release artifact.
 - `runtime_amis` mapping supported regions to reviewed Canonical Ubuntu AMI IDs.
 - Optional `instance_types` mapping reviewed instance types to `nested` or
@@ -410,11 +435,11 @@ verified public release assets.
 
 | Field | Source |
 | --- | --- |
-| `pilot_artifact.bytes` | Exact byte count of `pilot-linux-x86_64.tar.gz` in the Pilot alpha.8 release |
+| `pilot_artifact.bytes` | Exact byte count of `pilot-linux-x86_64.tar.gz` in the selected Pilot release |
 | `pilot_artifact.sha256` and `deployment.pilot.archive_sha256` | The same lowercase SHA-256 of that archive |
-| `deployment.runtime.commit` | The full peeled commit SHA of the runtime alpha.18 release tag |
+| `deployment.runtime.commit` | The full peeled commit SHA of the selected runtime release tag |
 | `deployment.runtime.checksums_sha256` | Lowercase SHA-256 of the runtime release's `SHA256SUMS` file |
-| `--runtime-commit` | The full reviewed runtime module commit containing `deploy/terraform/aws`. Use the alpha.18 tag commit when reviewing that module as shipped. |
+| `--runtime-commit` | The full reviewed runtime module commit containing `deploy/terraform/aws`. Use the selected public runtime tag commit when reviewing the module as shipped. |
 | `--bundle-url` | The publication URL for the exact rendered bundle |
 
 Carry forward the reviewed `runtime_amis`, `profile_ref`, `starter_profile`,
@@ -437,9 +462,15 @@ PPR_TEST_PILOT_ARCHIVE="$verified_pilot_archive" PPR_TEST_RELEASE_PINS="$verifie
 python3 deploy/controller/render_provisioner.py \
   --runtime-tree "$runtime_tree" --runtime-commit "$runtime_commit" \
   --release-pins "$verified_pins" \
+  --release-signing-key "$release_signing_public_der" \
   --session-plugin-rpm "$verified_session_plugin_rpm" \
   --bundle-url "$release_https_url" --output-dir dist/aws-provisioner
 ```
+
+Pass `--release-signing-key` once per trusted P-256 DER public key, including
+both keys during a planned signing key rotation. Use a reviewed
+`deployment.runtime.installer_commit` containing the upgraded executor and
+Spot interlock if the pinned runtime tag predates the installer changes.
 
 Upload the exact bundle to the HTTPS URL. Run the same command again with
 `--publish-template s3://BUCKET/KEY` to publish the template. The publish step

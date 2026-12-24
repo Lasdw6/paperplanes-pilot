@@ -14,6 +14,7 @@ import signal
 import socket
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 import ssl
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -1454,6 +1455,26 @@ class ProvisionerTests(unittest.TestCase):
         hosted_zone["Name"] = "other.run.paperplanes.sh"
         with self.assertRaisesRegex(ValueError, "did not match"):
             zone_report(host)
+
+    @unittest.skipUnless(shutil.which("openssl"), "requires OpenSSL")
+    def test_renderer_accepts_only_distinct_p256_release_public_keys(self):
+        import base64
+        from render_provisioner import release_signing_keys
+
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            good = root / "release.der"
+            wrong = root / "other.der"
+            for curve, target in (("P-256", good), ("P-384", wrong)):
+                key = subprocess.check_output(["openssl", "genpkey", "-algorithm", "EC",
+                                               "-pkeyopt", f"ec_paramgen_curve:{curve}"])
+                target.write_bytes(subprocess.check_output(
+                    ["openssl", "pkey", "-pubout", "-outform", "DER"], input=key
+                ))
+            self.assertEqual(release_signing_keys([good]), [base64.b64encode(good.read_bytes()).decode()])
+            for paths in ([], [wrong], [good, good]):
+                with self.subTest(paths=paths), self.assertRaises(ValueError):
+                    release_signing_keys(paths)
 
     def test_bundle_adds_readiness_location_to_runtime_proxy(self):
         path = "deploy/terraform/aws/host/enroll.sh"
