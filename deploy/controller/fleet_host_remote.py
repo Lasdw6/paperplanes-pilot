@@ -113,7 +113,7 @@ def enroll(document):
         script.chmod(0o700)
         command(*args, env={**os.environ, 'PATH': f'{stage}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
                             'PPR_FLEET_HOST_KEY': str(ROOT / 'authority.der'), 'PPR_FLEET_GATEWAY': document['gateway'],
-                            'PPR_FLEET_GATEWAY_CA': str(console_ca)})
+                            'PPR_FLEET_GATEWAY_CA': str(console_ca), 'PP_GUIDED_RELEASE_FINISHED_DISKS': '1'})
     verify_installed_ceiling(slots)
     write(ROOT / 'installed', document['operation_id'])
 
