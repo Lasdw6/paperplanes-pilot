@@ -8,7 +8,6 @@ import io
 import json
 import os
 from pathlib import Path
-from random import Random
 from select import select
 import socket
 from socketserver import BaseRequestHandler, ThreadingTCPServer
@@ -208,6 +207,8 @@ class CleanupAws:
             return {}
         if action == "delete-object":
             self.marker = "--version-id" not in args
+            if action in self.after:
+                self.after[action]()
             if self.marker:
                 return {"DeleteMarker": True, "VersionId": "marker"}
             return {}
@@ -216,9 +217,9 @@ class CleanupAws:
                 self.after[action]()
             for item in json.loads(args[-1])["Objects"]:
                 if item["VersionId"] == "old-marker":
-                    self.old_markers.remove(item["Key"])
+                    self.old_markers.discard(item["Key"])
                 else:
-                    self.snapshots[item["Key"]].pop(item["VersionId"])
+                    self.snapshots[item["Key"]].pop(item["VersionId"], None)
             return {}
         if action == "describe-instances":
             if args[0] == "--instance-ids":
@@ -1761,74 +1762,139 @@ class ProvisionerTests(unittest.TestCase):
                 self.run_cleanup(fixture, output)
             self.assertFalse(output.exists())
             fixture.live.clear()
-            with self.assertRaisesRegex(ValueError, "Cannot certify zero"):
-                self.run_cleanup(fixture, output)
-            self.assertFalse(output.exists())
+            self.run_cleanup(fixture, output)
+            self.assertTrue(output.exists())
 
-    def test_abandoned_cleanup_resume_needs_complete_live_history(self):
-        rng = Random(527)
-        scenarios = [(point, evidence, visibility, has_bucket)
-                     for point in ("before-marker", "partly-purged", "purged")
-                     for evidence in ("retained", "empty")
-                     for visibility in ("named", "untagged")
-                     for has_bucket in (True, False) if has_bucket or point == "purged"]
-        rng.shuffle(scenarios)
-        for point, evidence, visibility, has_bucket in scenarios:
-            with (self.subTest(point=point, evidence=evidence, visibility=visibility, has_bucket=has_bucket),
-                  tempfile.TemporaryDirectory() as scratch):
+    def test_cleanup_resumes_across_s3_and_cloudformation_interruptions(self):
+        for point in ("after-stop", "before-marker", "after-marker", "partly-purged", "empty-unrecorded",
+                      "bucket-deleted", "delete-in-progress", "delete-complete", "delete-failed"):
+            with self.subTest(point=point), tempfile.TemporaryDirectory() as scratch:
                 fixture = CleanupAws()
                 fixture.record_runtime()
+                lock = fixture.state_key + ".tflock"
+                fixture.old_markers.add(lock)
                 output = Path(scratch) / "audit.json"
                 journal = output.with_suffix(".json.pending")
-                if point == "before-marker":
-                    # Interrupt after the checkpoint, before even the first deletion.
-                    with patch("delete_provisioner.empty_backend", side_effect=OSError("interrupted")):
-                        with self.assertRaisesRegex(OSError, "interrupted"):
-                            self.run_cleanup(fixture, output)
-                elif point == "partly-purged":
-                    def partial_purge():
-                        fixture.snapshots[fixture.launch_key].pop("2")
-                        raise OSError("interrupted")
 
+                def interrupt():
+                    raise OSError("interrupted")
+
+                def after_delete_object():
+                    if fixture.marker == (point == "after-marker"):
+                        interrupt()
+
+                def partial_purge():
+                    fixture.snapshots[fixture.state_key].pop("1")
+                    fixture.snapshots[fixture.cert_key].pop("2")
+                    fixture.old_markers.remove(lock)
+                    interrupt()
+
+                def after_delete_stack():
+                    fixture.bucket_exists = False
+                    fixture.controller_absent = True
+                    fixture.status = "DELETE_IN_PROGRESS" if point == "delete-in-progress" else "DELETE_COMPLETE"
+                    interrupt()
+
+                if point in {"after-marker", "empty-unrecorded"}:
+                    fixture.after["delete-object"] = after_delete_object
+                if point == "after-stop":
+                    fixture.after["stop-instances"] = interrupt
+                if point == "partly-purged":
                     fixture.after["delete-objects"] = partial_purge
+                if point.startswith("delete-"):
+                    fixture.after["delete-stack"] = after_delete_stack
+                if point == "before-marker":
+                    with (patch("delete_provisioner.empty_backend", side_effect=OSError("interrupted")),
+                          self.assertRaisesRegex(OSError, "interrupted")):
+                        self.run_cleanup(fixture, output)
+                elif point == "bucket-deleted":
+                    def remove_empty_bucket():
+                        fixture.bucket_exists = False
+                        interrupt()
+
+                    fixture.after["delete-object"] = lambda: None if fixture.marker else remove_empty_bucket()
                     with self.assertRaisesRegex(OSError, "interrupted"):
                         self.run_cleanup(fixture, output)
-                    del fixture.after["delete-objects"]
                 else:
-                    fixture.after["delete-stack"] = lambda: fixture.live.add(fixture.host)
-                    with self.assertRaisesRegex(ValueError, fixture.host):
+                    with self.assertRaisesRegex((OSError, ValueError), "interrupted|CloudFormation reports DELETE_"):
                         self.run_cleanup(fixture, output)
-                saved = json.loads(journal.read_text())
-                if evidence == "empty":
-                    saved["runtime_identities"] = []
-                    saved["evidence_sha256"] = journal_digest(saved)
-                journal.write_text(json.dumps(saved))
-                fixture.bucket_exists = has_bucket
-                fixture.live.add(fixture.host)
-                if visibility == "named":
-                    fixture.named.add(fixture.host)
+                fixture.after.clear()
+                original = journal.read_bytes()
                 fixture.events.clear()
-                with self.assertRaises(ValueError) as failed:
+                if point == "delete-failed":
+                    fixture.status = "DELETE_FAILED"
+                    with self.assertRaisesRegex(ValueError, "DELETE_FAILED.*Events tab.*support"):
+                        self.run_cleanup(fixture, output)
+                    self.assertEqual(journal.read_bytes(), original)
+                    self.assertNotIn("delete-stack", fixture.actions())
+                    continue
+                if point == "delete-in-progress":
+                    fixture.after["wait"] = lambda: setattr(fixture, "status", "DELETE_COMPLETE")
+                self.run_cleanup(fixture, output)
+                if point.startswith("delete-"):
+                    self.assertNotIn("delete-stack", fixture.actions())
+                    self.assertNotIn("delete-objects", fixture.actions())
+                    self.assertEqual("wait" in fixture.actions(), point == "delete-in-progress")
+                else:
+                    self.assertIn("delete-stack", fixture.actions())
+                self.assertFalse(journal.exists())
+                self.assertFalse(fixture.marker)
+                self.assertFalse(fixture.old_markers)
+                self.assertFalse(any(fixture.snapshots.values()))
+                audit = json.loads(output.read_text())
+                self.assertEqual(audit["remaining_resources"], 0)
+                self.assertIn(["aws_instance", fixture.host], audit["verified_runtime_identities"])
+
+    def test_partial_purge_rejects_wrong_or_missing_journal_and_live_resources(self):
+        fixture = CleanupAws()
+        fixture.record_runtime()
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "audit.json"
+            journal = output.with_suffix(".json.pending")
+
+            def partial_purge():
+                fixture.snapshots[fixture.launch_key].pop("2")
+                raise OSError("interrupted")
+
+            fixture.after["delete-objects"] = partial_purge
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                self.run_cleanup(fixture, output)
+            fixture.after.clear()
+            saved = json.loads(journal.read_text())
+
+            def refuse(document, message, *, rehash=True):
+                if rehash:
+                    document["evidence_sha256"] = journal_digest(document)
+                journal.write_text(json.dumps(document))
+                fixture.events.clear()
+                with self.assertRaisesRegex(ValueError, message):
                     self.run_cleanup(fixture, output)
                 self.assertNotIn("delete-stack", fixture.actions())
+                self.assertNotIn("delete-objects", fixture.actions())
                 self.assertFalse(output.exists())
-                if point == "before-marker":
-                    self.assertIn(fixture.host, str(failed.exception))
-                    fixture.live.clear()
-                    self.run_cleanup(fixture, output)
-                    audit = json.loads(output.read_text())
-                    self.assertEqual(audit["remaining_resources"], 0)
-                    self.assertIn(["aws_instance", fixture.host], audit["verified_runtime_identities"])
-                else:
-                    self.assertIn("Cannot certify zero", str(failed.exception))
-                    self.assertTrue(any(event[:3] == ("ec2", "describe-instances", "--filters") for event in fixture.events))
-                    self.assertIn("list-certificates", fixture.actions())
-                    self.assertIn("get-resources", fixture.actions())
-                    self.assertIn("list-stack-resources", fixture.actions())
-                    self.assertEqual(fixture.host in str(failed.exception), visibility == "named" or evidence == "retained")
-                    if point == "partly-purged":
-                        with self.assertRaisesRegex(ValueError, "Manual review required"):
-                            self.run_cleanup(fixture, output.with_name("different-output.json"))
+
+            for field in ("account_id", "region", "stack_arn", "backend_bucket", "controller_instance_id"):
+                with self.subTest(field=field):
+                    message = "different stack" if field in ("account_id", "region", "stack_arn") else "matches the purge journal"
+                    refuse(saved | {field: "different"}, message)
+            refuse(saved | {"runtime_identities": []}, "evidence digest", rehash=False)
+            legacy = {key: value for key, value in saved.items()
+                      if key not in {"purge_versions", "backend_bucket", "controller_instance_id"}}
+            refuse(legacy, "surviving delete marker.*Paperplanes support")
+            journal.unlink()
+            with self.assertRaisesRegex(ValueError, "no journal.*controller is stopped"):
+                self.run_cleanup(fixture, output)
+
+            fixture.snapshots[fixture.launch_key]["3"] = {"active": None}
+            refuse(saved.copy(), "outside the reviewed purge checkpoint")
+            fixture.snapshots[fixture.launch_key].pop("3")
+            fixture.live.add(fixture.host)
+            refuse(saved.copy(), fixture.host)
+            fixture.live.clear()
+            fixture.tagged.add(f"arn:aws:ec2:{fixture.region}:{fixture.account}:vpc/vpc-live")
+            refuse(saved.copy(), "still carries the installation tag")
+            fixture.tagged.clear()
+            self.run_cleanup(fixture, output)
 
     def test_reseeded_backend_with_a_surviving_purge_marker_cannot_be_certified(self):
         for label in ("state_key", "launch_key", "cert_key"):

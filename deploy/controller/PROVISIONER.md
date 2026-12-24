@@ -315,24 +315,31 @@ is a marker on the exact `terraform.tfstate.tflock` object for the installation,
 and only when its `terraform.tfstate` object has no delete markers. Unresolved
 EC2 launches or ACM requests and unreadable sources also prevent certification.
 
-If cleanup stops before the purge, rerun it with the same output path. Cleanup
-can continue when the journal schema is supported, the S3 version history
-matches, and all saved identities pass live inventory. The journal digest
-binds the runtime, attachment, and stack identities to the backend version
-fingerprint. The tool also checkpoints a verified empty bucket. If interrupted
-after that checkpoint and before CloudFormation starts deleting the stack,
-rerun with the same output path. The tool verifies that the same bucket is
-still empty, the same controller is stopped, and the saved resources pass
-live inventory. An interrupted purge before its checkpoint needs manual review.
-A missing journal requires manual review when the controller
-is no longer running or pending, or CloudFormation shows a deletion. An
-older or unknown schema or a digest mismatch also requires manual review. If the controller still exists, the
-tool runs live discovery again and reports what it finds. Preserve the
-original journal and surviving AWS evidence. Managed DNS mode, hostname and
-zone come from CloudFormation. The Console must confirm clearance and the
-authoritative parent must have no remaining delegation for that hostname,
-including on resume. Each Console status read retries temporary connection and
-service failures for up to two minutes, respecting `Retry-After`.
+If cleanup is interrupted, rerun from the updated Pilot checkout with the same
+stack ARN, fleet cleanup mode and output path. Keep the `.pending` file
+beside the output path and get a fresh Console cleanup credential if needed.
+After stopping the controller and rechecking teardown evidence, the tool
+saves the reviewed bucket and S3 versions before removing any version. It can
+then finish a partial purge, including one that has already emptied the
+bucket. The journal binds that evidence to the exact account, region, stack
+ARN, bucket and controller. Live inventory is checked again before requesting
+stack deletion. If CloudFormation is already deleting the stack, the tool
+waits and verifies the result. For `DELETE_FAILED`, review the failed resources
+in the exact stack's Events tab and contact Paperplanes support for assisted
+cleanup.
+
+If an older tool already removed S3 evidence before recording completion,
+contact Paperplanes support for manual AWS review. Provide the stack ARN,
+the cleanup error, the Events tab failure reasons if present, and the original
+`.pending` journal if available. Preserve the surviving bucket versions and
+keep the controller stopped. A missing, mismatched or unsupported journal
+also requires manual review when evidence of a prior cleanup remains.
+
+Managed DNS mode, hostname and zone come from CloudFormation. The Console
+must confirm clearance and the authoritative parent must have no remaining
+delegation for that hostname, including on resume. Each Console status read
+retries temporary connection and service failures for up to two minutes,
+respecting `Retry-After`.
 
 ## Guided host capacity
 
