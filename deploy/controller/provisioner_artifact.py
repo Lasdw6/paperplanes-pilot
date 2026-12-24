@@ -7,7 +7,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, build_opener
 
-PILOT_VERSION = "0.1.0-alpha.8"
+PILOT_VERSION = "0.1.0-alpha.9"
 ARCHIVE = "pilot-linux-x86_64.tar.gz"
 PUBLIC_URL = f"https://github.com/Lasdw6/paperplanes-pilot/releases/download/v{PILOT_VERSION}/{ARCHIVE}"
 

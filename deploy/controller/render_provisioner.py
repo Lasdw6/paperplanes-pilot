@@ -660,10 +660,10 @@ def main():
         parser.error("test endpoint settings must come from the dedicated acceptance flags")
     runtime = pins["deployment"]["runtime"]
     host_pilot = pins["deployment"]["pilot"]
-    if (runtime["tag"] != "v0.1.0-alpha.18" or not re.fullmatch(r"[0-9a-f]{64}", runtime["checksums_sha256"])
+    if (runtime["tag"] != "v0.1.0-alpha.19" or not re.fullmatch(r"[0-9a-f]{64}", runtime["checksums_sha256"])
             or host_pilot["tag"] != "v" + PILOT_VERSION
             or host_pilot["archive_sha256"] != pins["pilot_artifact"]["sha256"]):
-        parser.error("pin runtime alpha.18 and the exact reviewed Pilot archive for both controller and host")
+        parser.error("pin runtime alpha.19 and the exact reviewed Pilot archive for both controller and host")
     for field in ("profile_revision", "build_digest"):
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", pins["deployment"].get(field, "")):
             parser.error(f"{field} must be a lowercase SHA-256 pin")
