@@ -208,6 +208,60 @@ class FleetHostRemoteTests(unittest.TestCase):
             runtime.assert_any_call('DELETE', 'admission/teardown-fence', 'admin',
                                     {'fence_token': 'token', 'lease_ms': fleet_host_remote.FENCE_LEASE_MS})
 
+    def test_finished_sandboxes_with_deleted_files_do_not_hold_the_server(self):
+        released, retained = 'released', 'retained'
+        listed = [
+            {'items': [{'target': {'sandbox_id': released}, 'state': 'expired', 'metadata': {}, 'disk_released': True}],
+             'next_cursor': released},
+            {'items': [{'target': {'sandbox_id': retained}, 'state': 'stopped', 'metadata': {}}], 'next_cursor': None},
+        ]
+        dead = {'id': released, 'state': 'dead', 'labels': {}}
+        token = '00000000-0000-4000-8000-000000000001'
+        cases = (
+            ([dead], True),
+            ([dead, {'id': retained, 'state': 'dead', 'labels': {}}], False),
+            ([dead, {'id': 'unlisted', 'state': 'dead', 'labels': {}}], False),
+            ([dead | {'labels': {'ppr.ignore': ''}}], False),
+            ([dead | {'state': 'running'}], False),
+        )
+        for items, allowed in cases:
+            with self.subTest(items=items), tempfile.TemporaryDirectory() as scratch:
+                config, lifecycle = Path(scratch) / 'hosted.json', Path(scratch) / 'lifecycle'
+                config.write_text(json.dumps({'enrollment': {'account_id': 'account', 'host_id': 'host', 'profiles': {}}}))
+                lifecycle.write_text('fixture\n')
+                requests = []
+
+                def respond(request, timeout):
+                    self.assertEqual(request.full_url, 'http://127.0.0.1:8081/hosted/v1/sandboxes/list?disk_released=1')
+                    self.assertEqual(request.get_header('Authorization'), 'Bearer fixture')
+                    requests.append(json.loads(request.data))
+                    return io.BytesIO(json.dumps(listed[len(requests) - 1]).encode())
+
+                with (patch.object(fleet_host_remote, 'HOSTED_CONFIG', config),
+                      patch.object(fleet_host_remote, 'LIFECYCLE', lifecycle),
+                      patch.object(fleet_host_remote, 'build_opener') as build,
+                      patch.object(fleet_host_remote, 'runtime', side_effect=[
+                          {'fence_token': token, 'destroy_started': False, 'inventory': {'items': items}}, None]) as runtime):
+                    build.return_value.open.side_effect = respond
+                    if allowed:
+                        view = fleet_host_remote.teardown_fence_view(token)
+                        self.assertEqual(view['inventory'], {'items': []})
+                        self.assertEqual(requests, [{'account_id': 'account', 'host_id': 'host', 'limit': 100},
+                                                    {'account_id': 'account', 'host_id': 'host', 'limit': 100, 'cursor': released}])
+                        self.assertEqual(runtime.call_count, 1)
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'protected or retained'):
+                            fleet_host_remote.teardown_fence_view(token)
+                        self.assertEqual(runtime.call_args.args[0], 'DELETE')
+
+    def test_unreadable_sandbox_list_releases_acquired_fence(self):
+        with (patch.object(fleet_host_remote, 'released_sandboxes', side_effect=URLError('fixture')),
+              patch.object(fleet_host_remote, 'runtime', side_effect=[
+                  {'fence_token': 'token', 'inventory': {'items': [{'id': 'one', 'state': 'dead', 'labels': {}}]}}, None]) as runtime):
+            with self.assertRaises(URLError):
+                fleet_host_remote.teardown_fence_view('00000000-0000-4000-8000-000000000001')
+            self.assertEqual(runtime.call_args.args[0], 'DELETE')
+
 
 if __name__ == "__main__":
     unittest.main()
