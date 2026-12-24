@@ -1,6 +1,6 @@
 # AWS provisioner controller v2
 
-The deployment stack installs Pilot v0.1.0-alpha.9, Terraform 1.14.3, the pinned
+The deployment stack installs Pilot v0.1.0-alpha.10, Terraform 1.14.3, the pinned
 runtime module and the fleet approval gate. It creates a customer-owned
 SSE-S3 bucket with versioning, public access blocking, a TLS-only policy and
 native S3 state locking. The controller has no inbound access.
@@ -361,7 +361,7 @@ bandwidth policy sizes each sandbox's share for four active sandboxes.
 At higher density, provisioned EBS bandwidth and IOPS still bound
 aggregate performance.
 
-For this setup flow, pin Pilot alpha.9 for both the controller and host.
+For this setup flow, pin Pilot alpha.10 for both the controller and host.
 The host installer checks the ceiling Pilot writes and rejects mismatches.
 Publish the updated controller bundle before the Console chooses limits
 that differ from the published defaults. Existing enrolled servers retain
