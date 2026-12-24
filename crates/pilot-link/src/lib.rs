@@ -41,7 +41,6 @@ pub use hosted::{
     BACKUP_CAPABILITY, CAPACITY_CAPABILITY, HEALTH_CAPABILITY, HealthReport,
     HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
     OPERATIONS_CAPABILITY, RECLAIM_CAPABILITY, SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY,
-    USAGE_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -380,10 +379,6 @@ pub trait Handler: Sync {
         _reclaim: bool,
     ) -> Result<Value, HandlerError> {
         Err(HandlerError)
-    }
-
-    async fn hosted_usage(&self, _after: u64) -> Option<Value> {
-        None
     }
 
     async fn handle_hosted(
@@ -878,18 +873,7 @@ struct PendingRequests<'a> {
     hosted: HostedPending<'a>,
 }
 
-#[derive(Deserialize)]
-struct UsageAck {
-    #[serde(rename = "type")]
-    kind: String,
-    host_id: String,
-    session_epoch: u64,
-    incarnation: String,
-    through_sequence: u64,
-}
-
 struct HostedSession {
-    usage_credit: u32,
     host_id: String,
     epoch: u64,
     capabilities: Vec<String>,
@@ -910,7 +894,6 @@ impl HostedSession {
             return Err(ConnectionError::Negotiation);
         }
         Ok(Self {
-            usage_credit: ack.usage_event_credit,
             host_id: hello.host_id.to_owned(),
             epoch: ack.session_epoch,
             capabilities: ack.capabilities,
@@ -1088,29 +1071,10 @@ async fn session<'a>(
         && hosted
             .as_ref()
             .is_some_and(|session| session.has_capability(RECLAIM_CAPABILITY));
-    let usage = hosted
-        .as_ref()
-        .is_some_and(|session| session.has_capability(USAGE_CAPABILITY));
-    let mut usage_after = 0;
-    let mut usage_incarnation = None::<String>;
-    let collect = |epoch, sequence, after| {
-        Box::pin(async move {
-            tokio::join!(
-                handler.hosted_report(epoch, sequence, health, capacity, reclaim),
-                async {
-                    if usage {
-                        handler.hosted_usage(after).await
-                    } else {
-                        None
-                    }
-                },
-            )
-        })
-    };
     let mut report = hosted
         .as_ref()
         .filter(|session| session.supports(HostedOp::List))
-        .map(|session| collect(session.epoch, 1, usage_after));
+        .map(|session| handler.hosted_report(session.epoch, 1, health, capacity, reclaim));
 
     loop {
         tokio::select! {
@@ -1119,7 +1083,7 @@ async fn session<'a>(
             _ = ingress_tick.tick() => ingress.finish_window(handler)?,
             _ = tick.tick() => {
                 if let Some(session) = &hosted && session.supports(HostedOp::List) && report.is_none() {
-                    report = Some(collect(session.epoch, session.inventory_sequence + 1, usage_after));
+                    report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity, reclaim));
                 }
                 if let Some((_, sent)) = heartbeat {
                     if Instant::now() - sent >= HEARTBEAT_TIMEOUT {
@@ -1169,18 +1133,6 @@ async fn session<'a>(
                 }
                 match frame {
                     Message::Text(text) => {
-                        if usage
-                            && let Ok(ack) = serde_json::from_str::<UsageAck>(&text)
-                            && ack.kind == "usage.ack"
-                        {
-                            let session = hosted.as_ref().expect("usage session");
-                            if ack.host_id == session.host_id && ack.session_epoch == session.epoch
-                                && usage_incarnation.as_deref() == Some(ack.incarnation.as_str())
-                            {
-                                usage_after = usage_after.max(ack.through_sequence);
-                            }
-                            continue;
-                        }
                         if let Some(session) = &mut hosted
                             && session.receive(socket, &text, handler, &mut pending.hosted, cancellation).await?
                         {
@@ -1259,8 +1211,7 @@ async fn session<'a>(
             }
             message = async { report.as_mut().expect("pending report").await }, if report.is_some() => {
                 report = None;
-                let (snapshot, usage_page) = message;
-                let mut snapshot = snapshot?;
+                let mut snapshot = message?;
                 let session = hosted.as_mut().expect("hosted report");
                 if session.has_capability(SIGNER_REPORT_CAPABILITY)
                     && let Some(active) = handler.hosted_signer_set()
@@ -1269,21 +1220,6 @@ async fn session<'a>(
                 }
                 send_value(socket, &snapshot).await?;
                 session.inventory_sequence += 1;
-                if let Some(page) = usage_page
-                    && let Some(incarnation) = page["incarnation"].as_str()
-                    && let Some(events) = page["events"].as_array()
-                    && !events.is_empty()
-                {
-                    usage_incarnation = Some(incarnation.to_owned());
-                    let limit = events.len().min(session.usage_credit as usize);
-                    send_value(socket, &json!({
-                        "type": "usage.batch",
-                        "host_id": session.host_id,
-                        "session_epoch": session.epoch,
-                        "incarnation": incarnation,
-                        "events": &events[..limit],
-                    })).await?;
-                }
             }
         }
     }
@@ -1324,7 +1260,6 @@ mod tests {
     #[test]
     fn reconciliation_checks_the_session_bound_watermark_and_local_progress() {
         let mut session = super::HostedSession {
-            usage_credit: super::hosted::USAGE_EVENT_CREDIT,
             host_id: "host".into(),
             epoch: 3,
             capabilities: vec![],
@@ -1398,15 +1333,6 @@ mod tests {
                 }
                 Ok(report)
             }
-
-            async fn hosted_usage(&self, after: u64) -> Option<Value> {
-                (after == 0).then(|| {
-                    json!({
-                        "incarnation": "reclaim-fixture",
-                        "events": [{ "event_sequence": 1, "kind": "deleted" }],
-                    })
-                })
-            }
         }
 
         let hello = HostedHello {
@@ -1418,7 +1344,6 @@ mod tests {
                 "hosted.inventory.v1",
                 CAPACITY_CAPABILITY,
                 RECLAIM_CAPABILITY,
-                USAGE_CAPABILITY,
             ],
         };
         let handler = InventoryHandler;
@@ -1433,7 +1358,7 @@ mod tests {
                 WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(pilot), Role::Client, None)
                     .await;
             let mut console = WebSocketStream::from_raw_socket(console, Role::Server, None).await;
-            let mut capabilities = vec!["hosted.inventory.v1", USAGE_CAPABILITY];
+            let mut capabilities = vec!["hosted.inventory.v1"];
             if epoch == 1 {
                 capabilities.extend([CAPACITY_CAPABILITY, RECLAIM_CAPABILITY]);
             }
@@ -1484,8 +1409,7 @@ mod tests {
                     async {
                         let mut heartbeats = 0;
                         let mut snapshots = 0;
-                        let mut usage_seen = false;
-                        while heartbeats < expected_heartbeats || snapshots < 2 || !usage_seen {
+                        while heartbeats < expected_heartbeats || snapshots < 2 {
                             let message =
                                 console.next().await.unwrap().unwrap().into_text().unwrap();
                             let frame: Value = serde_json::from_str(&message).unwrap();
@@ -1511,16 +1435,6 @@ mod tests {
                                         json!(if epoch == 1 { 5 } else { 3 })
                                     );
                                     snapshots += 1;
-                                }
-                                "usage.batch" => {
-                                    assert!(!usage_seen, "acknowledged receipts must not be sent again");
-                                    assert_eq!(frame["session_epoch"], json!(epoch));
-                                    assert_eq!(frame["events"][0]["kind"], "deleted");
-                                    console.send(Message::Text(json!({
-                                        "type": "usage.ack", "host_id": "host", "session_epoch": epoch,
-                                        "incarnation": "reclaim-fixture", "through_sequence": 1, "credit": 1,
-                                    }).to_string().into())).await.unwrap();
-                                    usage_seen = true;
                                 }
                                 kind => panic!("unexpected message {kind}"),
                             }

@@ -600,10 +600,6 @@ impl<R: Runtime> Handler for Pilot<R> {
         Ok(report)
     }
 
-    async fn hosted_usage(&self, after: u64) -> Option<Value> {
-        self.hosted.as_ref()?.reclaim_usage(after).await
-    }
-
     async fn handle_hosted(
         &self,
         request: HostedRequest,

@@ -72,7 +72,7 @@ pub(super) async fn read(
     reclaim: bool,
 ) -> Option<Report> {
     let path = if reclaim {
-        "/hosted/v1/capacity?reclaim=1"
+        "/hosted/v1/capacity?reclaim=2"
     } else {
         "/hosted/v1/capacity"
     };
@@ -143,7 +143,7 @@ mod tests {
             }
             let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
             let target = if reclaim {
-                "/hosted/v1/capacity?reclaim=1"
+                "/hosted/v1/capacity?reclaim=2"
             } else {
                 "/hosted/v1/capacity"
             };

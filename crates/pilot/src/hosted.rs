@@ -52,7 +52,6 @@ const CAPABILITIES: &[&str] = &[
     BACKUP_CAPABILITY,
     CAPACITY_CAPABILITY,
     pilot_link::RECLAIM_CAPABILITY,
-    pilot_link::USAGE_CAPABILITY,
     OPERATIONS_CAPABILITY,
 ];
 
@@ -434,20 +433,6 @@ impl Hosted {
         capacity::read(&self.runtime, resources, reclaim).await
     }
 
-    pub(crate) async fn reclaim_usage(&self, after: u64) -> Option<Value> {
-        self.runtime
-            .send(
-                Method::GET,
-                &format!("/hosted/v1/reclaim-receipts?after={after}"),
-                HostedCredential::Lifecycle,
-                &Value::Null,
-                Duration::from_secs(2),
-            )
-            .await
-            .ok()
-            .filter(|value| !value.is_null())
-    }
-
     pub(crate) fn active_signer_set(&self) -> Option<String> {
         if !self.data_ready.load(Ordering::Acquire) {
             return None;
@@ -609,10 +594,16 @@ impl Hosted {
             return Err((ErrorCode::InvalidParams, false));
         }
         let params = strict_json(params_raw).ok_or((ErrorCode::InvalidParams, false))?;
-        let wire = json!({
+        let mut wire = json!({
             "type": request.kind, "session_epoch": request.session_epoch,
             "id": request.id, "op": op.as_str(), "params": params,
         });
+        if op == HostedOp::List
+            && params["include_terminal"] == true
+            && let Some(params) = wire["params"].as_object_mut()
+        {
+            params.remove("include_terminal");
+        }
         if !valid(&format!("{}.request", op.as_str()), &wire) {
             return Err((ErrorCode::InvalidParams, false));
         }
@@ -967,10 +958,18 @@ async fn forward(
             HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
             _ => (ErrorCode::RuntimeUnavailable, true),
         })?;
-    let reply = json!({
+    let mut reply = json!({
         "type": "hosted.response", "session_epoch": 1, "id": "reply",
         "op": op.as_str(), "status": "ok", "result": result,
     });
+    if op == HostedOp::List
+        && body["include_terminal"] == true
+        && let Some(result) = reply["result"].as_object_mut()
+        && let Some(terminal) = result.remove("terminal")
+        && terminal.as_array().is_none_or(|items| items.len() > 100)
+    {
+        return Err((ErrorCode::ResultUnavailable, true));
+    }
     if !valid(&format!("{}.response", op.as_str()), &reply) {
         return Err((ErrorCode::ResultUnavailable, true));
     }
