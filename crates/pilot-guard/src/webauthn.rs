@@ -109,8 +109,8 @@ impl WebAuthnKey {
             return None;
         }
 
-        let mut signed = decode(authenticator_data, MAX_AUTHENTICATOR_DATA_BYTES)?;
-        if signed.len() < AUTHENTICATOR_HEADER_BYTES || signed[..32] != self.rp_id_hash {
+        let mut signed = decode_authenticator_data(authenticator_data)?;
+        if signed[..32] != self.rp_id_hash {
             return None;
         }
         let flags = signed[32];
@@ -213,6 +213,39 @@ pub(super) fn decode(encoded: &str, limit: usize) -> Option<Vec<u8>> {
     }
     let bytes = URL_SAFE_NO_PAD.decode(encoded).ok()?;
     (bytes.len() <= limit).then_some(bytes)
+}
+
+fn decode_authenticator_data(encoded: &str) -> Option<Vec<u8>> {
+    decode(encoded, MAX_AUTHENTICATOR_DATA_BYTES)
+        .filter(|bytes| bytes.len() >= AUTHENTICATOR_HEADER_BYTES)
+}
+
+#[cfg(test)]
+#[test]
+fn assertion_encoding_matches_shared_boundaries() {
+    let Some(installer) = std::env::var_os("PAPERPLANES_HOST_OPS_INSTALL") else {
+        return;
+    };
+    let fixtures = std::path::PathBuf::from(installer).join("host-upgrade-vectors.json");
+    let vectors: serde_json::Value =
+        serde_json::from_reader(std::fs::File::open(fixtures).unwrap()).unwrap();
+    for vector in vectors["assertion_cases"].as_array().unwrap() {
+        let bytes = usize::try_from(vector["bytes"].as_u64().unwrap()).unwrap();
+        let encoded = URL_SAFE_NO_PAD.encode(vec![0; bytes]);
+        let field = vector["field"].as_str().unwrap();
+        let decoded = match field {
+            "credential_id" => decode(&encoded, MAX_CREDENTIAL_ID_BYTES),
+            "authenticator_data" => decode_authenticator_data(&encoded),
+            "client_data_json" => decode(&encoded, MAX_CLIENT_DATA_BYTES),
+            "signature" => decode(&encoded, MAX_SIGNATURE_BYTES),
+            _ => panic!("unexpected assertion field {field}"),
+        };
+        assert_eq!(
+            decoded.is_some(),
+            vector["valid"].as_bool().unwrap(),
+            "{field} ({bytes} bytes)"
+        );
+    }
 }
 
 fn valid_origin(origin: &str, rp_id: &str) -> bool {

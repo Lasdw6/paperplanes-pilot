@@ -1,6 +1,8 @@
 """Validate both Pilot wire versions and the pinned runtime forwarding traces."""
+from base64 import urlsafe_b64encode
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 
 from jsonschema import Draft202012Validator, FormatChecker
@@ -36,6 +38,31 @@ def validator(schema):
 
 
 protocol = validator(pilot)
+installer = os.environ.get("PAPERPLANES_HOST_OPS_INSTALL")
+if installer:
+    vectors = read(Path(installer) / "host-upgrade-vectors.json")
+
+    def definition(name):
+        return Draft202012Validator({"$ref": pilot["$id"] + "#/$defs/" + name},
+                                  registry=registry, format_checker=FormatChecker())
+
+    inbox = definition("HostUpgradeInbox")
+    for case in vectors["inbox_cases"]:
+        request = {**vectors["inbox_base"], **case["replace"]}
+        if "omit" in case:
+            del request[case["omit"]]
+        valid = inbox.is_valid(request)
+        if valid:
+            # JSON Schema cannot compare values in independent properties.
+            valid = request.get("not_before_ms", 0) < request.get("deadline_ms", 2**53)
+        assert valid == case["valid"], case["name"]
+    approval = definition("HostUpgradeApproval")
+    for case in vectors["assertion_cases"]:
+        sample = {"credential_id": "AA", "authenticator_data": "A" * 50,
+                  "client_data_json": "AA", "signature": "AA"}
+        sample[case["field"]] = urlsafe_b64encode(bytes(case["bytes"])).decode().rstrip("=")
+        assert approval.is_valid({"manifest": "{}", "assertion": sample}) == case["valid"], case
+
 fixtures = read(HERE / "conformance.json")
 messages = fixtures["messages"]
 for name, message in messages.items():

@@ -228,9 +228,11 @@ decoded manifest contains:
   assertion for submission. An accepted job can start after the assertion
   expires.
 - Optional `not_before_ms` and `deadline_ms` as positive safe integer Unix
-  milliseconds. Omit either field to select the executor default. When both
-  are present the start must precede the deadline. Pilot rejects an expired
-  deadline and explicit nulls.
+  milliseconds. An omitted start is immediate. An omitted deadline defaults
+  to two hours from the scheduled start or from executor acceptance if
+  immediate, for both Pilot and runtime jobs. An explicit deadline takes
+  precedence. Pilot rejects an expired deadline, explicit nulls, and a
+  deadline at or before the start.
 
 The host verifies user presence and verification, RP ID, origin, credential,
 signature and the exact manifest. Install the owner's independently verified
@@ -254,11 +256,11 @@ Pilot could not extract a UUID. Codes include `host_operations_not_negotiated`,
 `operation_replayed` and `operation_in_progress`. After a lost reply,
 reconcile an existing UUID with inventory. Each UUID authorizes one job.
 
-A `kind: "cancel"` command with the scheduled operation's `id` requires the
-authenticated session and no passkey. `cancel_requested` acknowledges the
-inbox write. The executor arbitrates the start race. Only inventory phase
-`cancelled` confirms cancellation. The executor ignores the marker once it
-has entered staging.
+A `kind: "cancel"` command with the queued operation's `id` requires the
+authenticated session and no passkey. This covers scheduled and immediate
+jobs. `cancel_requested` acknowledges the inbox write. Only the executor's
+`cancelled` receipt confirms cancellation. Once the executor persists
+`staging`, it ignores the marker even after a restart.
 
 Inventory snapshots include the operation UUID, phase, submitted timing,
 and executor result as available. `result.admission` can be
@@ -270,15 +272,24 @@ reconciliation acknowledgment in the active hosted session.
 
 Release acceptance is controlled independently by the host's root-owned
 `/etc/paperplanes-host-ops/releases.json`. An operator must install approved
-tag and digest pairs locally before an owner-approved job runs. To automate
+tag and digest pairs locally before an owner-approved job runs. Even a pinned
+release is rejected if its version is older than the installed version.
+The Console controls the approval display and can ask the owner to sign a
+different pinned release or schedule than it displays. The host checks the
+manifest actually signed and enforces the local pins and downgrade policy.
+To automate
 that step, publish a signed, versioned release manifest keyed by component
 and target platform, pin the release-signing public key at host setup, and
 have root verify and import pins. Decide signing authority, rollback policy,
 and key rotation before enabling automatic imports. The existing local pin
 file is authoritative until that decision is made.
 
-Run the cross-repository executor test on Linux with
-`PAPERPLANES_HOST_OPS_INSTALL=/path/to/Paperplanes/install cargo test --locked
--p pilot --lib signed_inbox_and_reconciled_admin_socket_drive_real_executor
--- --ignored`. The fixture uses the real inbox and Unix socket, with fake
-local services and a loopback Console transport.
+The Rust CI job checks out a pinned Paperplanes commit and sets
+`PAPERPLANES_HOST_OPS_INSTALL`. Set it to a local Paperplanes `install`
+directory to run the same checks with `cargo test --locked --workspace`
+and `python contracts/pilot-protocol/v1/validate.py`. The checks share the
+executor's `host-upgrade-vectors.json` boundary cases. CI also runs
+`cargo test --locked -p pilot --lib hosted::operations::tests::executor_test
+-- --ignored --test-threads=1` separately from parallel journal-lock tests.
+The fixture exercises the real executor, inbox, and Unix socket with fake
+services and a loopback Console.

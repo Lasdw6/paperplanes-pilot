@@ -203,7 +203,7 @@ async fn host_executor(fixture: &Fixture, command: &str) -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires Python 3 and a Paperplanes installer checkout"]
+#[ignore = "run the subprocess fixture separately from concurrent journal-lock tests"]
 async fn signed_inbox_and_reconciled_admin_socket_drive_real_executor() {
     let fixture = Arc::new(Fixture::new());
     let identity = Identity {
@@ -341,4 +341,44 @@ async fn signed_inbox_and_reconciled_admin_socket_drive_real_executor() {
     assert!(!draining);
     link_task.abort();
     admin_task.abort();
+}
+
+#[tokio::test]
+#[ignore = "run the subprocess fixture separately from concurrent journal-lock tests"]
+async fn authentic_owner_approval_still_enforces_local_release_policy() {
+    for (tag, digest, action, reason) in [
+        (
+            "v1.2.3",
+            "b",
+            "unpinned",
+            "The pilot release is missing an approved local pin",
+        ),
+        (
+            "v1.2.4",
+            "a",
+            "unpinned",
+            "The pilot release is missing an approved local pin",
+        ),
+        (
+            "v0.9.9",
+            "c",
+            "downgrade",
+            "Downgrade refused for pilot: 1.0.0 to v0.9.9",
+        ),
+    ] {
+        let fixture = Fixture::new();
+        let mut manifest = fixture.manifest();
+        manifest["releases"]
+            .as_object_mut()
+            .unwrap()
+            .remove("runtime");
+        manifest["releases"]["pilot"] = json!({"tag": tag, "sha256": digest.repeat(64)});
+        assert_eq!(fixture.submit(fixture.frame(&manifest), NOW), Ok("queued"));
+        assert_eq!(host_executor(&fixture, action).await, "failed");
+        let (status, _) = fixture
+            .operations(&fixture.trust())
+            .status("account", "host")
+            .unwrap();
+        assert_eq!(status["result"]["reason"], reason);
+    }
 }

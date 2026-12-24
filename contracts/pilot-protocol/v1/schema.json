@@ -1157,11 +1157,11 @@
       "properties": {
         "tag": {
           "type": "string",
-          "pattern": "^v[0-9][A-Za-z0-9.-]{0,78}$"
+          "pattern": "^v[0-9][A-Za-z0-9.-]{0,78}(?![\\s\\S])"
         },
         "sha256": {
           "type": "string",
-          "pattern": "^[a-f0-9]{64}$"
+          "pattern": "^[a-f0-9]{64}(?![\\s\\S])"
         }
       },
       "additionalProperties": false
@@ -1182,17 +1182,16 @@
         },
         "account_id": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 128
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\\s\\S])"
         },
         "host_id": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\\s\\S])"
         },
         "id": {
           "type": "string",
           "format": "uuid",
-          "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])"
         },
         "releases": {
           "type": "object",
@@ -1250,19 +1249,27 @@
           "properties": {
             "credential_id": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9_-]+$"
+              "pattern": "^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-][AQgw]|[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048])?(?![\\s\\S])",
+              "minLength": 2,
+              "maxLength": 1366
             },
             "authenticator_data": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9_-]+$"
+              "pattern": "^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-][AQgw]|[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048])?(?![\\s\\S])",
+              "minLength": 50,
+              "maxLength": 1366
             },
             "client_data_json": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9_-]+$"
+              "pattern": "^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-][AQgw]|[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048])?(?![\\s\\S])",
+              "minLength": 2,
+              "maxLength": 5462
             },
             "signature": {
               "type": "string",
-              "pattern": "^[A-Za-z0-9_-]+$"
+              "pattern": "^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-][AQgw]|[A-Za-z0-9_-]{2}[AEIMQUYcgkosw048])?(?![\\s\\S])",
+              "minLength": 2,
+              "maxLength": 171
             }
           },
           "additionalProperties": false
@@ -1284,7 +1291,7 @@
         "id": {
           "type": "string",
           "format": "uuid",
-          "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])"
         },
         "approval": {
           "$ref": "#/$defs/HostUpgradeApproval"
@@ -1305,7 +1312,7 @@
         "id": {
           "type": "string",
           "format": "uuid",
-          "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])"
         }
       },
       "additionalProperties": false
@@ -1325,12 +1332,11 @@
         },
         "account_id": {
           "type": "string",
-          "minLength": 1,
-          "maxLength": 128
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\\s\\S])"
         },
         "host_id": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\\s\\S])"
         },
         "session_epoch": {
           "type": "integer",
@@ -1365,7 +1371,7 @@
         },
         "host_id": {
           "type": "string",
-          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\\s\\S])"
         },
         "session_epoch": {
           "type": "integer",
@@ -1447,7 +1453,8 @@
         "pending_result": {
           "enum": [
             "succeeded",
-            "rolled_back"
+            "rolled_back",
+            "failed"
           ]
         },
         "blockers": {
@@ -1500,7 +1507,7 @@
         "id": {
           "type": "string",
           "format": "uuid",
-          "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$"
+          "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])"
         },
         "phase": {
           "enum": [
@@ -2794,6 +2801,62 @@
         },
         "result": {
           "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/CreateOutcome"
+        }
+      },
+      "additionalProperties": false
+    },
+    "HostUpgradeInbox": {
+      "type": "object",
+      "required": [
+        "kind",
+        "protocol",
+        "account_id",
+        "host_id",
+        "id",
+        "releases"
+      ],
+      "properties": {
+        "kind": {
+          "const": "upgrade"
+        },
+        "protocol": {
+          "const": 2
+        },
+        "account_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\\s\\S])"
+        },
+        "host_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}(?![\\s\\S])"
+        },
+        "id": {
+          "type": "string",
+          "format": "uuid",
+          "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])"
+        },
+        "releases": {
+          "type": "object",
+          "minProperties": 1,
+          "properties": {
+            "pilot": {
+              "$ref": "#/$defs/HostRelease"
+            },
+            "runtime": {
+              "$ref": "#/$defs/HostRelease"
+            }
+          },
+          "additionalProperties": false
+        },
+        "not_before_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "deadline_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
         }
       },
       "additionalProperties": false

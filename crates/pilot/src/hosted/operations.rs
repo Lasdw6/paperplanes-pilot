@@ -1,5 +1,5 @@
 use pilot_guard::{FleetApproval, FleetPasskey};
-use pilot_proto::{Identity, MAX_SAFE_JSON_INTEGER};
+use pilot_proto::{Identity, MAX_SAFE_JSON_INTEGER, valid_identifier};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -64,6 +64,7 @@ struct Request {
     account_id: String,
     #[serde(default)]
     host_id: String,
+    #[serde(deserialize_with = "canonical_id")]
     id: Uuid,
     releases: Releases,
     #[serde(
@@ -145,13 +146,17 @@ impl Manifest {
         {
             return Err("approval_mismatch");
         }
-        let valid_time = |ms| (1..=MAX_SAFE_JSON_INTEGER).contains(&ms);
-        if !self.not_before_ms.is_none_or(valid_time)
-            || !self.deadline_ms.is_none_or(valid_time)
-            || self.not_before_ms.unwrap_or(0) >= self.deadline_ms.unwrap_or(u64::MAX)
-        {
-            return Err("invalid_timing");
-        }
+        let request = Request {
+            protocol: 2,
+            kind: "upgrade".into(),
+            account_id: self.account_id,
+            host_id: self.host_id,
+            id,
+            releases: self.releases,
+            not_before_ms: self.not_before_ms,
+            deadline_ms: self.deadline_ms,
+        };
+        request.validate()?;
         if !valid_time(self.expires_at_ms)
             || self.expires_at_ms.saturating_sub(now) > MAX_APPROVAL_TTL_MS
         {
@@ -163,22 +168,36 @@ impl Manifest {
         if self.deadline_ms.is_some_and(|deadline| deadline <= now) {
             return Err("deadline_expired");
         }
+        Ok(request)
+    }
+}
+
+fn valid_time(ms: u64) -> bool {
+    (1..=MAX_SAFE_JSON_INTEGER).contains(&ms)
+}
+
+impl Request {
+    fn validate(&self) -> Result<(), &'static str> {
+        if self.protocol != 2
+            || self.kind != "upgrade"
+            || !valid_identifier(&self.account_id)
+            || !valid_identifier(&self.host_id)
+        {
+            return Err("invalid_request");
+        }
+        if !self.not_before_ms.is_none_or(valid_time)
+            || !self.deadline_ms.is_none_or(valid_time)
+            || self.not_before_ms.unwrap_or(0) >= self.deadline_ms.unwrap_or(u64::MAX)
+        {
+            return Err("invalid_timing");
+        }
         if (self.releases.pilot.is_none() && self.releases.runtime.is_none())
             || !self.releases.pilot.as_ref().is_none_or(Release::valid)
             || !self.releases.runtime.as_ref().is_none_or(Release::valid)
         {
             return Err("invalid_releases");
         }
-        Ok(Request {
-            protocol: 2,
-            kind: "upgrade".into(),
-            account_id: self.account_id,
-            host_id: self.host_id,
-            id,
-            releases: self.releases,
-            not_before_ms: self.not_before_ms,
-            deadline_ms: self.deadline_ms,
-        })
+        Ok(())
     }
 }
 
@@ -331,9 +350,6 @@ impl Operations<'_> {
                     .ok_or("operation_not_found")?;
                 if request.protocol != 2 {
                     return Err("owner_approval_protocol_required");
-                }
-                if request.not_before_ms.is_none() {
-                    return Err("operation_not_scheduled");
                 }
                 if !matches!(
                     self.phase(*id).map_err(unavailable)?,
@@ -692,6 +708,42 @@ mod tests {
         assert_eq!(fixture.submit(next, NOW), Ok("queued"));
         assert_eq!(fixture.submit(frame, NOW), Err("operation_replayed"));
     }
+    #[test]
+    fn validates_shared_inbox_boundaries() {
+        let Some(installer) = std::env::var_os("PAPERPLANES_HOST_OPS_INSTALL") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(installer).join("host-upgrade-vectors.json");
+        let vectors: Value = read(&path).unwrap().unwrap();
+        for vector in vectors["inbox_cases"].as_array().unwrap() {
+            let mut request = vectors["inbox_base"].clone();
+            let object = request.as_object_mut().unwrap();
+            object.extend(vector["replace"].as_object().unwrap().clone());
+            if let Some(field) = vector["omit"].as_str() {
+                object.remove(field);
+            }
+            let valid = serde_json::from_value::<Request>(request)
+                .is_ok_and(|request| request.validate().is_ok());
+            assert_eq!(
+                valid,
+                vector["valid"].as_bool().unwrap(),
+                "{}",
+                vector["name"]
+            );
+        }
+    }
+
+    #[test]
+    fn immediate_upgrade_can_be_cancelled_while_queued() {
+        let fixture = Fixture::new();
+        let mut manifest = fixture.manifest();
+        manifest.as_object_mut().unwrap().remove("not_before_ms");
+        assert_eq!(fixture.submit(fixture.frame(&manifest), NOW), Ok("queued"));
+        let cancel = json!({"type": "host.operation.request.v2", "session_epoch": 1, "account_id": "account",
+            "host_id": "host", "command": {"kind": "cancel", "id": fixture.id}});
+        assert_eq!(fixture.submit(cancel, NOW), Ok("cancel_requested"));
+    }
+
     #[cfg(target_os = "linux")]
     mod executor_test;
 }

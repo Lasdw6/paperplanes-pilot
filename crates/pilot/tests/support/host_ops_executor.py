@@ -42,8 +42,13 @@ ops.BIN.mkdir(exist_ok=True)
 if not (ops.BIN / "pilot").exists():
     (ops.BIN / "pilot").write_text("old")
 ops.time.time = lambda: 1100 if action == "early" else 1400
-ops.local_pins = lambda: {"pilot": {"v1.2.3": "a" * 64}}
-ops.stage = lambda work, releases: (work / "pilot").write_text("new")
+ops.local_pins = lambda: {"pilot": {"v1.2.3": "a" * 64, "v0.9.9": "c" * 64}}
+def stage(work, releases):
+    assert action not in ("unpinned", "downgrade"), "a refused release must never reach staging"
+    (work / "pilot").write_text("new")
+
+
+ops.stage = stage
 ops.enrollment_state = lambda: {"identity": identity}
 ops.version = lambda *_: "1.0.0"
 ops.wait_healthy = lambda *args, **kwargs: None
@@ -53,4 +58,6 @@ request = json.loads((ops.STATE / "inbox/request.json").read_text())
 status = ops.STATE / "status" / f"{request['id']}.json"
 if action == "apply":
     assert (ops.BIN / "pilot").read_text() == "new"
+if action in ("unpinned", "downgrade"):
+    assert (ops.BIN / "pilot").read_text() == "old"
 print(json.loads(status.read_text()) if status.exists() else "queued")
