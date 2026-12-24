@@ -50,12 +50,12 @@ def strict_object(items):
     return result
 
 
-def read(path):
+def read(path, *, limit=LIMIT):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as file:
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
             raise ValueError("expected a regular file")
-        data = file.read(LIMIT + 1)
-    if len(data.encode()) > LIMIT:
+        data = file.read(limit + 1)
+    if len(data.encode()) > limit:
         raise ValueError("document too large")
     return json.loads(data, object_pairs_hook=strict_object)
 
