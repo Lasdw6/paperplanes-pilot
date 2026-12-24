@@ -375,8 +375,8 @@ The currently published setup files are:
 
 | File | Published identity | Version ID |
 | --- | --- | --- |
-| Controller template | `templates/v0.1.0-alpha.9-r2/4ae226bf4d40a24027ce5be3464eb9a95bee96e77d891838f87a7c422649f176/controller.json` | `JR3u5VEJo7I9Xto9XgXSh6gZPew8tV2O` |
-| Controller bundle | SHA-256 `c1f9ef8d54dbbafd43e137abb3d245ef987aa5d15eea1b4279f767f08e728920` | `O3.2w49ALTjeFQPiuXK7NlHOftmDto0U` |
+| Controller template | `templates/v0.1.0-alpha.10/ad10b3a5eca94302bb963494c1fcf2546e477fa3e6a0ea77f6de001507603d3b/controller.json` | `0ecf7AqVqMY5fZ1iVPfl9XYpkVC6bXIb` |
+| Controller bundle | SHA-256 `06a187e482f66d2135af7c6aad07252f189c0f3f17a441f6587182c0c46bcf24` | `OjsbPWqBt3VFg4r.ibHfoMWMplS2vJve` |
 
 ## Guided host upgrades
 
