@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.0-alpha.10
+
+- Carry owner-approved upgrades to the host together with their signed release
+  statements. Guided setup can install the release public keys that the host
+  uses to verify them.
+- Report the host updater's own replacement and accept the next upgrade once
+  that result is final.
+
 ## v0.1.0-alpha.9
 
 - Relay the runtime's disk-release confirmations to Console after it asks for
