@@ -15,7 +15,7 @@ import tempfile
 import zipfile
 
 from bootstrap import CONF, atomic_write, digest, install_identity, request, run
-from provisioner_artifact import ARCHIVE, PILOT_VERSION, pin_from, verify
+from provisioner_artifact import ARCHIVE, pin_from, verify
 
 STATE = Path("/var/lib/paperplanes-fleet-ops")
 LIB = Path("/usr/local/lib/pilot")
@@ -28,8 +28,9 @@ OPERATIONS = ("pilot.info", "fleet.capabilities.v1", "fleet.preflight.v1")
 
 def install_release(bundle):
     pins = json.loads((bundle / "release.json").read_bytes())
+    pin = pin_from(pins)
     with (bundle / ARCHIVE).open("rb") as archive:
-        pilot = verify(archive, pin_from(pins))
+        pilot = verify(archive, pin)
     binary = Path("/usr/local/bin/terraform")
     if not binary.is_file():
         archive = request(TF_URL, 64 * 1024 * 1024)
@@ -44,7 +45,7 @@ def install_release(bundle):
         ):
             data = package.extractfile("pilot-linux-x86_64/" + name).read()
             atomic_write(path, data, mode)
-    if run("/usr/local/bin/pilot", "version").decode().strip() != "pilot " + PILOT_VERSION:
+    if run("/usr/local/bin/pilot", "version").decode().strip() != "pilot " + pin["version"][1:]:
         raise ValueError("Pilot release does not match the controller pin")
 
 
@@ -168,10 +169,13 @@ def configure_installation(config, bundle, pins, aws_home):
         if not private or private["hostname"] != config["hostname"] or config["zone_id"] or not config.get("gateway_ca"):
             raise ValueError("private acceptance endpoint does not match the release bundle")
         deployment["endpoint"] = {"mode": "private", "hostname": config["hostname"], "certificate_mode": "customer-tls"}
+    if "release_signing_keys" in pins and not pins["release_signing_keys"]:
+        raise ValueError("guided setup requires release signing keys")
     managed_dns = config["endpoint_mode"] == "managed"
     if managed_dns:
         deployment["endpoint"]["managed_public_zone"] = True
     document = {
+        **({"release_signing_keys": pins["release_signing_keys"]} if "release_signing_keys" in pins else {}),
         "account_id": config["console_account"], "pilot_id": config["attempt"], "stack_arn": config["stack_arn"],
         "host_id": name, "profile_ref": pins["profile_ref"], "starter_profile": pins["starter_profile"],
         "module_commit": pins["module_commit"], "bundled_module": True, "python": "/usr/bin/python3.12",

@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::STANDARD};
 use pilot_guard::{FleetApproval, FleetPasskey};
 use pilot_proto::{Identity, MAX_SAFE_JSON_INTEGER, valid_identifier};
 use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
@@ -31,6 +32,8 @@ enum Command {
         #[serde(deserialize_with = "canonical_id")]
         id: Uuid,
         approval: FleetApproval,
+        #[serde(default, deserialize_with = "present")]
+        release_statements: Option<Box<ReleaseStatements>>,
     },
     Cancel {
         #[serde(deserialize_with = "canonical_id")]
@@ -67,6 +70,12 @@ struct Request {
     #[serde(deserialize_with = "canonical_id")]
     id: Uuid,
     releases: Releases,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    release_statements: Option<Box<ReleaseStatements>>,
     #[serde(
         default,
         deserialize_with = "present",
@@ -120,6 +129,44 @@ struct Release {
     sha256: String,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseStatements {
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pilot: Option<ReleaseStatement>,
+    #[serde(
+        default,
+        deserialize_with = "present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    runtime: Option<ReleaseStatement>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseStatement {
+    statement: String,
+    signature: String,
+}
+
+impl ReleaseStatement {
+    // Bound the inbox write. Root checks the statement fields and publisher signature.
+    fn valid(&self) -> bool {
+        fn bounded_base64(input: &str, maximum: usize) -> bool {
+            !input.is_empty()
+                && input.len() <= maximum.div_ceil(3) * 4
+                && STANDARD
+                    .decode(input)
+                    .is_ok_and(|data| data.len() <= maximum)
+        }
+        bounded_base64(&self.statement, 256) && bounded_base64(&self.signature, 72)
+    }
+}
+
 impl Release {
     fn valid(&self) -> bool {
         let bytes = self.tag.as_bytes();
@@ -153,6 +200,7 @@ impl Manifest {
             host_id: self.host_id,
             id,
             releases: self.releases,
+            release_statements: None,
             not_before_ms: self.not_before_ms,
             deadline_ms: self.deadline_ms,
         };
@@ -239,10 +287,16 @@ fn read<T: DeserializeOwned>(path: &Path) -> io::Result<Option<T>> {
 fn root_file(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     if path.parent().is_some_and(protected_directory) {
+        use rustix::fs::OFlags;
         use std::os::unix::fs::MetadataExt;
-        let metadata = fs::symlink_metadata(path)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+            .open(path)?;
+        let metadata = file.metadata()?;
         if metadata.is_file() && metadata.uid() == 0 && metadata.mode() & 0o022 == 0 {
-            return File::open(path);
+            return Ok(file);
         }
     }
     #[cfg(not(unix))]
@@ -277,12 +331,22 @@ impl Operations<'_> {
     fn enabled(&self) -> bool {
         use std::io::Read;
         cfg!(target_os = "linux")
-            && self.state.join("inbox").is_dir()
+            && fs::symlink_metadata(self.state.join("inbox"))
+                .is_ok_and(|metadata| metadata.is_dir())
             && protected_directory(self.state)
             && protected_directory(&self.state.join("status"))
             && root_file(&self.state.join("protocol")).is_ok_and(|file| {
                 let mut version = Vec::new();
                 file.take(3).read_to_end(&mut version).is_ok() && version == b"2\n"
+            })
+    }
+
+    fn signed_releases_enabled(&self) -> bool {
+        use std::io::Read;
+        self.enabled()
+            && root_file(&self.state.join("signed-releases")).is_ok_and(|file| {
+                let mut version = Vec::new();
+                file.take(3).read_to_end(&mut version).is_ok() && version == b"1\n"
             })
     }
 
@@ -292,6 +356,10 @@ impl Operations<'_> {
 
     fn phase(&self, id: Uuid) -> io::Result<Option<Phase>> {
         read(&self.state.join("status").join(format!("{id}.json")))
+    }
+
+    fn result(&self, id: Uuid) -> io::Result<Option<Value>> {
+        read(&self.state.join("status").join(format!("{id}.result.json")))
     }
 
     fn write(&self, name: &str, contents: &impl Serialize) -> io::Result<()> {
@@ -314,10 +382,28 @@ impl Operations<'_> {
     ) -> Result<&'static str, &'static str> {
         let unavailable = |_| "operation_state_unavailable";
         match &envelope.command {
-            Command::Upgrade { id, approval } => {
+            Command::Upgrade {
+                id,
+                approval,
+                release_statements,
+            } => {
                 let manifest: Manifest = serde_json::from_str(&approval.manifest)
                     .map_err(|_| "invalid_approval_manifest")?;
-                let request = manifest.request(envelope, *id, now)?;
+                let mut request = manifest.request(envelope, *id, now)?;
+                if let Some(proofs) = release_statements {
+                    if (proofs.pilot.is_none() && proofs.runtime.is_none())
+                        || proofs
+                            .pilot
+                            .as_ref()
+                            .is_some_and(|proof| request.releases.pilot.is_none() || !proof.valid())
+                        || proofs.runtime.as_ref().is_some_and(|proof| {
+                            request.releases.runtime.is_none() || !proof.valid()
+                        })
+                    {
+                        return Err("invalid_release_statements");
+                    }
+                    request.release_statements = Some(proofs.clone());
+                }
                 let keys = load_pins(self.trust).map_err(|_| "approval_trust_unavailable")?;
                 if !approval.verifies(&keys) {
                     return Err("approval_invalid");
@@ -335,6 +421,10 @@ impl Operations<'_> {
                         .phase(previous.id)
                         .map_err(unavailable)?
                         .is_some_and(Phase::terminal)
+                        || self
+                            .result(previous.id)
+                            .map_err(unavailable)?
+                            .is_some_and(|result| result["executor_update"] == "pending")
                     {
                         return Err("operation_in_progress");
                     }
@@ -371,8 +461,7 @@ impl Operations<'_> {
         }
         let id = request.id;
         let phase = self.phase(id).ok()?.unwrap_or(Phase::Queued);
-        let result: Option<Value> =
-            read(&self.state.join("status").join(format!("{id}.result.json"))).ok()?;
+        let result = self.result(id).ok()?;
         let mut status = json!({"id": id, "phase": phase});
         if let Some(start) = request.not_before_ms {
             status["not_before_ms"] = json!(start);
@@ -410,6 +499,10 @@ pub(crate) fn enabled() -> bool {
     operations().enabled()
 }
 
+pub(crate) fn signed_releases_enabled() -> bool {
+    operations().signed_releases_enabled()
+}
+
 pub(crate) fn enqueue(
     text: &str,
     epoch: u64,
@@ -427,6 +520,16 @@ pub(crate) fn enqueue(
     let operations = operations();
     if !operations.enabled() {
         return Err("executor_protocol_unavailable");
+    }
+    if matches!(
+        envelope.command,
+        Command::Upgrade {
+            release_statements: Some(_),
+            ..
+        }
+    ) && !operations.signed_releases_enabled()
+    {
+        return Err("signed_releases_unavailable");
     }
     operations.submit(&envelope, pilot_proto::unix_ms(), |path| {
         root_file(path).and_then(FleetPasskey::read_pins)
@@ -708,6 +811,80 @@ mod tests {
         assert_eq!(fixture.submit(next, NOW), Ok("queued"));
         assert_eq!(fixture.submit(frame, NOW), Err("operation_replayed"));
     }
+    #[test]
+    fn keeps_the_upgrade_receipt_visible_until_the_executor_update_finishes() {
+        let fixture = Fixture::new();
+        assert_eq!(
+            fixture.submit(fixture.frame(&fixture.manifest()), NOW),
+            Ok("queued")
+        );
+        fixture.status("succeeded");
+        let mut next_manifest = fixture.manifest();
+        let next_id = Uuid::new_v4();
+        next_manifest["id"] = json!(next_id);
+        let mut next = fixture.frame(&next_manifest);
+        next["command"]["id"] = json!(next_id);
+        let result = fixture
+            .path()
+            .join("status")
+            .join(format!("{}.result.json", fixture.id));
+        fs::write(
+            &result,
+            br#"{"phase":"succeeded","executor_update":"pending"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            fixture.submit(next.clone(), NOW),
+            Err("operation_in_progress")
+        );
+        fs::write(
+            &result,
+            br#"{"phase":"succeeded","executor_update":"failed"}"#,
+        )
+        .unwrap();
+        assert_eq!(fixture.submit(next, NOW), Ok("queued"));
+    }
+
+    fn release_statement_vectors() -> Option<Value> {
+        let installer = std::env::var_os("PAPERPLANES_HOST_OPS_INSTALL")?;
+        Some(
+            serde_json::from_slice(
+                &fs::read(Path::new(&installer).join("host-release-statement-vectors.json"))
+                    .unwrap(),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn approved_request_preserves_release_statement_bytes_and_rejects_oversized_proofs() {
+        let Some(vectors) = release_statement_vectors() else {
+            return;
+        };
+        let fixture = Fixture::new();
+        let load_pins = |_: &Path| {
+            let pins = serde_json::to_vec(&json!([vectors["owner_pin"]])).unwrap();
+            FleetPasskey::read_pins(pins.as_slice())
+        };
+        let mut frame = vectors["message"].clone();
+        frame["command"]["release_statements"]["pilot"]["statement"] = json!("A".repeat(348));
+        let envelope = serde_json::from_value(frame).unwrap();
+        let trust = fixture.trust();
+        let ops = fixture.operations(&trust);
+        assert_eq!(
+            ops.submit(&envelope, NOW, load_pins),
+            Err("invalid_release_statements")
+        );
+        let envelope = serde_json::from_value(vectors["message"].clone()).unwrap();
+        assert_eq!(ops.submit(&envelope, NOW, load_pins), Ok("queued"));
+        let request = serde_json::to_value(ops.current().unwrap().unwrap()).unwrap();
+        assert_eq!(
+            request["release_statements"],
+            vectors["message"]["command"]["release_statements"]
+        );
+        assert_eq!(request["releases"]["pilot"], vectors["release"]);
+    }
+
     #[test]
     fn validates_shared_inbox_boundaries() {
         let Some(installer) = std::env::var_os("PAPERPLANES_HOST_OPS_INSTALL") else {

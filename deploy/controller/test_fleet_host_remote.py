@@ -15,6 +15,44 @@ from contextlib import redirect_stdout
 import fleet_host_remote
 
 class FleetHostRemoteTests(unittest.TestCase):
+    def test_guided_enrollment_enables_upgrades_before_install_receipt(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            config = root / 'bootstrap.json'
+            config.write_text('{"max_sandboxes": 2}')
+            server = root / 'server.env'
+            server.write_text('MAX_SANDBOXES=2\n')
+            (root / 'client.key').write_text('fixture key')
+            ops = {'passkeys': [{'credential_id': 'owner'}], 'release_keys': ['release-key'],
+                   'releases': {'pilot': {'tag': 'v1.2.3'}, 'runtime': {'tag': 'v1.2.4'}}}
+            document = {'operation_id': 'first', 'trust': '{"max_sandboxes": 2}',
+                        'trust_sha256': 'fixture', 'gateway': 'wss://fixture.test',
+                        'pilot_toml': '[policy]\nmax_concurrent_sandboxes=2\n',
+                        'enrollment': {'certificate': 'cert', 'client_ca': 'ca'}, 'host_operations': ops}
+            with (patch.multiple(fleet_host_remote, ROOT=root, BOOTSTRAP_CONFIG=config,
+                                 SERVER_ENV=server, PILOT_CONFIG=root / 'pilot.toml'),
+                  patch.object(fleet_host_remote, 'command'),
+                  patch.object(fleet_host_remote, 'check_host_pilot_version') as version,
+                  patch.object(fleet_host_remote, 'verify_installed_ceiling'),
+                  patch.object(fleet_host_remote.subprocess, 'run') as run):
+                run.side_effect = subprocess.CalledProcessError(1, 'host-ops')
+                with self.assertRaisesRegex(fleet_host_remote.HostOperationsSetupError, 'could not be enabled'):
+                    fleet_host_remote.enroll(document)
+                self.assertFalse((root / 'installed').exists())
+
+                def enabled(args, **kwargs):
+                    self.assertFalse((root / 'installed').exists())
+                    self.assertEqual(args, [fleet_host_remote.HOST_OPS, '--enable', '--guided'])
+                    self.assertEqual(json.loads(kwargs['input']), ops)
+
+                run.side_effect = enabled
+                fleet_host_remote.enroll(document)
+                version.assert_called_with('1.2.3')
+                self.assertEqual((root / 'installed').read_text(), 'first')
+                run.reset_mock()
+                fleet_host_remote.enroll(document)
+                run.assert_not_called()
+
     def test_public_probe_requires_this_runtime_and_its_data_challenge(self):
         operation = '00000000-0000-4000-8000-000000000001'
         origin = 'https://runtime.example'

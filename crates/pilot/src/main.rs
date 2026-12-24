@@ -122,6 +122,8 @@ enum Command {
     },
     /// Print the supported local host operations protocol
     HostOpsProtocol,
+    #[command(hide = true)]
+    HostOpsSignedReleases,
     /// Print the Pilot version
     Version,
 }
@@ -216,6 +218,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             .await?;
         }
         Command::HostOpsProtocol => println!("2"),
+        Command::HostOpsSignedReleases => println!("1"),
         Command::Version => {
             println!("pilot {}", env!("CARGO_PKG_VERSION"));
         }

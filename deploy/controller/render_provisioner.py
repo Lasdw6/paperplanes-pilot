@@ -1,5 +1,6 @@
 """Build the versioned v2 AWS provisioner template and its checksum-pinned bundle."""
 import argparse
+import base64
 import gzip
 from hashlib import sha256
 import importlib.util
@@ -17,7 +18,7 @@ from zipfile import ZipFile
 from aws_guard import supported_instance
 from bootstrap import request
 from cleanup_inventory import CONTROLLER_STACK_TAG
-from provisioner_artifact import ARCHIVE, PILOT_VERSION, download, pin_from
+from provisioner_artifact import ARCHIVE, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
 
 REVISION = "pilot-controller-v2"
@@ -634,11 +635,28 @@ def allow_trust(principal):
     return {"Effect": "Allow", "Principal": {"AWS": principal}, "Action": "sts:AssumeRole"}
 
 
+def release_signing_keys(paths):
+    if not 1 <= len(paths) <= 8:
+        raise ValueError("Supply one to eight release signing public keys")
+    prefix = bytes.fromhex("3059301306072a8648ce3d020106082a8648ce3d03010703420004")
+    keys = []
+    for path in paths:
+        key = path.read_bytes()
+        if (len(key) != 91 or not key.startswith(prefix) or key in keys
+                or subprocess.run(["openssl", "pkey", "-pubin", "-inform", "DER", "-pubcheck", "-noout"],
+                                  input=key, capture_output=True, timeout=5).returncode):
+            raise ValueError("Expected distinct ECDSA P-256 release public keys in DER SPKI format")
+        keys.append(key)
+    return [base64.b64encode(key).decode("ascii") for key in keys]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-tree", type=Path, required=True)
     parser.add_argument("--runtime-commit", required=True)
     parser.add_argument("--release-pins", type=Path, required=True)
+    parser.add_argument("--release-signing-key", action="append", type=Path, required=True,
+                        help="Release-signing public key in DER SPKI format (repeat to add a key)")
     parser.add_argument("--session-plugin-rpm", type=Path, required=True)
     parser.add_argument("--bundle-url", required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -656,14 +674,19 @@ def main():
         if len(ca) > 16_384 or not re.fullmatch(rb"(?:-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*)+", ca):
             parser.error("use a PEM bundle containing only CA certificates")
     pins = json.loads(args.release_pins.read_bytes()) | {"module_commit": args.runtime_commit}
+    try:
+        pins["release_signing_keys"] = release_signing_keys(args.release_signing_key)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        parser.error(f"invalid release signing keys: {error}")
     if "test_private_endpoint" in pins:
         parser.error("test endpoint settings must come from the dedicated acceptance flags")
     runtime = pins["deployment"]["runtime"]
     host_pilot = pins["deployment"]["pilot"]
-    if (runtime["tag"] != "v0.1.0-alpha.19" or not re.fullmatch(r"[0-9a-f]{64}", runtime["checksums_sha256"])
-            or host_pilot["tag"] != "v" + PILOT_VERSION
+    if (not re.fullmatch(r"v[0-9][A-Za-z0-9.-]{0,78}", runtime["tag"])
+            or not re.fullmatch(r"[0-9a-f]{64}", runtime["checksums_sha256"])
+            or host_pilot["tag"] != pins["pilot_artifact"]["version"]
             or host_pilot["archive_sha256"] != pins["pilot_artifact"]["sha256"]):
-        parser.error("pin runtime alpha.19 and the exact reviewed Pilot archive for both controller and host")
+        parser.error("pin the reviewed runtime and the exact same Pilot archive for controller and host")
     for field in ("profile_revision", "build_digest"):
         if not re.fullmatch(r"sha256:[0-9a-f]{64}", pins["deployment"].get(field, "")):
             parser.error(f"{field} must be a lowercase SHA-256 pin")

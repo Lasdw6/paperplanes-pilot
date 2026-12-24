@@ -136,6 +136,7 @@ fn progress_frame(
 enum RecoveryReason {
     VerifyEmptyInconclusive,
     HostRevocationUnconfirmed,
+    HostOperationsSetupFailed,
 }
 
 #[derive(Deserialize, Serialize)]

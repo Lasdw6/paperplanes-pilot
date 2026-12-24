@@ -12,7 +12,7 @@ use enrollment::{Enrollment, verified_claims};
 use pilot_link::{
     BACKUP_CAPABILITY, CAPACITY_CAPABILITY, Cancellation, HEALTH_CAPABILITY,
     HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
-    OPERATIONS_CAPABILITY,
+    OPERATIONS_CAPABILITY, SIGNED_RELEASES_CAPABILITY,
 };
 use pilot_proto::{ErrorCode, Identity, MAX_SAFE_JSON_INTEGER, Op, Params, unix_ms};
 use reqwest::{Method, StatusCode};
@@ -53,6 +53,7 @@ const CAPABILITIES: &[&str] = &[
     BACKUP_CAPABILITY,
     CAPACITY_CAPABILITY,
     OPERATIONS_CAPABILITY,
+    SIGNED_RELEASES_CAPABILITY,
 ];
 
 fn authorization_fresh(issued: u64, expires: u64, now: u64) -> bool {
@@ -265,10 +266,12 @@ impl Hosted {
             host_id: &self.enrollment.host_id,
             runtime_revision: &REVISION,
             revocation_sequence: self.revocation_sequence().unwrap_or(0),
-            capabilities: if operations::enabled() {
+            capabilities: if operations::signed_releases_enabled() {
                 CAPABILITIES
-            } else {
+            } else if operations::enabled() {
                 &CAPABILITIES[..CAPABILITIES.len() - 1]
+            } else {
+                &CAPABILITIES[..CAPABILITIES.len() - 2]
             },
         }
     }

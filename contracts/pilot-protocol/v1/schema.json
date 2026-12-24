@@ -141,6 +141,7 @@
         "hosted.authority_proof.v1",
         "hosted.health.v1",
         "hosted.operations.v2",
+        "hosted.operations.signed-releases.v1",
         "hosted.backup.v1",
         "hosted.capacity.v1"
       ]
@@ -1277,6 +1278,24 @@
       },
       "additionalProperties": false
     },
+    "ReleaseStatement": {
+      "type": "object",
+      "required": ["statement", "signature"],
+      "properties": {
+        "statement": {"type": "string", "minLength": 4, "maxLength": 344, "pattern": "^[A-Za-z0-9+/]+={0,2}$"},
+        "signature": {"type": "string", "minLength": 4, "maxLength": 96, "pattern": "^[A-Za-z0-9+/]+={0,2}$"}
+      },
+      "additionalProperties": false
+    },
+    "ReleaseStatements": {
+      "type": "object",
+      "minProperties": 1,
+      "properties": {
+        "pilot": {"$ref": "#/$defs/ReleaseStatement"},
+        "runtime": {"$ref": "#/$defs/ReleaseStatement"}
+      },
+      "additionalProperties": false
+    },
     "HostUpgrade": {
       "type": "object",
       "required": [
@@ -1293,6 +1312,7 @@
           "format": "uuid",
           "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])"
         },
+        "release_statements": {"$ref": "#/$defs/ReleaseStatements"},
         "approval": {
           "$ref": "#/$defs/HostUpgradeApproval"
         }
@@ -1456,6 +1476,9 @@
             "rolled_back",
             "failed"
           ]
+        },
+        "executor_update": {
+          "enum": ["pending", "succeeded", "failed"]
         },
         "blockers": {
           "oneOf": [
@@ -2835,6 +2858,7 @@
           "format": "uuid",
           "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![\\s\\S])"
         },
+        "release_statements": {"$ref": "#/$defs/ReleaseStatements"},
         "releases": {
           "type": "object",
           "minProperties": 1,

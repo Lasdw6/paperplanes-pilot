@@ -13,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 import fleet_host_remote
-from provisioner_artifact import PILOT_VERSION, pin_from, verify
+from provisioner_artifact import pin_from, verify
 
 
 @unittest.skipUnless(sys.platform == "linux" and os.environ.get("PPR_TEST_PILOT_ARCHIVE")
@@ -22,7 +22,7 @@ class PinnedPilotEnrollmentTests(unittest.TestCase):
     def test_verified_binary_checks_both_guided_enrollment_limits(self):
         pins = json.loads(Path(os.environ["PPR_TEST_RELEASE_PINS"]).read_bytes())
         pin = pin_from(pins)
-        self.assertEqual(pins["deployment"]["pilot"], {"tag": f"v{PILOT_VERSION}", "archive_sha256": pin["sha256"]})
+        self.assertEqual(pins["deployment"]["pilot"], {"tag": pin["version"], "archive_sha256": pin["sha256"]})
         with Path(os.environ["PPR_TEST_PILOT_ARCHIVE"]).open("rb") as stream:
             archive = verify(stream, pin)
         fixtures = Path(__file__).resolve().parents[2] / "contracts/onboarding-tenant-trust.ndjson"
@@ -38,7 +38,7 @@ class PinnedPilotEnrollmentTests(unittest.TestCase):
                 pilot.write_bytes(executable.read())
             pilot.chmod(0o700)
             with patch.object(fleet_host_remote, "PILOT_BINARY", pilot):
-                fleet_host_remote.check_host_pilot_version()
+                fleet_host_remote.check_host_pilot_version(pin["version"][1:])
             for instance_type, slots in (("c8i.2xlarge", 7), ("c8i.4xlarge", 16)):
                 with self.subTest(instance_type=instance_type):
                     document = json.dumps(trust | {"max_sandboxes": slots}).encode()

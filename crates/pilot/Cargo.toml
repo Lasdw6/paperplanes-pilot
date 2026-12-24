@@ -35,7 +35,7 @@ rustls.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rpassword = "7"
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["process", "fs"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [dev-dependencies]

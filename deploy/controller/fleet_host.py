@@ -18,7 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
-from fleet_gate import CONFIG, PILOT, STATE, digest, read, run, write
+from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, digest, read, run, write
 from aws_guard import AwsGuard, remaining_request_time
 from managed_dns import check_delegation, zone_report
 
@@ -340,7 +340,14 @@ class Host:
             enrollment = read(enrollment_path)
             options = self.install_options(enrollment)
             bundle = {**probe, **options, 'enrollment': enrollment, 'trust': trust, 'trust_sha256': digest(trust), 'tls': tls}
-            self.retry(lambda: self.remote(instance_id, 'enroll', key, bundle), seconds=300)
+            if 'release_signing_keys' in self.gate:
+                try:
+                    bundle['host_operations'] = self.host_operations()
+                except (OSError, ValueError, KeyError, TypeError) as error:
+                    raise HostOperationsSetupError('host upgrade configuration is unavailable') from error
+            result = self.retry(lambda: self.remote(instance_id, 'enroll', key, bundle), seconds=300)
+            if 'host_operations' in bundle and result.get('verified') is not True:
+                raise HostOperationsSetupError('host upgrades were not enabled')
             self.mark_verify_step(operation_dir, 'install')
         if not progress.get('activation'):
             self.confirm_activation(context, key)
@@ -353,6 +360,17 @@ class Host:
             self.mark_verify_step(operation_dir, 'smoke')
             if not verify_only:
                 return {'handoff_seconds': round(time.monotonic() - started, 3), 'first_sandbox_seconds': result['seconds']}
+
+    def host_operations(self):
+        # Use the controller's own pins (also used to verify the setup plan).
+        # The Console and enrollment response never select the host's passkey.
+        passkeys = json.loads(protected(self.gate['passkeys'], limit=8192, secret=True))
+        return {'passkeys': passkeys, 'release_keys': self.gate['release_signing_keys'],
+                'releases': {
+                    component: {'tag': self.deployment[component]['tag'],
+                                'sha256': self.deployment[component][field]}
+                    for component, field in (('pilot', 'archive_sha256'), ('runtime', 'checksums_sha256'))
+                }}
 
     def install_options(self, enrollment):
         gateway = 'wss://' + urlsplit(self.config['gateway_url']).netloc + '/pilot'
@@ -470,5 +488,7 @@ def main():
 if __name__ == '__main__':
     try:
         main()
+    except HostOperationsSetupError as error:
+        print(json.dumps({'verified': False, 'code': error.code}))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         sys.exit('Fleet host handoff failed')

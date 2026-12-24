@@ -87,6 +87,10 @@ def publish_progress_attachment(path, value, group):
     os.replace(staged, path)
 
 
+class HostOperationsSetupError(ValueError):
+    code = "host_operations_setup_failed"
+
+
 def run(*args, cwd=None, env=None, data=None, timeout=1800, stderr=subprocess.DEVNULL):
     return subprocess.run(args, cwd=cwd, env=env, input=data, text=True, timeout=timeout,
                           stdout=subprocess.PIPE, stderr=stderr, check=True).stdout
@@ -572,6 +576,8 @@ class Gate:
                                 **({"env": environment} if environment else {}),
                                 timeout=1800 if action in {"enroll-and-verify", "verify-enrollment"} else 900))
         if result.get("verified") is not True:
+            if result.get("code") == HostOperationsSetupError.code:
+                raise HostOperationsSetupError("guided host operations setup failed")
             raise ValueError("host verification did not succeed")
         if action == "enroll-and-verify":
             timings = result.get("timings", {})
@@ -1201,7 +1207,8 @@ class Gate:
                                        "operation_id": frame["operation_id"]})
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
                            "failure": type(error).__name__, "tool": tool}), flush=True)
-            self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required")
+            self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required",
+                      reason=error.code if isinstance(error, HostOperationsSetupError) else None)
         return True
 
     def acknowledge_result(self, path):
@@ -1262,8 +1269,9 @@ class Gate:
                     write(handoff, {**saved, "manifest_sha256": digest(exact), "revision": json.loads(exact)["revision"]})
             self.hook("verify-enrollment", handoff)
             self.emit(self.current, "verified")
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-            self.emit(self.current, "recovery_required")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            self.emit(self.current, "recovery_required",
+                      reason=error.code if isinstance(error, HostOperationsSetupError) else None)
 
     def resume_applying(self):
         operation = self.private / self.current["operation_id"]

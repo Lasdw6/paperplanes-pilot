@@ -56,6 +56,13 @@ if installer:
             # JSON Schema cannot compare values in independent properties.
             valid = request.get("not_before_ms", 0) < request.get("deadline_ms", 2**53)
         assert valid == case["valid"], case["name"]
+    release_vectors = read(Path(installer) / "host-release-statement-vectors.json")
+    message = release_vectors["message"]
+    protocol.validate(message)
+    command = message["command"]
+    manifest = json.loads(command["approval"]["manifest"])
+    request = {key: value for key, value in manifest.items() if key not in {"purpose", "expires_at_ms"}}
+    inbox.validate(dict(request, protocol=2, kind="upgrade", release_statements=command["release_statements"]))
     approval = definition("HostUpgradeApproval")
     for case in vectors["assertion_cases"]:
         sample = {"credential_id": "AA", "authenticator_data": "A" * 50,
@@ -78,6 +85,10 @@ assert ack["create_credit"] <= hello["create_credit"]
 assert ack["usage_event_credit"] <= hello["usage_event_credit"]
 snapshot, delta = messages["inventory_snapshot"], messages["inventory_delta"]
 assert snapshot["sequence"] == delta["base_sequence"] == messages["ready"]["inventory_sequence"]
+protocol.validate({**snapshot, "operation": {
+    "id": "00000000-0000-4000-8000-000000000001", "phase": "succeeded",
+    "result": {"phase": "succeeded", "executor_update": "pending"},
+}})
 assert delta["sequence"] == snapshot["sequence"] + 1
 
 measured = messages["inventory_snapshot_with_capacity"]

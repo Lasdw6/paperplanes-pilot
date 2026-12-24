@@ -239,9 +239,8 @@ signature and the exact manifest. Install the owner's independently verified
 fleet-format public passkey array at
 `/etc/paperplanes-host-ops/approval-passkeys.json`, owned by root, readable by
 Pilot and writable only by root (for example, mode 0640 and group pilot). Each entry carries `credential_id`,
-`public_key_cose`, `rp_id` and `origins`. Guided bootstrap currently places the
-owner's pin on the provisioner. The runtime host needs its own independently
-provisioned copy. Hosted customer-delete issuer keys are purpose-specific JWKs.
+`public_key_cose`, `rp_id` and `origins`. New guided setups copy the same owner pin that the local controller used
+to verify the setup plan to the runtime host. Hosted customer-delete issuer keys are purpose-specific JWKs.
 Missing or invalid owner pins fail closed. Keep the root-owned executor status
 files so completed and cancelled UUIDs stay spent after restarts. The executor
 rechecks the approved account and host against local enrollment before
@@ -266,29 +265,93 @@ Inventory snapshots include the operation UUID, phase, submitted timing,
 and executor result as available. `result.admission` can be
 `waiting_for_pilot`, `reopen_pending`, `open`, `drained`, `fenced` or
 `unchanged`. Blocker counts are published while draining and can also
-accompany a terminal result. This state survives Pilot restart. The local
+accompany a terminal result. This state survives Pilot restart. A successful runtime upgrade can include
+`result.executor_update` of `pending`, `succeeded`, or `failed`. Keep showing
+the receipt while the executor update is pending. A failure keeps the previous
+executor and the runtime upgrade remains successful. Pilot accepts another
+upgrade when that result finishes. The local
 admin socket reports `hosted-reconciled` on line five only after an accepted
 reconciliation acknowledgment in the active hosted session.
 
-Release acceptance is controlled independently by the host's root-owned
-`/etc/paperplanes-host-ops/releases.json`. An operator must install approved
-tag and digest pairs locally before an owner-approved job runs. Even a pinned
-release is rejected if its version is older than the installed version.
-The Console controls the approval display and can ask the owner to sign a
-different pinned release or schedule than it displays. The host checks the
-manifest actually signed and enforces the local pins and downgrade policy.
-To automate
-that step, publish a signed, versioned release manifest keyed by component
-and target platform, pin the release-signing public key at host setup, and
-have root verify and import pins. Decide signing authority, rollback policy,
-and key rotation before enabling automatic imports. The existing local pin
-file is authoritative until that decision is made.
+### Console handoff for signed upgrades
+
+Offer signed upgrades when the host advertises
+`hosted.operations.signed-releases.v1` in hello. Acknowledge it along with
+`hosted.operations.v2`, `hosted.inventory.v1` and `hosted.health.v1`.
+Finish hosted reconciliation before sending the request. Continue to support
+locally pinned protocol 2 hosts by omitting `release_statements`.
+
+1. Select the component, tag and archive SHA-256 from the release catalog.
+   Show the account, server, installed and selected versions, exact digests,
+   and start and deadline. Explain that new admissions pause and sandboxes
+   must finish before the deadline. Retained records can also block the
+   operation. Runtime cutover has a short interruption.
+2. Generate a fresh lowercase UUID. Serialize the approval manifest once.
+   Use base64url(SHA-256(UTF-8(manifest))) without padding as the WebAuthn
+   challenge. Include `expires_at_ms` no more than five minutes ahead.
+   Use the enrolled owner credential and require user verification.
+3. Send `host.operation.request.v2` with the current `session_epoch`.
+   In `command.release_statements`, forward the published `statement` and
+   `signature` strings for each signed component. These fields travel
+   beside `command.approval`. The approved manifest binds the release digests
+   and root verifies the statements against preinstalled publisher keys.
+   A runtime statement covers `paperplanes-host-upgrade-linux-x86_64.tar.gz`.
+   The original local runtime pin covers `SHA256SUMS`.
+4. Treat `queued` as an inbox receipt. Show inventory `operation.phase`,
+   timing, `result.blockers`, `result.admission` and the final outcome.
+   Reconcile the same UUID after reconnect. Distinguish `rolled_back` and
+   `recovery_required` and stop a multi-host rollout on failure. If the runtime
+   upgrade succeeded and `result.executor_update` is `pending`, wait for
+   `succeeded` or `failed` before issuing the next upgrade. Show
+   `cancel_requested` as pending until the executor reports `cancelled`.
+   A job at or past `staging` cannot be cancelled.
+
+This example uses shared throwaway test keys and fixture timestamps.
+Production values come from the current session, release catalog and owner.
+
+~~~json
+{
+  "type": "host.operation.request.v2",
+  "session_epoch": 1,
+  "account_id": "account",
+  "host_id": "host",
+  "command": {
+    "kind": "upgrade",
+    "id": "00000000-0000-4000-8000-000000000001",
+    "approval": {
+      "manifest": "{\"purpose\":\"paperplanes.host-upgrade.v1\",\"account_id\":\"account\",\"host_id\":\"host\",\"id\":\"00000000-0000-4000-8000-000000000001\",\"releases\":{\"pilot\":{\"tag\":\"v1.2.5\",\"sha256\":\"dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\"}},\"not_before_ms\":1300000,\"deadline_ms\":6000000,\"expires_at_ms\":1200000}",
+      "assertion": {
+        "credential_id": "Zml4dHVyZS1vd25lcg",
+        "authenticator_data": "o1L2SpwQNK1zqUq99kJ8nEmTFhI1JSGh2BtyJa-_r6UFAAAAAA",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0Iiwib3JpZ2luIjoiaHR0cHM6Ly9jb25zb2xlLmV4YW1wbGUudGVzdCIsImNoYWxsZW5nZSI6IkpzWWZnMnAxcXh3QXAtdlBMNTVjek1kRkk2MlpWQkNqdDhnb01FXzd5aFEifQ",
+        "signature": "4GW0LwOOKKCaNrF8l8NKBJvb6fPxJIx4-pkVzJJys8Cf0Ii7lenhwiCvU5-HVUTu6tkMEpl-7j0Fnh4aDiM0DQ"
+      }
+    },
+    "release_statements": {
+      "pilot": {
+        "statement": "eyJwdXJwb3NlIjoicGFwZXJwbGFuZXMuaG9zdC1yZWxlYXNlLnYxIiwiY29tcG9uZW50IjoicGlsb3QiLCJ0YWciOiJ2MS4yLjUiLCJzaGEyNTYiOiJkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkZGRkIn0=",
+        "signature": "MEYCIQDp2JHupl9ZscqYcZHDs5qDi8Wa+UhlLSls58A0IelTjAIhANQ81PU+qPcevJtLul1TQJWGSr0PZ96zhD7lyFUVBskr"
+      }
+    }
+  }
+}
+~~~
+
+| Response or receipt | Meaning |
+| --- | --- |
+| `host_operations_not_negotiated`, `signed_releases_not_negotiated`, `host_not_reconciled`, `session_mismatch` | Check the negotiated capabilities and reconciled session. |
+| `executor_protocol_unavailable`, `signed_releases_unavailable`, `approval_trust_unavailable`, `operation_state_unavailable` | The host cannot accept this request. |
+| `invalid_request`, `invalid_approval_manifest`, `approval_mismatch`, `invalid_timing`, `invalid_releases`, `invalid_release_statements` | The request fields or proof envelope are invalid. |
+| `approval_invalid`, `approval_expired`, `invalid_approval_expiry`, `deadline_expired` | Check the approval and schedule. Obtain a fresh approval as needed. |
+| `operation_replayed`, `operation_in_progress`, `operation_not_found`, `operation_already_started`, `owner_approval_protocol_required` | Reconcile the UUID and phase with inventory. |
+| `failed` with `result.reason` of `release_trust_unavailable`, `release_verifier_unavailable`, `release_statement_invalid`, or `release_signature_invalid` | Root rejected the publisher trust, verification support, selected tag and digest, or signature. Root can also report a missing local pin or a downgrade refusal. |
+| `failed` with `result.reason` of `deadline_expired` or `spot_interruption` | The window ended before cutover, or the host received a Spot notice. |
 
 The Rust CI job checks out a pinned Paperplanes commit and sets
 `PAPERPLANES_HOST_OPS_INSTALL`. Set it to a local Paperplanes `install`
 directory to run the same checks with `cargo test --locked --workspace`
 and `python contracts/pilot-protocol/v1/validate.py`. The checks share the
-executor's `host-upgrade-vectors.json` boundary cases. CI also runs
+executor's `host-upgrade-vectors.json` and `host-release-statement-vectors.json` cases. CI also runs
 `cargo test --locked -p pilot --lib hosted::operations::tests::executor_test
 -- --ignored --test-threads=1` separately from parallel journal-lock tests.
 The fixture exercises the real executor, inbox, and Unix socket with fake
