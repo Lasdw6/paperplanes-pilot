@@ -23,6 +23,8 @@ RUNTIME = ROOT.parent
 BOOTSTRAP_CONFIG = Path('/etc/paperplanes-bootstrap.json')
 SERVER_ENV = Path('/etc/paperplanes/server.env')
 PILOT_CONFIG = Path('/etc/pilot/pilot.toml')
+HOSTED_CONFIG = Path('/etc/paperplanes/hosted.json')
+LIFECYCLE = Path('/etc/pilot/hosted-lifecycle.token')
 PILOT_BINARY = Path('/usr/local/bin/pilot')
 HOST_OPS = '/usr/local/sbin/paperplanes-host-ops'
 PILOT_VERSION = '0.1.0-alpha.9'
@@ -219,10 +221,41 @@ def check_endpoint(document):
 FENCE_LEASE_MS = 120_000
 
 
+def released_sandboxes():
+    """IDs of finished sandboxes whose files the runtime has already deleted."""
+    enrollment = json.loads(HOSTED_CONFIG.read_text())['enrollment']
+    page = {'account_id': enrollment['account_id'], 'host_id': enrollment['host_id'], 'limit': 100}
+    headers = {'Authorization': 'Bearer ' + LIFECYCLE.read_text().strip(), 'Content-Type': 'application/json'}
+    opener = build_opener(NoRedirects(), ProxyHandler({}))
+    released = set()
+    while True:
+        request = Request('http://127.0.0.1:8081/hosted/v1/sandboxes/list?disk_released=1', method='POST',
+                          data=json.dumps(page).encode(), headers=headers)
+        with opener.open(request, timeout=30) as response:
+            result = json.load(response)
+        released.update(item['target']['sandbox_id'] for item in result['items']
+                        if item.get('disk_released') is True and item['state'] in {'expired', 'stopped'}
+                        and 'ppr.ignore' not in item.get('metadata', {}))
+        cursor = result.get('next_cursor')
+        if cursor is None:
+            return released
+        if cursor == page.get('cursor'):
+            raise ValueError('runtime sandbox list did not advance')
+        page['cursor'] = cursor
+
+
 def retained_inventory(items):
-    for item in items:
-        if 'ppr.ignore' in item.get('labels', {}) or item.get('state') not in {'deleted', 'terminated'}:
-            raise ValueError('host still has protected or retained sandboxes')
+    remaining = [item for item in items if item.get('state') not in {'deleted', 'terminated'}]
+    if (any('ppr.ignore' in item.get('labels', {}) for item in items)
+            or any(item.get('state') != 'dead' for item in remaining)
+            or remaining and not {item['id'] for item in remaining} <= released_sandboxes()):
+        raise ValueError('host still has protected or retained sandboxes')
+
+
+def fence_document(view):
+    # The controller sends this back on every renewal. Leave out the checked
+    # sandbox list, which grows with the server's history.
+    return {**view, 'inventory': {'items': []}}
 
 
 def teardown_fence_release(fence_token):
@@ -235,11 +268,11 @@ def teardown_fence_view(operation_id):
                    {'operation_id': operation_id, 'lease_ms': FENCE_LEASE_MS})
     try:
         retained_inventory(view['inventory']['items'])
-    except ValueError:
+    except (KeyError, OSError, ValueError):
         if not view.get('destroy_started'):
             teardown_fence_release(view['fence_token'])
         raise
-    return view
+    return fence_document(view)
 
 
 def begin_teardown_fence(document):
@@ -259,7 +292,7 @@ def begin_teardown_fence(document):
         if not isinstance(fault, dict) or fault.get('code') != 'teardown_draining':
             raise
         return {'verified': False, 'reacquire': True}
-    return {'verified': True, 'fence': view}
+    return {'verified': True, 'fence': fence_document(view)}
 
 
 def imds_token():
@@ -374,7 +407,7 @@ def main():
     elif action == 'teardown-fence-renew':
         view = runtime('PUT', 'admission/teardown-fence', 'admin',
                        {'fence_token': document['fence_token'], 'lease_ms': FENCE_LEASE_MS})
-        print(json.dumps({'verified': True, 'fence': view}))
+        print(json.dumps({'verified': True, 'fence': fence_document(view)}))
         return
     elif action == 'teardown-fence-release':
         runtime('DELETE', 'admission/teardown-fence', 'admin',
