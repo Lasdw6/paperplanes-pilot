@@ -1,4 +1,6 @@
 """Read live AWS inventory for guided fleet cleanup."""
+from contextlib import nullcontext
+from functools import partial
 from hashlib import sha256
 from ipaddress import IPv4Network
 import json
@@ -246,52 +248,58 @@ def runtime_vpcs(call, cidr):
     return {row["VpcId"] for row in ec2_rows(call, "describe-vpcs", "Vpcs", "cidr", {str(network)})}
 
 
-def network_inventory(call, vpcs, subnets, controller):
+def network_inventory(defer, vpcs, subnets, controller):
     remaining = set()
     controller_attachments = set()
     hosts = {}
     interfaces = {}
     if vpcs:
-        subnets = subnets | {row["SubnetId"] for row in ec2_rows(call, "describe-subnets", "Subnets", "vpc-id", vpcs)}
+        subnets = subnets | {row["SubnetId"] for row in
+                             defer(ec2_rows, "describe-subnets", "Subnets", "vpc-id", vpcs)()}
+    scans = []
     for key, values in (("vpc-id", vpcs), ("subnet-id", subnets)):
-        if not values:
-            continue
-        response = call("ec2", "describe-instances", "--filters", f"Name={key},Values={','.join(sorted(values))}")
-        hosts.update((row["InstanceId"], row) for row in instances(response) if row["State"]["Name"] != "terminated")
-        interfaces.update((row["NetworkInterfaceId"], row) for row in
-                          ec2_rows(call, "describe-network-interfaces", "NetworkInterfaces", key, values))
+        if values:
+            scans.append((
+                defer(ec2_rows, "describe-instances", "Reservations", key, values),
+                defer(ec2_rows, "describe-network-interfaces", "NetworkInterfaces", key, values),
+            ))
+    subnet_rows = defer(ec2_rows, "describe-subnets", "Subnets", "subnet-id", subnets) if subnets else None
+    gateways = defer(ec2_rows, "describe-nat-gateways", "NatGateways", "vpc-id", vpcs, "--filter") if vpcs else None
+    for hosts_read, interfaces_read in scans:
+        hosts.update((row["InstanceId"], row) for reservation in hosts_read() for row in reservation["Instances"]
+                     if row["State"]["Name"] != "terminated")
+        interfaces.update((row["NetworkInterfaceId"], row) for row in interfaces_read())
     remaining.update(("aws_instance", identifier) for identifier in hosts)
     controller_host = hosts.get(controller, {})
     advertised_interfaces = {row["NetworkInterfaceId"] for row in controller_host.get("NetworkInterfaces", [])}
     if advertised_interfaces - interfaces.keys():
         raise ValueError("EC2 did not return every interface reported by the controller instance.")
-    if subnets:
-        rows = ec2_rows(call, "describe-subnets", "Subnets", "subnet-id", subnets)
-        remaining.update(("aws_subnet", row["SubnetId"]) for row in rows)
+    if subnet_rows:
+        remaining.update(("aws_subnet", row["SubnetId"]) for row in subnet_rows())
     for identifier, interface in interfaces.items():
         attachment = interface.get("Attachment", {})
         if controller and attachment.get("InstanceId") == controller and attachment.get("DeleteOnTermination") is True:
             controller_attachments.add(("aws_network_interface", identifier))
         else:
             remaining.add(("aws_network_interface", identifier))
-    if hosts:
+    volumes = defer(ec2_rows, "describe-volumes", "Volumes", "attachment.instance-id", hosts) if hosts else None
+    addresses = defer(ec2_rows, "describe-addresses", "Addresses", "network-interface-id", interfaces) if interfaces else None
+    if volumes:
         controller_volumes = {device["Ebs"]["VolumeId"] for device in controller_host.get("BlockDeviceMappings", [])
                               if device.get("Ebs", {}).get("DeleteOnTermination") is True}
-        volumes = ec2_rows(call, "describe-volumes", "Volumes", "attachment.instance-id", hosts)
-        if controller_volumes - {volume["VolumeId"] for volume in volumes}:
+        volume_rows = volumes()
+        if controller_volumes - {volume["VolumeId"] for volume in volume_rows}:
             raise ValueError("EC2 did not return every volume reported by the controller instance.")
-        for volume in volumes:
+        for volume in volume_rows:
             identifier = volume["VolumeId"]
             if identifier in controller_volumes and {row["InstanceId"] for row in volume["Attachments"]} == {controller}:
                 controller_attachments.add(("aws_ebs_volume", identifier))
             else:
                 remaining.add(("aws_ebs_volume", identifier))
-    if interfaces:
-        addresses = ec2_rows(call, "describe-addresses", "Addresses", "network-interface-id", interfaces)
-        remaining.update(("aws_eip", row["AllocationId"]) for row in addresses)
-    if vpcs:
-        gateways = ec2_rows(call, "describe-nat-gateways", "NatGateways", "vpc-id", vpcs, flag="--filter")
-        for gateway in gateways:
+    if addresses:
+        remaining.update(("aws_eip", row["AllocationId"]) for row in addresses())
+    if gateways:
+        for gateway in gateways():
             if gateway["State"] != "deleted":
                 remaining.add(("aws_nat_gateway", gateway["NatGatewayId"]))
                 remaining.update(("aws_eip", row["AllocationId"]) for row in gateway.get("NatGatewayAddresses", [])
@@ -322,34 +330,42 @@ def acm_certificates_for_hostname(call, hostname):
 
 def named_runtime_iam(call, name):
     runtime = name + "-runtime"
+    found = set()
     for command, operation, flag, field in (
             ("get-role", "GetRole", "--role-name", "Role"),
             ("get-instance-profile", "GetInstanceProfile", "--instance-profile-name", "InstanceProfile")):
         result = lookup(call, "iam", command, operation, "NoSuchEntity", flag, runtime)
         if result is not None:
-            yield result[field]["Arn"]
+            found.add(result[field]["Arn"])
+    return found
 
 
 def byo_records(call, hostname, zone):
     result = lookup(call, "route53", "list-resource-record-sets", "ListResourceRecordSets", "NoSuchHostedZone",
                     "--hosted-zone-id", zone)
+    found = set()
     if result is not None:
         for row in inventory_rows(result, "ResourceRecordSets"):
             fqdn, kind = row["Name"].lower().rstrip("."), row["Type"]
             label, _, parent = fqdn.partition(".")
             if ((fqdn == hostname and kind in {"A", "AAAA"}) or
                     (parent == hostname and kind == "CNAME" and re.fullmatch(r"_[a-f0-9]{32}", label))):
-                yield f"Route 53 {zone} {kind} {fqdn}"
+                found.add(f"Route 53 {zone} {kind} {fqdn}")
+    return found
 
 
-def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, stack_arn, before_stack_removal):
+def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, stack_arn, before_stack_removal, defer=None):
     """Collect independent AWS findings and any checks that could not be completed."""
     remaining = set()
     unavailable = []
 
-    def inspect(label, operation, *args):
+    if defer is None:
+        def defer(operation, *args):
+            return partial(operation, call, *args)
+
+    def inspect(label, pending):
         try:
-            return set(operation(call, *args))
+            return set(pending())
         except INVENTORY_ERRORS:
             unavailable.append(label)
             return set()
@@ -361,28 +377,41 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
         result = call("resourcegroupstaggingapi", "get-resources", "--tag-filters", f"Key=PaperplanesDeployment,Values={name}")
         return [row["ResourceARN"] for row in inventory_rows(result, "ResourceTagMappingList")]
 
-    tagged_arns = inspect("deployment tags", tagged, name)
-    remaining.update(inspect("EC2 instance names", ec2_named_instances, name))
-    for operation, collection, field in (("describe-vpcs", "Vpcs", "VpcId"),
-                                         ("describe-subnets", "Subnets", "SubnetId"),
-                                         ("describe-security-groups", "SecurityGroups", "GroupId")):
+    tagging = defer(tagged, name)
+    instance_names = defer(ec2_named_instances, name)
+    names = [(operation, field, defer(ec2_rows, operation, collection, "tag:Name", {name}))
+             for operation, collection, field in (("describe-vpcs", "Vpcs", "VpcId"),
+                                                   ("describe-subnets", "Subnets", "SubnetId"),
+                                                   ("describe-security-groups", "SecurityGroups", "GroupId"))]
+    iam = defer(named_runtime_iam, name)
+    certificates = defer(acm_certificates_for_hostname, hostname) if hostname else None
+    dns = [(zone, defer(byo_records, byo_dns["hostname"], zone)) for zone in byo_dns["zones"]] if byo_dns else []
+    runtime = defer(runtime_vpcs, cidr) if cidr else None
+    tagged_scans = []
+    for kind in ("aws_ebs_volume", "aws_network_interface"):
+        operation, collection, id_key, _ = EC2_INVENTORY[kind]
+        for tag, value in ((CONTROLLER_STACK_TAG, stack_arn), ("PaperplanesDeployment", name)):
+            tagged_scans.append((kind, id_key, f"{operation} by {tag}",
+                                 defer(ec2_rows, operation, collection, f"tag:{tag}", {value})))
+
+    tagged_arns = inspect("deployment tags", tagging)
+    remaining.update(inspect("EC2 instance names", instance_names))
+    for operation, field, pending in names:
         try:
-            rows = ec2_rows(call, operation, collection, "tag:Name", {name})
-            remaining.update(row[field] for row in rows)
+            remaining.update(row[field] for row in pending())
         except INVENTORY_ERRORS:
             unavailable.append(operation + " by Name")
-    remaining.update(inspect("runtime IAM names", named_runtime_iam, name))
-    if hostname:
-        remaining.update(inspect("ACM hostname", acm_certificates_for_hostname, hostname))
+    remaining.update(inspect("runtime IAM names", iam))
+    if certificates:
+        remaining.update(inspect("ACM hostname", certificates))
     else:
         unavailable.append("stack hostname for ACM inventory")
-    if byo_dns:
-        for zone in byo_dns["zones"]:
-            remaining.update(inspect(f"Route 53 zone {zone}", byo_records, byo_dns["hostname"], zone))
+    for zone, pending in dns:
+        remaining.update(inspect(f"Route 53 zone {zone}", pending))
 
     candidates = set()
-    if cidr:
-        candidates = inspect("VPCs matching the CloudFormation runtime CIDR", runtime_vpcs, cidr)
+    if runtime:
+        candidates = inspect("VPCs matching the CloudFormation runtime CIDR", runtime)
     else:
         unavailable.append("CloudFormation runtime VPC CIDR")
     vpcs = candidates | {row[1] for row in identities | physical if row[0] == "aws_vpc"}
@@ -392,7 +421,7 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
     controller = tracked.get("Controller", [None, None])[1] if before_stack_removal else None
     attached = set()
     try:
-        discovered, attached = network_inventory(call, vpcs, subnets, controller)
+        discovered, attached = network_inventory(defer, vpcs, subnets, controller)
         remaining.update(identifier for kind, identifier in discovered - expected)
     except INVENTORY_ERRORS:
         unavailable.append("instances, subnets, interfaces, volumes or addresses in the deployment network")
@@ -411,17 +440,16 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
                 tagged_identities.add((EC2_TAGGED_IDENTITIES[kind], identifier))
                 continue
         remaining.add(f"{arn} (still carries the installation tag)")
-    for kind in ("aws_ebs_volume", "aws_network_interface"):
-        operation, collection, id_key, _ = EC2_INVENTORY[kind]
-        for tag, value in ((CONTROLLER_STACK_TAG, stack_arn), ("PaperplanesDeployment", name)):
-            try:
-                rows = ec2_rows(call, operation, collection, f"tag:{tag}", {value})
-                remaining.update(row[id_key] for row in rows if (kind, row[id_key]) not in permitted
-                                 and row.get("State") != "deleted")
-            except INVENTORY_ERRORS:
-                unavailable.append(f"{operation} by {tag}")
-    for row in (identities | physical | tagged_identities) - permitted:
-        remaining.update(inspect("recorded identity " + " ".join(map(str, row)), remaining_identities, {row}))
+    for kind, id_key, label, pending in tagged_scans:
+        try:
+            remaining.update(row[id_key] for row in pending() if (kind, row[id_key]) not in permitted
+                             and row.get("State") != "deleted")
+        except INVENTORY_ERRORS:
+            unavailable.append(label)
+    checks = [(row, defer(remaining_identities, {row}))
+              for row in sorted((identities | physical | tagged_identities) - permitted, key=str)]
+    for row, pending in checks:
+        remaining.update(inspect("recorded identity " + " ".join(map(str, row)), pending))
     return sorted(remaining), sorted(unavailable), attached
 
 
@@ -438,10 +466,22 @@ def backend_versions(call, bucket, account, *, prefix=None):
     return page
 
 
-def read_backend_version(call, bucket, account, key, version, path, state_key, records, identities):
-    path.unlink(missing_ok=True)
+def download_backend_version(call, bucket, account, row, scratch, evidence_keys, *, shared):
+    key, version, _ = row["Key"], row["VersionId"], row["IsLatest"]
+    if key not in evidence_keys:
+        return None
+    # Identical version reads share a path and are coalesced by the inventory session.
+    if shared:
+        path = Path(scratch) / sha256(json.dumps([key, version]).encode()).hexdigest()
+    else:
+        path = Path(scratch) / "record.json"
+        path.unlink(missing_ok=True)
     call("s3api", "get-object", "--bucket", bucket, "--expected-bucket-owner", account, "--key", key,
          "--version-id", version, str(path))
+    return path
+
+
+def read_backend_version(path, key, state_key, records, identities):
     raw = path.read_bytes()
     if key == state_key and not raw:
         return None  # Bootstrap's zero-byte Terraform seed.
@@ -464,19 +504,24 @@ def read_backend_version(call, bucket, account, key, version, path, state_key, r
     return document
 
 
-def inspect_backend(call, bucket, account, name, page, identities):
+def inspect_backend(call, bucket, account, name, page, identities, *, read_session=None):
     state_key, records = backend_keys(name)
     lock_key = state_key + ".tflock"
-    allowed = {state_key, lock_key} | records.keys()
+    evidence_keys = {state_key} | records.keys()
+    allowed = evidence_keys | {lock_key}
     state_has_marker = any(row["Key"] == state_key for row in page.get("DeleteMarkers", []))
     current = {}
     fingerprint = []
     errors = []
-    with tempfile.TemporaryDirectory() as scratch:
-        path = Path(scratch) / "record.json"
+    session = read_session() if read_session else nullcontext((call, partial))
+    with tempfile.TemporaryDirectory() as scratch, session as (read, defer):
+        download_version = partial(download_backend_version, read, bucket, account, scratch=scratch,
+                                   evidence_keys=evidence_keys, shared=read_session is not None)
+        downloads = iter([defer(download_version, row) for row in page.get("Versions", [])])
         for collection in ("Versions", "DeleteMarkers"):
             for row in page.get(collection, []):
                 key, version, latest = row["Key"], row["VersionId"], row["IsLatest"]
+                download = next(downloads) if collection == "Versions" else None
                 if key not in allowed:
                     errors.append("State bucket versions include an unexpected key.")
                     continue
@@ -490,7 +535,7 @@ def inspect_backend(call, bucket, account, name, page, identities):
                     continue
                 try:
                     document = True if key == lock_key else read_backend_version(
-                        call, bucket, account, key, version, path, state_key, records, identities)
+                        download(), key, state_key, records, identities)
                 except INVENTORY_ERRORS:
                     errors.append(f"An S3 version of {key} could not be verified.")
                     continue
@@ -539,16 +584,30 @@ REQUIRED_INVENTORY_READS = {
 
 
 def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_dns, *,
-                           stack_arn, before_stack_removal, incomplete=None):
+                           stack_arn, before_stack_removal, incomplete=None, defer=partial):
     completed = set()
 
-    def observe(service, operation, *args):
+    def observe(reads, service, operation, *args):
         response = call(service, operation, *args)
-        completed.add((service, operation))
+        reads.add((service, operation))
         return response
 
-    result = live_inventory(observe, name, hostname, cidr, tracked, identities, byo_dns,
-                            stack_arn=stack_arn, before_stack_removal=before_stack_removal)
+    def defer_observed(operation, *args):
+        reads = set()
+        pending = defer(operation, partial(observe, reads), *args)
+
+        def result():
+            try:
+                return pending()
+            finally:
+                # Account for reads when their check consumes them, even if a
+                # dependency failed while other independent reads were in flight.
+                completed.update(reads)
+
+        return result
+
+    result = live_inventory(partial(observe, completed), name, hostname, cidr, tracked, identities, byo_dns,
+                            stack_arn=stack_arn, before_stack_removal=before_stack_removal, defer=defer_observed)
     if not isinstance(result, tuple) or len(result) != 3:
         raise ValueError("Cannot certify zero remaining resources. Live AWS inventory returned no evidence.")
     remaining, unavailable, attachments = result

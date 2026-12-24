@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Remove a v2 connection after its independently approved fleet teardown."""
 import argparse
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
@@ -11,10 +12,11 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import ssl
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Lock, Thread
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -46,11 +48,70 @@ def subprocess_environment():
     return {key: value for key, value in os.environ.items() if key not in {"PPR_CLEANUP_TOKEN", "PPR_ACCESS_KEY"}}
 
 
-def aws(profile, region, *command):
-    result = subprocess.run(["aws", "--profile", profile, "--region", region, "--no-cli-pager",
-                             "--output", "json", *command], check=True, capture_output=True, text=True,
-                            env=subprocess_environment())
-    return json.loads(result.stdout or "null")
+def aws(profile, region, *command, cancel=None):
+    argv = ["aws", "--profile", profile, "--region", region, "--no-cli-pager", "--output", "json", *command]
+    env = subprocess_environment()
+    if cancel is None:
+        result = subprocess.run(argv, check=True, capture_output=True, text=True, env=env)
+        return json.loads(result.stdout or "null")
+
+    env.setdefault("AWS_RETRY_MODE", "standard")
+    env.setdefault("AWS_MAX_ATTEMPTS", "5")
+    with subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          start_new_session=True, env=env) as process:
+        try:
+            while not cancel.is_set():
+                try:
+                    stdout, stderr = process.communicate(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            else:
+                raise InterruptedError("AWS inventory read interrupted.")
+        except BaseException:
+            # Kill the whole group, including a credential helper, before joining the workers.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            raise
+        if process.returncode:
+            raise subprocess.CalledProcessError(process.returncode, argv, stdout, stderr)
+    return json.loads(stdout or "null")
+
+
+@contextmanager
+def inventory_reads(profile, region):
+    """Run and share identical read-only CLI calls for one inventory pass."""
+    cancel = Event()
+    lock = Lock()
+    results = {}
+    pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="cleanup-inventory")
+
+    def read(*command):
+        if cancel.is_set():
+            raise InterruptedError("AWS inventory read interrupted.")
+        with lock:
+            result = results.get(command)
+            first = result is None
+            if first:
+                result = results[command] = Future()
+        if first:
+            try:
+                result.set_result(aws(profile, region, *command, cancel=cancel))
+            except BaseException as error:
+                result.set_exception(error)
+        return result.result()
+
+    try:
+        yield read, lambda operation, *args: pool.submit(operation, *args).result
+    finally:
+        cancel.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+def progress(message):
+    print(message, file=sys.stderr, flush=True)
 
 
 def retry_after(value):
@@ -314,6 +375,8 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     def call(*args):
         return aws(profile, region, *args)
 
+    progress("AWS cleanup takes several minutes. You can stop and rerun the same command.")
+    progress("Checking the AWS profile and stack.")
     if call("sts", "get-caller-identity")["Account"] != account:
         raise ValueError("The AWS profile does not match the selected stack account.")
     journal = output.with_name(output.name + ".pending")
@@ -341,9 +404,15 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     prior_stack_ids = journal_identities(reviewed or {}, "stack_identities", required=required)
     tracked, hostname, cidr, byo_dns = {}, None, None, None
 
+    def read_session():
+        return inventory_reads(profile, region)
+
     def check_inventory(recorded, reason=None, *, before_stack_removal=True):
-        return assert_inventory_empty(call, name, hostname, cidr, tracked, recorded | cached | prior_stack_ids, byo_dns,
-                                      stack_arn=stack_arn, before_stack_removal=before_stack_removal, incomplete=reason)
+        progress("Checking that no server resources remain.")
+        with read_session() as (read_only, defer):
+            return assert_inventory_empty(read_only, name, hostname, cidr, tracked, recorded | cached | prior_stack_ids,
+                                          byo_dns, stack_arn=stack_arn, before_stack_removal=before_stack_removal,
+                                          incomplete=reason, defer=defer)
 
     try:
         resources = stack_resources(call, stack_arn)
@@ -396,6 +465,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
 
     def assert_managed_clearance():
         if managed_hostname:
+            progress("Checking managed DNS clearance.")
             hostname, deadline = console_teardown(origin, key, attempt_id, name)
             if managed_hostname != hostname:
                 raise ValueError("Console teardown hostname does not match this stack.")
@@ -406,10 +476,11 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             assert_parent_delegation_removed(hostname, dig, deadline)
 
     def verified_backend(expected_fingerprint, incomplete=None):
+        progress("Checking saved setup state.")
         recorded = set()
         try:
             page = backend_versions(call, bucket, account)
-            current, fingerprint = inspect_backend(call, bucket, account, name, page, recorded)
+            current, fingerprint = inspect_backend(call, bucket, account, name, page, recorded, read_session=read_session)
             if expected_fingerprint is not None and fingerprint != expected_fingerprint:
                 raise ValueError("The backend versions differ from those reviewed before cleanup.")
         except INVENTORY_ERRORS as error:
@@ -476,6 +547,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             raise ValueError("The backend could not be verified. Check S3 access for the selected profile before retrying.") from error
 
     def assert_purged_backend():
+        progress("Checking that the controller is stopped and saved setup state is gone.")
         page = stopped_backend()
         if page.get("Versions") or page.get("DeleteMarkers"):
             raise ValueError("Manual review required. The purged bucket must still be empty and the controller stopped.")
@@ -536,6 +608,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             # Save the full manifest before stopping. Resume still requires
             # intact backend evidence until the stopped controller is reviewed.
             checkpoint(recorded | cached_runtime, purge_versions=manifest)
+            progress("Stopping the controller.")
             stop_controller(call, controller)
             page, recorded, fingerprint = verified_backend(fingerprint)
             identities = recorded | cached_runtime
@@ -544,6 +617,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             # Write the exact reviewed version set before creating the S3
             # marker. A retry may see any subset after an interrupted batch.
             checkpoint(identities, purge_versions=manifest, backend_purge_started=True)
+            progress("Deleting saved setup state.")
             empty_backend(call, bucket, account, name, page)
             checkpoint(identities, backend_purged=True)
     restore_protection = stack.get("EnableTerminationProtection")
@@ -557,6 +631,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             attachments.update(check_inventory(identities | attachments))
             checkpoint(identities, backend_purged=True)
             assert_purged_backend()
+            progress("Requesting AWS stack deletion.")
             deletion_requested = True
             call("cloudformation", "delete-stack", "--stack-name", stack_arn)
     except final_errors as error:
@@ -585,6 +660,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
                 raise ValueError(f"{detail} Restore termination protection in AWS before retrying.") from None
         raise ValueError(f"{detail} Resolve the reported condition and rerun with the same output path.") from None
     if status != "DELETE_COMPLETE":
+        progress("Waiting for AWS to delete the stack.")
         try:
             call("cloudformation", "wait", "stack-delete-complete", "--stack-name", stack_arn)
         except subprocess.CalledProcessError as error:
@@ -611,6 +687,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         raise ValueError(f"Check the existing cleanup audit at {output}.")
     write(output, audit)
     journal.unlink()
+    progress(f"Cleanup complete. Audit saved to {output}.")
 
 
 def main(argv=None):
@@ -630,6 +707,8 @@ def main(argv=None):
     try:
         cleanup(arguments.profile, arguments.stack_arn, arguments.output,
                 arguments.console_origin, arguments.access_key, abandoned_fleet=arguments.abandoned_fleet)
+    except KeyboardInterrupt:
+        parser.exit(130, "Cleanup stopped. Rerun the same command to resume.\n")
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
         parser.exit(1, f"{error}\n")
 
