@@ -81,7 +81,11 @@ impl HostedHttp {
             HostedCredential::TrustAdmin => &self.trust_admin,
         };
         let mut url = self.origin.clone();
+        let (path, query) = path
+            .split_once('?')
+            .map_or((path, None), |(path, query)| (path, Some(query)));
         url.set_path(path);
+        url.set_query(query);
         let response = self
             .client
             .request(method, url)

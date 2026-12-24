@@ -42,6 +42,7 @@ const RESTORE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CAPABILITIES: &[&str] = &[
     "hosted.lifecycle.v1",
     "hosted.inventory.v1",
+    "hosted.disk-release.v1",
     "hosted.revocation.v1",
     authority::CAPABILITY,
     "hosted.customer_delete.v1",
@@ -590,10 +591,16 @@ impl Hosted {
             return Err((ErrorCode::InvalidParams, false));
         }
         let params = strict_json(params_raw).ok_or((ErrorCode::InvalidParams, false))?;
-        let wire = json!({
+        let mut wire = json!({
             "type": request.kind, "session_epoch": request.session_epoch,
             "id": request.id, "op": op.as_str(), "params": params,
         });
+        if op == HostedOp::List
+            && params["include_disk_released"] == true
+            && let Some(params) = wire["params"].as_object_mut()
+        {
+            params.remove("include_disk_released");
+        }
         if !valid(&format!("{}.request", op.as_str()), &wire) {
             return Err((ErrorCode::InvalidParams, false));
         }
@@ -930,6 +937,18 @@ async fn forward(
         HostedOp::Delete => (Method::POST, "/hosted/v1/sandboxes/delete", CustomerDelete),
         HostedOp::InstallSigners => (Method::PUT, "/hosted/v1/signer-set", TrustAdmin),
     };
+    let extended = op == HostedOp::List && body["include_disk_released"] == true;
+    let mut legacy_body;
+    let (path, body) = if extended {
+        legacy_body = body.clone();
+        legacy_body
+            .as_object_mut()
+            .expect("validated list request")
+            .remove("include_disk_released");
+        ("/hosted/v1/sandboxes/list?disk_released=1", &legacy_body)
+    } else {
+        (path, body)
+    };
     let result = runtime
         .send(method, path, credential, body, timeout)
         .await
@@ -948,10 +967,21 @@ async fn forward(
             HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
             _ => (ErrorCode::RuntimeUnavailable, true),
         })?;
-    let reply = json!({
+    let mut reply = json!({
         "type": "hosted.response", "session_epoch": 1, "id": "reply",
         "op": op.as_str(), "status": "ok", "result": result,
     });
+    if extended && let Some(items) = reply["result"]["items"].as_array_mut() {
+        for item in items {
+            if let Some(item) = item.as_object_mut()
+                && item
+                    .remove("disk_released")
+                    .is_some_and(|released| released != true)
+            {
+                return Err((ErrorCode::ResultUnavailable, true));
+            }
+        }
+    }
     if !valid(&format!("{}.response", op.as_str()), &reply) {
         return Err((ErrorCode::ResultUnavailable, true));
     }
