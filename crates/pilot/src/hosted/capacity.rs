@@ -30,6 +30,15 @@ impl Resources {
 pub(crate) struct Report {
     pub capacity: Resources,
     pub headroom: Resources,
+    #[serde(default)]
+    pub reclaim: Option<ReclaimCapacity>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ReclaimCapacity {
+    eligible_disk_bytes: u64,
+    retained_disk_limit_bytes: u64,
 }
 
 impl Report {
@@ -57,18 +66,31 @@ impl Report {
     }
 }
 
-pub(super) async fn read(runtime: &HostedHttp, profile: Resources) -> Option<Report> {
+pub(super) async fn read(
+    runtime: &HostedHttp,
+    profile: Resources,
+    reclaim: bool,
+) -> Option<Report> {
+    let path = if reclaim {
+        "/hosted/v1/capacity?reclaim=1"
+    } else {
+        "/hosted/v1/capacity"
+    };
     let response = runtime
         .send(
             Method::GET,
-            "/hosted/v1/capacity",
+            path,
             HostedCredential::Lifecycle,
             &Value::Null,
             Duration::from_secs(2),
         )
         .await
         .ok()?;
-    Report::parse(response, profile)
+    let mut report = Report::parse(response, profile)?;
+    if !reclaim {
+        report.reclaim = None;
+    }
+    Some(report)
 }
 
 #[cfg(test)]
@@ -95,6 +117,14 @@ mod tests {
     }
 
     async fn read_response(status: &str, body: Value) -> Option<Report> {
+        read_response_with_reclaim(status, body, false).await
+    }
+
+    async fn read_response_with_reclaim(
+        status: &str,
+        body: Value,
+        reclaim: bool,
+    ) -> Option<Report> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap())
             .parse()
@@ -112,7 +142,12 @@ mod tests {
                 request.push(stream.read_u8().await.unwrap());
             }
             let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
-            assert!(request.starts_with("get /hosted/v1/capacity http/1.1"));
+            let target = if reclaim {
+                "/hosted/v1/capacity?reclaim=1"
+            } else {
+                "/hosted/v1/capacity"
+            };
+            assert!(request.starts_with(&format!("get {target} http/1.1")));
             assert!(request.contains("authorization: bearer test-lifecycle"));
             let length = request
                 .lines()
@@ -123,7 +158,7 @@ mod tests {
             stream.write_all(response.as_bytes()).await.unwrap();
             stream.shutdown().await.unwrap();
         });
-        let result = read(&runtime, PROFILE).await;
+        let result = read(&runtime, PROFILE, reclaim).await;
         server.await.unwrap();
         result
     }
@@ -144,6 +179,33 @@ mod tests {
         let report = read_response("200 OK", full_server()).await.unwrap();
         assert_eq!(report.capacity.slots, 7);
         assert_eq!(report.headroom.values(), [0; 4]);
+    }
+
+    #[tokio::test]
+    async fn reports_reclaim_only_when_the_console_negotiates_it() {
+        let mut current = full_server();
+        current["reclaim"] = json!({
+            "eligible_disk_bytes": PROFILE.disk_bytes,
+            "retained_disk_limit_bytes": 120_000_000_000u64,
+        });
+        assert!(
+            read_response("200 OK", current.clone())
+                .await
+                .unwrap()
+                .reclaim
+                .is_none()
+        );
+        let current = read_response_with_reclaim("200 OK", current, true)
+            .await
+            .unwrap();
+        assert_eq!(
+            current.reclaim.unwrap().eligible_disk_bytes,
+            PROFILE.disk_bytes
+        );
+        let old = read_response_with_reclaim("200 OK", full_server(), true)
+            .await
+            .unwrap();
+        assert!(old.reclaim.is_none());
     }
 
     #[test]

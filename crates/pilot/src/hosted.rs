@@ -51,6 +51,8 @@ const CAPABILITIES: &[&str] = &[
     HEALTH_CAPABILITY,
     BACKUP_CAPABILITY,
     CAPACITY_CAPABILITY,
+    pilot_link::RECLAIM_CAPABILITY,
+    pilot_link::USAGE_CAPABILITY,
     OPERATIONS_CAPABILITY,
 ];
 
@@ -416,17 +418,34 @@ impl Hosted {
         if healthy && let Some(capacity) = capacity {
             report["capacity"] = json!(capacity.capacity);
             report["headroom"] = json!(capacity.headroom);
+            if let Some(reclaim) = capacity.reclaim {
+                report["reclaim"] = json!(reclaim);
+            }
         }
         report
     }
 
-    pub(crate) async fn capacity(&self) -> Option<capacity::Report> {
+    pub(crate) async fn capacity(&self, reclaim: bool) -> Option<capacity::Report> {
         let profile = match self.enrollment.profiles.as_slice() {
             [profile] => profile,
             _ => self.profile("default")?,
         };
         let resources = serde_json::from_value(profile.get("resources")?.clone()).ok()?;
-        capacity::read(&self.runtime, resources).await
+        capacity::read(&self.runtime, resources, reclaim).await
+    }
+
+    pub(crate) async fn reclaim_usage(&self, after: u64) -> Option<Value> {
+        self.runtime
+            .send(
+                Method::GET,
+                &format!("/hosted/v1/reclaim-receipts?after={after}"),
+                HostedCredential::Lifecycle,
+                &Value::Null,
+                Duration::from_secs(2),
+            )
+            .await
+            .ok()
+            .filter(|value| !value.is_null())
     }
 
     pub(crate) fn active_signer_set(&self) -> Option<String> {
