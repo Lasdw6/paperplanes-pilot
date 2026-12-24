@@ -1,4 +1,4 @@
-use pilot::Pilot;
+use crate::Pilot;
 use pilot_link::LocalLink;
 use pilot_proto::Identity;
 use runtime_client::HttpRuntime;
@@ -64,8 +64,13 @@ impl Server {
                         timeout(Duration::from_secs(2), (&mut stream).take(16).read_to_end(&mut request))
                             .await.map_err(io::Error::other)??;
                         let response = match request.as_slice() {
-                            b"status\n" => format!("{}\n{}\n{}\n{}\n", identity.account_id,
-                                identity.pilot_id, link.status().connected, pilot.journal_status().await),
+                            b"status\n" => {
+                                let journal = pilot.journal_status().await;
+                                let status = link.status();
+                                let readiness = if status.hosted_reconciled { "hosted-reconciled\n" } else { "" };
+                                format!("{}\n{}\n{}\n{journal}\n{readiness}",
+                                    identity.account_id, identity.pilot_id, status.connected)
+                            }
                             b"renew\n" => match link.renew().await {
                                 Ok(()) => "ok".into(),
                                 Err(error) => error.into(),

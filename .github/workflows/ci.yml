@@ -35,10 +35,19 @@ jobs:
           cfn-lint -r us-east-1 us-east-2 -t "$RUNNER_TEMP/controller-v2.json"
   rust:
     runs-on: ubuntu-latest
+    env:
+      PAPERPLANES_HOST_OPS_INSTALL: ${{ github.workspace }}/host-ops-runtime/install
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Lasdw6/Paperplanes
+          ref: e96ea842d4a1fca35fb109fe5b9b8afb36574911
+          path: host-ops-runtime
+          persist-credentials: false
+          sparse-checkout: install
       - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - uses: actions/setup-python@v5
         with:
@@ -48,6 +57,7 @@ jobs:
       - run: cargo +stable fmt --all -- --check
       - run: cargo +stable clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo +stable test --locked --workspace
+      - run: cargo +stable test --locked -p pilot --lib hosted::operations::tests::executor_test -- --ignored --test-threads=1
 
   static-linux:
     runs-on: ubuntu-24.04

@@ -12,7 +12,7 @@ use std::{
 };
 
 #[cfg(unix)]
-mod admin;
+use pilot::admin;
 #[cfg(unix)]
 mod setup;
 
@@ -120,6 +120,8 @@ enum Command {
         #[arg(long, default_value = ADMIN_SOCKET)]
         admin_socket: PathBuf,
     },
+    /// Print the supported local host operations protocol
+    HostOpsProtocol,
     /// Print the Pilot version
     Version,
 }
@@ -169,19 +171,8 @@ enum Error {
 }
 
 fn fleet_passkeys(path: &std::path::Path) -> Result<Vec<pilot_guard::FleetPasskey>, Error> {
-    use std::io::Read;
-    let mut trusted = Vec::new();
-    std::fs::File::open(path)
-        .map_err(|_| Error::FleetApproval)?
-        .take(64 * 1024 + 1)
-        .read_to_end(&mut trusted)
-        .map_err(|_| Error::FleetApproval)?;
-    let keys: Vec<pilot_guard::FleetPasskey> =
-        serde_json::from_slice(&trusted).map_err(|_| Error::FleetApproval)?;
-    if trusted.len() > 64 * 1024 || keys.is_empty() || !keys.iter().all(|key| key.is_valid()) {
-        return Err(Error::FleetApproval);
-    }
-    Ok(keys)
+    let file = std::fs::File::open(path).map_err(|_| Error::FleetApproval)?;
+    pilot_guard::FleetPasskey::read_pins(file).map_err(|_| Error::FleetApproval)
 }
 
 #[tokio::main]
@@ -224,6 +215,7 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             )
             .await?;
         }
+        Command::HostOpsProtocol => println!("2"),
         Command::Version => {
             println!("pilot {}", env!("CARGO_PKG_VERSION"));
         }
@@ -239,12 +231,6 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         }
         Command::VerifyFleetApproval { trust } => {
             use std::io::Read;
-            #[derive(serde::Deserialize)]
-            #[serde(deny_unknown_fields)]
-            struct Proof {
-                manifest: String,
-                assertion: pilot_guard::FleetAssertion,
-            }
             let keys = fleet_passkeys(&trust)?;
             let mut proof = Vec::new();
             std::io::stdin()
@@ -252,11 +238,9 @@ async fn execute(cli: Cli) -> Result<(), Error> {
                 .take(256 * 1024)
                 .read_to_end(&mut proof)
                 .map_err(|_| Error::FleetApproval)?;
-            let proof: Proof = serde_json::from_slice(&proof).map_err(|_| Error::FleetApproval)?;
-            if !keys
-                .iter()
-                .any(|key| key.verifies(&proof.assertion, proof.manifest.as_bytes()))
-            {
+            let proof: pilot_guard::FleetApproval =
+                serde_json::from_slice(&proof).map_err(|_| Error::FleetApproval)?;
+            if !proof.verifies(&keys) {
                 return Err(Error::FleetApproval);
             }
         }
