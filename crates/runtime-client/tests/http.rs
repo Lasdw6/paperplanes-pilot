@@ -210,3 +210,37 @@ async fn distinguishes_capacity_and_scrubs_both_credentials() {
         Err(RuntimeError::InvalidResponse)
     ));
 }
+
+#[tokio::test]
+async fn hosted_inventory_query_is_optional_and_stays_out_of_the_json_body() {
+    use runtime_client::{HostedCredential, HostedHttp};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let client = HostedHttp::new(url, "lifecycle", "customer-delete", "trust-admin").unwrap();
+    let input = json!({"account_id":"customer", "host_id":"host", "limit":100});
+    for path in [
+        "/hosted/v1/sandboxes/list",
+        "/hosted/v1/sandboxes/list?disk_released=1",
+    ] {
+        let (result, request) = tokio::join!(
+            client.send(
+                reqwest::Method::POST,
+                path,
+                HostedCredential::Lifecycle,
+                &input,
+                Duration::from_secs(5)
+            ),
+            reply(
+                &listener,
+                200,
+                "application/json",
+                br#"{"items":[],"next_cursor":null}"#
+            ),
+        );
+        request.expect("POST", path, Some("lifecycle"));
+        assert_eq!(request.json(), input);
+        assert_eq!(result.unwrap(), json!({"items":[], "next_cursor":null}));
+    }
+}

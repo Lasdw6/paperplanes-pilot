@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.1.0-alpha.9
+
+- Relay the runtime's disk-release confirmations to Console after it asks for
+  them. New guided servers release a finished sandbox's disk once any owed
+  backup is complete.
+- Verify owner passkey approval before queueing a host upgrade.
+- Resume interrupted AWS controller cleanup, show its progress and run its
+  read-only checks concurrently.
+
 ## v0.1.0-alpha.8
 
 - Report the runtime's measured default-profile capacity and remaining resources

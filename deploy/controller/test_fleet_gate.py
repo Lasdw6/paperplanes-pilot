@@ -789,6 +789,7 @@ class GateTests(unittest.TestCase):
                 fixture = shim.read_text().replace('/usr/local/bin/pilot', str(pilot)).replace('systemctl ', f'{systemctl} ')
                 subprocess.run(['sh', '-c', fixture, 'pilot', 'status'], check=True, env=env)
                 self.assertEqual(Path(env['PPR_FLEET_GATEWAY_CA']).read_text(), 'ca')
+                self.assertEqual(env['PP_GUIDED_RELEASE_FINISHED_DISKS'], '1')
                 if not installed.exists():
                     installed.write_text(document['pilot_toml'])
                     raise subprocess.CalledProcessError(124, ['/usr/bin/timeout'])

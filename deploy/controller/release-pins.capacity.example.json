@@ -1,16 +1,16 @@
 {
   "pilot_artifact": {
-    "version": "v0.1.0-alpha.8",
+    "version": "v0.1.0-alpha.9",
     "bytes": "FILL_EXACT_PUBLIC_PILOT_ARCHIVE_BYTE_COUNT",
     "sha256": "FILL_PUBLIC_PILOT_ARCHIVE_SHA256"
   },
   "deployment": {
     "pilot": {
-      "tag": "v0.1.0-alpha.8",
+      "tag": "v0.1.0-alpha.9",
       "archive_sha256": "FILL_SAME_PUBLIC_PILOT_ARCHIVE_SHA256"
     },
     "runtime": {
-      "tag": "v0.1.0-alpha.18",
+      "tag": "v0.1.0-alpha.19",
       "commit": "FILL_PEELED_RUNTIME_TAG_COMMIT",
       "checksums_sha256": "FILL_PUBLIC_RUNTIME_SHA256SUMS_FILE_SHA256"
     }
