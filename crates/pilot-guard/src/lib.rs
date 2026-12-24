@@ -17,7 +17,7 @@ mod enrollment;
 mod webauthn;
 pub use enrollment::{AttestationPolicy, Enrollment, EnrollmentError, TOFU_WARNING};
 use webauthn::WebAuthnKey;
-pub use webauthn::{FleetAssertion, FleetPasskey};
+pub use webauthn::{FleetApproval, FleetAssertion, FleetPasskey};
 
 const MAX_APPROVAL_TTL_MS: u64 = 300_000;
 

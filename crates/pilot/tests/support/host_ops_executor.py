@@ -1,0 +1,56 @@
+"""Run a tick of the host executor against Pilot's inbox and admin socket."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import sys
+import time
+from types import SimpleNamespace
+
+installer, state, pilot_pid, action = sys.argv[1:]
+sys.path.insert(0, installer)
+spec = importlib.util.spec_from_file_location("host_ops", Path(installer) / "host-ops.py")
+ops = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(ops)
+ops.STATE = Path(state)
+ops.BIN = ops.STATE / "bin"
+ops.PILOT_SOCKET = ops.STATE / "admin.sock"
+ops.HOST_CONFIG = ops.STATE / "hosted.json"
+ops.HOST_CONFIG.write_text(json.dumps({"enrollment": {"account_id": "account", "host_id": "host"}}))
+ops.pwd.getpwnam = lambda _: SimpleNamespace(pw_uid=os.getuid())
+identity = {"account_id": "account", "pilot_id": "pilot"}
+
+
+def run(*args, **kwargs):
+    assert args[:2] == ("systemctl", "show") or args == ("systemctl", "restart", ops.PILOT), args
+    if args[1] == "restart":
+        (ops.STATE / "restart-requested").touch()
+        deadline = time.monotonic() + 10
+        while not (ops.STATE / "restart-complete").exists():
+            if time.monotonic() >= deadline:
+                raise AssertionError("the fixture did not reconnect Pilot")
+            time.sleep(0.01)
+    return SimpleNamespace(stdout=pilot_pid)
+
+
+ops.run = run
+if action == "probe":
+    print(json.dumps(ops.probe_pilot(identity, reconciled=True)))
+    sys.exit()
+
+ops.BIN.mkdir(exist_ok=True)
+if not (ops.BIN / "pilot").exists():
+    (ops.BIN / "pilot").write_text("old")
+ops.time.time = lambda: 1100 if action == "early" else 1400
+ops.local_pins = lambda: {"pilot": {"v1.2.3": "a" * 64}}
+ops.stage = lambda work, releases: (work / "pilot").write_text("new")
+ops.enrollment_state = lambda: {"identity": identity}
+ops.version = lambda *_: "1.0.0"
+ops.wait_healthy = lambda *args, **kwargs: None
+ops.poll_inbox()
+
+request = json.loads((ops.STATE / "inbox/request.json").read_text())
+status = ops.STATE / "status" / f"{request['id']}.json"
+if action == "apply":
+    assert (ops.BIN / "pilot").read_text() == "new"
+print(json.loads(status.read_text()) if status.exists() else "queued")

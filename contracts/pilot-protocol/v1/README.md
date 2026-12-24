@@ -206,11 +206,79 @@ filesystem through its local install records. Certificate validity comes from
 the active renewal configuration when available. Pilot version comes from hello.
 
 Hosted Pilots with a local executor inbox may also negotiate
-`hosted.operations.v1`. After reconciliation, the console sends
-`host.operation.request` on the same mTLS link, with the account, host, and
-session epoch from the authenticated enrollment. Its `command.kind` identifies
-the operation. An upgrade command contains a UUID, a release tag, and a SHA-256
-pin per component. Acceptance and progress are reported as `operation` in
-successive inventory snapshots. The UUID survives reconnects and repeats are
-idempotent. The host executor independently checks customer-installed release
-pins before accessing a release.
+`hosted.operations.v2` when the root executor has enabled inbox protocol 2.
+Console negotiates that capability together with `hosted.inventory.v1` and
+`hosted.health.v1`, then completes hosted reconciliation for the current
+session. It sends `host.operation.request.v2` with `account_id`, `host_id`,
+`session_epoch` and a `command`. Servers without v2 are ineligible for
+Console-driven upgrades. Pilot rejects the legacy unsigned request.
+
+An upgrade command has `kind: "upgrade"`, a canonical lowercase UUID `id`,
+and `approval: {manifest, assertion}` in the same format as fleet approvals.
+The manifest is a JSON **string**. The WebAuthn challenge is the SHA-256 of
+the exact UTF-8 bytes of that string. Pass the same string to Pilot. The
+decoded manifest contains:
+
+- `purpose` equal to `paperplanes.host-upgrade.v1`, plus the enrolled
+  `account_id`, `host_id` and command `id`.
+- A nonempty `releases` object with `pilot`, `runtime` or both. Each selected
+  component has `tag` and a lowercase hex `sha256` pin. Pilot pins the
+  x86-64 release tarball. Runtime pins the release's `SHA256SUMS` manifest.
+- `expires_at_ms`, at most five minutes after submission. This expires the
+  assertion for submission. An accepted job can start after the assertion
+  expires.
+- Optional `not_before_ms` and `deadline_ms` as positive safe integer Unix
+  milliseconds. Omit either field to select the executor default. When both
+  are present the start must precede the deadline. Pilot rejects an expired
+  deadline and explicit nulls.
+
+The host verifies user presence and verification, RP ID, origin, credential,
+signature and the exact manifest. Install the owner's independently verified
+fleet-format public passkey array at
+`/etc/paperplanes-host-ops/approval-passkeys.json`, owned by root, readable by
+Pilot and writable only by root (for example, mode 0640 and group pilot). Each entry carries `credential_id`,
+`public_key_cose`, `rp_id` and `origins`. Guided bootstrap currently places the
+owner's pin on the provisioner. The runtime host needs its own independently
+provisioned copy. Hosted customer-delete issuer keys are purpose-specific JWKs.
+Missing or invalid owner pins fail closed. Keep the root-owned executor status
+files so completed and cancelled UUIDs stay spent after restarts. The executor
+rechecks the approved account and host against local enrollment before
+starting or resuming. Pilot includes operation state only for that enrollment.
+
+Pilot returns `host.operation.response.v2` with `session_epoch`, `host_id`,
+`id` and a `disposition` of `queued`, `cancel_requested` or `rejected`.
+Rejected frames have a machine-readable `code` and may have a null `id` if
+Pilot could not extract a UUID. Codes include `host_operations_not_negotiated`,
+`host_not_reconciled`, `executor_protocol_unavailable`,
+`approval_trust_unavailable`, `approval_invalid`, `approval_expired`,
+`operation_replayed` and `operation_in_progress`. After a lost reply,
+reconcile an existing UUID with inventory. Each UUID authorizes one job.
+
+A `kind: "cancel"` command with the scheduled operation's `id` requires the
+authenticated session and no passkey. `cancel_requested` acknowledges the
+inbox write. The executor arbitrates the start race. Only inventory phase
+`cancelled` confirms cancellation. The executor ignores the marker once it
+has entered staging.
+
+Inventory snapshots include the operation UUID, phase, submitted timing,
+and executor result as available. `result.admission` can be
+`waiting_for_pilot`, `reopen_pending`, `open`, `drained`, `fenced` or
+`unchanged`. Blocker counts are published while draining and can also
+accompany a terminal result. This state survives Pilot restart. The local
+admin socket reports `hosted-reconciled` on line five only after an accepted
+reconciliation acknowledgment in the active hosted session.
+
+Release acceptance is controlled independently by the host's root-owned
+`/etc/paperplanes-host-ops/releases.json`. An operator must install approved
+tag and digest pairs locally before an owner-approved job runs. To automate
+that step, publish a signed, versioned release manifest keyed by component
+and target platform, pin the release-signing public key at host setup, and
+have root verify and import pins. Decide signing authority, rollback policy,
+and key rotation before enabling automatic imports. The existing local pin
+file is authoritative until that decision is made.
+
+Run the cross-repository executor test on Linux with
+`PAPERPLANES_HOST_OPS_INSTALL=/path/to/Paperplanes/install cargo test --locked
+-p pilot --lib signed_inbox_and_reconciled_admin_socket_drive_real_executor
+-- --ignored`. The fixture uses the real inbox and Unix socket, with fake
+local services and a loopback Console transport.

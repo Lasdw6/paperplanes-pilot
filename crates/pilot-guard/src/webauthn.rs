@@ -5,7 +5,10 @@ use pilot_proto::WebAuthnApproval;
 use ring::signature::{ECDSA_P256_SHA256_ASN1, ED25519, UnparsedPublicKey};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    io::{self, Read},
+};
 use url::{Host, Url};
 
 pub(super) const MAX_CREDENTIAL_ID_BYTES: usize = 1024;
@@ -142,6 +145,20 @@ pub struct FleetAssertion {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct FleetApproval {
+    pub manifest: String,
+    pub assertion: FleetAssertion,
+}
+
+impl FleetApproval {
+    pub fn verifies(&self, keys: &[FleetPasskey]) -> bool {
+        keys.iter()
+            .any(|key| key.verifies(&self.assertion, self.manifest.as_bytes()))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct FleetPasskey {
     credential_id: String,
     public_key_cose: String,
@@ -150,6 +167,19 @@ pub struct FleetPasskey {
 }
 
 impl FleetPasskey {
+    pub fn read_pins(source: impl Read) -> io::Result<Vec<Self>> {
+        let mut bytes = Vec::new();
+        source.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+        let keys: Vec<Self> = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+        if bytes.len() > 64 * 1024 || keys.is_empty() || !keys.iter().all(Self::is_valid) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid approval passkey pins",
+            ));
+        }
+        Ok(keys)
+    }
+
     fn key(&self) -> Option<WebAuthnKey> {
         WebAuthnKey::new(
             &self.credential_id,

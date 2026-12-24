@@ -340,8 +340,8 @@ pub trait Handler: Sync {
         true
     }
 
-    fn host_operation(&self, _text: &str, _epoch: u64) -> bool {
-        false
+    fn host_operation(&self, _text: &str, _epoch: u64) -> Result<&'static str, &'static str> {
+        Err("host_operations_unavailable")
     }
 
     fn fleet_operations(&self) -> bool {
@@ -395,6 +395,7 @@ pub trait Handler: Sync {
 pub struct LinkStatus {
     pub connected: bool,
     pub renewal_supported: bool,
+    pub hosted_reconciled: bool,
 }
 
 type RenewalReply = oneshot::Sender<Result<(), &'static str>>;
@@ -468,6 +469,10 @@ enum ConnectionError {
     Closed,
     #[error("console message invalid")]
     Message,
+    #[error(
+        "legacy host upgrades are disabled; negotiate hosted.operations.v2 and submit owner approval"
+    )]
+    LegacyHostOperation,
     #[error("Pilot certificate expired")]
     CertificateExpired,
     #[error(transparent)]
@@ -787,6 +792,7 @@ impl Link {
                     control.status.send_replace(LinkStatus {
                         connected: true,
                         renewal_supported: renewal.is_some(),
+                        hosted_reconciled: false,
                     });
                     let mut forced = None;
                     let result = tokio::select! {
@@ -802,6 +808,7 @@ impl Link {
                             &cancellation,
                             &mut ingress,
                             &mut fleet_heartbeat,
+                            &control.status,
                             hosted,
                             durable_results,
                             validity.map(|validity| validity.expires_at),
@@ -940,6 +947,7 @@ impl HostedSession {
         handler: &'a impl Handler,
         pending: &mut HostedPending<'a>,
         cancellation: &'a Cancellation,
+        status: &watch::Sender<LinkStatus>,
     ) -> Result<bool, ConnectionError> {
         #[derive(Deserialize)]
         struct Frame {
@@ -948,13 +956,31 @@ impl HostedSession {
         }
         let frame: Frame = serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
         match frame.kind.as_str() {
-            "host.operation.request" => {
-                if !self.has_capability(OPERATIONS_CAPABILITY)
-                    || !self.reconciled
-                    || !handler.host_operation(text, self.epoch)
+            "host.operation.request" => return Err(ConnectionError::LegacyHostOperation),
+            "host.operation.request.v2" => {
+                let id = serde_json::from_str::<Value>(text)
+                    .ok()
+                    .and_then(|frame| Uuid::parse_str(frame["command"]["id"].as_str()?).ok());
+                let outcome = if !self.has_capability(OPERATIONS_CAPABILITY)
+                    || !self.has_capability(HEALTH_CAPABILITY)
+                    || !self.supports(HostedOp::List)
                 {
-                    return Err(ConnectionError::Message);
+                    Err("host_operations_not_negotiated")
+                } else if !self.reconciled {
+                    Err("host_not_reconciled")
+                } else {
+                    handler.host_operation(text, self.epoch)
+                };
+                let mut response = json!({"type": "host.operation.response.v2",
+                    "session_epoch": self.epoch, "host_id": self.host_id, "id": id});
+                match outcome {
+                    Ok(disposition) => response["disposition"] = json!(disposition),
+                    Err(code) => {
+                        response["disposition"] = json!("rejected");
+                        response["code"] = json!(code);
+                    }
                 }
+                send_value(socket, &response).await?;
             }
             "host.signers.ack" => {
                 #[derive(Deserialize)]
@@ -1026,6 +1052,7 @@ impl HostedSession {
                     return Err(ConnectionError::Message);
                 }
                 self.reconciled = true;
+                status.send_modify(|state| state.hosted_reconciled = true);
             }
             _ => return Ok(false),
         }
@@ -1042,6 +1069,7 @@ async fn session<'a>(
     cancellation: &'a Cancellation,
     ingress: &mut Ingress,
     fleet_heartbeat: &mut FleetHeartbeat,
+    status: &watch::Sender<LinkStatus>,
     mut hosted: Option<HostedSession>,
     durable_results: bool,
     certificate_expires_at_unix: Option<u64>,
@@ -1129,7 +1157,7 @@ async fn session<'a>(
                 match frame {
                     Message::Text(text) => {
                         if let Some(session) = &mut hosted
-                            && session.receive(socket, &text, handler, &mut pending.hosted, cancellation).await?
+                            && session.receive(socket, &text, handler, &mut pending.hosted, cancellation, status).await?
                         {
                             continue;
                         }
@@ -1371,6 +1399,7 @@ mod tests {
             };
             let mut pending = PendingRequests::default();
             let mut ingress = Ingress::default();
+            let (status, _) = watch::channel(LinkStatus::default());
             let mut heartbeat = FleetHeartbeat::default();
             let (_renew, mut requests) = mpsc::channel(1);
             let mut forced = None;
@@ -1386,6 +1415,7 @@ mod tests {
                         &cancellation,
                         &mut ingress,
                         &mut heartbeat,
+                        &status,
                         Some(hosted),
                         false,
                         None,
@@ -1492,6 +1522,7 @@ mod tests {
             let mut ingress = Ingress::default();
             let (_renew, mut requests) = mpsc::channel(1);
             let mut forced = None;
+            let (status, _) = watch::channel(LinkStatus::default());
             let (result, ()) = timeout(Duration::from_secs(4), async {
                 tokio::join!(
                     session(
@@ -1502,6 +1533,7 @@ mod tests {
                         &cancellation,
                         &mut ingress,
                         heartbeat,
+                        &status,
                         None,
                         false,
                         None,

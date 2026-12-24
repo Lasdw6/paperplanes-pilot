@@ -19,6 +19,8 @@ use sha2::{Digest, Sha256};
 use std::{sync::Mutex, time::Instant};
 use tokio::sync::Mutex as AsyncMutex;
 
+#[cfg(unix)]
+pub mod admin;
 mod fleet;
 mod hosted;
 pub use hosted::{EnrollmentError as HostedEnrollmentError, Hosted};
@@ -495,17 +497,12 @@ impl<R: Runtime> Handler for Pilot<R> {
                 .is_some_and(|hosted| hosted.clean_request_id(id))
     }
 
-    fn host_operation(&self, text: &str, epoch: u64) -> bool {
-        !self.runtime.contains_credential(text.as_bytes())
-            && self.hosted.as_ref().is_some_and(|hosted| {
-                hosted.clean_request_id(text)
-                    && hosted::operations::enqueue(
-                        text,
-                        epoch,
-                        &self.identity,
-                        hosted.hello().host_id,
-                    )
-            })
+    fn host_operation(&self, text: &str, epoch: u64) -> Result<&'static str, &'static str> {
+        let hosted = self.hosted.as_ref().ok_or("host_operations_unavailable")?;
+        if self.runtime.contains_credential(text.as_bytes()) || !hosted.clean_request_id(text) {
+            return Err("invalid_request");
+        }
+        hosted::operations::enqueue(text, epoch, &self.identity, hosted.hello().host_id)
     }
 
     fn fleet_operations(&self) -> bool {
@@ -588,7 +585,8 @@ impl<R: Runtime> Handler for Pilot<R> {
                 report["telemetry"]["recovery"] = recovery;
             }
             if health.operations
-                && let Some((operation, draining)) = hosted::operations::status()
+                && let Some((operation, draining)) =
+                    hosted::operations::status(&self.identity.account_id, hosted.hello().host_id)
             {
                 report["operation"] = operation;
                 if draining {
