@@ -24,7 +24,7 @@ BOOTSTRAP_CONFIG = Path('/etc/paperplanes-bootstrap.json')
 SERVER_ENV = Path('/etc/paperplanes/server.env')
 PILOT_CONFIG = Path('/etc/pilot/pilot.toml')
 PILOT_BINARY = Path('/usr/local/bin/pilot')
-PILOT_VERSION = '0.1.0-alpha.8'
+PILOT_VERSION = '0.1.0-alpha.9'
 PROBE_FILES = Path('/run/paperplanes-fleet-readiness')
 ENDPOINT_CHECK_SECONDS = 30
 
