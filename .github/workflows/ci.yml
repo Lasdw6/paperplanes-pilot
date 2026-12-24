@@ -44,7 +44,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Lasdw6/Paperplanes
-          ref: c9e9b12dae9d2b7693b9459bb68ec02e37fc956e
+          ref: de0eb47343c5edb5fcd7e8f1f28be79052739d4a
           path: host-ops-runtime
           persist-credentials: false
           sparse-checkout: install

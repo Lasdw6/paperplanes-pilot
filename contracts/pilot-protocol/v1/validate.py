@@ -85,6 +85,10 @@ assert ack["create_credit"] <= hello["create_credit"]
 assert ack["usage_event_credit"] <= hello["usage_event_credit"]
 snapshot, delta = messages["inventory_snapshot"], messages["inventory_delta"]
 assert snapshot["sequence"] == delta["base_sequence"] == messages["ready"]["inventory_sequence"]
+protocol.validate({**snapshot, "operation": {
+    "id": "00000000-0000-4000-8000-000000000001", "phase": "succeeded",
+    "result": {"phase": "succeeded", "executor_update": "pending"},
+}})
 assert delta["sequence"] == snapshot["sequence"] + 1
 
 measured = messages["inventory_snapshot_with_capacity"]

@@ -265,7 +265,11 @@ Inventory snapshots include the operation UUID, phase, submitted timing,
 and executor result as available. `result.admission` can be
 `waiting_for_pilot`, `reopen_pending`, `open`, `drained`, `fenced` or
 `unchanged`. Blocker counts are published while draining and can also
-accompany a terminal result. This state survives Pilot restart. The local
+accompany a terminal result. This state survives Pilot restart. A successful runtime upgrade can include
+`result.executor_update` of `pending`, `succeeded`, or `failed`. Keep showing
+the receipt while the executor update is pending. A failure keeps the previous
+executor and the runtime upgrade remains successful. Pilot accepts another
+upgrade when that result finishes. The local
 admin socket reports `hosted-reconciled` on line five only after an accepted
 reconciliation acknowledgment in the active hosted session.
 
@@ -296,7 +300,9 @@ locally pinned protocol 2 hosts by omitting `release_statements`.
 4. Treat `queued` as an inbox receipt. Show inventory `operation.phase`,
    timing, `result.blockers`, `result.admission` and the final outcome.
    Reconcile the same UUID after reconnect. Distinguish `rolled_back` and
-   `recovery_required` and stop a multi-host rollout on failure. Show
+   `recovery_required` and stop a multi-host rollout on failure. If the runtime
+   upgrade succeeded and `result.executor_update` is `pending`, wait for
+   `succeeded` or `failed` before issuing the next upgrade. Show
    `cancel_requested` as pending until the executor reports `cancelled`.
    A job at or past `staging` cannot be cancelled.
 

@@ -1477,6 +1477,9 @@
             "failed"
           ]
         },
+        "executor_update": {
+          "enum": ["pending", "succeeded", "failed"]
+        },
         "blockers": {
           "oneOf": [
             {

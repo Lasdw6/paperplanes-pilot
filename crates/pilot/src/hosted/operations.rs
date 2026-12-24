@@ -358,6 +358,10 @@ impl Operations<'_> {
         read(&self.state.join("status").join(format!("{id}.json")))
     }
 
+    fn result(&self, id: Uuid) -> io::Result<Option<Value>> {
+        read(&self.state.join("status").join(format!("{id}.result.json")))
+    }
+
     fn write(&self, name: &str, contents: &impl Serialize) -> io::Result<()> {
         let inbox = self.state.join("inbox");
         let mut file = tempfile::NamedTempFile::new_in(&inbox)?;
@@ -417,6 +421,10 @@ impl Operations<'_> {
                         .phase(previous.id)
                         .map_err(unavailable)?
                         .is_some_and(Phase::terminal)
+                        || self
+                            .result(previous.id)
+                            .map_err(unavailable)?
+                            .is_some_and(|result| result["executor_update"] == "pending")
                     {
                         return Err("operation_in_progress");
                     }
@@ -453,8 +461,7 @@ impl Operations<'_> {
         }
         let id = request.id;
         let phase = self.phase(id).ok()?.unwrap_or(Phase::Queued);
-        let result: Option<Value> =
-            read(&self.state.join("status").join(format!("{id}.result.json"))).ok()?;
+        let result = self.result(id).ok()?;
         let mut status = json!({"id": id, "phase": phase});
         if let Some(start) = request.not_before_ms {
             status["not_before_ms"] = json!(start);
@@ -804,6 +811,40 @@ mod tests {
         assert_eq!(fixture.submit(next, NOW), Ok("queued"));
         assert_eq!(fixture.submit(frame, NOW), Err("operation_replayed"));
     }
+    #[test]
+    fn keeps_the_upgrade_receipt_visible_until_the_executor_update_finishes() {
+        let fixture = Fixture::new();
+        assert_eq!(
+            fixture.submit(fixture.frame(&fixture.manifest()), NOW),
+            Ok("queued")
+        );
+        fixture.status("succeeded");
+        let mut next_manifest = fixture.manifest();
+        let next_id = Uuid::new_v4();
+        next_manifest["id"] = json!(next_id);
+        let mut next = fixture.frame(&next_manifest);
+        next["command"]["id"] = json!(next_id);
+        let result = fixture
+            .path()
+            .join("status")
+            .join(format!("{}.result.json", fixture.id));
+        fs::write(
+            &result,
+            br#"{"phase":"succeeded","executor_update":"pending"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            fixture.submit(next.clone(), NOW),
+            Err("operation_in_progress")
+        );
+        fs::write(
+            &result,
+            br#"{"phase":"succeeded","executor_update":"failed"}"#,
+        )
+        .unwrap();
+        assert_eq!(fixture.submit(next, NOW), Ok("queued"));
+    }
+
     fn release_statement_vectors() -> Option<Value> {
         let installer = std::env::var_os("PAPERPLANES_HOST_OPS_INSTALL")?;
         Some(
