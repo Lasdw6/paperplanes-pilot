@@ -2,6 +2,7 @@
 import ast
 import base64
 from contextlib import nullcontext
+from functools import partial
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import io
@@ -9,6 +10,7 @@ import json
 import os
 from pathlib import Path
 from select import select
+import signal
 import socket
 from socketserver import BaseRequestHandler, ThreadingTCPServer
 import ssl
@@ -28,9 +30,9 @@ from xml.etree import ElementTree
 from fleet_diagnostics import Handler, candidate_for, checks, elastic_ip_inventory, network_checks, network_quota, network_request, state_backend, supported
 from aws_guard import GuardDenied
 from aws_transport import request_deadline
-from cleanup_inventory import CONTROLLER_STACK_TAG, inspect_backend, live_inventory
+from cleanup_inventory import CONTROLLER_STACK_TAG, assert_inventory_empty, inspect_backend, live_inventory
 from delete_provisioner import (
-    JOURNAL_SCHEMA_VERSION, cleanup, console_teardown, console_teardown_status, journal_digest,
+    JOURNAL_SCHEMA_VERSION, cleanup, console_teardown, console_teardown_status, inventory_reads, journal_digest,
     main as delete_provisioner,
 )
 from fleet_gate import LIMIT, Gate, deployment_for, digest, encoded, write
@@ -178,7 +180,7 @@ class CleanupAws:
     def authoritative(self, hostname, _dig, deadline):
         self.events.append(("dns", "clearance", hostname, deadline))
 
-    def __call__(self, _profile, _region, service, action, *args):
+    def __call__(self, _profile, _region, service, action, *args, cancel=None):
         self.events.append((service, action, *args))
         if action in self.unreadable:
             raise self.missing("AccessDenied", action)
@@ -1480,6 +1482,207 @@ class ProvisionerTests(unittest.TestCase):
             patch("delete_provisioner.assert_parent_delegation_removed", side_effect=fixture.authoritative),
         ):
             cleanup("fixture", fixture.arn, output, "https://console.example", "fixture", abandoned_fleet=abandoned)
+
+    def test_cleanup_progress_uses_stderr_and_preserves_the_stdout_prompt(self):
+        fixture = CleanupAws()
+        with (tempfile.TemporaryDirectory() as scratch, patch("delete_provisioner.aws", side_effect=fixture),
+              patch("sys.stdin", new=io.StringIO(fixture.arn + "\n")),
+              patch("sys.stdout", new=io.StringIO()) as stdout,
+              patch("sys.stderr", new=io.StringIO()) as stderr):
+            output = Path(scratch) / "audit.json"
+            delete_provisioner(["--profile", "fixture", "--stack-arn", fixture.arn, "--output", str(output)])
+            self.assertTrue(output.exists())
+        self.assertEqual(stdout.getvalue(),
+                         "Enter the full reviewed stack ARN to stop and delete the controller and its state: ")
+        lines = stderr.getvalue().splitlines()
+        self.assertEqual(lines[0], "AWS cleanup takes several minutes. You can stop and rerun the same command.")
+        self.assertEqual(lines[-1], f"Cleanup complete. Audit saved to {output}.")
+        self.assertEqual(lines.count("Checking that no server resources remain."), 5)
+        steps = ["Stopping the controller.", "Deleting saved setup state.", "Requesting AWS stack deletion.",
+                 "Waiting for AWS to delete the stack."]
+        self.assertEqual([line for line in lines if line in steps], steps)
+        self.assertNotIn(fixture.account, stderr.getvalue())
+        self.assertNotIn(fixture.arn, stderr.getvalue())
+
+    def test_parallel_passes_preserve_read_sets_and_only_coalesce_within_a_pass(self):
+        def run(scratch, parallel):
+            fixture = CleanupAws()
+            # The BYO check and both recorded identities read the same zone.
+            fixture.snapshots[fixture.state_key]["0"] = {"version": 4, "resources": [
+                {"mode": "managed", "type": "aws_route53_record", "instances": [
+                    {"attributes": {"zone_id": "ZFIXTURE", "fqdn": host, "type": "A"}}
+                    for host in ("one.example", "two.example")
+                ]},
+            ]}
+            passes = []
+
+            def record(operation):
+                def run_pass(*args, **kwargs):
+                    start = len(fixture.events)
+                    result = operation(*args, **kwargs)
+                    events = [event[:-1] if event[1] == "get-object" else event for event in fixture.events[start:]]
+                    passes.append(events)
+                    return result
+                return run_pass
+
+            def sequential(profile, region):
+                return nullcontext((partial(fixture, profile, region), partial))
+
+            with (patch("delete_provisioner.assert_inventory_empty", side_effect=record(assert_inventory_empty)),
+                  patch("delete_provisioner.inspect_backend", side_effect=record(inspect_backend)),
+                  nullcontext() if parallel else patch("delete_provisioner.inventory_reads", side_effect=sequential)):
+                self.run_cleanup(fixture, Path(scratch) / f"{parallel}.json", abandoned=False)
+            return passes
+
+        with tempfile.TemporaryDirectory() as scratch:
+            serial, parallel = run(scratch, False), run(scratch, True)
+        self.assertEqual(len(serial), 8)
+        self.assertEqual(len(parallel), len(serial))
+        dns = ("route53", "list-resource-record-sets", "--hosted-zone-id", "ZFIXTURE")
+        for old, new in zip(serial, parallel, strict=True):
+            self.assertEqual(set(new), set(old))
+            self.assertEqual(len(new), len(set(new)))
+            if dns in old:
+                self.assertEqual(old.count(dns), 3)
+                self.assertEqual(new.count(dns), 1)
+
+    def test_parallel_inventory_failure_waits_for_slow_read_and_keeps_deterministic_evidence(self):
+        errors = []
+        for slow_action in ("get-resources", "list-certificates"):
+            fixture = CleanupAws()
+            fixture.unreadable.update({"get-resources", "list-certificates"})
+            started = Event()
+            released = Event()
+            finished = Event()
+
+            def aws(*args, **kwargs):
+                action = args[3]
+                if action == slow_action:
+                    started.set()
+                    self.assertTrue(released.wait(3))
+                    finished.set()
+                elif action in fixture.unreadable:
+                    self.assertTrue(started.wait(3))
+                    released.set()
+                return fixture(*args, **kwargs)
+
+            with (tempfile.TemporaryDirectory() as scratch, patch("delete_provisioner.aws", side_effect=aws),
+                  patch("builtins.input") as prompt, self.assertRaises(ValueError) as error):
+                output = Path(scratch) / "audit.json"
+                cleanup("fixture", fixture.arn, output)
+            errors.append(str(error.exception))
+            self.assertTrue(finished.is_set())
+            prompt.assert_not_called()
+            self.assertNotIn("stop-instances", fixture.actions())
+            self.assertFalse(output.exists())
+        self.assertEqual(errors[0], errors[1])
+        self.assertEqual(errors[0], "Cannot certify zero remaining resources without complete AWS evidence. "
+                         "Inventory checks unavailable: ACM hostname, deployment tags\n"
+                         "Required live AWS reads did not complete: acm:list-certificates, resourcegroupstaggingapi:get-resources")
+
+    def test_unused_network_read_cannot_satisfy_required_inventory(self):
+        fixture = CleanupAws()
+        fixture.unreadable.add("describe-instances")
+        interfaces_read = Event()
+
+        def aws(*args, **kwargs):
+            action = args[3]
+            if action == "describe-network-interfaces":
+                if args[-1].startswith("Name=tag:"):
+                    raise fixture.missing("AccessDenied", "DescribeNetworkInterfaces")
+                interfaces_read.set()
+            return fixture(*args, **kwargs)
+
+        with patch("delete_provisioner.aws", side_effect=aws), inventory_reads("fixture", fixture.region) as (call, defer):
+            # Wait for the prefetched interfaces response before returning the
+            # failed instances response to the network check.
+            def read(service, action, *args):
+                if action == "describe-instances" and args[-1].startswith("Name=vpc-id,"):
+                    self.assertTrue(interfaces_read.wait(3))
+                return call(service, action, *args)
+
+            with self.assertRaises(ValueError) as error:
+                assert_inventory_empty(read, fixture.name, fixture.hostname, fixture.cidr,
+                                       {key: list(row) for key, row in fixture.resources.items()},
+                                       set(), None, stack_arn=fixture.arn, before_stack_removal=True, defer=defer)
+        self.assertTrue(interfaces_read.is_set())
+        self.assertIn("Required live AWS reads did not complete: ec2:describe-instances, ec2:describe-network-interfaces",
+                      str(error.exception))
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX subprocess signals")
+    def test_inventory_aws_cli_controls_throttle_retries(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            script = Path(scratch) / "aws"
+            script.write_text("""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import sys
+
+with Path(os.environ["INVOCATIONS"]).open("a") as log:
+    log.write(sys.argv[-1] + "\\n")
+assert os.environ["AWS_RETRY_MODE"] == "standard"
+assert os.environ["AWS_MAX_ATTEMPTS"] == "5"
+assert "PPR_CLEANUP_TOKEN" not in os.environ
+if sys.argv[-1] == "exhausted":
+    sys.exit("(ThrottlingException) when calling the DescribeInstances operation (reached max retries: 4): fixture")
+print('{"Reservations": []}')
+""")
+            script.chmod(0o700)
+            logfile = Path(scratch) / "calls"
+            env = {key: value for key, value in os.environ.items() if key not in {"AWS_RETRY_MODE", "AWS_MAX_ATTEMPTS"}}
+            env.update(PATH=scratch + os.pathsep + os.environ["PATH"], INVOCATIONS=str(logfile), PPR_CLEANUP_TOKEN="fixture")
+            with (patch.dict(os.environ, env, clear=True), inventory_reads("fixture", "us-east-2") as (call, defer)):
+                exhausted = defer(call, "ec2", "describe-instances", "exhausted")
+                retried = defer(call, "ec2", "describe-instances", "retried")
+                self.assertEqual(retried(), {"Reservations": []})
+                with self.assertRaises(subprocess.CalledProcessError) as error:
+                    exhausted()
+                self.assertIn("ThrottlingException", error.exception.stderr)
+            self.assertCountEqual(logfile.read_text().splitlines(), ["exhausted", "retried"])
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX subprocess signals")
+    def test_inventory_interrupt_reaps_cli_processes_and_joins_workers(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            script = root / "aws"
+            script.write_text("""#!/usr/bin/env python3
+import os
+from pathlib import Path
+import time
+Path(os.environ["PID_DIR"], str(os.getpid())).touch()
+time.sleep(60)
+""")
+            script.chmod(0o700)
+            program = """
+from threading import enumerate
+from delete_provisioner import inventory_reads
+try:
+    with inventory_reads("fixture", "us-east-2") as (call, defer):
+        reads = [defer(call, "ec2", "describe-instances", str(i)) for i in range(20)]
+        reads[0]()
+except KeyboardInterrupt:
+    assert not any(t.name.startswith("cleanup-inventory") for t in enumerate())
+    raise SystemExit(130)
+"""
+            env = dict(os.environ, PATH=scratch + os.pathsep + os.environ["PATH"], PID_DIR=scratch)
+            with subprocess.Popen([sys.executable, "-B", "-c", program], cwd=Path(__file__).parent, env=env) as process:
+                try:
+                    deadline = time.monotonic() + 5
+                    while len([row for row in root.iterdir() if row.name.isdigit()]) < 2:
+                        self.assertIsNone(process.poll())
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(0.01)
+                    process.send_signal(signal.SIGINT)
+                    self.assertEqual(process.wait(timeout=5), 130)
+                finally:
+                    if process.poll() is None:
+                        process.send_signal(signal.SIGINT)
+                        process.wait(timeout=5)
+            children = [int(row.name) for row in root.iterdir() if row.name.isdigit()]
+            self.assertLessEqual(len(children), 8)
+            for pid in children:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid, 0)
 
     def test_stack_delete_rechecks_console_and_authoritative_dns_after_backend_cleanup(self):
         fixture = CleanupAws("managed")
