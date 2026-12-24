@@ -33,7 +33,7 @@ enum Command {
         id: Uuid,
         approval: FleetApproval,
         #[serde(default, deserialize_with = "present")]
-        release_statements: Option<ReleaseStatements>,
+        release_statements: Option<Box<ReleaseStatements>>,
     },
     Cancel {
         #[serde(deserialize_with = "canonical_id")]
@@ -75,7 +75,7 @@ struct Request {
         deserialize_with = "present",
         skip_serializing_if = "Option::is_none"
     )]
-    release_statements: Option<ReleaseStatements>,
+    release_statements: Option<Box<ReleaseStatements>>,
     #[serde(
         default,
         deserialize_with = "present",
