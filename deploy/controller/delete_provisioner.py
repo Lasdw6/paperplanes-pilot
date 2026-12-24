@@ -20,9 +20,12 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
 from urllib.request import HTTPSHandler, Request, build_opener
 
+if __name__ == "__main__" and sys.platform == "win32":
+    raise SystemExit("Run this cleanup command in WSL with Linux Python.")
+
 from bootstrap import NoRedirects
 
-from fleet_gate import LIMIT, digest, encoded, read, write
+from fleet_gate import digest, encoded, read, write
 from cleanup_inventory import (
     INVENTORY_ERRORS, assert_inventory_empty, backend_keys, backend_versions, inspect_backend,
     missing, resource_ids, stack_identity_candidates, stack_resources,
@@ -31,6 +34,7 @@ from managed_dns import assert_parent_delegation_removed
 
 
 JOURNAL_SCHEMA_VERSION = 2
+JOURNAL_LIMIT = 8 * 1024 * 1024
 CONSOLE_RETRY_SECONDS = 120
 CONSOLE_ATTEMPT_SECONDS = 10
 CONSOLE_BACKOFF_SECONDS = 2
@@ -105,6 +109,8 @@ def read_console_status(open_response):
             return read_console_attempt(open_response, min(deadline, now + CONSOLE_ATTEMPT_SECONDS))
         except HTTPError as error:
             message = f"Console teardown status is unavailable (HTTP {error.code})."
+            if error.code == 401:
+                message += " Get a fresh AWS cleanup command in Servers and rerun with the same output path."
             minimum_wait = retry_after(error.headers.get("Retry-After")) if error.headers else 0
             if error.code not in CONSOLE_RETRYABLE_STATUS:
                 raise ValueError(message) from None
@@ -202,7 +208,7 @@ def empty_backend(call, bucket, account, name, page):
     # Keep a current state delete marker until all reviewed versions are gone
     # so a partial deletion cannot expose an older state as current evidence.
     latest = next((row["VersionId"] for row in page.get("DeleteMarkers", [])
-                   if row["Key"] == state_key and row["IsLatest"]), None)
+                   if row["Key"] == state_key and row["IsLatest"] and row["VersionId"] != "null"), None)
     if latest is None:
         response = call("s3api", "delete-object", *options, "--key", state_key)
         latest = response.get("VersionId")
@@ -314,7 +320,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     reviewed = None
     if journal.exists():
         try:
-            reviewed = read(journal)
+            reviewed = read(journal, limit=JOURNAL_LIMIT)
         except (OSError, ValueError) as error:
             raise ValueError("Manual review required. The saved cleanup journal is unreadable.") from error
         if not isinstance(reviewed, dict):
@@ -441,7 +447,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     if required and (not isinstance(expected_fingerprint, str) or not re.fullmatch(r"[0-9a-f]{64}", expected_fingerprint)):
         check_inventory(set(), "Manual review required. The cleanup journal has no valid backend fingerprint.")
     purged = required and reviewed.get("backend_purged") is True
-    purge_started = required and "purge_versions" in reviewed
+    purge_started = required and reviewed.get("backend_purge_started") is True
     if purge_started or purged:
         if reviewed.get("backend_bucket") != bucket or reviewed.get("controller_instance_id") != controller:
             raise ValueError("Manual review required. The stack backend or controller no longer matches the purge journal.")
@@ -477,7 +483,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     attachments = set(cached_attachments)
     stack_ids = prior_stack_ids | stack_identity_candidates(tracked)
 
-    def checkpoint(identities, *, backend_purged=False, purge_versions=None):
+    def checkpoint(identities, *, backend_purged=False, purge_versions=None, backend_purge_started=False):
         document = {**identity, "schema_version": JOURNAL_SCHEMA_VERSION,
                     "abandoned_fleet": abandoned_fleet, "backend_fingerprint": fingerprint,
                     "runtime_identities": sorted(identities), "attachment_identities": sorted(attachments),
@@ -488,8 +494,9 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             document["backend_purged"] = True
         if purge_versions is not None:
             document["purge_versions"] = purge_versions
+            document["backend_purge_started"] = backend_purge_started
         document["evidence_sha256"] = journal_digest(document)
-        if len(encoded(document).encode()) > LIMIT:
+        if len(encoded(document).encode()) > JOURNAL_LIMIT:
             raise ValueError("Manual review required. The cleanup checkpoint exceeds the journal size limit. "
                              "Contact Paperplanes support before purging the backend.")
         write(journal, document)
@@ -503,7 +510,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             raise ValueError("Stack ARN confirmation did not match.")
         assert_managed_clearance()
         if purge_started:
-            manifest = reviewed["purge_versions"]
+            manifest = reviewed.get("purge_versions")
             if not isinstance(manifest, dict):
                 raise ValueError("Manual review required. The purge checkpoint has no reviewed version inventory.")
             allowed_data = journal_identities(manifest, "Versions", required=True)
@@ -512,30 +519,31 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             state_key, ledger_keys = backend_keys(name)
             if not {state_key, *ledger_keys} <= {row[0] for row in allowed_data}:
                 raise ValueError("Manual review required. The purge checkpoint has incomplete reviewed versions.")
-            # The only unlisted version permitted is the current guard marker
-            # created after the journal was committed.
-            current_guard = {(row["Key"], row["VersionId"]) for row in page.get("DeleteMarkers", [])
-                             if row["Key"] == state_key and row["IsLatest"] and row["VersionId"] != "null"}
+            # Retrying DeleteObject after a lost response can leave multiple
+            # guard markers on the exact state key.
             unexpected_data = version_ids(page, "Versions") - allowed_data
-            unexpected_markers = version_ids(page, "DeleteMarkers") - allowed_markers - current_guard
+            unexpected_markers = {marker for marker in version_ids(page, "DeleteMarkers") - allowed_markers
+                                  if marker[0] != state_key}
             if unexpected_data or unexpected_markers:
                 raise ValueError("Manual review required. S3 contains versions outside the reviewed purge checkpoint. "
                                  "Keep the .pending journal and contact Paperplanes support.")
             attachments.update(check_inventory(identities | attachments))
         elif not purged:
-            _, recorded, fingerprint = verified_backend(fingerprint)
+            page, recorded, fingerprint = verified_backend(fingerprint)
             attachments.update(check_inventory(recorded | attachments))
-            checkpoint(recorded | cached_runtime)
+            manifest = {collection: sorted(version_ids(page, collection))
+                        for collection in ("Versions", "DeleteMarkers")}
+            # Save the full manifest before stopping. Resume still requires
+            # intact backend evidence until the stopped controller is reviewed.
+            checkpoint(recorded | cached_runtime, purge_versions=manifest)
             stop_controller(call, controller)
             page, recorded, fingerprint = verified_backend(fingerprint)
             identities = recorded | cached_runtime
             attachments.update(check_inventory(identities | attachments))
-            manifest = {collection: sorted(version_ids(page, collection))
-                        for collection in ("Versions", "DeleteMarkers")}
         if not purged:
             # Write the exact reviewed version set before creating the S3
             # marker. A retry may see any subset after an interrupted batch.
-            checkpoint(identities, purge_versions=manifest)
+            checkpoint(identities, purge_versions=manifest, backend_purge_started=True)
             empty_backend(call, bucket, account, name, page)
             checkpoint(identities, backend_purged=True)
     restore_protection = stack.get("EnableTerminationProtection")

@@ -33,7 +33,7 @@ from delete_provisioner import (
     JOURNAL_SCHEMA_VERSION, cleanup, console_teardown, console_teardown_status, journal_digest,
     main as delete_provisioner,
 )
-from fleet_gate import Gate, deployment_for, digest, encoded, write
+from fleet_gate import LIMIT, Gate, deployment_for, digest, encoded, write
 from fleet_host import Host
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
@@ -392,7 +392,7 @@ class ProvisionerTests(unittest.TestCase):
             self.assertIsNone(redirects.redirect_request(request, None, 302, "", {}, "https://other.example.test"))
             self.assertTrue(https._context.check_hostname)
             fetch.side_effect = HTTPError(url, 401, token, {}, io.BytesIO(token.encode()))
-            with self.assertRaisesRegex(ValueError, r"unavailable \(HTTP 401\)") as result:
+            with self.assertRaisesRegex(ValueError, r"HTTP 401.*fresh AWS cleanup command in Servers.*same output path") as result:
                 console_teardown_status(origin, token, "fixture", "installation")
             self.assertNotIn(token, str(result.exception))
             with self.assertRaisesRegex(ValueError, "HTTPS origin"):
@@ -1879,7 +1879,7 @@ class ProvisionerTests(unittest.TestCase):
                     refuse(saved | {field: "different"}, message)
             refuse(saved | {"runtime_identities": []}, "evidence digest", rehash=False)
             legacy = {key: value for key, value in saved.items()
-                      if key not in {"purge_versions", "backend_bucket", "controller_instance_id"}}
+                      if key not in {"purge_versions", "backend_purge_started", "backend_bucket", "controller_instance_id"}}
             refuse(legacy, "surviving delete marker.*Paperplanes support")
             journal.unlink()
             with self.assertRaisesRegex(ValueError, "no journal.*controller is stopped"):
@@ -1888,6 +1888,9 @@ class ProvisionerTests(unittest.TestCase):
             fixture.snapshots[fixture.launch_key]["3"] = {"active": None}
             refuse(saved.copy(), "outside the reviewed purge checkpoint")
             fixture.snapshots[fixture.launch_key].pop("3")
+            fixture.old_markers.add(fixture.launch_key)
+            refuse(saved.copy(), "outside the reviewed purge checkpoint")
+            fixture.old_markers.clear()
             fixture.live.add(fixture.host)
             refuse(saved.copy(), fixture.host)
             fixture.live.clear()
@@ -1895,6 +1898,60 @@ class ProvisionerTests(unittest.TestCase):
             refuse(saved.copy(), "still carries the installation tag")
             fixture.tagged.clear()
             self.run_cleanup(fixture, output)
+
+    def test_cleanup_resumes_after_s3_retry_creates_two_guard_markers(self):
+        fixture = CleanupAws()
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "audit.json"
+
+            def lose_marker_response():
+                fixture.old_markers.add(fixture.state_key)
+                raise OSError("lost response after S3 retried DeleteObject")
+
+            fixture.after["delete-object"] = lose_marker_response
+            with self.assertRaisesRegex(OSError, "lost response"):
+                self.run_cleanup(fixture, output)
+            fixture.after.clear()
+            fixture.events.clear()
+            self.run_cleanup(fixture, output)
+            batch, = [event for event in fixture.events if event[1] == "delete-objects"]
+            deleted = json.loads(batch[-1])["Objects"]
+            self.assertIn({"Key": fixture.state_key, "VersionId": "old-marker"}, deleted)
+            self.assertNotIn({"Key": fixture.state_key, "VersionId": "marker"}, deleted)
+            final_marker, = [event for event in fixture.events if event[1] == "delete-object"]
+            self.assertEqual(final_marker[-2:], ("--version-id", "marker"))
+            self.assertLess(fixture.events.index(batch), fixture.events.index(final_marker))
+            self.assertTrue(output.exists())
+
+    def test_large_purge_manifest_is_saved_before_stop_and_read_on_resume(self):
+        fixture = CleanupAws()
+        fixture.snapshots[fixture.state_key].update({f"version-{index:032d}": "" for index in range(3500)})
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "audit.json"
+            journal = output.with_suffix(".json.pending")
+            with (patch("delete_provisioner.JOURNAL_LIMIT", 2 * 1024),
+                  self.assertRaisesRegex(ValueError, "cleanup checkpoint exceeds the journal size limit")):
+                self.run_cleanup(fixture, output)
+            self.assertFalse(journal.exists())
+            self.assertNotIn("stop-instances", fixture.actions())
+            self.assertNotIn("delete-object", fixture.actions())
+
+            def check_before_stop():
+                saved = json.loads(journal.read_bytes())
+                self.assertFalse(saved["backend_purge_started"])
+                self.assertEqual(len(saved["purge_versions"]["Versions"]), 3503)
+                self.assertGreater(journal.stat().st_size, LIMIT)
+
+            fixture.after["stop-instances"] = check_before_stop
+            with (patch("delete_provisioner.empty_backend", side_effect=OSError("interrupted before purge")),
+                  self.assertRaisesRegex(OSError, "interrupted before purge")):
+                self.run_cleanup(fixture, output)
+            self.assertTrue(json.loads(journal.read_bytes())["backend_purge_started"])
+            fixture.events.clear()
+            self.run_cleanup(fixture, output)
+            self.assertNotIn("stop-instances", fixture.actions())
+            self.assertEqual(fixture.actions().count("delete-objects"), 4)
+            self.assertTrue(output.exists())
 
     def test_reseeded_backend_with_a_surviving_purge_marker_cannot_be_certified(self):
         for label in ("state_key", "launch_key", "cert_key"):

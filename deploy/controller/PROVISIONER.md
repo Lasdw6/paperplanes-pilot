@@ -184,6 +184,8 @@ delegation inventory, removes parent NS records, and exposes
 gone. On the server's page, choose **Get AWS cleanup command**. Paste the
 command in Bash or zsh from the updated Pilot checkout. It prompts for your
 AWS CLI profile and reads the Console credential without echoing it.
+On Windows, run the command in WSL with Linux Python and the AWS CLI installed
+inside WSL.
 The credential expires in two hours and can only read this installation's DNS
 clearance and abandonment status. It is passed in `PPR_CLEANUP_TOKEN`.
 Operators can still use `PPR_ACCESS_KEY` with the reviewed stack ARN:
