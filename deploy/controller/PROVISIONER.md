@@ -443,13 +443,23 @@ verified public release assets.
 | `--bundle-url` | The publication URL for the exact rendered bundle |
 
 For the regional guided release, pass `--regional-images deploy/controller/regional-images.json`.
-The listed controller and runtime IDs both use the Canonical Ubuntu 24.04
-amd64 HVM gp3 image series `20261218` from the
+The controller IDs are the regional copies of the Amazon Linux 2023 build that
+Ohio's controller uses. Its startup script needs `dnf` and a `/dev/xvda` root
+disk, so an Ubuntu image never starts the controller. The runtime IDs use the
+Canonical Ubuntu 24.04 amd64 HVM gp3 image series `20261218` from the
 [Canonical image catalog](https://cloud-images.ubuntu.com/releases/streams/v1/com.ubuntu.cloud:released:aws.json).
+After changing an ID, compare the recorded names, architectures and root
+devices with AWS. The check only reads public image details:
+
+```sh
+PPR_TEST_AWS_PROFILE=pprplanes python3 -B -m unittest discover -s deploy/controller -p test_regional_release.py
+```
+
 The release bundle uses the pinned runtime's regional pricing and still installs
 the same signed runtime disk and kernel artifacts over HTTPS. An EC2 AMI copy
 is unnecessary. The renderer emits `regional-release.json` only for the public
-regional template. Add the versioned controller and connection template URLs
+regional template. Each entry carries the bundle's `profile_revision`, which the
+Console compares with its own setting. Add the versioned controller and connection template URLs
 from each region to that manifest before enabling the region in the Console.
 Use a content-addressed key ending in `/<template_sha256>/controller.json` for
 the controller template. Keep the Ohio and earlier template URLs pinned.

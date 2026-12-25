@@ -24,6 +24,10 @@ def resource(kind, **properties):
     return {"Type": f"AWS::{kind}", "Properties": properties}
 
 
+# The startup script needs Amazon Linux 2023, which boots from this device.
+ROOT_DEVICE = "/dev/xvda"
+
+
 def user_data(origin):
     config = json.dumps({
         "origin": origin, "aws_account": "${AWS::AccountId}", "region": "${AWS::Region}",
@@ -124,7 +128,7 @@ def render(origin=ORIGIN):
             "MetadataOptions": {"HttpEndpoint": "enabled", "HttpTokens": "required", "HttpPutResponseHopLimit": 1},
             "NetworkInterfaces": [{"AssociatePublicIpAddress": True, "DeviceIndex": 0, "Groups": [ref("ControllerSecurityGroup")],
                                    "SubnetId": ref("ManagementSubnet"), "DeleteOnTermination": True}],
-            "BlockDeviceMappings": [{"DeviceName": "/dev/xvda", "Ebs": {
+            "BlockDeviceMappings": [{"DeviceName": ROOT_DEVICE, "Ebs": {
                 "DeleteOnTermination": True, "Encrypted": True, "VolumeSize": 8, "VolumeType": "gp3",
             }}],
             "UserData": {"Fn::Base64": sub(script)},

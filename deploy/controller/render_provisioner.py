@@ -19,7 +19,7 @@ from aws_guard import supported_instance
 from bootstrap import request
 from cleanup_inventory import CONTROLLER_STACK_TAG
 from provisioner_artifact import ARCHIVE, download, pin_from
-from render import HERE, ORIGIN, getatt, ref, render, resource, sub
+from render import HERE, ORIGIN, ROOT_DEVICE, getatt, ref, render, resource, sub
 
 REVISION = "pilot-controller-v2"
 READINESS_LOCATION = b"""    location ^~ /data/v1/fleet-readiness/ {
@@ -476,6 +476,27 @@ def regional_images(pins):
     return controller, runtime
 
 
+IMAGE_NAMES = {
+    # The controller's startup script and package installs only work on Amazon Linux 2023.
+    "controller_image": r"al2023-ami-2023\.[0-9.]+-kernel-[0-9.]+-x86_64",
+    "runtime_image": r"ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24\.04-amd64-server-[0-9]{8}",
+}
+IMAGE_ROOTS = {"controller_image": ROOT_DEVICE, "runtime_image": "/dev/sda1"}
+
+
+def load_regional_images(path):
+    images = json.loads(path.read_bytes())
+    for region, entry in images.items():
+        for kind, name in IMAGE_NAMES.items():
+            image = entry.get(kind) or {}
+            if (not re.fullmatch(name, image.get("name", "")) or image.get("architecture") != "x86_64"
+                    or image.get("root_device") != IMAGE_ROOTS[kind]):
+                raise ValueError(f"{region} {kind} is not a reviewed image for this machine")
+    controller = {region: entry["controller_ami"] for region, entry in images.items()}
+    runtime = {region: entry["runtime_ami"] for region, entry in images.items()}
+    return regional_images({"controller_amis": controller, "runtime_amis": runtime})
+
+
 def regional_catalog(module_tar, pins, instance_types):
     controller, runtime = regional_images(pins)
     if (pins["deployment"]["purchase"] != "on-demand" or not GUIDED_TYPES.issubset(instance_types)
@@ -496,6 +517,7 @@ def regional_catalog(module_tar, pins, instance_types):
                for price in (*rates.values(), *compute.values())):
             raise ValueError(f"{region} is missing required On-Demand prices in the pinned runtime module")
         catalog[region] = {"controller_ami": controller[region], "runtime_ami": runtime[region],
+                           "profile_revision": pins["deployment"]["profile_revision"],
                            "sandbox_volume_gib": volume, "instance_types": sorted(instance_types),
                            "prices": {**rates, "on_demand": compute}}
     return catalog
@@ -736,10 +758,7 @@ def main():
     pins = json.loads(args.release_pins.read_bytes()) | {"module_commit": args.runtime_commit}
     if args.regional_images:
         try:
-            images = json.loads(args.regional_images.read_bytes())
-            pins["controller_amis"] = {region: entry["controller_ami"] for region, entry in images.items()}
-            pins["runtime_amis"] = {region: entry["runtime_ami"] for region, entry in images.items()}
-            regional_images(pins)
+            pins["controller_amis"], pins["runtime_amis"] = load_regional_images(args.regional_images)
         except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
             parser.error(f"invalid regional images: {error}")
     try:

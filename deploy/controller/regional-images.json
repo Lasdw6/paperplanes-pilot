@@ -1,14 +1,44 @@
 {
   "us-east-1": {
-    "controller_ami": "ami-0bc61800db4b2b4d5",
-    "runtime_ami": "ami-0bc61800db4b2b4d5"
+    "controller_ami": "ami-0703bfb5ad27af657",
+    "controller_image": {
+      "name": "al2023-ami-2023.12.20261204.0-kernel-6.1-x86_64",
+      "architecture": "x86_64",
+      "root_device": "/dev/xvda"
+    },
+    "runtime_ami": "ami-0bc61800db4b2b4d5",
+    "runtime_image": {
+      "name": "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261218",
+      "architecture": "x86_64",
+      "root_device": "/dev/sda1"
+    }
   },
   "us-west-2": {
-    "controller_ami": "ami-067ddc9d55ff2e625",
-    "runtime_ami": "ami-067ddc9d55ff2e625"
+    "controller_ami": "ami-07d0e20047e0bdffe",
+    "controller_image": {
+      "name": "al2023-ami-2023.12.20261204.0-kernel-6.1-x86_64",
+      "architecture": "x86_64",
+      "root_device": "/dev/xvda"
+    },
+    "runtime_ami": "ami-067ddc9d55ff2e625",
+    "runtime_image": {
+      "name": "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261218",
+      "architecture": "x86_64",
+      "root_device": "/dev/sda1"
+    }
   },
   "eu-west-1": {
-    "controller_ami": "ami-06425da233ee9182e",
-    "runtime_ami": "ami-06425da233ee9182e"
+    "controller_ami": "ami-04f985f55f405866b",
+    "controller_image": {
+      "name": "al2023-ami-2023.12.20261204.0-kernel-6.1-x86_64",
+      "architecture": "x86_64",
+      "root_device": "/dev/xvda"
+    },
+    "runtime_ami": "ami-06425da233ee9182e",
+    "runtime_image": {
+      "name": "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261218",
+      "architecture": "x86_64",
+      "root_device": "/dev/sda1"
+    }
   }
 }

@@ -2,6 +2,7 @@ import io
 import json
 import os
 import re
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -10,13 +11,15 @@ from unittest.mock import Mock
 
 from fleet_host import Host
 from render import render
-from render_provisioner import GUIDED_TYPES, regional_catalog, template
+from render_provisioner import GUIDED_TYPES, load_regional_images, regional_catalog, template
 from test_provisioner import PINS, CleanupAws, policy_fixture, run_cleanup
 
 
-IMAGES = json.loads(Path(__file__).with_name("regional-images.json").read_text())
+IMAGES_FILE = Path(__file__).with_name("regional-images.json")
+IMAGES = json.loads(IMAGES_FILE.read_text())
+PROFILE_REVISION = "sha256:" + "b" * 64
 REGIONAL_PINS = {
-    "deployment": PINS["deployment"],
+    "deployment": {**PINS["deployment"], "profile_revision": PROFILE_REVISION},
     "controller_amis": {region: row["controller_ami"] for region, row in IMAGES.items()},
     "runtime_amis": {region: row["runtime_ami"] for region, row in IMAGES.items()},
 }
@@ -63,6 +66,7 @@ class RegionalReleaseTests(unittest.TestCase):
         self.assertEqual(set(catalog), set(IMAGES))
         for region in IMAGES:
             self.assertEqual(catalog[region]["runtime_ami"], IMAGES[region]["runtime_ami"])
+            self.assertEqual(catalog[region]["profile_revision"], PROFILE_REVISION)
         region = next(iter(IMAGES))
         for field in rates:
             incomplete = {key: value for key, value in rates.items() if key != field}
@@ -76,6 +80,61 @@ class RegionalReleaseTests(unittest.TestCase):
         types = {kind: "nested" for kind in GUIDED_TYPES}
         catalog = regional_catalog(module_prices(rates), REGIONAL_PINS, types)
         self.assertEqual(set(catalog), set(IMAGES))
+
+    def test_controller_images_match_the_startup_script_and_disk_map(self):
+        document = template_fixture()
+        launch = document["Resources"]["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
+        script = launch["UserData"]["Fn::Base64"]["Fn::Sub"]
+        script = script if isinstance(script, str) else script[0]
+        disk, = launch["BlockDeviceMappings"]
+        # Amazon Linux installs packages with dnf and boots from /dev/xvda.
+        # Ubuntu has neither, so its instance would never enroll.
+        self.assertIn("dnf install -y", script)
+        self.assertNotIn("apt-get", script)
+        ohio = render()["Mappings"]["ControllerImages"]
+        self.assertEqual(IMAGES["us-east-1"]["controller_ami"], ohio["us-east-1"]["ImageId"])
+        builds = set()
+        for region, row in IMAGES.items():
+            with self.subTest(region=region):
+                controller, runtime = row["controller_image"], row["runtime_image"]
+                self.assertRegex(controller["name"], r"^al2023-ami-2023\.[0-9.]+-kernel-[0-9.]+-x86_64$")
+                self.assertEqual(controller["root_device"], disk["DeviceName"])
+                self.assertEqual(controller["architecture"], "x86_64")
+                self.assertRegex(runtime["name"], r"^ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24\.04-amd64-server-[0-9]{8}$")
+                self.assertNotEqual(row["controller_ami"], row["runtime_ami"])
+                builds.add(controller["name"])
+        self.assertEqual(len(builds), 1)
+
+    def test_renderer_refuses_an_image_that_cannot_run_the_controller(self):
+        controller, runtime = load_regional_images(IMAGES_FILE)
+        self.assertEqual(controller, REGIONAL_PINS["controller_amis"])
+        self.assertEqual(runtime, REGIONAL_PINS["runtime_amis"])
+        row = IMAGES["eu-west-1"]
+        for broken in (
+            {**row, "controller_ami": row["runtime_ami"], "controller_image": row["runtime_image"]},
+            {**row, "controller_image": {**row["controller_image"], "root_device": "/dev/sda1"}},
+            {**row, "controller_image": {**row["controller_image"], "architecture": "arm64"}},
+            {**row, "runtime_ami": row["controller_ami"], "runtime_image": row["controller_image"]},
+            {key: value for key, value in row.items() if key != "controller_image"},
+        ):
+            with self.subTest(broken=broken), tempfile.TemporaryDirectory() as scratch:
+                path = Path(scratch) / "images.json"
+                path.write_text(json.dumps({**IMAGES, "eu-west-1": broken}))
+                with self.assertRaisesRegex(ValueError, "eu-west-1"):
+                    load_regional_images(path)
+
+    @unittest.skipUnless(os.environ.get("PPR_TEST_AWS_PROFILE"), "read-only AWS profile required")
+    def test_published_images_match_the_recorded_metadata(self):
+        for region, row in IMAGES.items():
+            for kind in ("controller", "runtime"):
+                with self.subTest(region=region, kind=kind):
+                    # Amazon also publishes the Canonical images under its owner alias.
+                    found, = json.loads(subprocess.check_output([
+                        "aws", "--profile", os.environ["PPR_TEST_AWS_PROFILE"], "--region", region, "--output", "json",
+                        "ec2", "describe-images", "--owners", "amazon", "--image-ids", row[kind + "_ami"]]))["Images"]
+                    self.assertEqual(found["State"], "available")
+                    self.assertEqual({"name": found["Name"], "architecture": found["Architecture"],
+                                      "root_device": found["RootDeviceName"]}, row[kind + "_image"])
 
     def test_cleanup_works_in_every_guided_region(self):
         for region in ("us-east-2", *IMAGES):

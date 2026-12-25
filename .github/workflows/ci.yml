@@ -16,6 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Lasdw6/Paperplanes
+          # Regional prices, not on runtime main yet. Pin the merged commit once they are.
           ref: dd915f4479b67495bc9a71347268fed8e6f24798
           path: pinned-runtime
           persist-credentials: false
