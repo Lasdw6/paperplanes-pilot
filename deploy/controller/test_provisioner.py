@@ -299,6 +299,20 @@ class CleanupAws:
         return [event[1] for event in self.events]
 
 
+def run_cleanup(fixture, output, *, abandoned=True, authorization=None, dig="/usr/bin/dig"):
+    if authorization is None:
+        authorization = {"abandoned": True, "abandonment_approved": True, "stack_arn": fixture.arn}
+    with (
+        patch("builtins.input", return_value=fixture.arn),
+        patch("delete_provisioner.aws", side_effect=fixture),
+        patch("delete_provisioner.shutil.which", return_value=dig),
+        patch("delete_provisioner.console_teardown_status", return_value=authorization),
+        patch("delete_provisioner.console_teardown", side_effect=fixture.console_clearance),
+        patch("delete_provisioner.assert_parent_delegation_removed", side_effect=fixture.authoritative),
+    ):
+        cleanup("fixture", fixture.arn, output, "https://console.example", "fixture", abandoned_fleet=abandoned)
+
+
 class ProvisionerTests(unittest.TestCase):
     def test_guided_limits_follow_the_reviewed_trust_for_both_instance_sizes(self):
         config = {key: "fixture" for key in (
@@ -1491,18 +1505,8 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn(b"add_header Cache-Control no-store always;", script)
         self.assertTrue(script.endswith(body))
 
-    def run_cleanup(self, fixture, output, *, abandoned=True, authorization=None, dig="/usr/bin/dig"):
-        if authorization is None:
-            authorization = {"abandoned": True, "abandonment_approved": True, "stack_arn": fixture.arn}
-        with (
-            patch("builtins.input", return_value=fixture.arn),
-            patch("delete_provisioner.aws", side_effect=fixture),
-            patch("delete_provisioner.shutil.which", return_value=dig),
-            patch("delete_provisioner.console_teardown_status", return_value=authorization),
-            patch("delete_provisioner.console_teardown", side_effect=fixture.console_clearance),
-            patch("delete_provisioner.assert_parent_delegation_removed", side_effect=fixture.authoritative),
-        ):
-            cleanup("fixture", fixture.arn, output, "https://console.example", "fixture", abandoned_fleet=abandoned)
+    def run_cleanup(self, *args, **options):
+        run_cleanup(*args, **options)
 
     def test_cleanup_progress_uses_stderr_and_preserves_the_stdout_prompt(self):
         fixture = CleanupAws()

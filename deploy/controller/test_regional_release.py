@@ -3,6 +3,7 @@ import json
 import os
 import re
 import tarfile
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
@@ -10,7 +11,7 @@ from unittest.mock import Mock
 from fleet_host import Host
 from render import render
 from render_provisioner import GUIDED_TYPES, regional_catalog, template
-from test_provisioner import PINS, policy_fixture
+from test_provisioner import PINS, CleanupAws, policy_fixture, run_cleanup
 
 
 IMAGES = json.loads(Path(__file__).with_name("regional-images.json").read_text())
@@ -75,6 +76,18 @@ class RegionalReleaseTests(unittest.TestCase):
         types = {kind: "nested" for kind in GUIDED_TYPES}
         catalog = regional_catalog(module_prices(rates), REGIONAL_PINS, types)
         self.assertEqual(set(catalog), set(IMAGES))
+
+    def test_cleanup_works_in_every_guided_region(self):
+        for region in ("us-east-2", *IMAGES):
+            fixture = type("RegionalCleanup", (CleanupAws,), {
+                "region": region, "arn": CleanupAws.arn.replace("us-east-2", region),
+                "cert": CleanupAws.cert.replace("us-east-2", region)})
+            for abandoned in (False, True):
+                with self.subTest(region=region, abandoned=abandoned), tempfile.TemporaryDirectory() as scratch:
+                    output = Path(scratch) / "audit.json"
+                    run_cleanup(fixture(), output, abandoned=abandoned)
+                    audit = json.loads(output.read_text())
+                    self.assertEqual((audit["region"], audit["abandoned_fleet"]), (region, abandoned))
 
     def test_legacy_templates_keep_existing_region_contract(self):
         legacy = template_fixture(PINS)

@@ -364,7 +364,7 @@ def journal_identities(reviewed, field, *, required):
 
 
 def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *, abandoned_fleet=False):
-    pattern = r"arn:aws:cloudformation:(us-east-[12]):([0-9]{12}):stack/(ppr-onboard-[0-9a-f-]{36})/[0-9a-f-]+"
+    pattern = r"arn:aws:cloudformation:([a-z]{2}-[a-z]+-[0-9]+):([0-9]{12}):stack/(ppr-onboard-[0-9a-f-]{36})/[0-9a-f-]+"
     match = re.fullmatch(pattern, stack_arn)
     if not match:
         raise ValueError("Select the exact ARN of a v2 connection stack.")
