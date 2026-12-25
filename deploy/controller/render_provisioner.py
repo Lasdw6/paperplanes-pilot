@@ -458,6 +458,49 @@ def transport_operations(policies):
     }
 
 
+GUIDED_TYPES = {"c8i.2xlarge", "c8i.4xlarge"}
+REGION_PATTERN = r"[a-z]{2}-[a-z]+-[0-9]+"
+GUIDED_RATES = ("gp3_gib_month", "nat_hour", "ipv4_hour", "alb_hour", "zone_month")
+
+
+def regional_images(pins):
+    controller = pins.get("controller_amis")
+    runtime = pins["runtime_amis"]
+    if (not isinstance(controller, dict) or not isinstance(runtime, dict) or not controller
+            or controller.keys() != runtime.keys()
+            or any(not re.fullmatch(REGION_PATTERN, region)
+                   or any(not isinstance(ami, str) or not re.fullmatch("ami-[a-f0-9]{17}", ami)
+                          for ami in (controller[region], runtime[region]))
+                   for region in controller)):
+        raise ValueError("configure matching controller and runtime AMI pins for each guided region")
+    return controller, runtime
+
+
+def regional_catalog(module_tar, pins, instance_types):
+    controller, runtime = regional_images(pins)
+    if (pins["deployment"]["purchase"] != "on-demand" or not GUIDED_TYPES.issubset(instance_types)
+            or any(mode != "nested" for mode in instance_types.values()) or pins["deployment"].get("host_count", 1) != 1):
+        raise ValueError("regional guided releases require one On-Demand host and both nested C8i sizes")
+    volume = pins["deployment"].get("sandbox_volume_gib", 128)
+    if type(volume) is not int or not 128 <= volume <= 16384:
+        raise ValueError("regional guided releases require a valid pinned sandbox volume size")
+    with tarfile.open(fileobj=io.BytesIO(module_tar)) as module:
+        prices = json.load(module.extractfile("deploy/terraform/aws/prices.json"))["regions"]
+    catalog = {}
+    for region in controller:
+        available = prices.get(region, {})
+        rates = {name: available.get(name) for name in GUIDED_RATES}
+        compute = {kind: available.get("instances", {}).get(kind, {}).get("on_demand")
+                   for kind in sorted({"t3.small", *instance_types})}
+        if any(type(price) not in (int, float) or not 0 < price < float("inf")
+               for price in (*rates.values(), *compute.values())):
+            raise ValueError(f"{region} is missing required On-Demand prices in the pinned runtime module")
+        catalog[region] = {"controller_ami": controller[region], "runtime_ami": runtime[region],
+                           "sandbox_volume_gib": volume, "instance_types": sorted(instance_types),
+                           "prices": {**rates, "on_demand": compute}}
+    return catalog
+
+
 def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN):
     private = pins.get("test_private_endpoint")
     url = urlsplit(bundle_url)
@@ -508,7 +551,17 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         ]},
         "AssertDescription": "Supply a Route 53 public zone ID only for the BYO endpoint.",
     }]}
-    result["Mappings"]["RuntimeImages"] = {region: {"ImageId": ami} for region, ami in pins["runtime_amis"].items()}
+    runtime_amis = pins["runtime_amis"]
+    if "controller_amis" in pins:
+        controller_amis, runtime_amis = regional_images(pins)
+        result["Mappings"]["ControllerImages"] = {region: {"ImageId": ami} for region, ami in controller_amis.items()}
+        regions = sorted(controller_amis)
+        result["Parameters"]["ExpectedRegion"] = {"Type": "String", "AllowedValues": regions}
+        result["Parameters"]["RuntimeZones"]["AllowedPattern"] = r"(" + "|".join(regions) + r")[a-z],\1[a-z]"
+        result["Resources"]["ManagementSubnet"]["Properties"]["AvailabilityZone"] = {
+            "Fn::Select": [0, {"Fn::Split": [",", ref("RuntimeZones")]}],
+        }
+    result["Mappings"]["RuntimeImages"] = {region: {"ImageId": ami} for region, ami in runtime_amis.items()}
     result["Mappings"]["RuntimeTypes"] = {kind: {"Virtualization": mode} for kind, mode in instance_types.items()}
     resources = result["Resources"]
     resources["ControllerAuditLog"] = resource("Logs::LogGroup", LogGroupName=sub("/paperplanes/${AWS::StackName}/audit"),
@@ -620,7 +673,12 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     if private:
         result["Parameters"]["RuntimeHostname"] = {"Type": "String", "AllowedValues": [private["hostname"]]}
         result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "private", "AllowedValues": ["private"]}
-        result["Parameters"]["RuntimeZones"]["AllowedPattern"] = "us-east-2[a-z]"
+        test_region = private.get("region", "us-east-2")
+        if "controller_amis" in pins:
+            if test_region not in runtime_amis:
+                raise ValueError("pin both AMIs in the private acceptance region")
+            result["Parameters"]["ExpectedRegion"]["AllowedValues"] = [test_region]
+        result["Parameters"]["RuntimeZones"]["AllowedPattern"] = test_region + "[a-z]"
         del result["Parameters"]["PublicZoneId"]
         result["Parameters"]["RuntimeInstanceType"]["AllowedValues"] = ["c8i.2xlarge"]
         del result["Rules"]["Endpoint"], result["Conditions"], resources["ManagedRuntimeZone"]
@@ -655,6 +713,7 @@ def main():
     parser.add_argument("--runtime-tree", type=Path, required=True)
     parser.add_argument("--runtime-commit", required=True)
     parser.add_argument("--release-pins", type=Path, required=True)
+    parser.add_argument("--regional-images", type=Path, help="JSON mapping guided regions to reviewed controller and runtime AMIs")
     parser.add_argument("--release-signing-key", action="append", type=Path, required=True,
                         help="Release-signing public key in DER SPKI format (repeat to add a key)")
     parser.add_argument("--session-plugin-rpm", type=Path, required=True)
@@ -664,6 +723,7 @@ def main():
     parser.add_argument("--test-gateway-ca", type=Path)
     parser.add_argument("--test-private-runtime-certificate", type=Path)
     parser.add_argument("--test-run")
+    parser.add_argument("--test-region", default="us-east-2", help="AWS region for a private acceptance template")
     parser.add_argument("--publish-template", metavar="s3://BUCKET/KEY")
     args = parser.parse_args()
     ca = None
@@ -674,6 +734,14 @@ def main():
         if len(ca) > 16_384 or not re.fullmatch(rb"(?:-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*)+", ca):
             parser.error("use a PEM bundle containing only CA certificates")
     pins = json.loads(args.release_pins.read_bytes()) | {"module_commit": args.runtime_commit}
+    if args.regional_images:
+        try:
+            images = json.loads(args.regional_images.read_bytes())
+            pins["controller_amis"] = {region: entry["controller_ami"] for region, entry in images.items()}
+            pins["runtime_amis"] = {region: entry["runtime_ami"] for region, entry in images.items()}
+            regional_images(pins)
+        except (AttributeError, KeyError, OSError, TypeError, ValueError) as error:
+            parser.error(f"invalid regional images: {error}")
     try:
         pins["release_signing_keys"] = release_signing_keys(args.release_signing_key)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -709,14 +777,16 @@ def main():
                 or pins["deployment"]["purchase"] != "on-demand"
                 or pins["deployment"]["instance_type"] not in {"c8i.2xlarge", "c8i.4xlarge"}
                 or "c8i.2xlarge" not in pins.get("instance_types", {"c8i.2xlarge": "nested"})
-                or "us-east-2" not in pins["runtime_amis"]):
-            parser.error("private acceptance needs a run ID, a separate gateway CA, a runtime certificate and Ohio On-Demand pins")
+                or not re.fullmatch(REGION_PATTERN, args.test_region)
+                or args.test_region not in pins["runtime_amis"]
+                or (args.test_region != "us-east-2" and "controller_amis" not in pins)):
+            parser.error("private acceptance needs a run ID, a separate gateway CA, a runtime certificate and regional On-Demand pins")
         hostname = f"runtime.{args.test_run}.test"
         subprocess.run(["openssl", "verify", "-CAfile", str(args.test_gateway_ca), "-verify_hostname", hostname,
                         str(args.test_private_runtime_certificate)], check=True)
         runtime_certificate = args.test_private_runtime_certificate.read_bytes()
         pins["test_private_endpoint"] = {"hostname": hostname, "key_parameter": f"/paperplanes/acceptance/{args.test_run}/tls-key",
-                                         "tag": args.test_run}
+                                         "tag": args.test_run, "region": args.test_region}
         module = with_private_test_endpoint(module, args.test_run)
     else:
         module = with_public_readiness(module)
@@ -726,7 +796,16 @@ def main():
     payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate)
     manifest = template(runtime_policies, pins, args.bundle_url, sha256(payload).hexdigest(), len(payload), args.test_origin)
     output = args.output_dir / "controller.json"
+    catalog = None
+    if "controller_amis" in pins and runtime_certificate is None:
+        types = {kind: item["Virtualization"] for kind, item in manifest["Mappings"]["RuntimeTypes"].items()}
+        catalog = regional_catalog(module, pins, types)
     output.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
+    if catalog is not None:
+        checksum = sha256(output.read_bytes()).hexdigest()
+        release = {region: {**entry, "template_sha256": checksum} for region, entry in catalog.items()}
+        (args.output_dir / "regional-release.json").write_text(json.dumps(release, indent=2) + "\n",
+                                                              encoding="utf-8", newline="\n")
     if args.publish_template:
         target = urlsplit(args.publish_template)
         if target.scheme != "s3" or not target.netloc or not target.path.strip("/") or target.query or target.fragment:

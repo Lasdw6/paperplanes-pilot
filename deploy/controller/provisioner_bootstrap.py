@@ -198,6 +198,7 @@ def configure_installation(config, bundle, pins, aws_home):
         "controller_cert": str(CONF / "pilot-client.pem"), "controller_key": str(CONF / "pilot-client.key"),
         "trust_file": str(link_trust), "trust_sha256": config["host_trust_sha256"],
         "spot_ceiling_hourly_usd": pins.get("spot_ceiling_hourly_usd"),
+        **({"single_zone_runtime": True} if "controller_amis" in pins else {}),
     }
     if private:
         document["test_runtime_key_parameter"] = private["key_parameter"]

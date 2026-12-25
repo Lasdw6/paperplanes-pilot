@@ -1,0 +1,14 @@
+{
+  "us-east-1": {
+    "controller_ami": "ami-0bc61800db4b2b4d5",
+    "runtime_ami": "ami-0bc61800db4b2b4d5"
+  },
+  "us-west-2": {
+    "controller_ami": "ami-067ddc9d55ff2e625",
+    "runtime_ami": "ami-067ddc9d55ff2e625"
+  },
+  "eu-west-1": {
+    "controller_ami": "ami-06425da233ee9182e",
+    "runtime_ami": "ami-06425da233ee9182e"
+  }
+}

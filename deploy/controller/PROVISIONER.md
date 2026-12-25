@@ -442,6 +442,18 @@ verified public release assets.
 | `--runtime-commit` | The full reviewed runtime module commit containing `deploy/terraform/aws`. Use the selected public runtime tag commit when reviewing the module as shipped. |
 | `--bundle-url` | The publication URL for the exact rendered bundle |
 
+For the regional guided release, pass `--regional-images deploy/controller/regional-images.json`.
+The listed controller and runtime IDs both use the Canonical Ubuntu 24.04
+amd64 HVM gp3 image series `20261218` from the
+[Canonical image catalog](https://cloud-images.ubuntu.com/releases/streams/v1/com.ubuntu.cloud:released:aws.json).
+The release bundle uses the pinned runtime's regional pricing and still installs
+the same signed runtime disk and kernel artifacts over HTTPS. An EC2 AMI copy
+is unnecessary. The renderer emits `regional-release.json` only for the public
+regional template. Add the versioned controller and connection template URLs
+from each region to that manifest before enabling the region in the Console.
+Use a content-addressed key ending in `/<template_sha256>/controller.json` for
+the controller template. Keep the Ohio and earlier template URLs pinned.
+
 Carry forward the reviewed `runtime_amis`, `profile_ref`, `starter_profile`,
 `deployment.profile_revision` and `deployment.build_digest` when their
 inputs still match the new release. Re-verify any regenerated inputs. The

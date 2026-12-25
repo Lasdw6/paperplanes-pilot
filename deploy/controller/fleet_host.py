@@ -105,7 +105,10 @@ class Host:
             raise ValueError('the reviewed zones are not distinct and available')
         offering = self.aws('ec2', 'describe-instance-type-offerings', '--location-type', 'availability-zone',
                             '--filters', 'Name=instance-type,Values=' + kind)['InstanceTypeOfferings']
-        if not set(zones).issubset(row['Location'] for row in offering):
+        # The guided regional module fixes its one runtime host in the first AZ.
+        # A secondary AZ still needs a subnet for the public load balancer.
+        host_zones = zones[:1] if self.config.get('single_zone_runtime') else zones
+        if not set(host_zones).issubset(row['Location'] for row in offering):
             raise ValueError('reviewed instance type unavailable in a selected zone')
         market = self.deployment['purchase']
         if market == 'spot':
