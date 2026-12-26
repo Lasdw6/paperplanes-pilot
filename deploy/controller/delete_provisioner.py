@@ -422,9 +422,10 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             if not networks:
                 raise
             flags = " ".join(f"--unrelated-vpc {vpc}" for vpc in [*sorted(unrelated_vpcs), *networks])
-            raise ValueError(f"{error}\n\nThe records don't show who created {', '.join(networks)}. It uses this server's address "
-                             "range. Check it in AWS. Delete it if this server created it. If it belongs to something else, "
-                             f"rerun the same command with {flags}") from error
+            raise ValueError(f"Check {', '.join(networks)} in AWS first. It uses this server's address range, and the records don't "
+                             f"show who created it.\n- If it belongs to something else, delete nothing in it. Rerun the same command "
+                             f"with {flags}\n- If this server created it, delete it and everything listed in it. AWS keeps and bills an "
+                             f"Elastic IP after its NAT gateway is deleted, so release each eipalloc ID too.\n\n{error}") from error
 
     try:
         resources = stack_resources(call, stack_arn)

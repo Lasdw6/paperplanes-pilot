@@ -2396,7 +2396,7 @@ except KeyboardInterrupt:
                     with self.assertRaises(ValueError) as error:
                         self.run_cleanup(fixture, output, abandoned=abandoned)
                     self.assertIn("nat-0a0a0a0a0a0a0a0a0", str(error.exception))
-                    self.assertIn(f"rerun the same command with --unrelated-vpc {vpc}", str(error.exception))
+                    self.assertIn(f"Rerun the same command with --unrelated-vpc {vpc}\n", str(error.exception))
                     self.assertFalse(output.exists())
                     self.assertNotIn("stop-instances", fixture.actions())
                     self.run_cleanup(fixture, output, abandoned=abandoned, unrelated={vpc})

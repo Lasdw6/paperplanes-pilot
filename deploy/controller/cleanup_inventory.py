@@ -673,6 +673,6 @@ def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_
                                  owned, unavailable or ["installation records in S3" if incomplete else "required AWS lookups"],
                                  unattributed)
     if remaining:
-        raise RemainingResources("Review and remove these remaining runtime resources before cleanup:\n" + "\n".join(remaining),
+        raise RemainingResources("Review these resources before cleanup:\n" + "\n".join(remaining),
                                  owned, unattributed=unattributed)
     return attachments

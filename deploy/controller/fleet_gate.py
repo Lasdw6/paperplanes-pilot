@@ -49,11 +49,14 @@ def teardown_finding(error, deleted):
     detail = "AWS deleted every resource in the plan." if deleted else "The removal in AWS is not complete."
     remaining, unavailable, unattributed = (error.remaining, error.unavailable, error.unattributed) if isinstance(
         error, RemainingResources) else ((), (), ())
+    # Name the network first, so a long list can't leave it out.
+    unattributed = sorted(unattributed, key=lambda item: not item.startswith("vpc-"))
     if remaining:
         detail += f" Still in AWS: {listed(remaining)}."
     if unattributed:
         detail += (f" Might be from this server: {listed(unattributed)}. This network uses the server's address range, and the "
-                   "server's records don't show who created it. Check it in AWS before deleting anything.")
+                   "server's records don't show who created it. Check it in AWS before deleting anything. If it belongs to "
+                   "something else, choose Take over AWS cleanup on the server's page.")
     if unavailable:
         detail += f" Some checks for anything left behind did not finish: {listed(unavailable)}."
     if not remaining and not unavailable and not unattributed:
@@ -1062,19 +1065,41 @@ class Gate:
                 incomplete = str(error) if type(error) is ValueError else "AWS backend versions could not be verified."
             attachments = assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,
                                                  stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete,
-                                                 creation_finished=not self.unfinished_apply())
+                                                 creation_finished=self.every_apply_finished())
             if backend_versions(call, state["bucket"], account, prefix=prefix) != versions:
                 raise ValueError("The S3 backend changed during live fleet inventory.")
             return attachments
 
-    def unfinished_apply(self):
-        """Whether an apply started here without reaching its handoff, so state may miss what it created."""
+    def every_apply_finished(self):
+        """Whether the records here prove that no apply stopped partway, so state names all that was created.
+
+        A handoff is no proof. Reconciling can write one from whatever state an interrupted apply saved.
+        """
+        finished = False
         for dispatch in self.private.glob("*/dispatch.json"):
-            operation = dispatch.parent
-            if (json.loads(read(operation / "prepared.json"))["action"] == "apply"
-                    and not (operation / "apply-complete.json").exists() and not (operation / "handoff.json").exists()):
-                return True
-        return False
+            complete = dispatch.with_name("apply-complete.json")
+            if json.loads(read(dispatch.with_name("prepared.json")))["action"] != "apply":
+                continue
+            if not complete.exists() or read(complete) != read(dispatch):
+                return False
+            finished = True
+        return finished
+
+    def newest_waiting_check(self, frame, operation):
+        """The latest owner request that a check starting now will answer. An older request can run it first."""
+        if not hasattr(self, "inbox"):
+            return None
+        for path in sorted(self.inbox.glob(f"{operation.name}.reconcile-*.json"),
+                           key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True):
+            try:
+                request = read_request(path, self.config)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue  # The inbox loop rejects it.
+            check = request["command"]["check_id"]
+            if request["revision_sha256"] == frame["revision_sha256"] and not any(
+                    (operation / f"{mark}-{check}").exists() for mark in ("checked", "ack")):
+                return check
+        return None
 
     def complete_approved_teardown(self, frame, operation, env=None):
         original = self.approved_teardown(operation)
@@ -1086,10 +1111,7 @@ class Gate:
         if any(time.time() < self.completion_retry(operation, command)["after"] for command in ("verify-empty", "teardown-complete")):
             return False
 
-        # An older request can run this check first. The result answers the newest owner request that was already waiting.
-        waiting = self.inbox.glob(f"{operation.name}.reconcile-*.json") if hasattr(self, "inbox") else ()
-        newest = max(waiting, key=lambda path: (path.stat().st_mtime_ns, path.name), default=None)
-        asked = newest.stem.partition(".reconcile-")[2] if newest else None
+        asked = self.newest_waiting_check(frame, operation)
 
         def inconclusive(error, deleted=False):
             return self.defer_completion(frame, operation, "verify-empty", error, "verify_empty_inconclusive",

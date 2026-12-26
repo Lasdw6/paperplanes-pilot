@@ -1465,11 +1465,14 @@ class GateTests(unittest.TestCase):
                     if moment == 145:
                         # The owner asks for a check. The older request still runs first and must answer it.
                         check = "11111111-1111-4111-8111-111111111111"
-                        (gate.inbox / f"{operation.name}.reconcile-{check}.json").write_text("{}")
-                        # An earlier request can have an ID that sorts last.
-                        earlier = gate.inbox / f"{operation.name}.reconcile-99999999-9999-4999-8999-999999999999.json"
-                        earlier.write_text("{}")
-                        os.utime(earlier, (1, 1))
+                        # An earlier request can have an ID that sorts last, and a newer one can be for another plan.
+                        for number, (asked, revision) in enumerate(((("9" * 8 + "-9999-4999-8999-" + "9" * 12), frame["revision_sha256"]),
+                                                                    (check, frame["revision_sha256"]),
+                                                                    ("22222222-2222-4222-8222-222222222222", "f" * 64)), 1):
+                            path = gate.inbox / f"{operation.name}.reconcile-{asked}.json"
+                            path.write_text(encoded({**frame, "revision_sha256": revision,
+                                                     "command": {"kind": "reconcile", "check_id": asked}}))
+                            os.utime(path, (number, number))
                     gate.process_inbox(request)
                     self.assertTrue(request.exists(), "the check is still pending")
                     saved = read(retry)
@@ -1485,7 +1488,7 @@ class GateTests(unittest.TestCase):
             gate.prepare.assert_called_once()
             self.assertFalse(retry.exists())
 
-    def test_unfinished_apply_leaves_the_records_in_doubt(self):
+    def test_only_completed_applies_prove_that_records_name_everything(self):
         with tempfile.TemporaryDirectory() as scratch:
             gate = Gate.__new__(Gate)
             gate.private = Path(scratch)
@@ -1495,13 +1498,19 @@ class GateTests(unittest.TestCase):
                 write(gate.private / name / "prepared.json", encoded({"action": action}))
                 write(gate.private / name / "dispatch.json", "digest")
 
-            self.assertFalse(gate.unfinished_apply())
+            self.assertFalse(gate.every_apply_finished(), "missing records prove nothing")
             started("teardown", "teardown")
-            self.assertFalse(gate.unfinished_apply())
+            self.assertFalse(gate.every_apply_finished())
             started("apply", "apply")
-            self.assertTrue(gate.unfinished_apply())
+            self.assertFalse(gate.every_apply_finished())
             write(gate.private / "apply" / "handoff.json", {})
-            self.assertFalse(gate.unfinished_apply())
+            self.assertFalse(gate.every_apply_finished(), "reconciling can write a handoff after an interrupted apply")
+            write(gate.private / "apply" / "apply-complete.json", "older digest")
+            self.assertFalse(gate.every_apply_finished())
+            write(gate.private / "apply" / "apply-complete.json", "digest")
+            self.assertTrue(gate.every_apply_finished())
+            started("second", "apply")
+            self.assertFalse(gate.every_apply_finished())
 
     def test_teardown_finding_names_what_is_left_or_could_not_be_checked(self):
         left = RemainingResources("left", ["vpc-1", *[f"eni-{n}" for n in range(9)]])
@@ -1512,10 +1521,11 @@ class GateTests(unittest.TestCase):
         self.assertEqual(code, "unverified")
         self.assertIn("did not finish: deployment tags.", detail)
         self.assertNotIn("Still in AWS", detail)
-        code, detail = teardown_finding(RemainingResources("doubt", unattributed=["nat-1", "vpc-1"]), True)
+        code, detail = teardown_finding(RemainingResources("doubt", unattributed=[*(f"eni-{n}" for n in range(6)), "vpc-1"]), True)
         self.assertEqual(code, "unverified")
-        self.assertIn("Might be from this server: nat-1, vpc-1.", detail)
+        self.assertIn("Might be from this server: vpc-1, eni-0,", detail)
         self.assertIn("before deleting anything", detail)
+        self.assertIn("Take over AWS cleanup", detail)
         self.assertNotIn("Still in AWS", detail)
         for error in (ValueError("secret detail"), OSError("socket")):
             code, detail = teardown_finding(error, True)
