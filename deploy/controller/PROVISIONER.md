@@ -69,6 +69,22 @@ verified only when the results match the approved mode. Resumed verification
 always rechecks the endpoint. It reuses the sandbox check only for the same
 approved plan and mode, for up to two minutes.
 
+A controller with a compatible module also reports
+`supported.sandbox_internet_toggle`. Its initial Terraform plan includes the
+host transport and public listener guard in both modes. The installation's
+approved launch manifest records that it supports live changes. The controller
+prepares each later firewall plan against that verified installation, checks the
+owner's passkey against the exact plan bytes, and uses its pinned host identity
+to apply the change over the existing private management connection. The host
+blocks forwarding for existing and new guests together. The controller records
+success only after the guest canary checks the requested mode. Earlier hosts
+keep their original mode and lack the installed firewall control.
+
+The Console with migration 077 must be ready before a controller sends the new
+launch manifest field. Build the controller against the compatible Terraform
+module and a pinned runtime and guest image that support the guarded Internet
+profile. The configuration changes use the existing Pilot fleet transport.
+
 An EC2 dry run confirms tag-scoped VPC authorization. EC2 offering and Service
 Quotas checks confirm the configured type and available regional vCPU quota.
 Offerings confirm that a type is sold in an AZ. They cannot guarantee available

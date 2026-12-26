@@ -180,6 +180,7 @@ def configure_installation(config, bundle, pins, aws_home):
         "host_id": name, "profile_ref": pins["profile_ref"], "starter_profile": pins["starter_profile"],
         "module_commit": pins["module_commit"], "bundled_module": True, "python": "/usr/bin/python3.12",
         "sandbox_internet": pins.get("sandbox_internet") is True,
+        "sandbox_internet_toggle": pins.get("sandbox_internet_toggle") is True,
         "teardown_parameter": config["teardown_parameter"],
         "deployment": deployment, "authority": authority, "aws_home": str(aws_home), "passkeys": str(passkeys),
         "host_helper": str(LIB / "fleet_host.py"),

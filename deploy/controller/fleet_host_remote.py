@@ -436,7 +436,7 @@ def smoke(document):
         raise ValueError('unsupported sandbox internet mode')
     if document.get('public_probe_verified') is not True:
         check_endpoint(document)
-    marker = ROOT / 'probe.json'
+    marker = ROOT / (f'guest-access-{operation}.json' if document.get('managed_guest_egress') else 'probe.json')
     outcome = json.loads(marker.read_text()) if marker.exists() else None
     if outcome and outcome['operation_id'] != operation:
         raise ValueError('sandbox probe belongs to a different operation')
@@ -494,6 +494,64 @@ def smoke(document):
     return {'verified': True, 'seconds': outcome['seconds']}
 
 
+INTERNET_CONTROL = '/usr/local/sbin/paperplanes-sandbox-internet'
+INTERNET_STATE = Path('/var/lib/paperplanes-bootstrap/sandbox-internet')
+
+
+def internet_requirements(document, mode):
+    # The extra host-level policy can only expose the managed Internet
+    # profile. The runtime still owns and installs its per-guest policy.
+    profile = json.loads(Path('/etc/paperplanes/profiles/agent.json').read_text())
+    if profile.get('egress') != {'mode': 'internet', 'allowlist': []}:
+        raise ValueError('managed sandbox internet profile unavailable')
+    command('systemctl', 'is-active', 'paperplanes-node.service')
+    command('nft', 'list', 'chain', 'inet', 'paperplanes_host', 'forward')
+    command(INTERNET_CONTROL, 'confirm', mode)
+    if document['endpoint_mode'] == 'public':
+        opener = build_opener(NoRedirects(), ProxyHandler({}))
+        try:
+            opener.open(document['data_origin'] + '/data/v1/fleet-readiness/managed-egress', timeout=5).close()
+        except HTTPError as error:
+            with error:
+                if error.code == 403:
+                    return
+            raise
+        raise ValueError('public endpoint guard is not active')
+
+
+def change_internet(document):
+    target = {'internet': 'on', 'runtime-profile': 'off'}[document['guest_egress']]
+    previous = INTERNET_STATE.read_text().strip() if INTERNET_STATE.exists() else 'off'
+    if previous not in {'on', 'off'} or document.get('managed_guest_egress') is not True:
+        raise ValueError('managed sandbox internet unavailable')
+    if target == 'on':
+        # Check the existing host policy and public endpoint firewall before
+        # widening forwarding. The Off path can always close forwarding.
+        try:
+            command(INTERNET_CONTROL, 'confirm', 'off')
+            active = 'off'
+        except subprocess.CalledProcessError:
+            active = 'on'
+        internet_requirements(document, active)
+    try:
+        if target == 'on':
+            command(INTERNET_CONTROL, 'set', 'on')
+        else:
+            command(INTERNET_CONTROL, 'close')
+        result = smoke(document)
+        if result.get('verified') is True:
+            command(INTERNET_CONTROL, 'commit', target)
+            return result
+        if target == 'on' and previous == 'on':
+            # A retry may arrive after the host committed a successful change
+            # and lost its reply. The canary error alone proves no current mode.
+            return {'verified': False}
+        return result
+    finally:
+        if target == 'on' and (not INTERNET_STATE.exists() or INTERNET_STATE.read_text().strip() != 'on'):
+            command(INTERNET_CONTROL, 'close')
+
+
 def main():
     os.umask(0o077)
     action = sys.argv[1]
@@ -505,6 +563,13 @@ def main():
         return
     elif action == 'public-probe-stop':
         public_probe_path(document).unlink(missing_ok=True)
+    elif action == 'internet-close':
+        if document.get('managed_guest_egress') is not True or document.get('guest_egress') != 'runtime-profile':
+            raise ValueError('expected a managed Off operation')
+        command(INTERNET_CONTROL, 'close')
+    elif action == 'internet-apply':
+        print(json.dumps(change_internet(document)))
+        return
     elif action == 'probe':
         print(json.dumps(smoke(document)))
         return

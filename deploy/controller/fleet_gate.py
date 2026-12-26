@@ -160,6 +160,8 @@ def deployment_for(revision, config):
             endpoint["domain"] != local["endpoint"]["hostname"]
             or endpoint.get("certificateArn") != local["endpoint"].get("public_certificate_arn")):
         raise ValueError("endpoint differs")
+    if config.get("sandbox_internet_toggle") is True:
+        local = local | {"managed_guest_egress": True}
     return {"deployment": local}
 
 
@@ -654,6 +656,46 @@ class Gate:
                 or any((target["address"], target["id"]) not in allowed for target in candidate["delete_targets"])):
             raise ValueError("residual plan did not match the original approved teardown")
 
+    def internet_plan(self, frame, operation, revision):
+        settings = revision["sandbox_internet_change"]
+        source = str(uuid.UUID(settings["source_operation"]))
+        expires = settings["expires_at_ms"]
+        original = self.private / source
+        handoff = read(original / "handoff.json")
+        if (self.config.get("sandbox_internet_toggle") is not True
+                or set(revision) != {"sandbox_internet_change"}
+                or type(settings["enabled"]) is not bool or type(expires) is not int
+                or not time.time() * 1000 < expires <= time.time() * 1000 + 300_000
+                or handoff["pilot_host_id"] != self.config["host_id"]
+                or handoff["network"].get("managed_guest_egress") is not True
+                or read(original / "verify-progress.json").get("smoke") is not True):
+            raise ValueError("settings require a verified compatible installation")
+        exact = encoded({
+            "format": "paperplanes.sandbox-internet.v1", "action": "apply",
+            "account_id": frame["account_id"], "pilot_id": frame["pilot_id"],
+            "operation_id": frame["operation_id"], "revision_sha256": frame["revision_sha256"],
+            "host_id": self.config["host_id"], "source_operation": source,
+            "enabled": settings["enabled"], "expires_at_ms": expires,
+        })
+        write(operation / "prepared.json", exact)
+        self.emit(frame, "prepared", exact)
+        return True
+
+    def apply_internet(self, frame, operation, exact):
+        manifest = json.loads(exact)
+        if (self.config.get("sandbox_internet_toggle") is not True
+                or manifest["revision_sha256"] != frame["revision_sha256"]
+                or manifest["operation_id"] != operation.name
+                or manifest["host_id"] != self.config["host_id"]
+                or read(operation / "internet-dispatch.json") != digest(exact)):
+            raise ValueError("settings execution did not match its approval")
+        request = operation / "internet-request.json"
+        write(request, {**manifest, "manifest_sha256": digest(exact)})
+        self.emit(frame, "verifying")
+        self.hook("internet-apply", request)
+        self.emit(frame, "verified")
+        return True
+
     def prepare(self, frame, operation):
         command = frame["command"]
         recovery = command.get("recovery") is True
@@ -674,6 +716,10 @@ class Gate:
             generation = self.current["sequence"] if self.current else 1
             self.onboarding_time(frame, "preparing", generation=generation)
         revision = json.loads(revision_json)
+        if "sandbox_internet_change" in revision:
+            if action != "apply" or recovery:
+                raise ValueError("settings require a fresh apply plan")
+            return self.internet_plan(frame, operation, revision)
         deployment = deployment_for(revision, self.config)
         if self.config.get("aws_guard"):
             (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
@@ -742,6 +788,7 @@ class Gate:
                 "plan_sha256": summary["plan_sha256"], "deployment_sha256": summary["deployment_sha256"],
                 "receipt_sha256": digest(plan_receipt.read_bytes()) if action == "teardown" else None,
                 **({"host_instance_id": host_instance_id} if action == "teardown" else {}),
+                **({"managed_guest_egress": True} if action == "apply" and deployment["deployment"].get("managed_guest_egress") else {}),
                 "delete_targets": targets, "changes": changes, "state_lineage": lineage, "state_serial": serial,
                 "canary": "create-exec-cleanup-one" if action == "apply" else None,
                 "monthly_limit_cents": cents,
@@ -844,6 +891,10 @@ class Gate:
             return True
         if not self.verify_execute_approvals(frame, operation, exact, manifest, command):
             return False
+        if manifest.get("format") == "paperplanes.sandbox-internet.v1":
+            write(operation / "internet-dispatch.json", digest(exact))
+            self.emit(frame, "applying")
+            return self.apply_internet(frame, operation, exact)
         receipt = operation / "receipt.json"
         tfvars = operation / "deployment.tfvars.json"
         action = manifest["action"]
@@ -970,7 +1021,9 @@ class Gate:
             prepared = json.loads(exact)
             output = json.loads(self.terraform(env, "output", "-json", "handoff"))
             approved = read(tfvars).get("deployment", {}).get("guest_egress", "runtime-profile")
-            if output.get("network", {}).get("guest_egress", "runtime-profile") != approved:
+            network = output.get("network", {})
+            if (network.get("guest_egress", "runtime-profile") != approved
+                    or bool(network.get("managed_guest_egress")) != bool(prepared.get("managed_guest_egress"))):
                 raise SandboxInternetCheckError("Host egress did not match the approved AWS plan.")
             write(handoff, {**output,
                             "pilot_host_id": self.config["host_id"], "operation_id": operation.name,
@@ -1152,6 +1205,15 @@ class Gate:
         self.hook("verify-enrollment", handoff)
         self.emit(frame, "verified")
 
+    def busy_for_prepare(self, prior):
+        if not prior or prior["phase"] not in ACTIVE:
+            return False
+        if prior["phase"] == "prepared" and prior.get("manifest"):
+            manifest = json.loads(prior["manifest"])
+            if manifest.get("format") == "paperplanes.sandbox-internet.v1":
+                return manifest["expires_at_ms"] > time.time() * 1000
+        return True
+
     def step(self, frame):
         operation = self.private / frame["operation_id"]
         command = frame["command"]
@@ -1160,7 +1222,7 @@ class Gate:
         recovery_prepare = kind == "prepare" and command.get("recovery") is True
         durable_result = kind == "reconcile" and command.get("durable_result") is True
         if kind == "prepare":
-            if not recovery_prepare and ((prior and prior["phase"] in ACTIVE) or operation.exists()):
+            if not recovery_prepare and (operation.exists() or self.busy_for_prepare(prior)):
                 return True
             if recovery_prepare and prior and prior["phase"] == "empty" and prior["operation_id"] == frame["operation_id"]:
                 return True
@@ -1274,6 +1336,12 @@ class Gate:
         if not self.current or self.current["phase"] != "verifying":
             return
         operation = self.private / self.current["operation_id"]
+        if (operation / "internet-dispatch.json").exists():
+            try:
+                self.apply_internet(self.current, operation, read(operation / "prepared.json"))
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                self.emit(self.current, "recovery_required")
+            return
         handoff = operation / "handoff.json"
         if not handoff.exists():
             self.emit(self.current, "recovery_required")
@@ -1296,6 +1364,9 @@ class Gate:
     def resume_applying(self):
         operation = self.private / self.current["operation_id"]
         try:
+            if (operation / "internet-dispatch.json").exists():
+                self.emit(self.current, "verifying")
+                return
             if not (operation / "handoff.json").exists():
                 completed = operation / "apply-complete.json"
                 exact = read(operation / "prepared.json")

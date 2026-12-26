@@ -714,6 +714,9 @@ def main():
         parser.error("the runtime release requires a full commit pin")
     profile = subprocess.check_output(["git", "-C", str(args.runtime_tree), "show", runtime["commit"] + ":profiles/agent.json"])
     pins["sandbox_internet"] = supports_sandbox_internet(module, args.runtime_tree, runtime["commit"])
+    with tarfile.open(fileobj=io.BytesIO(module)) as bundle:
+        pins["sandbox_internet_toggle"] = pins["sandbox_internet"] and (
+            "deploy/terraform/aws/host/sandbox-internet.sh" in bundle.getnames())
     module = with_small_profile(module, profile)
     runtime_certificate = None
     if args.test_private_runtime_certificate or args.test_run:

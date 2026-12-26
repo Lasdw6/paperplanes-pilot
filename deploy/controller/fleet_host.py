@@ -86,7 +86,16 @@ class Host:
         return instance
 
     def preflight(self, document):
-        if document['deployment'] != self.deployment:
+        # These two properties are selected by the reviewed fleet revision.
+        reviewed = dict(document['deployment'])
+        if self.gate.get('sandbox_internet') is True and reviewed.get('guest_egress') == 'internet':
+            if 'guest_egress' in self.deployment:
+                reviewed['guest_egress'] = self.deployment['guest_egress']
+            else:
+                reviewed.pop('guest_egress')
+        if self.gate.get('sandbox_internet_toggle') is True and reviewed.get('managed_guest_egress') is True:
+            reviewed.pop('managed_guest_egress')
+        if reviewed != self.deployment:
             raise ValueError('preflight does not match independently pinned deployment')
         if self.deployment["endpoint"].get("managed_public_zone"):
             check_delegation(zone_report(self), run)
@@ -302,6 +311,9 @@ class Host:
                  'endpoint_mode': handoff['endpoint']['mode'], 'trust_ca': tls and tls['trust_ca'],
                  'guest_egress': handoff.get('network', {}).get('guest_egress', 'runtime-profile'),
                  'manifest_sha256': handoff['manifest_sha256']}
+        managed_egress = handoff.get('network', {}).get('managed_guest_egress') is True
+        if managed_egress:
+            probe['managed_guest_egress'] = True
         started = time.monotonic()
         enrollment_path = operation_dir / 'enrollment-response.json'
         bootstrap_path = operation_dir / 'bootstrap.json'
@@ -358,7 +370,14 @@ class Host:
         self.retry(lambda: self.api('status', context)['verified'])
         # Check the endpoint on every resume. Only the host-side canary
         # result may be reused, and the host checks its plan and age.
-        if probe['endpoint_mode'] == 'public' and probe['guest_egress'] == 'internet':
+        result = self.internet_probe(instance_id, key, probe) if managed_egress else self.probe(instance_id, key, probe)
+        if not progress.get('smoke'):
+            self.mark_verify_step(operation_dir, 'smoke')
+        if not verify_only:
+            return {'handoff_seconds': round(time.monotonic() - started, 3), 'first_sandbox_seconds': result['seconds']}
+
+    def probe(self, instance_id, key, probe, action='probe'):
+        if probe['endpoint_mode'] == 'public' and (probe.get('managed_guest_egress') or probe['guest_egress'] == 'internet'):
             # The listener returns 403 to the runtime's NAT address.
             challenge = self.remote(instance_id, 'public-probe-start', key, probe)
             try:
@@ -366,15 +385,39 @@ class Host:
             finally:
                 self.remote(instance_id, 'public-probe-stop', key, challenge)
             probe['public_probe_verified'] = True
-        result = self.remote(instance_id, 'probe', key, probe)
+        result = self.remote(instance_id, action, key, probe)
         if result.get('verified') is not True:
             if result.get('code') == SandboxInternetCheckError.code:
                 raise SandboxInternetCheckError('Sandbox networking did not match the approved setting.')
             raise ValueError('host readiness check failed')
-        if not progress.get('smoke'):
-            self.mark_verify_step(operation_dir, 'smoke')
-        if not verify_only:
-            return {'handoff_seconds': round(time.monotonic() - started, 3), 'first_sandbox_seconds': result['seconds']}
+        return result
+
+    def internet_probe(self, instance_id, key, probe):
+        if probe['guest_egress'] == 'runtime-profile':
+            # Close forwarding before endpoint checks. A broken data endpoint
+            # can stop verification, but should never stop us closing access.
+            self.remote(instance_id, 'internet-close', key, probe)
+        return self.probe(instance_id, key, probe, action='internet-apply')
+
+    def apply_internet(self, path):
+        request = read(Path(path))
+        source = request['source_operation']
+        handoff = read(STATE / 'private' / source / 'handoff.json')
+        instance_id = handoff['host']['instance_id']
+        instance = self.instance(instance_id)
+        enrolled = self.matching_enrollment(instance_id)
+        trust, tls = self.trust()
+        origin = json.loads(trust)['data_origin']
+        if (not enrolled or enrolled['operation_id'] != source or instance.get('State', {}).get('Name') != 'running'
+                or handoff['pilot_host_id'] != self.gate['host_id']
+                or handoff['endpoint']['data_origin'] != origin
+                or handoff['network'].get('managed_guest_egress') is not True):
+            raise ValueError('managed sandbox internet does not match this installation')
+        self.internet_probe(instance_id, enrolled['host_key'], {
+            'operation_id': request['operation_id'], 'manifest_sha256': request['manifest_sha256'],
+            'endpoint_mode': handoff['endpoint']['mode'], 'trust_ca': tls and tls['trust_ca'], 'data_origin': origin,
+            'guest_egress': 'internet' if request['enabled'] else 'runtime-profile', 'managed_guest_egress': True,
+        })
 
     def host_operations(self):
         # Use the controller's own pins (also used to verify the setup plan).
@@ -489,6 +532,8 @@ def main():
         host.preflight(read(Path(path)))
     elif action in {'enroll-and-verify', 'verify-enrollment'}:
         timings = host.enroll(path, verify_only=action == 'verify-enrollment')
+    elif action == 'internet-apply':
+        host.apply_internet(path)
     elif action == 'drain-check':
         host.drain(path)
     elif action in {'teardown-fence-renew', 'teardown-fence-release', 'teardown-fence-begin'}:
