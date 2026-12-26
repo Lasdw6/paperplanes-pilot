@@ -480,7 +480,9 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     default_types = {baseline: pins["deployment"].get("virtualization", "nested")}
     if baseline in {"c8i.2xlarge", "c8i.4xlarge"} and pins["deployment"]["purchase"] == "on-demand":
         default_types.update({"c8i.2xlarge": "nested", "c8i.4xlarge": "nested"})
-    instance_types = pins.get("instance_types", default_types)
+    hardware = pins.get("hardware_capacity")
+    instance_types = ({kind: "metal" if ".metal" in kind else "nested" for kind in hardware}
+                      if private and hardware else pins.get("instance_types", default_types))
     if baseline not in instance_types or any(not supported_instance(kind, mode) for kind, mode in instance_types.items()):
         raise ValueError("configure reviewed nested c8i/m8i/r8i or metal instance types")
     result["Parameters"].update({
@@ -516,7 +518,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "RuntimeSandboxVolumeIops": "sandbox_volume_iops",
         "RuntimeSandboxVolumeThroughput": "sandbox_volume_throughput",
     }
-    if hardware := pins.get("hardware_capacity"):
+    if hardware:
         if not set(instance_types) <= set(hardware):
             raise ValueError("each guided instance type needs an immutable hardware capacity entry")
         for kind in instance_types:
@@ -640,7 +642,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "private", "AllowedValues": ["private"]}
         result["Parameters"]["RuntimeZones"]["AllowedPattern"] = "us-east-2[a-z]"
         del result["Parameters"]["PublicZoneId"]
-        result["Parameters"]["RuntimeInstanceType"]["AllowedValues"] = ["c8i.2xlarge"]
+        if not hardware:
+            result["Parameters"]["RuntimeInstanceType"]["AllowedValues"] = ["c8i.2xlarge"]
         del result["Rules"]["Endpoint"], result["Conditions"], resources["ManagedRuntimeZone"]
         del result["Outputs"]["ManagedRuntimeZoneId"]
         status_policy[:] = [statement for statement in status_policy if statement["Action"] != "route53:GetHostedZone"]
@@ -730,11 +733,15 @@ def main():
         module = with_small_profile(module, profile)
     runtime_certificate = None
     if args.test_private_runtime_certificate or args.test_run:
+        hardware = pins.get("hardware_capacity")
+        baseline = pins["deployment"]["instance_type"]
+        permitted_baseline = baseline in hardware if hardware else (
+            baseline in {"c8i.2xlarge", "c8i.4xlarge"}
+            and "c8i.2xlarge" in pins.get("instance_types", {"c8i.2xlarge": "nested"}))
         if (ca is None or not args.test_private_runtime_certificate or not args.test_run
                 or not re.fullmatch(r"ppr-accept-[0-9a-f]{8}", args.test_run)
                 or pins["deployment"]["purchase"] != "on-demand"
-                or pins["deployment"]["instance_type"] not in {"c8i.2xlarge", "c8i.4xlarge"}
-                or "c8i.2xlarge" not in pins.get("instance_types", {"c8i.2xlarge": "nested"})
+                or not permitted_baseline
                 or "us-east-2" not in pins["runtime_amis"]):
             parser.error("private acceptance needs a run ID, a separate gateway CA, a runtime certificate and Ohio On-Demand pins")
         hostname = f"runtime.{args.test_run}.test"

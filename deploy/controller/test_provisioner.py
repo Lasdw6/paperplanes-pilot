@@ -1505,6 +1505,32 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn(private["key_parameter"], rendered)
         self.assertEqual(document["Parameters"]["RuntimeHostname"]["AllowedValues"], [private["hostname"]])
         self.assertEqual(document["Parameters"]["RuntimeInstanceType"]["AllowedValues"], ["c8i.2xlarge"])
+        hardware = {
+            "c8i.2xlarge": {"max_sandboxes": 7, "sandbox_volume_gib": 89,
+                           "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125},
+            "c8i.4xlarge": {"max_sandboxes": 16, "sandbox_volume_gib": 161,
+                           "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 134},
+            "c7i.metal-24xl": {"max_sandboxes": 96, "sandbox_volume_gib": 801,
+                              "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800},
+        }
+        pins = PINS | {"hardware_capacity": hardware, "instance_types": {"c8i.4xlarge": "nested"}}
+        scaled = template(private_policies, pins | {"test_private_endpoint": private},
+                          "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
+        self.assertEqual(scaled["Parameters"]["RuntimeInstanceType"]["AllowedValues"], sorted(hardware))
+        self.assertEqual(scaled["Parameters"]["RuntimeEndpointMode"]["AllowedValues"], ["private"])
+        self.assertEqual(scaled["Parameters"]["RuntimeZones"]["AllowedPattern"], "us-east-2[a-z]")
+        self.assertEqual(scaled["Mappings"]["RuntimeTypes"]["c7i.metal-24xl"], {
+            "Virtualization": "metal", "RuntimeMaxSandboxes": "96", "RuntimeSandboxVolumeGiB": "801",
+            "RuntimeSandboxVolumeIops": "9600", "RuntimeSandboxVolumeThroughput": "800",
+        })
+        for name, resource in document["Resources"].items():
+            if resource["Type"] in {"AWS::IAM::Role", "AWS::IAM::ManagedPolicy", "AWS::KMS::Key"}:
+                self.assertEqual(scaled["Resources"][name], resource, name)
+        customer = template(policy_fixture, pins,
+                            "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
+        self.assertEqual(customer["Parameters"]["RuntimeInstanceType"]["AllowedValues"], ["c8i.4xlarge"])
+        self.assertIn("ManagedRuntimeZone", customer["Resources"])
+
         host_statements = [statement for name, resource in document["Resources"].items() if name.startswith("HostPolicy")
                            for statement in resource["Properties"]["PolicyDocument"]["Statement"]]
         ec2_reads, = [statement for statement in host_statements if "ec2:DescribeInstanceTypes" in statement["Action"]]
