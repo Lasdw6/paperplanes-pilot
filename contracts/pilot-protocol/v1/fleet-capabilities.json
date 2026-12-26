@@ -184,6 +184,10 @@
             "max_hosts": {
               "const": 1
             },
+            "sandbox_internet_toggle": {"const": true},
+            "sandbox_internet": {
+              "const": true
+            },
             "network_modes": {
               "const": [
                 "new_vpc"

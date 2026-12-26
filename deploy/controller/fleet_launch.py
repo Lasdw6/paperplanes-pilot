@@ -79,7 +79,7 @@ def launch_node(deployment, approval, operation, session, tags):
     return node
 
 
-def launch_scope(deployment, manifest, manifest_sha256, plan, retry=None):
+def launch_scope(deployment, manifest, manifest_sha256, plan, retry=None, replacements=None):
     nodes = ordered_nodes(deployment)
     if manifest.get("nodes") != nodes:
         raise GuardDenied("host_count", "The signed manifest does not match the pinned fleet.")
@@ -110,9 +110,14 @@ def launch_scope(deployment, manifest, manifest_sha256, plan, retry=None):
         launches[node["node_id"]] = sha256(user_data.encode()).hexdigest()
     if launches.keys() != pending:
         raise GuardDenied("host_count", "The saved plan omitted a node from the approved fleet.")
+    replacements = replacements or {}
+    if replacements and (retry is None or manifest.get("unserved_replacements") != 1
+                         or not replacements.keys() <= pending
+                         or any(not INSTANCE.fullmatch(value) for value in replacements.values())):
+        raise GuardDenied("host_count", "Replacement needs an exact approved unserved node.")
     return {"format": FORMAT, "operation_id": manifest["operation_id"], "manifest_sha256": manifest_sha256,
             "plan_sha256": plan_sha, "expires_at_ms": expires,
-            "nodes": nodes, "allowed_launches": launches}
+            "nodes": nodes, "allowed_launches": launches, **({"replacements": replacements} if replacements else {})}
 
 
 def validate_request(deployment, node, request, user_data_hash):
@@ -149,10 +154,15 @@ def validate_request(deployment, node, request, user_data_hash):
         if resource not in {"instance", "volume"} or resource in tag_specs:
             raise GuardDenied("required_tags", "EC2 launch cannot repeat or add resource tag specifications.")
         prefix = key.removesuffix(".ResourceType")
-        tags = [value for field, value in request.items() if field.startswith(prefix + ".Tag.") and field.endswith(".Key")]
-        if len(set(tags)) != len(tags):
+        tag_entries = [(value, request.get(field.removesuffix(".Key") + ".Value"))
+                       for field, value in request.items() if field.startswith(prefix + ".Tag.") and field.endswith(".Key")]
+        tags = dict(tag_entries)
+        if len(tags) != len(tag_entries):
             raise GuardDenied("required_tags", "EC2 launch cannot repeat tag names.")
-        tag_specs[resource] = prefix
+        tag_specs[resource] = tags
+    identity = {"PaperplanesDeployment": name, "PaperplanesNode": node["node_id"], "PaperplanesHost": node["host_id"]}
+    if any(tag_specs.get(kind, {}).get(key) != value for kind in ("instance", "volume") for key, value in identity.items()):
+        raise GuardDenied("required_tags", "The instance and its disks must carry the approved fleet node identity.")
     disks = {}
     for index in range(1, 3):
         prefix = f"BlockDeviceMapping.{index}."
@@ -179,12 +189,14 @@ class FleetLaunch:
         self.approval = approval
         self.node = node["node_id"]
         self.operation = approval["operation_id"]
-        self.token = digest([self.operation, self.node])
+        self.replaces = approval.get("replacements", {}).get(self.node)
+        self.token = digest([self.operation, self.node, 1] if self.replaces else [self.operation, self.node])
         self.expected = {"approval_sha256": approval["manifest_sha256"], "zone": node["zone"],
                          "client_token_sha256": sha256(self.token.encode()).hexdigest(),
-                         "request_sha256": digest({**parameters, "ClientToken": self.token})}
+                         "request_sha256": digest({**parameters, "ClientToken": self.token}),
+                         **({"replaces": self.replaces} if self.replaces else {})}
 
-    def update(self, event_id=None, instance_id=None):
+    def update(self, event_id=None, instance_id=None, live=()):
         for _ in range(5):
             ledger, etag = self.transport.read_control("launch")
             if ledger["active"] is not None:
@@ -194,9 +206,21 @@ class FleetLaunch:
                 raise GuardDenied("host_count", "This node already belongs to another launch approval.")
             nodes = fleets.setdefault(self.operation, {})
             saved = nodes.get(self.node)
+            if (self.replaces and event_id is not None and saved and "replaces" not in saved
+                    and saved.get("approval_sha256") == self.approval["manifest_sha256"]
+                    and saved.get("instance_id") == self.replaces and self.node not in live):
+                nodes[self.node] = {**self.expected, "event_id": event_id,
+                                    "reservation_expires_at_ms": self.approval["expires_at_ms"]}
+                try:
+                    self.transport.write_control("launch", ledger, etag)
+                except GuardDenied:
+                    continue
+                return nodes[self.node]
             if saved is not None and any(saved.get(key) != value for key, value in self.expected.items()):
                 raise GuardDenied("host_count", "The repeated EC2 request differs from its reservation.")
             if saved is None:
+                if self.replaces:
+                    raise GuardDenied("host_count", "A replacement requires the original node reservation.")
                 if event_id is None:
                     raise GuardDenied("host_count", "EC2 returned an instance without a launch reservation.")
                 nodes[self.node] = {**self.expected, "event_id": event_id,
@@ -216,12 +240,12 @@ class FleetLaunch:
         raise GuardDenied("host_count", "EC2 launch reservation could not be confirmed.")
 
     def reserve(self, event, live=()):
-        saved = self.update(event_id=event["event_id"])
+        saved = self.update(event_id=event["event_id"], live=live)
         if min(self.approval["expires_at_ms"], saved.get("reservation_expires_at_ms", 0)) <= int(time.time() * 1000):
             raise GuardDenied("host_count", "The fleet launch reservation expired before EC2 dispatch.")
         if "instance_id" in saved and self.node not in live:
             raise GuardDenied("host_count", "A previously confirmed fleet instance is missing from live inventory.")
-        self.publish("enrolling" if "instance_id" in saved else "launching")
+        self.publish("enrolling" if "instance_id" in saved else "replacing" if self.replaces else "launching")
 
     def record(self, instance):
         if not isinstance(instance, str) or not INSTANCE.fullmatch(instance):
@@ -247,7 +271,7 @@ class FleetLaunch:
                 if all(previous.get(key) == value for key, value in binding.items()):
                     nodes = {row["node_id"]: row for row in previous["nodes"]}
                 old = nodes.get(self.node, {"sequence": 0})
-                if old.get("phase") in {phase, "enrolling"}:
+                if old.get("phase") == phase or old.get("phase") == "enrolling" and phase != "replacing":
                     return
                 nodes[self.node] = {"node_id": self.node, "sequence": old["sequence"] + 1, "phase": phase}
                 write(path, {**binding, "phase": current["phase"], "sequence": current["sequence"],

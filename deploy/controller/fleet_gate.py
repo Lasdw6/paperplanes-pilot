@@ -31,6 +31,7 @@ LIMIT = 256 * 1024
 FORMAT = "paperplanes.fleet.execution.v1"
 FLEET_FORMAT = "paperplanes.fleet.execution.v2"
 NETWORK_MODE = "new-vpc"
+SANDBOX_INTERNET_MAX_SLOTS = 100
 ACTIVE = {"preparing", "prepared", "waiting_for_confirmation", "applying", "destroying"}
 
 
@@ -115,6 +116,18 @@ def publish_progress_attachment(path, value, group):
     os.replace(staged, path)
 
 
+class SandboxInternetCheckError(ValueError):
+    code = "sandbox_internet_check_failed"
+
+
+class SandboxInternetOffNotPersistedError(ValueError):
+    code = "sandbox_internet_off_not_persisted"
+
+
+class SandboxInternetOffNotSavedError(ValueError):
+    code = "sandbox_internet_off_not_saved"
+
+
 class HostOperationsSetupError(ValueError):
     code = "host_operations_setup_failed"
 
@@ -180,13 +193,26 @@ def deployment_for(revision, config):
         raise ValueError("reviewed revision and locally pinned deployment differ")
     if host["type"] != {"metal": "bare-metal", "nested": "nested"}.get(local["virtualization"]):
         raise ValueError("virtualization mode differs")
-    if (network["mode"] != NETWORK_MODE or network["egress"] != "nat"
+    egress = network["egress"]
+    if (network["mode"] != NETWORK_MODE or egress not in {"nat", "nat-with-sandbox-internet"}
             or network["vpcCidr"] != local.get("vpc_cidr") or local.get("existing_network")):
         raise ValueError("this gate supports a new VPC with NAT")
+    internet_size_allowed = (all(node["max_sandboxes"] <= SANDBOX_INTERNET_MAX_SLOTS for node in nodes)
+                             if local.get("contract_version") == 2 else local["max_sandboxes"] <= SANDBOX_INTERNET_MAX_SLOTS)
+    if egress == "nat-with-sandbox-internet":
+        if not internet_size_allowed:
+            raise ValueError("Sandbox internet is available on servers with up to 100 sandbox slots.")
+        if config.get("sandbox_internet") is not True:
+            raise ValueError("Sandbox internet requires a controller with compatible runtime and Terraform releases.")
+        local = local | {"guest_egress": "internet"}
+    elif local.get("guest_egress", "runtime-profile") != "runtime-profile":
+        raise ValueError("Sandbox internet must be explicitly selected in the reviewed plan.")
     if (endpoint["mode"] == "public" or config.get("test_runtime_key_parameter")) and (
             endpoint["domain"] != local["endpoint"]["hostname"]
             or endpoint.get("certificateArn") != local["endpoint"].get("public_certificate_arn")):
         raise ValueError("endpoint differs")
+    if internet_size_allowed and config.get("sandbox_internet_toggle") is True:
+        local = local | {"managed_guest_egress": True}
     return {"deployment": local}
 
 
@@ -616,18 +642,28 @@ class Gate:
 
     def hook(self, action, path):
         """The independently installed helper owns private host access and protection checks."""
-        environment = ({**os.environ, "PPR_FLEET_CALLER": self.current["operation_id"]}
-                       if self.config.get("aws_guard") and self.current else None)
+        environment = None
+        if self.config.get("aws_guard"):
+            caller = path.parent.name if action == "internet-close" else self.aws_caller()
+            environment = {**os.environ, "PPR_FLEET_CALLER": caller}
         command = [self.config["host_helper"], action, str(path)]
         if self.config.get("bundled_module"):
             command.insert(0, self.config["python"])
-        timeout = 900
+        timeout = {"internet-apply": 600, "internet-close": 10}.get(action, 900)
         if action in {"enroll-and-verify", "verify-enrollment"}:
             timeout = 3600 if includes_bare_metal(self.config["deployment"]) else 1800
         result = json.loads(run(*command, **({"env": environment} if environment else {}), timeout=timeout))
+        if action == "internet-close" and result.get("superseded") is True:
+            return result
         if result.get("verified") is not True:
             if result.get("code") == HostOperationsSetupError.code:
                 raise HostOperationsSetupError("guided host operations setup failed")
+            if result.get("code") == SandboxInternetCheckError.code:
+                raise SandboxInternetCheckError("Sandbox networking did not match the approved setting.")
+            if result.get("code") == SandboxInternetOffNotPersistedError.code:
+                raise SandboxInternetOffNotPersistedError("Sandbox internet is off but could not be saved.")
+            if result.get("code") == SandboxInternetOffNotSavedError.code:
+                raise SandboxInternetOffNotSavedError("Sandbox internet is off but the setting was not saved.")
             raise ValueError("host verification did not succeed")
         if action == "enroll-and-verify":
             timings = result.get("timings", {})
@@ -635,6 +671,7 @@ class Gate:
             if timings.keys() != names or any(type(value) not in {int, float} or not 0 <= value <= timeout for value in timings.values()):
                 raise ValueError("host verification timings were missing or invalid")
             print(encoded({"operation_id": self.current["operation_id"], **timings}), flush=True)
+        return result
 
     def controller_instance_gone(self, receipt):
         if not receipt.exists():
@@ -691,6 +728,150 @@ class Gate:
                 or any((target["address"], target["id"]) not in allowed for target in candidate["delete_targets"])):
             raise ValueError("residual plan did not match the original approved teardown")
 
+    def internet_node(self, host_id):
+        if self.config["deployment"].get("contract_version") == 2:
+            from fleet_launch import ordered_nodes
+
+            node = next((node for node in ordered_nodes(self.config["deployment"]) if node["host_id"] == host_id), None)
+            if node and node["max_sandboxes"] <= SANDBOX_INTERNET_MAX_SLOTS:
+                return node["node_id"]
+        elif host_id == self.config["host_id"] and self.config["deployment"]["max_sandboxes"] <= SANDBOX_INTERNET_MAX_SLOTS:
+            return None
+        raise ValueError("settings require a compatible approved node")
+
+    def internet_plan(self, frame, operation, revision):
+        settings = revision["sandbox_internet_change"]
+        source = str(uuid.UUID(settings["source_operation"]))
+        expires = settings["expires_at_ms"]
+        host_id = settings.get("host_id", self.config["host_id"])
+        node = self.internet_node(host_id)
+        original = self.private / source
+        if node:
+            original /= node
+        handoff = read(original / "handoff.json")
+        if (self.config.get("sandbox_internet_toggle") is not True
+                or set(revision) != {"sandbox_internet_change"}
+                or type(settings["enabled"]) is not bool or type(expires) is not int
+                or not time.time() * 1000 < expires <= time.time() * 1000 + 300_000
+                or handoff["pilot_host_id"] != host_id
+                or handoff.get("node_id") != node
+                or handoff["network"].get("managed_guest_egress") is not True
+                or read(original / "verify-progress.json").get("smoke") is not True):
+            raise ValueError("settings require a verified compatible installation")
+        exact = encoded({
+            "format": "paperplanes.sandbox-internet.v1", "action": "apply",
+            "account_id": frame["account_id"], "pilot_id": frame["pilot_id"],
+            "operation_id": frame["operation_id"], "revision_sha256": frame["revision_sha256"],
+            "host_id": host_id, "source_operation": source,
+            "enabled": settings["enabled"], "expires_at_ms": expires,
+        })
+        write(operation / "prepared.json", exact)
+        self.emit(frame, "prepared", exact)
+        return True
+
+    def internet_work(self, frame, operation, exact, *, replace=True):
+        manifest = json.loads(exact)
+        if (self.config.get("sandbox_internet_toggle") is not True
+                or manifest["revision_sha256"] != frame["revision_sha256"]
+                or manifest["operation_id"] != operation.name
+                or read(operation / "internet-dispatch.json") != digest(exact)):
+            raise ValueError("settings execution did not match its approval")
+        directory = self.private / str(uuid.UUID(manifest["source_operation"]))
+        node = self.internet_node(manifest["host_id"])
+        if node:
+            directory /= node
+        journal = directory / "internet-work.json"
+        previous = read(journal) if journal.exists() else None
+        if previous and (previous["operation_id"] == operation.name or not replace):
+            return journal, previous
+        generation = previous["generation"] + 1 if previous else 1
+        work = {"operation_id": operation.name, "revision_sha256": manifest["revision_sha256"],
+                "enabled": manifest["enabled"], "generation": generation, "attempts": 0, "after": 0}
+        write(operation / "internet-request.json", {**manifest, "manifest_sha256": digest(exact), "generation": generation})
+        write(journal, work)
+        return journal, work
+
+    def publish_internet_work(self, work):
+        current = self.current
+        phase, reason = work.get("phase"), work.get("reason")
+        if (phase and current and current["operation_id"] == work["operation_id"]
+                and (current["phase"], current.get("reason")) != (phase, reason)):
+            self.emit(work, phase, reason=reason)
+
+    def apply_internet(self, frame, operation, exact):
+        journal, work = self.internet_work(frame, operation, exact)
+        self.emit(frame, "verifying")
+        try:
+            self.hook("internet-apply", operation / "internet-request.json")
+            work.update(phase="verified", done=True)
+        except SandboxInternetCheckError as error:
+            work.update(phase="recovery_required", reason=error.code, done=True)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            work.update(phase="recovery_required")
+            self.log_internet_failure(work, "internet-apply", error)
+            if isinstance(error, (SandboxInternetOffNotPersistedError, SandboxInternetOffNotSavedError)):
+                work["reason"] = error.code
+        write(journal, work)
+        self.emit(frame, work["phase"], reason=work.get("reason"))
+        return True
+
+    @staticmethod
+    def log_internet_failure(work, action, error):
+        print(encoded({"operation_id": work["operation_id"], "action": action,
+                       "failure": type(error).__name__}), flush=True)
+
+    def stop_internet_recovery(self):
+        # An empty teardown verifies that every runtime host is gone.
+        for journal in self.internet_journals():
+            work = read(journal)
+            if not work.get("done"):
+                write(journal, {**work, "done": True})
+
+    def internet_journals(self):
+        yield from self.private.glob("*/internet-work.json")
+        yield from self.private.glob("*/n[0-9][0-9]/internet-work.json")
+
+    def recover_internet(self):
+        if self.config.get("sandbox_internet_toggle") is not True:
+            return
+        if getattr(self, "current", None) and self.current["phase"] == "empty":
+            self.stop_internet_recovery()
+            return
+        for journal in self.internet_journals():
+            if hasattr(self, "inbox") and next(self.inbox.glob("*.json"), None) is not None:
+                return
+            work = read(journal)
+            if journal.parent.name.startswith("n") and (active := self.active_fleet()) is not None and journal.parent.name not in active:
+                if not work.get("done"):
+                    write(journal, {**work, "done": True})
+                continue
+            if work.get("done") or work["after"] > time.time():
+                self.publish_internet_work(work)
+                continue
+            operation = self.private / work["operation_id"]
+            attempts = work["attempts"] + 1
+            work.update(attempts=attempts, after=time.time() + min(5 * 2 ** min(attempts - 1, 5), 120))
+            write(journal, work)
+            try:
+                result = self.hook("internet-close", operation / "internet-request.json")
+                if result.get("superseded") is True:
+                    work.update(phase="recovery_required", done=True)
+                    work.pop("reason", None)
+                elif work["enabled"] and result.get("confirmed_on") is True:
+                    work.update(phase="verified", done=True)
+                    work.pop("reason", None)
+                else:
+                    work.update(phase="recovery_required", reason="sandbox_internet_closed", done=True)
+            except (SandboxInternetOffNotPersistedError, SandboxInternetOffNotSavedError) as error:
+                self.log_internet_failure(work, "internet-close", error)
+                work.update(phase="recovery_required", reason=error.code)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                self.log_internet_failure(work, "internet-close", error)
+                # The previous kernel-Off warning still applies without a new receipt.
+                work["phase"] = "recovery_required"
+            write(journal, work)
+            self.publish_internet_work(work)
+
     def prepare(self, frame, operation):
         command = frame["command"]
         recovery = command.get("recovery") is True
@@ -711,8 +892,20 @@ class Gate:
             generation = self.current["sequence"] if self.current else 1
             self.onboarding_time(frame, "preparing", generation=generation)
         revision = json.loads(revision_json)
+        if "sandbox_internet_change" in revision:
+            if action != "apply" or recovery:
+                raise ValueError("settings require a fresh apply plan")
+            return self.internet_plan(frame, operation, revision)
+        if "remove_fleet_node" in revision:
+            if action != "apply" or recovery:
+                raise ValueError("node removal requires a fresh reviewed plan")
+            return self.prepare_node_removal(frame, operation, revision)
         deployment = deployment_for(revision, self.config)
         fleet = deployment["deployment"].get("contract_version") == 2
+        if fleet and action == "teardown":
+            active = self.active_fleet()
+            if active is not None:
+                deployment["deployment"]["fleet_active_nodes"] = active
         if self.config.get("aws_guard"):
             (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
         fence_acquired = False
@@ -765,6 +958,10 @@ class Gate:
             targets = summary["delete_targets"]
             saved_plan = json.loads(self.terraform(env, "show", "-json", str(saved)))
             nodes = summary.get("nodes")
+            if fleet and action == "teardown":
+                from fleet_launch import ordered_nodes
+
+                nodes = ordered_nodes(self.config["deployment"])
             if fleet:
                 from aws_guard import check_plan
                 from fleet_launch import ordered_nodes
@@ -800,6 +997,8 @@ class Gate:
                 "plan_sha256": summary["plan_sha256"], "deployment_sha256": summary["deployment_sha256"],
                 "receipt_sha256": digest(plan_receipt.read_bytes()) if action == "teardown" else None,
                 **({"host_instance_id": host_instance_id} if action == "teardown" and not fleet else {}),
+                **({"managed_guest_egress": True} if action == "apply" and deployment["deployment"].get("managed_guest_egress") else {}),
+                **({"unserved_replacements": 1} if action == "apply" and fleet else {}),
                 "delete_targets": targets, "changes": changes, "state_lineage": lineage, "state_serial": serial,
                 "canary": "create-exec-cleanup-one" if action == "apply" else None,
                 "monthly_limit_cents": cents,
@@ -876,7 +1075,9 @@ class Gate:
             raise ValueError("approval did not match prepared bytes or expired")
         run(PILOT, "verify-fleet-approval", "--trust", self.config["passkeys"],
             data=encoded({"manifest": exact, "assertion": command["assertion"]}), timeout=5)
-        if self.config.get("deployment", {}).get("contract_version") == 2 or manifest.get("format") == FLEET_FORMAT:
+        if manifest.get("format") == "paperplanes.sandbox-internet.v1":
+            self.internet_node(manifest["host_id"])
+        elif self.config.get("deployment", {}).get("contract_version") == 2 or manifest.get("format") == FLEET_FORMAT:
             from fleet_launch import ordered_nodes
 
             if manifest.get("format") != FLEET_FORMAT or manifest.get("nodes") != ordered_nodes(self.config["deployment"]):
@@ -914,8 +1115,18 @@ class Gate:
         cancelled = operation / "execute-cancelled.json"
         if cancelled.exists() and read(cancelled) == digest(command["manifest"]):
             return True
+        if manifest.get("format") == "paperplanes.fleet.node-removal.v1":
+            return self.execute_node_removal(frame, operation, exact)
+        internet = manifest.get("format") == "paperplanes.sandbox-internet.v1"
+        dispatch = operation / "internet-dispatch.json"
+        if internet and dispatch.exists() and self.current and self.current["phase"] != "prepared":
+            return True
         if not self.verify_execute_approvals(frame, operation, exact, manifest, command):
             return False
+        if internet:
+            write(dispatch, digest(exact))
+            self.emit(frame, "applying")
+            return self.apply_internet(frame, operation, exact)
         receipt = operation / "receipt.json"
         tfvars = operation / "deployment.tfvars.json"
         action = manifest["action"]
@@ -955,7 +1166,10 @@ class Gate:
                 from aws_guard import AwsGuard
 
                 plan = json.loads(self.terraform(env, "show", "-json", str(operation / "plan.tfplan")))
-                count = AwsGuard(self.config, self.private, frame["operation_id"]).admit_apply(env, plan)
+                approved_config = self.config
+                if manifest.get("format") == FLEET_FORMAT:
+                    approved_config = {**self.config, "deployment": read(operation / "deployment.tfvars.json")["deployment"]}
+                count = AwsGuard(approved_config, self.private, frame["operation_id"]).admit_apply(env, plan)
                 if self.config.get("aws_transport"):
                     if manifest.get("format") == FLEET_FORMAT:
                         from fleet_launch import launch_scope
@@ -1060,7 +1274,13 @@ class Gate:
         if not handoff.exists():
             exact = read(operation / "prepared.json")
             prepared = json.loads(exact)
-            write(handoff, {**json.loads(self.terraform(env, "output", "-json", "handoff")),
+            output = json.loads(self.terraform(env, "output", "-json", "handoff"))
+            approved = read(tfvars).get("deployment", {}).get("guest_egress", "runtime-profile")
+            network = output.get("network", {})
+            if (network.get("guest_egress", "runtime-profile") != approved
+                    or bool(network.get("managed_guest_egress")) != bool(prepared.get("managed_guest_egress"))):
+                raise SandboxInternetCheckError("Host egress did not match the approved AWS plan.")
+            write(handoff, {**output,
                             "pilot_host_id": self.config["host_id"], "operation_id": operation.name,
                             "manifest_sha256": digest(exact),
                             "revision": prepared.get("revision")})
@@ -1077,6 +1297,8 @@ class Gate:
                 or manifest["nodes"] != nodes or read(operation / "dispatch.json") != approval):
             raise ValueError("fleet enrollment did not match the dispatched apply")
         receipt = json.loads(self.runtime(self.environment("plan"), "receipt", operation / "deployment.tfvars.json"))
+        approved_deployment = read(operation / "deployment.tfvars.json")["deployment"] if manifest.get("managed_guest_egress") else deployment
+        network = {key: approved_deployment[key] for key in ("guest_egress", "managed_guest_egress") if key in approved_deployment}
         identity = (receipt["account_id"], receipt["region"], receipt["name"])
         expected = (manifest["aws_account_id"], manifest["region"], manifest["installation"])
         if (receipt["schema_version"] != 3 or identity != expected
@@ -1097,11 +1319,17 @@ class Gate:
             if key in tainted:
                 continue
             path = operation / key / "handoff.json"
+            replacement_path = path.with_name("replacement.json")
+            replacement = read(replacement_path) if replacement_path.exists() else None
+            if replacement and (replacement["manifest_sha256"] != approval or replacement["instance_id"] == runtime["instance_id"]):
+                raise ValueError("an unserved replacement must have a new approved instance")
             handoff = {"schema_version": 2, "account_id": identity[0], "region": identity[1], "installation": identity[2],
                        "operation_id": operation.name, "manifest_sha256": approval, "revision": manifest["revision"],
                        "node_id": key, "pilot_host_id": node["host_id"], "host": {"instance_id": runtime["instance_id"]},
                        "endpoint": {"mode": "public", "data_origin": "https://" + node["hostname"]},
-                       "enrollment": {"build_digest": deployment["build_digest"]}}
+                       "enrollment": {"build_digest": deployment["build_digest"]},
+                       **({"network": network} if network else {}),
+                       **({"launch_generation": 1} if replacement else {})}
             path.parent.mkdir(mode=0o700, exist_ok=True)
             if path.exists() and read(path) != handoff:
                 raise ValueError("a saved node handoff changed before its former instance was fenced")
@@ -1118,6 +1346,49 @@ class Gate:
                     complete = False
         finished = operation / "apply-complete.json"
         self.emit(frame, "verified" if complete and finished.exists() and read(finished) == approval else "recovery_required")
+
+    def retire_tainted_instance(self, operation, manifest, approval, target):
+        key, instance = target["node_id"], target["replaces"]
+        directory = operation / key
+        path = directory / "replacement.json"
+        if (manifest.get("unserved_replacements") != 1 or not re.fullmatch(r"n[0-9]{2}", key)
+                or not re.fullmatch(r"i-[a-f0-9]{17}", instance)
+                or any((directory / name).exists() for name in ("handoff.json", "verify-progress.json", "enrollment-response.json"))):
+            raise ValueError("replacing this node requires an owner review because it may have served sandboxes")
+        receipt = {"node_id": key, "instance_id": instance, "manifest_sha256": approval}
+        confirmed = directory / "replacement-termination.json"
+        if path.exists():
+            if read(path) != receipt:
+                raise ValueError("the one approved replacement was already used")
+        else:
+            ledger, _ = self.aws_transport(self.environment("apply")).read_control("launch")
+            saved = ledger.get("fleet", {}).get(operation.name, {}).get(key, {})
+            if (saved.get("approval_sha256") != approval or saved.get("instance_id") != instance
+                    or "replaces" in saved):
+                raise ValueError("the tainted EC2 instance is outside the original launch reservation")
+            directory.mkdir(mode=0o700, exist_ok=True)
+            # Record the exact old identity before touching AWS. Replays terminate
+            # that identity only and must verify absence before they can launch.
+            write(path, receipt)
+        status = self.controller_instance_state(path)
+        if status == "terminated":
+            write(confirmed, receipt)
+        if not confirmed.exists():
+            teardown = self.environment("teardown")
+            reply = self.aws(teardown, "ec2", "terminate-instances", "--instance-ids", instance,
+                             "--output", "json", timeout=35, check=True)
+            changed = json.loads(reply.stdout)["TerminatingInstances"]
+            if (len(changed) != 1 or changed[0]["InstanceId"] != instance
+                    or changed[0]["CurrentState"]["Name"] not in {"shutting-down", "terminated"}):
+                raise ValueError("EC2 did not acknowledge termination of the approved original instance")
+            write(confirmed, receipt)
+        if read(confirmed) != receipt:
+            raise ValueError("the termination acknowledgement did not match the approved instance")
+        if status != "terminated" and not self.controller_instance_gone(path):
+            self.aws(self.environment("teardown"), "ec2", "wait", "instance-terminated", "--instance-ids", instance,
+                     timeout=180, check=True)
+        if status != "terminated" and not self.controller_instance_gone(path):
+            raise ValueError("EC2 has not confirmed termination of the tainted instance")
 
     def retry_fleet_apply(self, frame, operation, exact):
         from aws_guard import AwsGuard
@@ -1136,21 +1407,52 @@ class Gate:
         original = operation / "plan.tfplan"
         retry = operation / "retry.tfplan"
         env = self.environment("plan")
-        self.terraform(env, "plan", "-input=false", "-lock-timeout=5m",
-                       "-var-file=" + str(operation / "deployment.tfvars.json"), "-out=" + str(retry))
-        retry_sha = digest(retry.read_bytes())
-        review = json.loads(self.runtime(env, "review-fleet-retry", original, retry,
-                                        "--approved-sha256", manifest["plan_sha256"], "--retry-sha256", retry_sha))
+        def residual():
+            self.terraform(env, "plan", "-input=false", "-lock-timeout=5m",
+                           "-var-file=" + str(operation / "deployment.tfvars.json"), "-out=" + str(retry))
+            revision = digest(retry.read_bytes())
+            return revision, json.loads(self.runtime(env, "review-fleet-retry", original, retry,
+                                         "--approved-sha256", manifest["plan_sha256"], "--retry-sha256", revision))
+
+        retry_sha, review = residual()
+        tainted = [node for node in review["nodes"] if node["replaces"] is not None]
+        interrupted = []
+        if manifest.get("unserved_replacements") == 1 and any(node["replaces"] is None for node in review["nodes"]):
+            ledger, _ = self.aws_transport(self.environment("apply")).read_control("launch")
+            reservations = ledger.get("fleet", {}).get(operation.name, {})
+            for node in review["nodes"]:
+                key = node["node_id"]
+                saved = reservations.get(key, {})
+                if (node["replaces"] is None and saved.get("instance_id")
+                        and saved.get("approval_sha256") == approval and "replaces" not in saved
+                        and saved["reservation_expires_at_ms"] <= time.time() * 1000
+                        and not (operation / key / "replacement.json").exists()):
+                    interrupted.append({"node_id": key, "replaces": saved["instance_id"]})
+        if tainted or interrupted:
+            for node in tainted + interrupted:
+                self.retire_tainted_instance(operation, manifest, approval, node)
+            retry_sha, review = residual()
         pending = review["nodes"]
         if pending:
             plan = json.loads(self.terraform(env, "show", "-json", str(retry)))
-            deployment = self.config["deployment"]
-            scope = launch_scope(deployment, manifest, approval, plan, retry=review)
+            deployment = read(operation / "deployment.tfvars.json")["deployment"]
+            replacements = {}
+            for target in pending:
+                key = target["node_id"]
+                retired = operation / key / "replacement.json"
+                if retired.exists():
+                    evidence = read(retired)
+                    if (evidence["manifest_sha256"] != approval or evidence["node_id"] != key
+                            or read(retired.with_name("replacement-termination.json")) != evidence
+                            or not self.controller_instance_gone(retired)):
+                        raise ValueError("a fleet replacement cannot launch until its original instance is gone")
+                    replacements[key] = evidence["instance_id"]
+            scope = launch_scope(deployment, manifest, approval, plan, retry=review, replacements=replacements)
             preflight = operation / "retry-preflight.json"
             write(preflight, {"deployment": deployment, "missing_nodes": [node["node_id"] for node in pending]})
             self.hook("preflight", preflight)
             apply = self.approved_apply_environment(self.environment("apply"), operation, exact)
-            AwsGuard(self.config, self.private, frame["operation_id"]).admit_apply(apply, plan)
+            AwsGuard({**self.config, "deployment": deployment}, self.private, frame["operation_id"]).admit_apply(apply, plan)
             apply["PPR_AWS_LAUNCH_APPROVAL"] = scope
             self.runtime(apply, "apply-fleet-retry", original, retry, "--original-sha256", manifest["plan_sha256"],
                          "--sha256", retry_sha, "--approval-manifest", operation / "prepared.json",
@@ -1186,6 +1488,171 @@ class Gate:
             write(path, artifact)
             paths.append(path)
         return paths
+
+    def active_fleet(self):
+        path = self.private / "fleet-membership.json"
+        if not path.exists():
+            return None
+        membership = read(path)
+        operation = self.private / str(uuid.UUID(membership["operation_id"]))
+        exact = read(operation / "prepared.json")
+        if (digest(exact) != membership["approval"] or read(operation / "removal-dispatch.json") != membership["approval"]
+                or read(operation / "removal-complete.json")["approval"] != membership["approval"]):
+            raise ValueError("fleet membership is missing its completed removal approval")
+        active = read(operation / "reduced.tfvars.json")["deployment"]["fleet_active_nodes"]
+        if active != membership["active_nodes"]:
+            raise ValueError("the recorded fleet membership changed")
+        return active
+
+    def plan_node_removal(self, operation, saved):
+        env = self.environment("plan")
+        self.terraform(env, "plan", "-input=false", "-lock-timeout=5m",
+                       "-var-file=" + str(operation / "reduced.tfvars.json"), "-out=" + str(saved))
+        return json.loads(self.runtime(env, "review-fleet-reduction", operation / "before.tfvars.json", saved))
+
+    def prepare_node_removal(self, frame, operation, revision):
+        from fleet_launch import ordered_nodes
+
+        settings = revision["remove_fleet_node"]
+        source_id = str(uuid.UUID(settings["source_operation"]))
+        source = self.private / source_id
+        exact = read(source / "prepared.json")
+        deployed = json.loads(exact)
+        expires = settings["expires_at_ms"]
+        if (deployed["format"] != FLEET_FORMAT or deployed["action"] != "apply" or deployed["operation_id"] != source_id
+                or read(source / "dispatch.json") != digest(exact) or type(expires) is not int
+                or not time.time() * 1000 < expires <= time.time() * 1000 + 900_000):
+            raise ValueError("a node removal must name a dispatched fleet and a fresh approval")
+        original = read(source / "deployment.tfvars.json")["deployment"]
+        local = self.config["deployment"]
+        if ordered_nodes(local) != deployed["nodes"]:
+            raise ValueError("the original fleet no longer matches the pinned installation")
+        before = original.copy()
+        previous = self.active_fleet()
+        if previous is not None:
+            before["fleet_active_nodes"] = previous
+        nodes = ordered_nodes(before)
+        key = settings["node_id"]
+        node = next((node for node in nodes if node["node_id"] == key), None)
+        if not node or len(nodes) < 2:
+            raise ValueError("a reduction must remove one active node and leave another")
+        reduced = {**before, "fleet_active_nodes": [node["node_id"] for node in nodes if node["node_id"] != key]}
+        write(operation / "before.tfvars.json", {"deployment": before})
+        write(operation / "reduced.tfvars.json", {"deployment": reduced})
+        saved = operation / "plan.tfplan"
+        env = self.environment("plan")
+        state = self.state_version(env)
+        review = self.plan_node_removal(operation, saved)
+        if (state != self.state_version(env) or state[0] != deployed["state_lineage"]
+                or review["removed_nodes"] != [node]):
+            raise ValueError("the Terraform state changed during node removal review")
+        instance = next((target["id"] for target in review["delete_targets"] if target["address"] == node["address"]), None)
+        write(operation / "receipt.json", {"schema_version": 2, "node_id": key, "instance_id": instance,
+              "operation_id": operation.name, "account_id": deployed["aws_account_id"], "region": deployed["region"],
+              "name": deployed["installation"]})
+        manifest = encoded({
+            "format": "paperplanes.fleet.node-removal.v1", "action": "reduce",
+            "account_id": frame["account_id"], "pilot_id": frame["pilot_id"], "operation_id": operation.name,
+            "revision_sha256": frame["revision_sha256"], "source_operation": source_id, "node": node,
+            "aws_account_id": deployed["aws_account_id"], "region": deployed["region"], "installation": deployed["installation"],
+            "state_lineage": state[0], "state_serial": state[1], "plan_sha256": review["plan_sha256"],
+            "deployment_sha256": review["deployment_sha256"], "delete_targets": review["delete_targets"], "expires_at_ms": expires,
+        })
+        write(operation / "prepared.json", manifest)
+        self.emit(frame, "prepared", manifest)
+        return True
+
+    def controller_instance_state(self, receipt):
+        instance = read(receipt)["instance_id"]
+        if not instance:
+            return None
+        response = self.aws(self.environment("plan"), "ec2", "describe-instances", "--instance-ids", instance,
+                            "--output", "json", timeout=30, check=False)
+        if response.returncode:
+            if "(InvalidInstanceID.NotFound)" in response.stderr:
+                return None
+            raise ValueError("EC2 could not confirm this instance's state")
+        rows = [node for reservation in json.loads(response.stdout)["Reservations"] for node in reservation["Instances"]]
+        if not rows:
+            return None
+        if len(rows) != 1 or rows[0]["InstanceId"] != instance:
+            raise ValueError("EC2 returned an unexpected instance")
+        return rows[0]["State"]["Name"]
+
+    def controller_instance_stopped(self, receipt):
+        return self.controller_instance_state(receipt) == "stopped"
+
+    def execute_node_removal(self, frame, operation, exact):
+        command = frame["command"]
+        manifest = json.loads(exact)
+        approval = digest(exact)
+        dispatch = operation / "removal-dispatch.json"
+        done = operation / "removal-complete.json"
+        if (command["manifest"] != exact or manifest["revision_sha256"] != frame["revision_sha256"]
+                or manifest["operation_id"] != operation.name):
+            raise ValueError("the node removal approval did not match")
+        before = read(operation / "before.tfvars.json")["deployment"].get("fleet_active_nodes")
+        active = read(operation / "reduced.tfvars.json")["deployment"]["fleet_active_nodes"]
+        current = self.active_fleet()
+        if current != before and not (done.exists() and current == active):
+            raise ValueError("this node removal belongs to an outdated fleet membership")
+        resumed = dispatch.exists()
+        if resumed:
+            if read(dispatch) != approval:
+                raise ValueError("the original node removal dispatch does not match")
+        else:
+            if manifest["expires_at_ms"] <= time.time() * 1000:
+                raise ValueError("the node removal approval expired")
+            run(PILOT, "verify-fleet-approval", "--trust", self.config["passkeys"],
+                data=encoded({"manifest": exact, "assertion": command["assertion"]}), timeout=5)
+            write(dispatch, approval)
+        self.emit(frame, "destroying")
+        if not done.exists():
+            receipt = operation / "receipt.json"
+            directory = operation / manifest["node"]["node_id"]
+            directory.mkdir(mode=0o700, exist_ok=True)
+            artifact = directory / "receipt.json"
+            write(artifact, read(receipt))
+            fence = directory / "teardown-fence.json"
+            needs_fence = not self.controller_instance_gone(artifact) and not self.controller_instance_stopped(artifact)
+            if needs_fence:
+                if not fence.exists():
+                    self.hook("drain-check", artifact)
+                self.hook("teardown-fence-begin", fence)
+            saved = operation / "plan.tfplan"
+            plan_hash = manifest["plan_sha256"]
+            if resumed:
+                saved = operation / "removal-retry.tfplan"
+                plan_hash = self.plan_node_removal(operation, saved)["plan_sha256"]
+            stop = threading.Event()
+
+            def renew():
+                while not stop.wait(45):
+                    try:
+                        self.hook("teardown-fence-renew", fence)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        pass
+
+            worker = threading.Thread(target=renew, daemon=True) if needs_fence else None
+            if worker:
+                worker.start()
+            try:
+                result = json.loads(self.runtime(self.environment("teardown"), "apply-fleet-reduction",
+                    operation / "before.tfvars.json", saved, "--sha256", plan_hash, "--approval-manifest", operation / "prepared.json",
+                    "--approval-sha256", approval, *(("--dispatch", dispatch) if resumed else ())))
+            finally:
+                stop.set()
+                if worker:
+                    worker.join(timeout=5)
+            if result["removed_node"] != manifest["node"]["node_id"] or result["state_lineage"] != manifest["state_lineage"]:
+                raise ValueError("the node removal result did not match its approval")
+            write(done, {"approval": approval, "result": result})
+        if read(done)["approval"] != approval:
+            raise ValueError("the node removal completion did not match")
+        write(self.private / "fleet-membership.json",
+              {"operation_id": operation.name, "approval": approval, "active_nodes": active})
+        self.emit(frame, "verified")
+        return True
 
     def execute_fleet_teardown(self, frame, operation, exact, resume=False):
         manifest = json.loads(exact)
@@ -1463,6 +1930,8 @@ class Gate:
                 return self.defer_completion(frame, operation, "teardown-complete", error, "host_revocation_unconfirmed")
         (operation / "teardown-complete-retry.json").unlink(missing_ok=True)
         self.emit(frame, "empty", inventory_verified=True)
+        if self.config.get("sandbox_internet_toggle") is True:
+            self.stop_internet_recovery()
         return True
 
     def reconcile(self, frame, operation):
@@ -1490,6 +1959,24 @@ class Gate:
         self.hook("verify-enrollment", handoff)
         self.emit(frame, "verified")
 
+    def busy_for_prepare(self, prior, frame=None):
+        if not prior or prior["phase"] not in ACTIVE:
+            return False
+        if prior["phase"] == "prepared" and prior.get("manifest"):
+            manifest = json.loads(prior["manifest"])
+            if manifest.get("format") == "paperplanes.sandbox-internet.v1":
+                if frame and manifest["enabled"] and frame["command"]["action"] == "apply":
+                    try:
+                        replacement = json.loads(frame["command"]["revision_json"])["sandbox_internet_change"]
+                        if replacement["enabled"] is False and replacement["source_operation"] == manifest["source_operation"]:
+                            # A new Off can be prepared while an older On awaits approval.
+                            # Its own execute still requires the exact owner-approved manifest.
+                            return False
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                return manifest["expires_at_ms"] > time.time() * 1000
+        return True
+
     def step(self, frame):
         operation = self.private / frame["operation_id"]
         command = frame["command"]
@@ -1498,7 +1985,7 @@ class Gate:
         recovery_prepare = kind == "prepare" and command.get("recovery") is True
         durable_result = kind == "reconcile" and command.get("durable_result") is True
         if kind == "prepare":
-            if not recovery_prepare and ((prior and prior["phase"] in ACTIVE) or operation.exists()):
+            if not recovery_prepare and (operation.exists() or self.busy_for_prepare(prior, frame)):
                 return True
             if recovery_prepare and prior and prior["phase"] == "empty" and prior["operation_id"] == frame["operation_id"]:
                 return True
@@ -1562,8 +2049,11 @@ class Gate:
                                        "operation_id": frame["operation_id"]})
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
                            "failure": type(error).__name__, "tool": tool}), flush=True)
-            self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required",
-                      reason=error.code if isinstance(error, HostOperationsSetupError) else None)
+            if isinstance(error, SandboxInternetCheckError):
+                self.emit(frame, "recovery_required", reason=error.code)
+            else:
+                self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required",
+                          reason=error.code if isinstance(error, HostOperationsSetupError) else None)
         return True
 
     def acknowledge_result(self, path):
@@ -1606,9 +2096,19 @@ class Gate:
         os.replace(path, rejected / f"{uuid.uuid4()}.json")
 
     def resume_verifying(self):
-        if not self.current or self.current["phase"] != "verifying":
+        if not self.current:
             return
+        phase = self.current["phase"]
         operation = self.private / self.current["operation_id"]
+        if phase in {"verifying", "recovery_required", "quarantined"} and (operation / "internet-dispatch.json").exists():
+            try:
+                self.internet_work(self.current, operation, read(operation / "prepared.json"), replace=phase == "verifying")
+                self.recover_internet()
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                self.emit(self.current, "recovery_required")
+            return
+        if phase != "verifying":
+            return
         handoff = operation / "handoff.json"
         try:
             prepared = operation / "prepared.json"
@@ -1629,14 +2129,15 @@ class Gate:
             self.emit(self.current, "verified")
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             self.emit(self.current, "recovery_required",
-                      reason=error.code if isinstance(error, HostOperationsSetupError) else None)
+                      reason=error.code if isinstance(error, (HostOperationsSetupError, SandboxInternetCheckError)) else None)
 
     def resume_applying(self):
         operation = self.private / self.current["operation_id"]
         try:
             prepared = operation / "prepared.json"
             exact = read(prepared) if prepared.exists() else None
-            if exact and json.loads(exact).get("format") == FLEET_FORMAT:
+            if ((operation / "internet-dispatch.json").exists()
+                    or exact and json.loads(exact).get("format") == FLEET_FORMAT):
                 self.emit(self.current, "verifying")
                 return
             if not (operation / "handoff.json").exists():
@@ -1666,6 +2167,7 @@ class Gate:
                     self.emit(self.current, "recovery_required")
             for path in sorted(self.inbox.glob("*.json")):
                 self.process_inbox(path)
+            self.recover_internet()
             time.sleep(2)
 
 
