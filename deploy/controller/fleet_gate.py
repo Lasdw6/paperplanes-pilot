@@ -49,14 +49,14 @@ def teardown_finding(error, deleted):
     detail = "AWS deleted every resource in the plan." if deleted else "The removal in AWS is not complete."
     remaining, unavailable, unattributed = (error.remaining, error.unavailable, error.unattributed) if isinstance(
         error, RemainingResources) else ((), (), ())
-    # Name the network first, so a long list can't leave it out.
+    # Put the network and what to do about it first. Long lists get cut.
     unattributed = sorted(unattributed, key=lambda item: not item.startswith("vpc-"))
-    if remaining:
-        detail += f" Still in AWS: {listed(remaining)}."
     if unattributed:
         detail += (f" Might be from this server: {listed(unattributed)}. This network uses the server's address range, and the "
                    "server's records don't show who created it. Check it in AWS before deleting anything. If it belongs to "
-                   "something else, choose Take over AWS cleanup on the server's page.")
+                   "something else, contact Paperplanes support.")
+    if remaining:
+        detail += f" Still in AWS: {listed(remaining)}."
     if unavailable:
         detail += f" Some checks for anything left behind did not finish: {listed(unavailable)}."
     if not remaining and not unavailable and not unattributed:
@@ -141,7 +141,7 @@ def read_request(path, config):
     command = frame["command"]
     suffix = command["kind"]
     if suffix == "reconcile":
-        suffix += "-" + str(uuid.UUID(command["check_id"]))
+        suffix += "-" + str(uuid.UUID(str(command["check_id"])))
     if (frame["type"] != "fleet.operation.request" or frame["account_id"] != config["account_id"]
             or frame["operation_id"] != operation
             or frame["pilot_id"] != config["pilot_id"]
@@ -1096,8 +1096,10 @@ class Gate:
             except (OSError, ValueError, KeyError, TypeError):
                 continue  # The inbox loop rejects it.
             check = request["command"]["check_id"]
-            if request["revision_sha256"] == frame["revision_sha256"] and not any(
-                    (operation / f"{mark}-{check}").exists() for mark in ("checked", "ack")):
+            answered = [operation / f"checked-{check}", operation / f"ack-{check}"]
+            if hasattr(self, "results"):
+                answered.append(self.results / f"{check}.json")
+            if request["revision_sha256"] == frame["revision_sha256"] and not any(path.exists() for path in answered):
                 return check
         return None
 

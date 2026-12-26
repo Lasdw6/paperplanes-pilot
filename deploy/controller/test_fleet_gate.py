@@ -1473,6 +1473,14 @@ class GateTests(unittest.TestCase):
                             path.write_text(encoded({**frame, "revision_sha256": revision,
                                                      "command": {"kind": "reconcile", "check_id": asked}}))
                             os.utime(path, (number, number))
+                        # A check that already has a saved result, and a malformed one, can't take the credit either.
+                        gate.results = gate.private / "results"
+                        gate.results.mkdir()
+                        saved_check = "33333333-3333-4333-8333-333333333333"
+                        (gate.results / f"{saved_check}.json").write_text("{}")
+                        for asked in (saved_check, 7):
+                            (gate.inbox / f"{operation.name}.reconcile-{asked}.json").write_text(encoded(
+                                {**frame, "command": {"kind": "reconcile", "check_id": asked}}))
                     gate.process_inbox(request)
                     self.assertTrue(request.exists(), "the check is still pending")
                     saved = read(retry)
@@ -1525,8 +1533,12 @@ class GateTests(unittest.TestCase):
         self.assertEqual(code, "unverified")
         self.assertIn("Might be from this server: vpc-1, eni-0,", detail)
         self.assertIn("before deleting anything", detail)
-        self.assertIn("Take over AWS cleanup", detail)
+        self.assertIn("contact Paperplanes support", detail)
         self.assertNotIn("Still in AWS", detail)
+        long = RemainingResources("both", ["x" * 140] * 5, unattributed=["vpc-1", "vpc-2"])
+        code, detail = teardown_finding(long, False)
+        self.assertEqual(code, "remaining")
+        self.assertIn("contact Paperplanes support", detail[:880], "readiness keeps 880 characters")
         for error in (ValueError("secret detail"), OSError("socket")):
             code, detail = teardown_finding(error, True)
             self.assertEqual(code, "unverified")

@@ -421,11 +421,13 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             networks = [item for item in error.unattributed if item.startswith("vpc-")]
             if not networks:
                 raise
-            flags = " ".join(f"--unrelated-vpc {vpc}" for vpc in [*sorted(unrelated_vpcs), *networks])
-            raise ValueError(f"Check {', '.join(networks)} in AWS first. It uses this server's address range, and the records don't "
-                             f"show who created it.\n- If it belongs to something else, delete nothing in it. Rerun the same command "
-                             f"with {flags}\n- If this server created it, delete it and everything listed in it. AWS keeps and bills an "
-                             f"Elastic IP after its NAT gateway is deleted, so release each eipalloc ID too.\n\n{error}") from error
+            # Never print one command that clears several networks. The owner has to decide about each.
+            raise ValueError("Check these networks in AWS one at a time. Each uses this server's address range, and the records "
+                             f"don't show who created it: {', '.join(networks)}\n"
+                             "- If this server created the network, delete it and everything listed in it. AWS keeps and bills an "
+                             "Elastic IP after its NAT gateway is deleted, so release each eipalloc ID too.\n"
+                             "- If you are sure it belongs to something else, delete nothing in it. Add --unrelated-vpc and its ID "
+                             f"to the same command, once for each such network.\n\n{error}") from error
 
     try:
         resources = stack_resources(call, stack_arn)
