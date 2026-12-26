@@ -30,6 +30,54 @@ HOST_OPS = '/usr/local/sbin/paperplanes-host-ops'
 PILOT_VERSION = '0.1.0-alpha.10'
 PROBE_FILES = Path('/run/paperplanes-fleet-readiness')
 ENDPOINT_CHECK_SECONDS = 30
+SANDBOX_INTERNET_FAILURE = 'sandbox_internet_check_failed'
+# These commands run inside the canary. Connecting to literal IPs tests TCP
+# independently of DNS and never sends an HTTP request to metadata.
+CANARY_NETWORK_PROBE = '''
+import os
+import socket
+import sys
+import time
+
+os.environ["RES_OPTIONS"] = "attempts:1 timeout:1"
+internet = sys.argv[1] == "internet"
+
+
+def connects(address, port):
+    try:
+        with socket.create_connection((address, port), timeout=1):
+            return True
+    except ConnectionRefusedError:
+        if address == "169.254.169.254":
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def resolves(host):
+    try:
+        return bool(socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM))
+    except socket.gaierror:
+        return False
+
+
+if connects("169.254.169.254", 80):
+    sys.exit("Instance metadata was reachable from the sandbox")
+for attempt in range(3):
+    dns = any(resolves(host) for host in ("one.one.one.one", "dns.google"))
+    tcp = any(connects(address, 443) for address in ("1.1.1.1", "8.8.8.8"))
+    if internet and dns and tcp:
+        break
+    if not internet and (dns or tcp):
+        sys.exit("Public DNS or TCP worked with sandbox internet off")
+    if attempt < 2:
+        time.sleep(0.5)
+else:
+    if internet:
+        sys.exit("Public DNS and TCP did not both work with sandbox internet on")
+print("paperplanes-fleet-ready")
+'''
 
 
 class HostOperationsSetupError(ValueError):
@@ -376,25 +424,28 @@ def start_public_probe():
 
 def smoke(document):
     operation = str(uuid.UUID(document['operation_id']))
+    mode = document.get('guest_egress', 'runtime-profile')
+    if mode not in {'internet', 'runtime-profile'}:
+        raise ValueError('unsupported sandbox internet mode')
     if document.get('public_probe_verified') is not True:
         check_endpoint(document)
     marker = ROOT / 'probe.json'
-    if marker.exists():
-        outcome = json.loads(marker.read_text())
-        if outcome['operation_id'] != operation:
-            raise ValueError('sandbox probe belongs to a different operation')
-    else:
-        started = time.monotonic()
+    outcome = json.loads(marker.read_text()) if marker.exists() else None
+    if outcome and outcome['operation_id'] != operation:
+        raise ValueError('sandbox probe belongs to a different operation')
+    if not outcome or (outcome['cleaned'] and outcome.get('network_mode') != mode):
+        generation = outcome.get('generation', 0) + 1 if outcome else 0
+        outcome = {'operation_id': operation, 'generation': generation, 'cleaned': False}
+        write(marker, json.dumps(outcome))
+    started = time.monotonic()
+    if 'sandbox_id' not in outcome:
+        key = 'fleet-canary-' + operation
+        if outcome['generation']:
+            key += '-' + str(outcome['generation'])
         created = runtime('POST', 'sandboxes', 'operate',
                           {'profile_id': 'agent', 'labels': {'ppr.fleet-canary': operation}},
-                          **{'Idempotency-Key': 'fleet-canary-' + operation})
-        sandbox = str(uuid.UUID(created['id']))
-        result = runtime('POST', f'sandboxes/{sandbox}/exec', 'operate',
-                         {'argv': ['printf', 'paperplanes-fleet-ready'], 'timeout_ms': 5000})
-        if result['exit_code'] != 0 or result['stdout'] != 'paperplanes-fleet-ready':
-            raise ValueError('sandbox command did not return the expected output')
-        outcome = {'operation_id': operation, 'sandbox_id': sandbox,
-                   'seconds': round(time.monotonic() - started, 3), 'cleaned': False}
+                          **{'Idempotency-Key': key})
+        outcome['sandbox_id'] = str(uuid.UUID(created['id']))
         write(marker, json.dumps(outcome))
     if not outcome['cleaned']:
         sandbox = str(uuid.UUID(outcome['sandbox_id']))
@@ -403,14 +454,32 @@ def smoke(document):
         except HTTPError as error:
             if error.code != 404:
                 raise
+            # The sandbox already expired or a previous cleanup finished.
+            # A later retry can create a fresh generation if verification is needed.
+            outcome['cleaned'] = True
+            write(marker, json.dumps(outcome))
         else:
             labels = existing.get('labels', {})
             if 'ppr.ignore' in labels or labels.get('ppr.fleet-canary') != operation:
                 raise ValueError('probe cleanup would touch a different or protected sandbox')
+            if 'network_mode' not in outcome:
+                try:
+                    result = runtime('POST', f'sandboxes/{sandbox}/exec', 'operate',
+                                     {'argv': ['python3', '-c', CANARY_NETWORK_PROBE, mode], 'timeout_ms': 24000})
+                except HTTPError as error:
+                    if error.code != 504:
+                        raise
+                else:
+                    if result['exit_code'] == 0 and result['stdout'].strip() == 'paperplanes-fleet-ready':
+                        outcome['network_mode'] = mode
+                        outcome['seconds'] = round(time.monotonic() - started, 3)
+                        write(marker, json.dumps(outcome))
             runtime('DELETE', f'sandboxes/{sandbox}')
-        outcome['cleaned'] = True
-        write(marker, json.dumps(outcome))
-    return outcome['seconds']
+            outcome['cleaned'] = True
+            write(marker, json.dumps(outcome))
+    if outcome.get('network_mode') != mode:
+        return {'verified': False, 'code': SANDBOX_INTERNET_FAILURE}
+    return {'verified': True, 'seconds': outcome['seconds']}
 
 
 def main():
@@ -425,7 +494,7 @@ def main():
     elif action == 'public-probe-stop':
         public_probe_path(document).unlink(missing_ok=True)
     elif action == 'probe':
-        print(json.dumps({'verified': True, 'seconds': smoke(document)}))
+        print(json.dumps(smoke(document)))
         return
     elif action == 'verify':
         check_endpoint(document)

@@ -87,6 +87,10 @@ def publish_progress_attachment(path, value, group):
     os.replace(staged, path)
 
 
+class SandboxInternetCheckError(ValueError):
+    code = "sandbox_internet_check_failed"
+
+
 class HostOperationsSetupError(ValueError):
     code = "host_operations_setup_failed"
 
@@ -585,6 +589,8 @@ class Gate:
         if result.get("verified") is not True:
             if result.get("code") == HostOperationsSetupError.code:
                 raise HostOperationsSetupError("guided host operations setup failed")
+            if result.get("code") == SandboxInternetCheckError.code:
+                raise SandboxInternetCheckError("Sandbox networking did not match the approved setting.")
             raise ValueError("host verification did not succeed")
         if action == "enroll-and-verify":
             timings = result.get("timings", {})
@@ -962,7 +968,11 @@ class Gate:
         if not handoff.exists():
             exact = read(operation / "prepared.json")
             prepared = json.loads(exact)
-            write(handoff, {**json.loads(self.terraform(env, "output", "-json", "handoff")),
+            output = json.loads(self.terraform(env, "output", "-json", "handoff"))
+            approved = read(tfvars).get("deployment", {}).get("guest_egress", "runtime-profile")
+            if output.get("network", {}).get("guest_egress", "runtime-profile") != approved:
+                raise SandboxInternetCheckError("Host egress did not match the approved AWS plan.")
+            write(handoff, {**output,
                             "pilot_host_id": self.config["host_id"], "operation_id": operation.name,
                             "manifest_sha256": digest(exact),
                             "revision": prepared.get("revision")})
@@ -1214,8 +1224,11 @@ class Gate:
                                        "operation_id": frame["operation_id"]})
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
                            "failure": type(error).__name__, "tool": tool}), flush=True)
-            self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required",
-                      reason=error.code if isinstance(error, HostOperationsSetupError) else None)
+            if isinstance(error, SandboxInternetCheckError):
+                self.emit(frame, "recovery_required", reason=error.code)
+            else:
+                self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required",
+                          reason=error.code if isinstance(error, HostOperationsSetupError) else None)
         return True
 
     def acknowledge_result(self, path):
@@ -1278,7 +1291,7 @@ class Gate:
             self.emit(self.current, "verified")
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             self.emit(self.current, "recovery_required",
-                      reason=error.code if isinstance(error, HostOperationsSetupError) else None)
+                      reason=error.code if isinstance(error, (HostOperationsSetupError, SandboxInternetCheckError)) else None)
 
     def resume_applying(self):
         operation = self.private / self.current["operation_id"]

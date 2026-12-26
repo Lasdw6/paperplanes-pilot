@@ -1496,6 +1496,7 @@ class GateTests(unittest.TestCase):
                 gate.reconcile({}, operation)
             gate.runtime.assert_not_called()
             write(operation / "dispatch.json", digest(exact))
+            write(operation / "deployment.tfvars.json", {"deployment": {"guest_egress": "runtime-profile"}})
             gate.reconcile({}, operation)
             gate.runtime.assert_called_once_with({}, "receipt", operation / "deployment.tfvars.json")
             gate.terraform.assert_called_once_with({}, "output", "-json", "handoff")

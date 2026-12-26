@@ -62,7 +62,10 @@ when the reviewed revision sets `network.egress` to
 egress. The saved Terraform plan and its passkey approval cover the AWS
 security group changes and, for public endpoints, a listener rule blocking
 requests from the host NAT IP. The controller verifies the public route from
-outside that NAT before the host runs the sandbox smoke check.
+outside that NAT before the host runs the sandbox smoke check. The canary
+checks public DNS and TCP against independent public providers and probes
+the metadata address without sending an HTTP request. Pilot marks the server
+verified only when the results match the approved mode.
 
 An EC2 dry run confirms tag-scoped VPC authorization. EC2 offering and Service
 Quotas checks confirm the configured type and available regional vCPU quota.

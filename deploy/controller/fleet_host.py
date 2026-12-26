@@ -18,7 +18,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
-from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, digest, read, run, write
+from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, SandboxInternetCheckError, digest, read, run, write
 from aws_guard import AwsGuard, remaining_request_time
 from managed_dns import check_delegation, zone_report
 from fleet_host_remote import check_endpoint
@@ -299,7 +299,8 @@ class Host:
             raise ValueError('host origin or zone differs from the pinned enrollment')
         context = {**handoff, 'instance_id': instance_id, 'data_origin': origin}
         probe = {'operation_id': handoff['operation_id'], 'data_origin': origin,
-                 'endpoint_mode': handoff['endpoint']['mode'], 'trust_ca': tls and tls['trust_ca']}
+                 'endpoint_mode': handoff['endpoint']['mode'], 'trust_ca': tls and tls['trust_ca'],
+                 'guest_egress': handoff.get('network', {}).get('guest_egress', 'runtime-profile')}
         started = time.monotonic()
         enrollment_path = operation_dir / 'enrollment-response.json'
         bootstrap_path = operation_dir / 'bootstrap.json'
@@ -355,8 +356,8 @@ class Host:
             self.mark_verify_step(operation_dir, 'activation')
         self.retry(lambda: self.api('status', context)['verified'])
         if not progress.get('smoke'):
-            if probe['endpoint_mode'] == 'public' and handoff.get('network', {}).get('guest_egress') == 'internet':
-                # The runtime's NAT address is blocked at the public listener.
+            if probe['endpoint_mode'] == 'public' and probe['guest_egress'] == 'internet':
+                # The listener returns 403 to the runtime's NAT address.
                 challenge = self.remote(instance_id, 'public-probe-start', key, probe)
                 try:
                     check_endpoint(probe, challenge=challenge)
@@ -365,6 +366,8 @@ class Host:
                 probe['public_probe_verified'] = True
             result = self.remote(instance_id, 'probe', key, probe)
             if result.get('verified') is not True:
+                if result.get('code') == SandboxInternetCheckError.code:
+                    raise SandboxInternetCheckError('Sandbox networking did not match the approved setting.')
                 raise ValueError('host readiness check failed')
             self.mark_verify_step(operation_dir, 'smoke')
             if not verify_only:
@@ -497,7 +500,7 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except HostOperationsSetupError as error:
+    except (HostOperationsSetupError, SandboxInternetCheckError) as error:
         print(json.dumps({'verified': False, 'code': error.code}))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         sys.exit('Fleet host handoff failed')
