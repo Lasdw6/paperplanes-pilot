@@ -116,6 +116,15 @@ def check_plan(plan, deployment, limits):
             raise GuardDenied("instance_type", "The saved plan does not enable nested virtualization.")
         if value["associate_public_ip_address"] is not False:
             raise GuardDenied("network", "The sandbox host must have a private address only.")
+        if deployment.get("pin_agent_capacity"):
+            disks = value.get("ebs_block_device") or []
+            expected = {
+                "device_name": "/dev/sdf", "volume_type": "gp3", "encrypted": True, "delete_on_termination": True,
+                "volume_size": deployment["sandbox_volume_gib"], "iops": deployment["sandbox_volume_iops"],
+                "throughput": deployment["sandbox_volume_throughput"],
+            }
+            if len(disks) != 1 or any(disks[0].get(key) != setting for key, setting in expected.items()):
+                raise GuardDenied("sandbox_storage", "The saved plan changes the pinned sandbox volume or its performance.")
 
 
 class AwsGuard:

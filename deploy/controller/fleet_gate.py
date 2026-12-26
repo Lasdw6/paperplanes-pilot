@@ -167,7 +167,7 @@ def deployment_for(revision, config):
             or sum(mapping["peak"] for mapping in revision["mappings"]) > local["max_sandboxes"]
             or not revision["mappings"]):
         raise ValueError("reviewed revision and locally pinned deployment differ")
-    if host["type"] != {"bare-metal": "metal", "nested": "nested"}.get(local["virtualization"]):
+    if host["type"] != {"metal": "bare-metal", "nested": "nested"}.get(local["virtualization"]):
         raise ValueError("virtualization mode differs")
     if (network["mode"] != NETWORK_MODE or network["egress"] != "nat"
             or network["vpcCidr"] != local.get("vpc_cidr") or local.get("existing_network")):

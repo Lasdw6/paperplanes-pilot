@@ -510,6 +510,19 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     }]}
     result["Mappings"]["RuntimeImages"] = {region: {"ImageId": ami} for region, ami in pins["runtime_amis"].items()}
     result["Mappings"]["RuntimeTypes"] = {kind: {"Virtualization": mode} for kind, mode in instance_types.items()}
+    capacity_fields = {
+        "RuntimeMaxSandboxes": "max_sandboxes",
+        "RuntimeSandboxVolumeGiB": "sandbox_volume_gib",
+        "RuntimeSandboxVolumeIops": "sandbox_volume_iops",
+        "RuntimeSandboxVolumeThroughput": "sandbox_volume_throughput",
+    }
+    if hardware := pins.get("hardware_capacity"):
+        if not set(instance_types) <= set(hardware):
+            raise ValueError("each guided instance type needs an immutable hardware capacity entry")
+        for kind in instance_types:
+            result["Mappings"]["RuntimeTypes"][kind].update({
+                output: str(hardware[kind][field]) for output, field in capacity_fields.items()
+            })
     resources = result["Resources"]
     resources["ControllerAuditLog"] = resource("Logs::LogGroup", LogGroupName=sub("/paperplanes/${AWS::StackName}/audit"),
                                                 RetentionInDays=ref("AuditRetentionDays"))
@@ -617,6 +630,11 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "RuntimeAmiId": {"Value": {"Fn::FindInMap": ["RuntimeImages", ref("AWS::Region"), "ImageId"]}},
         "ManagedRuntimeZoneId": {"Condition": "ManagedDns", "Value": ref("ManagedRuntimeZone")},
     })
+    if hardware:
+        result["Outputs"].update({
+            output: {"Value": {"Fn::FindInMap": ["RuntimeTypes", ref("RuntimeInstanceType"), output]}}
+            for output in capacity_fields
+        })
     if private:
         result["Parameters"]["RuntimeHostname"] = {"Type": "String", "AllowedValues": [private["hostname"]]}
         result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "private", "AllowedValues": ["private"]}
@@ -701,7 +719,15 @@ def main():
     if not re.fullmatch(r"[0-9a-f]{40}", runtime["commit"]):
         parser.error("the runtime release requires a full commit pin")
     profile = subprocess.check_output(["git", "-C", str(args.runtime_tree), "show", runtime["commit"] + ":profiles/agent.json"])
-    module = with_small_profile(module, profile)
+    if pins.pop("scale_with_hardware", False):
+        if pins["starter_profile"]["profile_id"] != "agent" or resources != {
+            "slots": 1, "cpu_millis": 1000, "memory_bytes": 1024 ** 3, "disk_bytes": 4 * 1024 ** 3,
+        }:
+            parser.error("hardware capacity requires the reviewed 1-vCPU, 1-GiB, 4-GiB agent profile")
+        with tarfile.open(fileobj=io.BytesIO(module)) as archive:
+            pins["hardware_capacity"] = json.load(archive.extractfile("deploy/terraform/aws/guided-capacity-v1.json"))
+    else:
+        module = with_small_profile(module, profile)
     runtime_certificate = None
     if args.test_private_runtime_certificate or args.test_run:
         if (ca is None or not args.test_private_runtime_certificate or not args.test_run

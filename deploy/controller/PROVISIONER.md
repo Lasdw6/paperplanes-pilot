@@ -361,13 +361,12 @@ respecting `Retry-After`.
 ## Guided host capacity
 
 The controller reads `max_sandboxes` from the Console's digest-verified
-`HostedTrust` document. The Console's hardware fallback is seven sandboxes on `c8i.2xlarge` and 16 on
-`c8i.4xlarge`. The selected instance type and that limit travel
-through the controller deployment manifest to Terraform, the runtime server,
-and the host Pilot configuration. The bundled Terraform contract allows
-1 through 16 sandboxes and requires a sandbox volume of at least
-`4 * max_sandboxes + 16` GiB. The pinned `agent` profile also caps
-admission at 16 per node. The warm pool size controls prelaunching, and
+`HostedTrust` document. A release rendered with `scale_with_hardware: true`
+loads the count and gp3 size, IOPS and throughput per instance type from the pinned
+runtime module's `guided-capacity-v1.json`. Bootstrap requires the trust count
+to match that entry. The deployment manifest passes those settings to Terraform,
+the runtime server, the installed agent profile, and Pilot. Older bundles keep
+their recorded count and volume. The warm pool size controls prelaunching.
 Firecracker has 4,096 network slots per host. Pilot's 60 requests/minute
 policy applies to legacy RPCs. The hosted gateway and runtime separately
 limit create concurrency. The runtime retains disk commitments after
@@ -441,6 +440,11 @@ a release pins JSON document with these fields:
   Ubuntu amd64 AMI, the intended Availability Zones, enrollment and removal
   on that type. Match the Console's `PPR_AWS_SETUP_INSTANCE_TYPES` list to
   the immutable template's `RuntimeInstanceType.AllowedValues`.
+- Set `scale_with_hardware` to `true` at the top level of the release pins to
+  use the runtime module's per-type limits and provisioned gp3 settings.
+  Pin a runtime and module with the scaled profile bootstrap. Set the
+  Console's `PPR_AWS_SETUP_SCALED_CAPACITY_TEMPLATE_URL` to this exact
+  immutable template URL.
 - `deployment` with the fixed runtime contract fields. Include contract version
   1, host count 1, instance type, virtualization, purchase, sandbox volume and
   capacity, VPC CIDR, management and guest egress, runtime and Pilot artifact
