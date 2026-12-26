@@ -136,6 +136,10 @@ fn progress_frame(
 enum RecoveryReason {
     VerifyEmptyInconclusive,
     HostRevocationUnconfirmed,
+    SandboxInternetCheckFailed,
+    SandboxInternetOffNotPersisted,
+    SandboxInternetOffNotSaved,
+    SandboxInternetClosed,
     HostOperationsSetupFailed,
 }
 
@@ -321,7 +325,12 @@ fn read_progress(path: &Path) -> Option<Progress> {
         || !valid_reconcile
         || !digest(&progress.revision_sha256)
         || (progress.reason.is_some()
-            && (!matches!(progress.phase, Phase::RecoveryRequired) || progress.check_id.is_some()))
+            && (!matches!(progress.phase, Phase::RecoveryRequired)
+                || (progress.check_id.is_some()
+                    && !matches!(
+                        progress.reason,
+                        Some(RecoveryReason::SandboxInternetCheckFailed)
+                    ))))
         || match &progress.manifest {
             Some(manifest) => {
                 !matches!(progress.phase, Phase::Prepared) || manifest.len() > DOCUMENT_LIMIT
@@ -635,6 +644,46 @@ mod tests {
                     vec![cases[0].clone(), current.clone()]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn keeps_the_canary_failure_on_durable_apply_retries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        let mut progress = json!({
+            "operation_id": Uuid::new_v4(),
+            "revision_sha256": "a".repeat(64),
+            "sequence": 3,
+            "phase": "recovery_required",
+            "reason": "sandbox_internet_check_failed",
+            "check_id": Uuid::new_v4(),
+        });
+        fs::write(&path, progress.to_string()).unwrap();
+        assert!(read_progress(&path).is_some());
+        progress["reason"] = json!("verify_empty_inconclusive");
+        fs::write(&path, progress.to_string()).unwrap();
+        assert!(read_progress(&path).is_none());
+    }
+
+    #[test]
+    fn keeps_internet_close_outcomes_on_settings_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        for reason in [
+            "sandbox_internet_off_not_persisted",
+            "sandbox_internet_off_not_saved",
+            "sandbox_internet_closed",
+        ] {
+            let progress = json!({
+                "operation_id": Uuid::new_v4(),
+                "revision_sha256": "a".repeat(64),
+                "sequence": 3,
+                "phase": "recovery_required",
+                "reason": reason,
+            });
+            fs::write(&path, progress.to_string()).unwrap();
+            assert!(read_progress(&path).is_some(), "{reason}");
         }
     }
 

@@ -55,6 +55,41 @@ parameters to get the live readiness and supported settings. Use
 `fleet.preflight.v1` with `instance_type`, `purchase` and ordered
 `availability_zones` for the exact candidate. Both return the shapes defined
 in [the fleet diagnostics contract](../../contracts/pilot-protocol/v1/fleet-capabilities.json).
+A controller with compatible runtime and Terraform release pins reports
+`supported.sandbox_internet: true`. The gate accepts internet access only
+when the reviewed revision sets `network.egress` to
+`nat-with-sandbox-internet`. Existing `nat` revisions keep their previous
+egress. The saved Terraform plan and its passkey approval cover the AWS
+security group changes and, for public endpoints, a listener rule blocking
+requests from the host NAT IP. The controller verifies the public route from
+outside that NAT before the host runs the sandbox smoke check. The canary
+checks public DNS and TCP against independent public providers and probes
+the metadata address without sending an HTTP request. Pilot marks the server
+verified only when the results match the approved mode. Resumed verification
+always rechecks the endpoint. It reuses the sandbox check only for the same
+approved plan and mode, for up to two minutes.
+
+A controller with a compatible module also reports
+`supported.sandbox_internet_toggle`. Its initial Terraform plan includes the
+host transport and public listener guard in both modes. The installation's
+approved launch manifest records that it supports live changes. The controller
+prepares each later firewall plan against that verified installation, checks the
+owner's passkey against the exact plan bytes, and uses its pinned host identity
+to apply the change over the existing private management connection. The host
+blocks forwarding for existing and new guests together. Opening access uses a
+two-minute kernel lease. If the operation stops before a successful canary and
+commit, the lease expires and the host blocks guest forwarding. A dispatched
+close can finish after passkey expiry. The controller records success after the
+guest canary checks the requested mode. Earlier hosts
+keep their original mode and lack the installed firewall control.
+
+The Console with migration 079 must be ready before a controller sends the new
+launch manifest field. Build the controller against the compatible Terraform
+module and a pinned runtime and guest image that support the guarded Internet
+profile. The configuration changes use the existing Pilot fleet transport. Check
+`journalctl -t paperplanes-fleet-host` for background close outcomes and SSH over
+SSM timings against the eight-second command budget.
+
 An EC2 dry run confirms tag-scoped VPC authorization. EC2 offering and Service
 Quotas checks confirm the configured type and available regional vCPU quota.
 Offerings confirm that a type is sold in an AZ. They cannot guarantee available

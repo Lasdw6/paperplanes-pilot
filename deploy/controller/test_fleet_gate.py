@@ -325,6 +325,8 @@ class GateTests(unittest.TestCase):
                 run.return_value = '{"verified":true}'
                 gate.hook("verify-enrollment", Path("handoff.json"))
                 self.assertEqual(run.call_args.kwargs["timeout"], verify_timeout)
+                gate.hook("internet-close", Path("request.json"))
+                self.assertEqual(run.call_args.kwargs["timeout"], 10)
                 gate.hook("verify-empty", Path("receipt.json"))
                 self.assertEqual(run.call_args.kwargs["timeout"], 900)
 
@@ -901,9 +903,37 @@ class GateTests(unittest.TestCase):
             "mappings": [{"imageDigest": local["build_digest"], "profile": "agent@1", "peak": 1}],
         }
         self.assertEqual(deployment_for(revision, config), {"deployment": local})
+
+        revision["network"]["egress"] = "nat-with-sandbox-internet"
+        with self.assertRaisesRegex(ValueError, "requires a controller with compatible runtime"):
+            deployment_for(revision, config)
+        config["sandbox_internet"] = True
+        self.assertEqual(deployment_for(revision, config), {"deployment": local | {"guest_egress": "internet"}})
+        self.assertNotIn("guest_egress", local)
+        revision["network"]["egress"] = "nat"
+        self.assertEqual(deployment_for(revision, config), {"deployment": local})
+        with self.assertRaisesRegex(ValueError, "explicitly selected"):
+            deployment_for(revision, config | {"deployment": local | {"guest_egress": "internet"}})
+
         revision["host"]["market"] = "on-demand"
         with self.assertRaises(ValueError):
             deployment_for(revision, config)
+
+        local.update(instance_type="c7i.metal-24xl", purchase="on-demand", virtualization="metal", max_sandboxes=96)
+        config["sandbox_internet_toggle"] = True
+        revision["host"].update(instance=local["instance_type"], type="bare-metal")
+        revision["mappings"][0]["peak"] = 96
+        revision["network"]["egress"] = "nat-with-sandbox-internet"
+        self.assertEqual(deployment_for(revision, config), {
+            "deployment": local | {"guest_egress": "internet", "managed_guest_egress": True},
+        })
+        local["max_sandboxes"] = 100
+        self.assertTrue(deployment_for(revision, config)["deployment"]["managed_guest_egress"])
+        local["max_sandboxes"] = 101
+        with self.assertRaisesRegex(ValueError, "up to 100 sandbox slots"):
+            deployment_for(revision, config)
+        revision["network"]["egress"] = "nat"
+        self.assertEqual(deployment_for(revision, config), {"deployment": local})
 
     def test_teardown_requires_the_exact_local_confirmation_before_dispatch(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -1615,6 +1645,7 @@ class GateTests(unittest.TestCase):
                 gate.reconcile({}, operation)
             gate.runtime.assert_not_called()
             write(operation / "dispatch.json", digest(exact))
+            write(operation / "deployment.tfvars.json", {"deployment": {"guest_egress": "runtime-profile"}})
             gate.reconcile({}, operation)
             gate.runtime.assert_called_once_with({}, "receipt", operation / "deployment.tfvars.json")
             gate.terraform.assert_called_once_with({}, "output", "-json", "handoff")

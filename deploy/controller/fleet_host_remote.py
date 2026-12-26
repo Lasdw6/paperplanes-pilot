@@ -30,6 +30,55 @@ HOST_OPS = '/usr/local/sbin/paperplanes-host-ops'
 PILOT_VERSION = '0.1.0-alpha.10'
 PROBE_FILES = Path('/run/paperplanes-fleet-readiness')
 ENDPOINT_CHECK_SECONDS = 30
+CANARY_MAX_AGE_SECONDS = 120
+SANDBOX_INTERNET_FAILURE = 'sandbox_internet_check_failed'
+# These commands run inside the canary. Connecting to literal IPs tests TCP
+# independently of DNS and never sends an HTTP request to metadata.
+CANARY_NETWORK_PROBE = '''
+import os
+import socket
+import sys
+import time
+
+os.environ["RES_OPTIONS"] = "attempts:1 timeout:1"
+internet = sys.argv[1] == "internet"
+
+
+def connects(address, port):
+    try:
+        with socket.create_connection((address, port), timeout=1):
+            return True
+    except ConnectionRefusedError:
+        if address == "169.254.169.254":
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def resolves(host):
+    try:
+        return bool(socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM))
+    except socket.gaierror:
+        return False
+
+
+if connects("169.254.169.254", 80):
+    sys.exit("Instance metadata was reachable from the sandbox")
+for attempt in range(3):
+    dns = any(resolves(host) for host in ("one.one.one.one", "dns.google"))
+    tcp = any(connects(address, 443) for address in ("1.1.1.1", "8.8.8.8"))
+    if internet and dns and tcp:
+        break
+    if not internet and (dns or tcp):
+        sys.exit("Public DNS or TCP worked with sandbox internet off")
+    if attempt < 2:
+        time.sleep(0.5)
+else:
+    if internet:
+        sys.exit("Public DNS and TCP did not both work with sandbox internet on")
+print("paperplanes-fleet-ready")
+'''
 
 
 class HostOperationsSetupError(ValueError):
@@ -155,14 +204,18 @@ def check_public_endpoint(document, opener):
     PROBE_FILES.mkdir(exist_ok=True)
     PROBE_FILES.chmod(0o755)
     expected = secrets.token_hex(32).encode('ascii')
-    origin = document['data_origin']
     with tempfile.NamedTemporaryFile(dir=PROBE_FILES) as probe:
         probe.write(expected)
         probe.flush()
         os.fchmod(probe.fileno(), 0o644)
-        with opener.open(f"{origin}/data/v1/fleet-readiness/{Path(probe.name).name}", timeout=5) as response:
-            if response.status != 200 or response.read(len(expected) + 1) != expected:
-                raise ValueError('public data endpoint did not reach this runtime')
+        check_public_response(document, opener, Path(probe.name).name, expected)
+
+
+def check_public_response(document, opener, name, expected):
+    origin = document['data_origin']
+    with opener.open(f"{origin}/data/v1/fleet-readiness/{name}", timeout=5) as response:
+        if response.status != 200 or response.read(len(expected) + 1) != expected:
+            raise ValueError('public data endpoint did not reach this runtime')
     probe_id = uuid.UUID(document['operation_id'])
     try:
         with opener.open(f"{origin}/data/v1/sandboxes/{probe_id}/files", timeout=5):
@@ -185,7 +238,7 @@ def retryable_endpoint_error(error):
             isinstance(error, OSError) and error.errno in {errno.EHOSTUNREACH, errno.ENETUNREACH})
 
 
-def check_endpoint(document):
+def check_endpoint(document, *, challenge=None):
     context = ssl.create_default_context(cadata=document.get('trust_ca'))
     opener = build_opener(NoRedirects(), ProxyHandler({}), HTTPSHandler(context=context))
     deadline = time.monotonic() + ENDPOINT_CHECK_SECONDS
@@ -199,7 +252,13 @@ def check_endpoint(document):
     try:
         while True:
             try:
-                if document['endpoint_mode'] == 'public':
+                if challenge is not None:
+                    name = public_probe_path(challenge).name
+                    expected = challenge['expected']
+                    if len(expected) != 64 or any(ch not in '0123456789abcdef' for ch in expected):
+                        raise ValueError('invalid public readiness challenge')
+                    check_public_response(document, opener, name, expected.encode('ascii'))
+                elif document['endpoint_mode'] == 'public':
                     check_public_endpoint(document, opener)
                 else:
                     with opener.open(document['data_origin'] + '/healthz', timeout=5) as response:
@@ -348,26 +407,53 @@ def activation_sign(document):
     return {'signature': base64.urlsafe_b64encode(signature).decode().rstrip('=')}
 
 
+def public_probe_path(document):
+    return PROBE_FILES / str(uuid.UUID(document['name']))
+
+
+def start_public_probe():
+    runtime('GET', 'healthz')
+    PROBE_FILES.mkdir(exist_ok=True)
+    PROBE_FILES.chmod(0o755)
+    challenge = {'name': str(uuid.uuid4()), 'expected': secrets.token_hex(32)}
+    path = public_probe_path(challenge)
+    with path.open('x', encoding='ascii') as probe:
+        probe.write(challenge['expected'])
+        os.fchmod(probe.fileno(), 0o644)
+    return challenge
+
+
+def canary_current(outcome, mode, manifest):
+    checked = outcome.get('network_checked_at')
+    return (bool(manifest) and outcome.get('manifest_sha256') == manifest and outcome.get('network_mode') == mode
+            and type(checked) in (int, float) and 0 <= time.time() - checked <= CANARY_MAX_AGE_SECONDS)
+
+
 def smoke(document):
     operation = str(uuid.UUID(document['operation_id']))
-    check_endpoint(document)
-    marker = ROOT / 'probe.json'
-    if marker.exists():
-        outcome = json.loads(marker.read_text())
-        if outcome['operation_id'] != operation:
-            raise ValueError('sandbox probe belongs to a different operation')
-    else:
-        started = time.monotonic()
+    mode = document.get('guest_egress', 'runtime-profile')
+    if mode not in {'internet', 'runtime-profile'}:
+        raise ValueError('unsupported sandbox internet mode')
+    if document.get('public_probe_verified') is not True:
+        check_endpoint(document)
+    marker = ROOT / (f'guest-access-{operation}.json' if document.get('managed_guest_egress') else 'probe.json')
+    outcome = json.loads(marker.read_text()) if marker.exists() else None
+    if outcome and outcome['operation_id'] != operation:
+        raise ValueError('sandbox probe belongs to a different operation')
+    manifest = document['manifest_sha256']
+    if not outcome or (outcome['cleaned'] and not canary_current(outcome, mode, manifest)):
+        generation = outcome.get('generation', 0) + 1 if outcome else 0
+        outcome = {'operation_id': operation, 'generation': generation, 'cleaned': False}
+        write(marker, json.dumps(outcome))
+    started = time.monotonic()
+    if not outcome['cleaned'] and 'sandbox_id' not in outcome:
+        key = 'fleet-canary-' + operation
+        if outcome['generation']:
+            key += '-' + str(outcome['generation'])
         created = runtime('POST', 'sandboxes', 'operate',
                           {'profile_id': 'agent', 'labels': {'ppr.fleet-canary': operation}},
-                          **{'Idempotency-Key': 'fleet-canary-' + operation})
-        sandbox = str(uuid.UUID(created['id']))
-        result = runtime('POST', f'sandboxes/{sandbox}/exec', 'operate',
-                         {'argv': ['printf', 'paperplanes-fleet-ready'], 'timeout_ms': 5000})
-        if result['exit_code'] != 0 or result['stdout'] != 'paperplanes-fleet-ready':
-            raise ValueError('sandbox command did not return the expected output')
-        outcome = {'operation_id': operation, 'sandbox_id': sandbox,
-                   'seconds': round(time.monotonic() - started, 3), 'cleaned': False}
+                          **{'Idempotency-Key': key})
+        outcome['sandbox_id'] = str(uuid.UUID(created['id']))
         write(marker, json.dumps(outcome))
     if not outcome['cleaned']:
         sandbox = str(uuid.UUID(outcome['sandbox_id']))
@@ -376,14 +462,189 @@ def smoke(document):
         except HTTPError as error:
             if error.code != 404:
                 raise
+            # The sandbox already expired or a previous cleanup finished.
+            # A later retry can create a fresh generation if verification is needed.
+            outcome['cleaned'] = True
+            write(marker, json.dumps(outcome))
         else:
             labels = existing.get('labels', {})
             if 'ppr.ignore' in labels or labels.get('ppr.fleet-canary') != operation:
                 raise ValueError('probe cleanup would touch a different or protected sandbox')
+            if not canary_current(outcome, mode, manifest):
+                outcome.pop('network_checked_at', None)
+                write(marker, json.dumps(outcome))
+                try:
+                    result = runtime('POST', f'sandboxes/{sandbox}/exec', 'operate',
+                                     {'argv': ['python3', '-c', CANARY_NETWORK_PROBE, mode], 'timeout_ms': 24000})
+                except HTTPError as error:
+                    if error.code != 504:
+                        raise
+                else:
+                    if result['exit_code'] == 0 and result['stdout'].strip() == 'paperplanes-fleet-ready':
+                        outcome['network_mode'] = mode
+                        outcome['manifest_sha256'] = manifest
+                        outcome['network_checked_at'] = time.time()
+                        outcome['seconds'] = round(time.monotonic() - started, 3)
+                        write(marker, json.dumps(outcome))
             runtime('DELETE', f'sandboxes/{sandbox}')
-        outcome['cleaned'] = True
-        write(marker, json.dumps(outcome))
-    return outcome['seconds']
+            outcome['cleaned'] = True
+            write(marker, json.dumps(outcome))
+    if not canary_current(outcome, mode, manifest):
+        return {'verified': False, 'code': SANDBOX_INTERNET_FAILURE}
+    return {'verified': True, 'seconds': outcome['seconds']}
+
+
+INTERNET_CONTROL = '/usr/local/sbin/paperplanes-sandbox-internet'
+INTERNET_LOCK = Path('/run/paperplanes-internet-operation.lock')
+INTERNET_VOLATILE = Path('/run/paperplanes-internet-operation.json')
+INTERNET_RECEIPT = ROOT / 'internet-operation.json'
+INTERNET_MODE = ROOT.parent / 'sandbox-internet'
+INTERNET_OFF_NOT_SAVED = 'sandbox_internet_off_not_saved'
+INTERNET_OFF_NOT_PERSISTED = 'sandbox_internet_off_not_persisted'
+# The runtime returns 3 only after it has verified kernel Off with a stale On record.
+INTERNET_OFF_NOT_PERSISTED_EXIT = 3
+
+
+def close_internet():
+    try:
+        command(INTERNET_CONTROL, 'close')
+    except subprocess.CalledProcessError as error:
+        if error.returncode == INTERNET_OFF_NOT_PERSISTED_EXIT:
+            return {'verified': False, 'code': INTERNET_OFF_NOT_PERSISTED}
+        if error.returncode != 1:
+            raise
+        command(INTERNET_CONTROL, 'confirm', 'off')
+        try:
+            mode = INTERNET_MODE.read_text().strip()
+        except FileNotFoundError:
+            mode = 'off'
+        if mode != 'off':
+            raise
+        return {'verified': False, 'code': INTERNET_OFF_NOT_SAVED}
+    return {'verified': True}
+
+
+def internet_receipt():
+    receipts = []
+    for path in (INTERNET_RECEIPT, INTERNET_VOLATILE):
+        try:
+            receipts.append(json.loads(path.read_text()))
+        except FileNotFoundError:
+            pass
+    # A terminal receipt wins over a pending receipt of the same generation.
+    # A volatile close can be newer than a durable confirmation.
+    states = {'pending': 0, 'confirmed': 1, 'closed': 2}
+    return max(receipts, key=lambda receipt: (receipt['generation'], states[receipt['state']]), default=None)
+
+
+def record_internet(intent, state, *, durable=False):
+    content = json.dumps({**intent, 'state': state})
+    if state != 'confirmed':
+        write(INTERNET_VOLATILE, content)
+    if durable:
+        write(INTERNET_RECEIPT, content)
+        fd = os.open(INTERNET_RECEIPT.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+
+def internet_requirements(document):
+    # The extra host-level policy can only expose the managed Internet
+    # profile. The runtime still owns and installs its per-guest policy.
+    profile = json.loads(Path('/etc/paperplanes/profiles/agent.json').read_text())
+    if profile.get('egress') != {'mode': 'internet', 'allowlist': []}:
+        raise ValueError('managed sandbox internet profile unavailable')
+    command('systemctl', 'is-active', 'paperplanes-node.service')
+    command('nft', 'list', 'chain', 'inet', 'paperplanes_host', 'forward')
+    command(INTERNET_CONTROL, 'confirm', 'guard')
+    if document['endpoint_mode'] == 'public':
+        opener = build_opener(NoRedirects(), ProxyHandler({}))
+        try:
+            opener.open(document['data_origin'] + '/data/v1/fleet-readiness/managed-egress', timeout=5).close()
+        except HTTPError as error:
+            with error:
+                if error.code == 403:
+                    return
+            raise
+        raise ValueError('public endpoint guard is not active')
+
+
+def change_internet(document, intent=None):
+    target = {'internet': 'on', 'runtime-profile': 'off'}[document['guest_egress']]
+    if document.get('managed_guest_egress') is not True:
+        raise ValueError('managed sandbox internet unavailable')
+    if target == 'off':
+        closed = close_internet()
+        if intent is not None:
+            record_internet(intent, 'closed', durable=closed['verified'])
+        return smoke(document) if closed['verified'] else closed
+
+    expires = document.get('expires_at_ms')
+    deadline = '' if expires is None else str(expires)
+    committed = False
+    result = {'verified': False, 'code': SANDBOX_INTERNET_FAILURE}
+    try:
+        if expires is None or type(expires) is int and expires > time.time() * 1000:
+            if intent is not None:
+                record_internet(intent, 'pending', durable=True)
+            internet_requirements(document)
+            command(INTERNET_CONTROL, 'trial', deadline)
+            result = smoke(document)
+            if result.get('verified') is True:
+                command(INTERNET_CONTROL, 'commit', 'on', deadline)
+                command(INTERNET_CONTROL, 'confirm', 'on')
+                if intent is not None:
+                    record_internet(intent, 'confirmed', durable=True)
+                committed = True
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        result = {'verified': False, 'code': SANDBOX_INTERNET_FAILURE}
+    finally:
+        if not committed:
+            closed = close_internet()
+            if intent is not None:
+                record_internet(intent, 'closed', durable=closed['verified'])
+            if not closed['verified']:
+                result = closed
+    return result
+
+
+def locked_internet_action(action, document):
+    import fcntl
+
+    if document.get('managed_guest_egress') is not True or (action == 'internet-close'
+            and document.get('guest_egress') != 'runtime-profile'):
+        raise ValueError('expected a managed internet operation')
+    generation = document.get('generation')
+    intent = None
+    if generation is not None:
+        if type(generation) is not int or generation < 1:
+            raise ValueError('invalid internet operation generation')
+        intent = {'generation': generation, 'operation_id': str(uuid.UUID(document['operation_id']))}
+
+    with INTERNET_LOCK.open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        latest = internet_receipt()
+        if latest is not None and (intent is None or generation < latest['generation']):
+            return {'verified': False, 'superseded': True}
+        same = latest is not None and generation == latest['generation']
+        if same and intent['operation_id'] != latest['operation_id']:
+            raise ValueError('internet generation belongs to another operation')
+        if same and latest['state'] == 'confirmed':
+            # The receipt protects a confirmed approval from rollback. The
+            # live firewall still has to agree before reporting On again.
+            command(INTERNET_CONTROL, 'confirm', 'on')
+            return {'verified': True, 'confirmed_on': True}
+        if action == 'internet-close' or same and latest['state'] == 'closed':
+            result = close_internet()
+            if intent is not None:
+                record_internet(intent, 'closed', durable=result['verified'])
+            if action == 'internet-apply' and result['verified']:
+                return {'verified': False, 'code': SANDBOX_INTERNET_FAILURE}
+            return result
+        return change_internet(document, intent)
 
 
 def main():
@@ -392,8 +653,16 @@ def main():
     document = json.loads(sys.stdin.read(196_609))
     if action == 'enroll':
         enroll(document)
+    elif action == 'public-probe-start':
+        print(json.dumps(start_public_probe()))
+        return
+    elif action == 'public-probe-stop':
+        public_probe_path(document).unlink(missing_ok=True)
+    elif action in {'internet-close', 'internet-apply'}:
+        print(json.dumps(locked_internet_action(action, document)))
+        return
     elif action == 'probe':
-        print(json.dumps({'verified': True, 'seconds': smoke(document)}))
+        print(json.dumps(smoke(document)))
         return
     elif action == 'verify':
         check_endpoint(document)

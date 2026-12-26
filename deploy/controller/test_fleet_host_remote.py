@@ -187,16 +187,113 @@ class FleetHostRemoteTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch, patch.object(fleet_host_remote, 'ROOT', Path(scratch)), patch.object(
             fleet_host_remote, 'check_endpoint'
         ), patch.object(fleet_host_remote, 'runtime', side_effect=[
-            {'id': sandbox}, KeyboardInterrupt(), {'id': sandbox},
-            {'exit_code': 0, 'stdout': 'paperplanes-fleet-ready'}, {'labels': {'ppr.fleet-canary': operation}}, None,
+            KeyboardInterrupt(), {'id': sandbox}, {'labels': {'ppr.fleet-canary': operation}},
+            {'exit_code': 0, 'stdout': 'paperplanes-fleet-ready'}, None,
         ]) as runtime:
             with self.assertRaises(KeyboardInterrupt):
-                fleet_host_remote.smoke({'operation_id': operation})
-            fleet_host_remote.smoke({'operation_id': operation})
-            fleet_host_remote.smoke({'operation_id': operation})
+                fleet_host_remote.smoke({'operation_id': operation, 'manifest_sha256': 'a' * 64})
+            fleet_host_remote.smoke({'operation_id': operation, 'manifest_sha256': 'a' * 64})
+            fleet_host_remote.smoke({'operation_id': operation, 'manifest_sha256': 'a' * 64})
             creates = [call.kwargs['Idempotency-Key'] for call in runtime.call_args_list if call.args[:2] == ('POST', 'sandboxes')]
             self.assertEqual(creates, ['fleet-canary-' + operation] * 2)
-            self.assertTrue(json.loads((Path(scratch) / 'probe.json').read_text())['cleaned'])
+            outcome = json.loads((Path(scratch) / 'probe.json').read_text())
+            self.assertTrue(outcome['cleaned'])
+            self.assertEqual(outcome['network_mode'], 'runtime-profile')
+
+    def test_smoke_retries_with_a_new_canary_after_network_failure(self):
+        operation = '00000000-0000-4000-8000-000000000001'
+        sandbox = '00000000-0000-4000-8000-000000000002'
+        labels = {'labels': {'ppr.fleet-canary': operation}}
+        document = {'operation_id': operation, 'guest_egress': 'internet', 'public_probe_verified': True,
+                    'manifest_sha256': 'a' * 64}
+        with tempfile.TemporaryDirectory() as scratch, patch.object(fleet_host_remote, 'ROOT', Path(scratch)), patch.object(
+            fleet_host_remote, 'runtime', side_effect=[
+                {'id': sandbox}, labels, {'exit_code': 1, 'stdout': ''}, None,
+                {'id': sandbox}, labels, {'exit_code': 0, 'stdout': 'paperplanes-fleet-ready'}, None,
+            ],
+        ) as runtime:
+            self.assertEqual(fleet_host_remote.smoke(document), {
+                'verified': False, 'code': 'sandbox_internet_check_failed',
+            })
+            self.assertTrue(fleet_host_remote.smoke(document)['verified'])
+            creates = [call.kwargs['Idempotency-Key'] for call in runtime.call_args_list
+                       if call.args[:2] == ('POST', 'sandboxes')]
+            self.assertEqual(creates, ['fleet-canary-' + operation, 'fleet-canary-' + operation + '-1'])
+            self.assertEqual(runtime.call_args_list[2].args[3]['argv'][-1], 'internet')
+
+    def test_saved_canary_still_checks_endpoint_and_refreshes_after_expiry(self):
+        operation = '00000000-0000-4000-8000-000000000001'
+        sandbox = '00000000-0000-4000-8000-000000000002'
+        document = {'operation_id': operation, 'guest_egress': 'internet', 'manifest_sha256': 'a' * 64}
+        with tempfile.TemporaryDirectory() as scratch, patch.object(fleet_host_remote, 'ROOT', Path(scratch)), patch.object(
+            fleet_host_remote, 'check_endpoint',
+        ) as endpoint, patch.object(fleet_host_remote.time, 'time', return_value=1100) as clock, patch.object(
+            fleet_host_remote, 'runtime', side_effect=[
+                {'id': sandbox}, {'labels': {'ppr.fleet-canary': operation}},
+                {'exit_code': 0, 'stdout': 'paperplanes-fleet-ready'}, None,
+            ],
+        ) as runtime:
+            (Path(scratch) / 'probe.json').write_text(json.dumps({
+                'operation_id': operation, 'network_mode': 'internet', 'manifest_sha256': 'a' * 64,
+                'network_checked_at': 1000, 'seconds': 1, 'cleaned': True,
+            }))
+            self.assertTrue(fleet_host_remote.smoke(document)['verified'])
+            runtime.assert_not_called()
+            endpoint.assert_called_once_with(document)
+            clock.return_value = 1121
+            self.assertTrue(fleet_host_remote.smoke(document)['verified'])
+            self.assertEqual(endpoint.call_count, 2)
+            self.assertEqual(runtime.call_args_list[0].kwargs['Idempotency-Key'], 'fleet-canary-' + operation + '-1')
+
+    def test_canary_cache_requires_same_plan_mode_and_a_recent_check(self):
+        outcome = {'network_mode': 'internet', 'manifest_sha256': 'a' * 64, 'network_checked_at': 1000}
+        with patch.object(fleet_host_remote.time, 'time', return_value=1120):
+            self.assertTrue(fleet_host_remote.canary_current(outcome, 'internet', 'a' * 64))
+            self.assertFalse(fleet_host_remote.canary_current(outcome, 'runtime-profile', 'a' * 64))
+            self.assertFalse(fleet_host_remote.canary_current(outcome, 'internet', 'b' * 64))
+            self.assertFalse(fleet_host_remote.canary_current({}, 'internet', 'a' * 64))
+        for stamp in (999, 1121):
+            with patch.object(fleet_host_remote.time, 'time', return_value=stamp):
+                self.assertFalse(fleet_host_remote.canary_current(outcome, 'internet', 'a' * 64))
+
+    def test_network_probe_checks_both_modes_and_metadata(self):
+        import socket
+        from unittest.mock import MagicMock
+
+        def probe(mode, metadata, dns, tcp):
+            def connects(address, timeout):
+                if address[0] == '169.254.169.254':
+                    if metadata:
+                        raise ConnectionRefusedError()
+                    raise TimeoutError()
+                if address[0] == '1.1.1.1' or not tcp:
+                    raise TimeoutError()
+                self.assertEqual(address, ('8.8.8.8', 443))
+                return MagicMock()
+
+            def resolves(host, *_):
+                if host == 'one.one.one.one' or not dns:
+                    raise socket.gaierror()
+                self.assertEqual(host, 'dns.google')
+                return [True]
+
+            with patch.object(fleet_host_remote.sys, 'argv', ['probe', mode]), patch.object(
+                socket, 'create_connection', side_effect=connects,
+            ), patch.object(socket, 'getaddrinfo', side_effect=resolves), patch.object(
+                fleet_host_remote.time, 'sleep',
+            ), patch.dict(fleet_host_remote.os.environ), redirect_stdout(io.StringIO()):
+                exec(fleet_host_remote.CANARY_NETWORK_PROBE, {})
+
+        probe('internet', False, True, True)
+        probe('runtime-profile', False, False, False)
+        with self.assertRaisesRegex(SystemExit, 'metadata'):
+            probe('internet', True, True, True)
+        with self.assertRaisesRegex(SystemExit, 'metadata'):
+            probe('runtime-profile', True, False, False)
+        with self.assertRaisesRegex(SystemExit, 'did not both work'):
+            probe('internet', False, True, False)
+        with self.assertRaisesRegex(SystemExit, 'worked with sandbox internet off'):
+            probe('runtime-profile', False, False, True)
 
     def test_inventory_refusal_releases_acquired_fence(self):
         with patch.object(fleet_host_remote, 'runtime', side_effect=[

@@ -113,6 +113,28 @@ class EnrollResumeTests(unittest.TestCase):
             host.confirm_activation.assert_not_called()
             self.assertEqual([call.args[1] for call in host.remote.call_args_list], ['probe'])
 
+    def test_resume_after_smoke_checks_the_public_endpoint_again(self):
+        for mode in ('internet', 'runtime-profile'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as scratch:
+                host, handoff = self._host(scratch, {'enrollment': True, 'install': True, 'activation': True, 'smoke': True})
+                doc = read(handoff)
+                doc['endpoint']['mode'] = host.deployment['endpoint']['mode'] = 'public'
+                doc['network'] = {'guest_egress': mode}
+                write(handoff, doc)
+                with patch('fleet_host.check_endpoint') as endpoint:
+                    host.enroll(handoff, verify_only=True)
+                actions = [call.args[1] for call in host.remote.call_args_list]
+                probe = host.remote.call_args.args[3]
+                self.assertEqual(probe['manifest_sha256'], doc['manifest_sha256'])
+                if mode == 'internet':
+                    endpoint.assert_called_once()
+                    self.assertEqual(actions, ['public-probe-start', 'public-probe-stop', 'probe'])
+                    self.assertTrue(probe['public_probe_verified'])
+                else:
+                    endpoint.assert_not_called()
+                    self.assertEqual(actions, ['probe'])
+                    self.assertNotIn('public_probe_verified', probe)
+
     def test_resume_at_enrollment_runs_nonce_and_enroll(self):
         with tempfile.TemporaryDirectory() as scratch:
             host, handoff = self._host(scratch, {})

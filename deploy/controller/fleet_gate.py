@@ -30,6 +30,7 @@ PILOT = "/usr/local/bin/pilot"
 LIMIT = 256 * 1024
 FORMAT = "paperplanes.fleet.execution.v1"
 NETWORK_MODE = "new-vpc"
+SANDBOX_INTERNET_MAX_SLOTS = 100
 ACTIVE = {"preparing", "prepared", "waiting_for_confirmation", "applying", "destroying"}
 
 
@@ -114,6 +115,18 @@ def publish_progress_attachment(path, value, group):
     os.replace(staged, path)
 
 
+class SandboxInternetCheckError(ValueError):
+    code = "sandbox_internet_check_failed"
+
+
+class SandboxInternetOffNotPersistedError(ValueError):
+    code = "sandbox_internet_off_not_persisted"
+
+
+class SandboxInternetOffNotSavedError(ValueError):
+    code = "sandbox_internet_off_not_saved"
+
+
 class HostOperationsSetupError(ValueError):
     code = "host_operations_setup_failed"
 
@@ -169,13 +182,25 @@ def deployment_for(revision, config):
         raise ValueError("reviewed revision and locally pinned deployment differ")
     if host["type"] != {"metal": "bare-metal", "nested": "nested"}.get(local["virtualization"]):
         raise ValueError("virtualization mode differs")
-    if (network["mode"] != NETWORK_MODE or network["egress"] != "nat"
+    egress = network["egress"]
+    if (network["mode"] != NETWORK_MODE or egress not in {"nat", "nat-with-sandbox-internet"}
             or network["vpcCidr"] != local.get("vpc_cidr") or local.get("existing_network")):
         raise ValueError("this gate supports a new VPC with NAT")
+    internet_size_allowed = local["max_sandboxes"] <= SANDBOX_INTERNET_MAX_SLOTS
+    if egress == "nat-with-sandbox-internet":
+        if not internet_size_allowed:
+            raise ValueError("Sandbox internet is available on servers with up to 100 sandbox slots.")
+        if config.get("sandbox_internet") is not True:
+            raise ValueError("Sandbox internet requires a controller with compatible runtime and Terraform releases.")
+        local = local | {"guest_egress": "internet"}
+    elif local.get("guest_egress", "runtime-profile") != "runtime-profile":
+        raise ValueError("Sandbox internet must be explicitly selected in the reviewed plan.")
     if (endpoint["mode"] == "public" or config.get("test_runtime_key_parameter")) and (
             endpoint["domain"] != local["endpoint"]["hostname"]
             or endpoint.get("certificateArn") != local["endpoint"].get("public_certificate_arn")):
         raise ValueError("endpoint differs")
+    if internet_size_allowed and config.get("sandbox_internet_toggle") is True:
+        local = local | {"managed_guest_egress": True}
     return {"deployment": local}
 
 
@@ -595,18 +620,28 @@ class Gate:
 
     def hook(self, action, path):
         """The independently installed helper owns private host access and protection checks."""
-        environment = ({**os.environ, "PPR_FLEET_CALLER": self.current["operation_id"]}
-                       if self.config.get("aws_guard") and self.current else None)
+        environment = None
+        if self.config.get("aws_guard"):
+            caller = path.parent.name if action == "internet-close" else self.aws_caller()
+            environment = {**os.environ, "PPR_FLEET_CALLER": caller}
         command = [self.config["host_helper"], action, str(path)]
         if self.config.get("bundled_module"):
             command.insert(0, self.config["python"])
-        timeout = 900
+        timeout = {"internet-apply": 600, "internet-close": 10}.get(action, 900)
         if action in {"enroll-and-verify", "verify-enrollment"}:
             timeout = 3600 if self.config["deployment"]["virtualization"] == "metal" else 1800
         result = json.loads(run(*command, **({"env": environment} if environment else {}), timeout=timeout))
+        if action == "internet-close" and result.get("superseded") is True:
+            return result
         if result.get("verified") is not True:
             if result.get("code") == HostOperationsSetupError.code:
                 raise HostOperationsSetupError("guided host operations setup failed")
+            if result.get("code") == SandboxInternetCheckError.code:
+                raise SandboxInternetCheckError("Sandbox networking did not match the approved setting.")
+            if result.get("code") == SandboxInternetOffNotPersistedError.code:
+                raise SandboxInternetOffNotPersistedError("Sandbox internet is off but could not be saved.")
+            if result.get("code") == SandboxInternetOffNotSavedError.code:
+                raise SandboxInternetOffNotSavedError("Sandbox internet is off but the setting was not saved.")
             raise ValueError("host verification did not succeed")
         if action == "enroll-and-verify":
             timings = result.get("timings", {})
@@ -614,6 +649,7 @@ class Gate:
             if timings.keys() != names or any(type(value) not in {int, float} or not 0 <= value <= timeout for value in timings.values()):
                 raise ValueError("host verification timings were missing or invalid")
             print(encoded({"operation_id": self.current["operation_id"], **timings}), flush=True)
+        return result
 
     def controller_instance_gone(self, receipt):
         if not receipt.exists():
@@ -670,6 +706,125 @@ class Gate:
                 or any((target["address"], target["id"]) not in allowed for target in candidate["delete_targets"])):
             raise ValueError("residual plan did not match the original approved teardown")
 
+    def internet_plan(self, frame, operation, revision):
+        settings = revision["sandbox_internet_change"]
+        source = str(uuid.UUID(settings["source_operation"]))
+        expires = settings["expires_at_ms"]
+        original = self.private / source
+        handoff = read(original / "handoff.json")
+        if (self.config.get("sandbox_internet_toggle") is not True
+                or self.config["deployment"]["max_sandboxes"] > SANDBOX_INTERNET_MAX_SLOTS
+                or set(revision) != {"sandbox_internet_change"}
+                or type(settings["enabled"]) is not bool or type(expires) is not int
+                or not time.time() * 1000 < expires <= time.time() * 1000 + 300_000
+                or handoff["pilot_host_id"] != self.config["host_id"]
+                or handoff["network"].get("managed_guest_egress") is not True
+                or read(original / "verify-progress.json").get("smoke") is not True):
+            raise ValueError("settings require a verified compatible installation")
+        exact = encoded({
+            "format": "paperplanes.sandbox-internet.v1", "action": "apply",
+            "account_id": frame["account_id"], "pilot_id": frame["pilot_id"],
+            "operation_id": frame["operation_id"], "revision_sha256": frame["revision_sha256"],
+            "host_id": self.config["host_id"], "source_operation": source,
+            "enabled": settings["enabled"], "expires_at_ms": expires,
+        })
+        write(operation / "prepared.json", exact)
+        self.emit(frame, "prepared", exact)
+        return True
+
+    def internet_work(self, frame, operation, exact, *, replace=True):
+        manifest = json.loads(exact)
+        if (self.config.get("sandbox_internet_toggle") is not True
+                or manifest["revision_sha256"] != frame["revision_sha256"]
+                or manifest["operation_id"] != operation.name
+                or manifest["host_id"] != self.config["host_id"]
+                or read(operation / "internet-dispatch.json") != digest(exact)):
+            raise ValueError("settings execution did not match its approval")
+        journal = self.private / str(uuid.UUID(manifest["source_operation"])) / "internet-work.json"
+        previous = read(journal) if journal.exists() else None
+        if previous and (previous["operation_id"] == operation.name or not replace):
+            return journal, previous
+        generation = previous["generation"] + 1 if previous else 1
+        work = {"operation_id": operation.name, "revision_sha256": manifest["revision_sha256"],
+                "enabled": manifest["enabled"], "generation": generation, "attempts": 0, "after": 0}
+        write(operation / "internet-request.json", {**manifest, "manifest_sha256": digest(exact), "generation": generation})
+        write(journal, work)
+        return journal, work
+
+    def publish_internet_work(self, work):
+        current = self.current
+        phase, reason = work.get("phase"), work.get("reason")
+        if (phase and current and current["operation_id"] == work["operation_id"]
+                and (current["phase"], current.get("reason")) != (phase, reason)):
+            self.emit(work, phase, reason=reason)
+
+    def apply_internet(self, frame, operation, exact):
+        journal, work = self.internet_work(frame, operation, exact)
+        self.emit(frame, "verifying")
+        try:
+            self.hook("internet-apply", operation / "internet-request.json")
+            work.update(phase="verified", done=True)
+        except SandboxInternetCheckError as error:
+            work.update(phase="recovery_required", reason=error.code, done=True)
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+            work.update(phase="recovery_required")
+            self.log_internet_failure(work, "internet-apply", error)
+            if isinstance(error, (SandboxInternetOffNotPersistedError, SandboxInternetOffNotSavedError)):
+                work["reason"] = error.code
+        write(journal, work)
+        self.emit(frame, work["phase"], reason=work.get("reason"))
+        return True
+
+    @staticmethod
+    def log_internet_failure(work, action, error):
+        print(encoded({"operation_id": work["operation_id"], "action": action,
+                       "failure": type(error).__name__}), flush=True)
+
+    def stop_internet_recovery(self):
+        # One manager owns one runtime host. An empty teardown has already
+        # verified that this host and its resources are gone.
+        for journal in self.private.glob("*/internet-work.json"):
+            work = read(journal)
+            if not work.get("done"):
+                write(journal, {**work, "done": True})
+
+    def recover_internet(self):
+        if self.config.get("sandbox_internet_toggle") is not True:
+            return
+        if getattr(self, "current", None) and self.current["phase"] == "empty":
+            self.stop_internet_recovery()
+            return
+        for journal in self.private.glob("*/internet-work.json"):
+            if hasattr(self, "inbox") and next(self.inbox.glob("*.json"), None) is not None:
+                return
+            work = read(journal)
+            if work.get("done") or work["after"] > time.time():
+                self.publish_internet_work(work)
+                continue
+            operation = self.private / work["operation_id"]
+            attempts = work["attempts"] + 1
+            work.update(attempts=attempts, after=time.time() + min(5 * 2 ** min(attempts - 1, 5), 120))
+            write(journal, work)
+            try:
+                result = self.hook("internet-close", operation / "internet-request.json")
+                if result.get("superseded") is True:
+                    work.update(phase="recovery_required", done=True)
+                    work.pop("reason", None)
+                elif work["enabled"] and result.get("confirmed_on") is True:
+                    work.update(phase="verified", done=True)
+                    work.pop("reason", None)
+                else:
+                    work.update(phase="recovery_required", reason="sandbox_internet_closed", done=True)
+            except (SandboxInternetOffNotPersistedError, SandboxInternetOffNotSavedError) as error:
+                self.log_internet_failure(work, "internet-close", error)
+                work.update(phase="recovery_required", reason=error.code)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                self.log_internet_failure(work, "internet-close", error)
+                # The previous kernel-Off warning still applies without a new receipt.
+                work["phase"] = "recovery_required"
+            write(journal, work)
+            self.publish_internet_work(work)
+
     def prepare(self, frame, operation):
         command = frame["command"]
         recovery = command.get("recovery") is True
@@ -690,6 +845,10 @@ class Gate:
             generation = self.current["sequence"] if self.current else 1
             self.onboarding_time(frame, "preparing", generation=generation)
         revision = json.loads(revision_json)
+        if "sandbox_internet_change" in revision:
+            if action != "apply" or recovery:
+                raise ValueError("settings require a fresh apply plan")
+            return self.internet_plan(frame, operation, revision)
         deployment = deployment_for(revision, self.config)
         if self.config.get("aws_guard"):
             (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
@@ -758,6 +917,7 @@ class Gate:
                 "plan_sha256": summary["plan_sha256"], "deployment_sha256": summary["deployment_sha256"],
                 "receipt_sha256": digest(plan_receipt.read_bytes()) if action == "teardown" else None,
                 **({"host_instance_id": host_instance_id} if action == "teardown" else {}),
+                **({"managed_guest_egress": True} if action == "apply" and deployment["deployment"].get("managed_guest_egress") else {}),
                 "delete_targets": targets, "changes": changes, "state_lineage": lineage, "state_serial": serial,
                 "canary": "create-exec-cleanup-one" if action == "apply" else None,
                 "monthly_limit_cents": cents,
@@ -858,8 +1018,16 @@ class Gate:
         cancelled = operation / "execute-cancelled.json"
         if cancelled.exists() and read(cancelled) == digest(command["manifest"]):
             return True
+        internet = manifest.get("format") == "paperplanes.sandbox-internet.v1"
+        dispatch = operation / "internet-dispatch.json"
+        if internet and dispatch.exists() and self.current and self.current["phase"] != "prepared":
+            return True
         if not self.verify_execute_approvals(frame, operation, exact, manifest, command):
             return False
+        if internet:
+            write(dispatch, digest(exact))
+            self.emit(frame, "applying")
+            return self.apply_internet(frame, operation, exact)
         receipt = operation / "receipt.json"
         tfvars = operation / "deployment.tfvars.json"
         action = manifest["action"]
@@ -984,7 +1152,13 @@ class Gate:
         if not handoff.exists():
             exact = read(operation / "prepared.json")
             prepared = json.loads(exact)
-            write(handoff, {**json.loads(self.terraform(env, "output", "-json", "handoff")),
+            output = json.loads(self.terraform(env, "output", "-json", "handoff"))
+            approved = read(tfvars).get("deployment", {}).get("guest_egress", "runtime-profile")
+            network = output.get("network", {})
+            if (network.get("guest_egress", "runtime-profile") != approved
+                    or bool(network.get("managed_guest_egress")) != bool(prepared.get("managed_guest_egress"))):
+                raise SandboxInternetCheckError("Host egress did not match the approved AWS plan.")
+            write(handoff, {**output,
                             "pilot_host_id": self.config["host_id"], "operation_id": operation.name,
                             "manifest_sha256": digest(exact),
                             "revision": prepared.get("revision")})
@@ -1186,6 +1360,8 @@ class Gate:
                 return self.defer_completion(frame, operation, "teardown-complete", error, "host_revocation_unconfirmed")
         (operation / "teardown-complete-retry.json").unlink(missing_ok=True)
         self.emit(frame, "empty", inventory_verified=True)
+        if self.config.get("sandbox_internet_toggle") is True:
+            self.stop_internet_recovery()
         return True
 
     def reconcile(self, frame, operation):
@@ -1205,6 +1381,24 @@ class Gate:
         self.hook("verify-enrollment", handoff)
         self.emit(frame, "verified")
 
+    def busy_for_prepare(self, prior, frame=None):
+        if not prior or prior["phase"] not in ACTIVE:
+            return False
+        if prior["phase"] == "prepared" and prior.get("manifest"):
+            manifest = json.loads(prior["manifest"])
+            if manifest.get("format") == "paperplanes.sandbox-internet.v1":
+                if frame and manifest["enabled"] and frame["command"]["action"] == "apply":
+                    try:
+                        replacement = json.loads(frame["command"]["revision_json"])["sandbox_internet_change"]
+                        if replacement["enabled"] is False and replacement["source_operation"] == manifest["source_operation"]:
+                            # A new Off can be prepared while an older On awaits approval.
+                            # Its own execute still requires the exact owner-approved manifest.
+                            return False
+                    except (KeyError, TypeError, ValueError):
+                        pass
+                return manifest["expires_at_ms"] > time.time() * 1000
+        return True
+
     def step(self, frame):
         operation = self.private / frame["operation_id"]
         command = frame["command"]
@@ -1213,7 +1407,7 @@ class Gate:
         recovery_prepare = kind == "prepare" and command.get("recovery") is True
         durable_result = kind == "reconcile" and command.get("durable_result") is True
         if kind == "prepare":
-            if not recovery_prepare and ((prior and prior["phase"] in ACTIVE) or operation.exists()):
+            if not recovery_prepare and (operation.exists() or self.busy_for_prepare(prior, frame)):
                 return True
             if recovery_prepare and prior and prior["phase"] == "empty" and prior["operation_id"] == frame["operation_id"]:
                 return True
@@ -1277,8 +1471,11 @@ class Gate:
                                        "operation_id": frame["operation_id"]})
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
                            "failure": type(error).__name__, "tool": tool}), flush=True)
-            self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required",
-                      reason=error.code if isinstance(error, HostOperationsSetupError) else None)
+            if isinstance(error, SandboxInternetCheckError):
+                self.emit(frame, "recovery_required", reason=error.code)
+            else:
+                self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required",
+                          reason=error.code if isinstance(error, HostOperationsSetupError) else None)
         return True
 
     def acknowledge_result(self, path):
@@ -1321,9 +1518,19 @@ class Gate:
         os.replace(path, rejected / f"{uuid.uuid4()}.json")
 
     def resume_verifying(self):
-        if not self.current or self.current["phase"] != "verifying":
+        if not self.current:
             return
+        phase = self.current["phase"]
         operation = self.private / self.current["operation_id"]
+        if phase in {"verifying", "recovery_required", "quarantined"} and (operation / "internet-dispatch.json").exists():
+            try:
+                self.internet_work(self.current, operation, read(operation / "prepared.json"), replace=phase == "verifying")
+                self.recover_internet()
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                self.emit(self.current, "recovery_required")
+            return
+        if phase != "verifying":
+            return
         handoff = operation / "handoff.json"
         if not handoff.exists():
             self.emit(self.current, "recovery_required")
@@ -1341,11 +1548,14 @@ class Gate:
             self.emit(self.current, "verified")
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             self.emit(self.current, "recovery_required",
-                      reason=error.code if isinstance(error, HostOperationsSetupError) else None)
+                      reason=error.code if isinstance(error, (HostOperationsSetupError, SandboxInternetCheckError)) else None)
 
     def resume_applying(self):
         operation = self.private / self.current["operation_id"]
         try:
+            if (operation / "internet-dispatch.json").exists():
+                self.emit(self.current, "verifying")
+                return
             if not (operation / "handoff.json").exists():
                 completed = operation / "apply-complete.json"
                 exact = read(operation / "prepared.json")
@@ -1374,6 +1584,7 @@ class Gate:
                     self.emit(self.current, "recovery_required")
             for path in sorted(self.inbox.glob("*.json")):
                 self.process_inbox(path)
+            self.recover_internet()
             time.sleep(2)
 
 

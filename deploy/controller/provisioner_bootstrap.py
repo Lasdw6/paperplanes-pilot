@@ -15,6 +15,7 @@ import tempfile
 import zipfile
 
 from bootstrap import CONF, atomic_write, digest, install_identity, request, run
+from fleet_gate import SANDBOX_INTERNET_MAX_SLOTS
 from provisioner_artifact import ARCHIVE, pin_from, verify
 
 STATE = Path("/var/lib/paperplanes-fleet-ops")
@@ -189,6 +190,8 @@ def configure_installation(config, bundle, pins, aws_home):
         "account_id": config["console_account"], "pilot_id": config["attempt"], "stack_arn": config["stack_arn"],
         "host_id": name, "profile_ref": pins["profile_ref"], "starter_profile": pins["starter_profile"],
         "module_commit": pins["module_commit"], "bundled_module": True, "python": "/usr/bin/python3.12",
+        "sandbox_internet": slots <= SANDBOX_INTERNET_MAX_SLOTS and pins.get("sandbox_internet") is True,
+        "sandbox_internet_toggle": slots <= SANDBOX_INTERNET_MAX_SLOTS and pins.get("sandbox_internet_toggle") is True,
         "teardown_parameter": config["teardown_parameter"],
         "deployment": deployment, "authority": authority, "aws_home": str(aws_home), "passkeys": str(passkeys),
         "host_helper": str(LIB / "fleet_host.py"),
