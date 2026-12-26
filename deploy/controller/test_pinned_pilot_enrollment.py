@@ -39,7 +39,7 @@ class PinnedPilotEnrollmentTests(unittest.TestCase):
             pilot.chmod(0o700)
             with patch.object(fleet_host_remote, "PILOT_BINARY", pilot):
                 fleet_host_remote.check_host_pilot_version(pin["version"][1:])
-            for instance_type, slots in (("c8i.2xlarge", 7), ("c8i.4xlarge", 16)):
+            for instance_type, slots in (("c8i.2xlarge", 7), ("c8i.4xlarge", 16), ("c7i.metal-24xl", 96)):
                 with self.subTest(instance_type=instance_type):
                     document = json.dumps(trust | {"max_sandboxes": slots}).encode()
                     path = root / "trust.json"

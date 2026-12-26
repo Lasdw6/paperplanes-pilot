@@ -30,7 +30,8 @@ class InternetSettingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             gate = Gate.__new__(Gate)
             gate.private = Path(root)
-            gate.config = {"host_id": "fixture", "sandbox_internet_toggle": True}
+            gate.config = {"host_id": "fixture", "sandbox_internet_toggle": True,
+                           "deployment": {"max_sandboxes": 96}}
             gate.emit = Mock()
             gate.hook = Mock()
             gate.verify_execute_approvals = Mock(return_value=True)

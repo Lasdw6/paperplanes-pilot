@@ -30,6 +30,7 @@ PILOT = "/usr/local/bin/pilot"
 LIMIT = 256 * 1024
 FORMAT = "paperplanes.fleet.execution.v1"
 NETWORK_MODE = "new-vpc"
+SANDBOX_INTERNET_MAX_SLOTS = 100
 ACTIVE = {"preparing", "prepared", "waiting_for_confirmation", "applying", "destroying"}
 
 
@@ -179,13 +180,16 @@ def deployment_for(revision, config):
             or sum(mapping["peak"] for mapping in revision["mappings"]) > local["max_sandboxes"]
             or not revision["mappings"]):
         raise ValueError("reviewed revision and locally pinned deployment differ")
-    if host["type"] != {"bare-metal": "metal", "nested": "nested"}.get(local["virtualization"]):
+    if host["type"] != {"metal": "bare-metal", "nested": "nested"}.get(local["virtualization"]):
         raise ValueError("virtualization mode differs")
     egress = network["egress"]
     if (network["mode"] != NETWORK_MODE or egress not in {"nat", "nat-with-sandbox-internet"}
             or network["vpcCidr"] != local.get("vpc_cidr") or local.get("existing_network")):
         raise ValueError("this gate supports a new VPC with NAT")
+    internet_size_allowed = local["max_sandboxes"] <= SANDBOX_INTERNET_MAX_SLOTS
     if egress == "nat-with-sandbox-internet":
+        if not internet_size_allowed:
+            raise ValueError("Sandbox internet is available on servers with up to 100 sandbox slots.")
         if config.get("sandbox_internet") is not True:
             raise ValueError("Sandbox internet requires a controller with compatible runtime and Terraform releases.")
         local = local | {"guest_egress": "internet"}
@@ -195,7 +199,7 @@ def deployment_for(revision, config):
             endpoint["domain"] != local["endpoint"]["hostname"]
             or endpoint.get("certificateArn") != local["endpoint"].get("public_certificate_arn")):
         raise ValueError("endpoint differs")
-    if config.get("sandbox_internet_toggle") is True:
+    if internet_size_allowed and config.get("sandbox_internet_toggle") is True:
         local = local | {"managed_guest_egress": True}
     return {"deployment": local}
 
@@ -432,12 +436,13 @@ class Gate:
 
     def runtime(self, env, *args):
         output = {"stderr": subprocess.PIPE} if args[0] in {"apply-approved", "verify-empty"} else {}
+        metal_apply = args[0] == "apply-approved" and self.config["deployment"]["virtualization"] == "metal"
         script = Path(__file__).with_name("provisioner_summary.py") if (
             self.config.get("aws_guard") and args[0] == "summary") else "../deployment.py"
         with self.guarded_env(env) as scoped:
             try:
                 return run(*self.scoped_command(self.config.get("python", "python3"), script, "--profile", env["AWS_PROFILE"], *map(str, args)),
-                           cwd=self.root, env=scoped, **output)
+                           cwd=self.root, env=scoped, timeout=2700 if metal_apply else 1800, **output)
             except subprocess.CalledProcessError as error:
                 if args[0] == "apply-approved":
                     print(encoded({"operation_id": self.current["operation_id"],
@@ -622,7 +627,9 @@ class Gate:
         command = [self.config["host_helper"], action, str(path)]
         if self.config.get("bundled_module"):
             command.insert(0, self.config["python"])
-        timeout = {"enroll-and-verify": 1800, "verify-enrollment": 1800, "internet-apply": 600, "internet-close": 10}.get(action, 900)
+        timeout = {"internet-apply": 600, "internet-close": 10}.get(action, 900)
+        if action in {"enroll-and-verify", "verify-enrollment"}:
+            timeout = 3600 if self.config["deployment"]["virtualization"] == "metal" else 1800
         result = json.loads(run(*command, **({"env": environment} if environment else {}), timeout=timeout))
         if action == "internet-close" and result.get("superseded") is True:
             return result
@@ -639,7 +646,7 @@ class Gate:
         if action == "enroll-and-verify":
             timings = result.get("timings", {})
             names = {"handoff_seconds", "first_sandbox_seconds"}
-            if timings.keys() != names or any(type(value) not in {int, float} or not 0 <= value <= 1800 for value in timings.values()):
+            if timings.keys() != names or any(type(value) not in {int, float} or not 0 <= value <= timeout for value in timings.values()):
                 raise ValueError("host verification timings were missing or invalid")
             print(encoded({"operation_id": self.current["operation_id"], **timings}), flush=True)
         return result
@@ -706,6 +713,7 @@ class Gate:
         original = self.private / source
         handoff = read(original / "handoff.json")
         if (self.config.get("sandbox_internet_toggle") is not True
+                or self.config["deployment"]["max_sandboxes"] > SANDBOX_INTERNET_MAX_SLOTS
                 or set(revision) != {"sandbox_internet_change"}
                 or type(settings["enabled"]) is not bool or type(expires) is not int
                 or not time.time() * 1000 < expires <= time.time() * 1000 + 300_000

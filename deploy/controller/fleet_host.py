@@ -29,6 +29,11 @@ REMOTE = Path(__file__).with_name('fleet_host_remote.py')
 INSTANCE_ID = re.compile(r'i-[a-f0-9]{8,17}\Z')
 
 
+class VcpuQuotaExceeded(ValueError):
+    def __init__(self, needed, available):
+        super().__init__(f"EC2 vCPU quota: {needed} vCPUs required, {available:g} available in this Region.")
+
+
 class NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
@@ -145,9 +150,10 @@ class Host:
                    for reservation in inventory for item in reservation['Instances']
                    if standard.match(item['InstanceType']) and (item.get('InstanceLifecycle') == 'spot') == (market == 'spot'))
         needed = selected['VCpuInfo']['DefaultVCpus']
-        if used + needed > quota:
-            raise ValueError('insufficient EC2 vCPU quota')
-        return f"{needed} vCPUs required, {quota - used:g} available"
+        available = max(0, quota - used)
+        if needed > available:
+            raise VcpuQuotaExceeded(needed, available)
+        return f"{needed} vCPUs required, {available:g} available"
 
     def trust(self):
         raw = protected(self.config['trust_file'])
@@ -330,7 +336,10 @@ class Host:
                    for field in ('operation_id', 'manifest_sha256', 'instance_id')):
                 raise ValueError('no matching host installation to verify')
         else:
-            output = self.retry(lambda: self.ssm(instance_id, 'Bootstrap', 400), seconds=600)
+            # SSM registration needs a booted guest, network, and instance-profile credentials.
+            # On Nitro bare metal that can take 20 minutes after EC2 reports running.
+            boot_wait = 1800 if self.deployment['virtualization'] == 'metal' else 600
+            output = self.retry(lambda: self.ssm(instance_id, 'Bootstrap', 400), seconds=boot_wait)
             csr, footer, ssh_key = output.partition('-----END CERTIFICATE REQUEST-----\n')
             if not footer:
                 raise ValueError('host bootstrap did not return a CSR')

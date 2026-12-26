@@ -77,6 +77,19 @@ class EnrollResumeTests(unittest.TestCase):
                     main()
                 self.assertTrue(read(handoff.parent / 'verify-progress.json')['smoke'])
 
+    def test_bootstrap_wait_allows_metal_to_register_with_ssm(self):
+        for kind, instance, wait in (('nested', 'c8i.large', 600), ('metal', 'c7i.metal-24xl', 1800)):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as scratch:
+                host, handoff = self._host(scratch, {'deployment': True})
+                host.deployment.update(virtualization=kind, instance_type=instance)
+                host.instance.return_value['InstanceType'] = instance
+                (handoff.parent / 'bootstrap.json').unlink()
+                host.ssm = Mock(return_value='csr\n-----END CERTIFICATE REQUEST-----\nssh key')
+                host.retry = Mock(wraps=host.retry)
+                host.enroll(handoff, verify_only=True)
+                self.assertEqual(host.retry.call_args_list[0].kwargs, {'seconds': wait})
+                host.ssm.assert_called_once_with('i-0123456789abcdef0', 'Bootstrap', 400)
+
     def test_resume_at_install_skips_enrollment(self):
         with tempfile.TemporaryDirectory() as scratch:
             host, handoff = self._host(scratch, {'enrollment': True})

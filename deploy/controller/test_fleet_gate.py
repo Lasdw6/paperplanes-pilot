@@ -304,7 +304,7 @@ class GateTests(unittest.TestCase):
 
     def test_apply_failure_reports_the_category_without_terraform_stderr(self):
         gate = Gate.__new__(Gate)
-        gate.config = {}
+        gate.config = {"deployment": {"virtualization": "nested"}}
         gate.root = Path(".")
         gate.current = {"operation_id": "approved-operation"}
         failed = subprocess.CalledProcessError(1, ["terraform"], stderr="sensitive value\nError: context deadline exceeded")
@@ -312,6 +312,23 @@ class GateTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 gate.runtime({"AWS_PROFILE": "apply"}, "apply-approved", "plan.tfplan")
         report.assert_called_once_with('{"operation_id":"approved-operation","terraform_failure":"request_timeout"}', flush=True)
+
+    def test_apply_and_verify_timeouts_cover_metal_boot(self):
+        for kind, apply_timeout, verify_timeout in (("nested", 1800, 1800), ("metal", 2700, 3600)):
+            with self.subTest(kind=kind), patch("fleet_gate.run") as run:
+                gate = Gate.__new__(Gate)
+                gate.config = {"deployment": {"virtualization": kind}, "host_helper": "fixture-helper"}
+                gate.root = Path(".")
+                gate.current = {"operation_id": "approved-operation"}
+                gate.runtime({"AWS_PROFILE": "apply"}, "apply-approved", "plan.tfplan")
+                self.assertEqual(run.call_args.kwargs["timeout"], apply_timeout)
+                run.return_value = '{"verified":true}'
+                gate.hook("verify-enrollment", Path("handoff.json"))
+                self.assertEqual(run.call_args.kwargs["timeout"], verify_timeout)
+                gate.hook("internet-close", Path("request.json"))
+                self.assertEqual(run.call_args.kwargs["timeout"], 10)
+                gate.hook("verify-empty", Path("receipt.json"))
+                self.assertEqual(run.call_args.kwargs["timeout"], 900)
 
     def test_bundled_host_helper_uses_the_checksum_pinned_controller_environment(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -901,6 +918,22 @@ class GateTests(unittest.TestCase):
         revision["host"]["market"] = "on-demand"
         with self.assertRaises(ValueError):
             deployment_for(revision, config)
+
+        local.update(instance_type="c7i.metal-24xl", purchase="on-demand", virtualization="metal", max_sandboxes=96)
+        config["sandbox_internet_toggle"] = True
+        revision["host"].update(instance=local["instance_type"], type="bare-metal")
+        revision["mappings"][0]["peak"] = 96
+        revision["network"]["egress"] = "nat-with-sandbox-internet"
+        self.assertEqual(deployment_for(revision, config), {
+            "deployment": local | {"guest_egress": "internet", "managed_guest_egress": True},
+        })
+        local["max_sandboxes"] = 100
+        self.assertTrue(deployment_for(revision, config)["deployment"]["managed_guest_egress"])
+        local["max_sandboxes"] = 101
+        with self.assertRaisesRegex(ValueError, "up to 100 sandbox slots"):
+            deployment_for(revision, config)
+        revision["network"]["egress"] = "nat"
+        self.assertEqual(deployment_for(revision, config), {"deployment": local})
 
     def test_teardown_requires_the_exact_local_confirmation_before_dispatch(self):
         with tempfile.TemporaryDirectory() as scratch:

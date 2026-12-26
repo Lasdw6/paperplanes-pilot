@@ -40,6 +40,7 @@ from fleet_gate import LIMIT, Gate, deployment_for, digest, encoded, read as rea
 from fleet_host import Host
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
+from provisioner_summary import OHIO_ON_DEMAND, add_guided_prices
 import provisioner_bootstrap
 from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, role_policies, template, with_public_readiness
 
@@ -325,22 +326,34 @@ class ProvisionerTests(unittest.TestCase):
                  "profiles": [{"profile_revision": "sha256-" + "b" * 64}]}
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
-            for instance, slots in (("c8i.2xlarge", 7), ("c8i.4xlarge", 16)):
+            for instance, slots in (("c8i.2xlarge", 7), ("c8i.4xlarge", 16), ("c7i.metal-24xl", 96)):
                 with self.subTest(instance=instance), patch.object(provisioner_bootstrap, "CONF", root), \
                         patch.object(provisioner_bootstrap, "run", return_value=b"fixture-public-key"), \
                         patch.object(provisioner_bootstrap.os, "fchown"), \
                         patch.object(provisioner_bootstrap.os, "chown"):
                     raw_trust = json.dumps(trust | {"max_sandboxes": slots}).encode()
+                    scaled = instance.endswith("24xl")
+                    kind = "metal" if scaled else "nested"
+                    storage = {"sandbox_volume_gib": 801, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800}
+                    release = pins | {"hardware_capacity": {instance: storage | {"max_sandboxes": slots}}} if scaled else pins
                     config.update(instance_type=instance, host_trust=base64.b64encode(raw_trust).decode(),
-                                  host_trust_sha256=digest(raw_trust))
-                    document, host_config, manifest = provisioner_bootstrap.configure_installation(config, root, pins, root)
+                                  host_trust_sha256=digest(raw_trust), virtualization=kind)
+                    document, host_config, manifest = provisioner_bootstrap.configure_installation(config, root, release, root)
                     local = json.loads(manifest.read_text())["deployment"]
                     self.assertEqual((local["instance_type"], local["max_sandboxes"]), (instance, slots))
+                    if scaled:
+                        self.assertTrue(local["pin_agent_capacity"])
+                        self.assertEqual({key: local[key] for key in storage}, storage)
+                        changed = json.dumps(trust | {"max_sandboxes": 95}).encode()
+                        with self.assertRaisesRegex(ValueError, "immutable hardware capacity"):
+                            provisioner_bootstrap.configure_installation(config | {
+                                "host_trust": base64.b64encode(changed).decode(), "host_trust_sha256": digest(changed),
+                            }, root, release, root)
 
                     revision = {
                         "aws": {"aws_account_id": local["account_id"], "stack_arn": config["stack_arn"]},
                         "host": {"region": local["region"], "instance": instance, "market": "on-demand",
-                                 "type": "nested", "count": 1, "zones": local["availability_zones"]},
+                                 "type": "bare-metal" if scaled else "nested", "count": 1, "zones": local["availability_zones"]},
                         "network": {"mode": "new-vpc", "egress": "nat", "vpcCidr": local["vpc_cidr"]},
                         "endpoint": {"mode": "public", "clientReachable": True, "domain": config["hostname"]},
                         "blockers": [], "awsChecksConfirmed": True,
@@ -967,6 +980,65 @@ class ProvisionerTests(unittest.TestCase):
         transport.dispatch.assert_called_once()
         self.assertEqual(transport.dispatch.call_args.args[3]["x-amz-target"],
                          "ServiceQuotasV20190624.GetServiceQuota")
+
+    def test_vcpu_diagnostics_report_required_and_available_slots(self):
+        from fleet_diagnostics import check
+
+        host = Host.__new__(Host)
+        host.deployment = {"instance_type": "c7i.metal-24xl", "purchase": "on-demand"}
+        host.aws = Mock(side_effect=[
+            {"InstanceTypes": [{"SupportedUsageClasses": ["on-demand"], "VCpuInfo": {"DefaultVCpus": 96}}]},
+            {"Reservations": [{"Instances": [{"InstanceType": "t3.small",
+                                             "CpuOptions": {"CoreCount": 1, "ThreadsPerCore": 2}}]}]},
+        ])
+        result = check("quota:c7i.metal-24xl", lambda: host.check_quota(lambda _: 96), "EC2 vCPU quota", "Free capacity.")
+        self.assertFalse(result["ok"])
+        self.assertIn("96 vCPUs required, 94 available", result["detail"])
+
+    def test_guided_snapshot_adds_on_demand_prices_and_preserves_spot_rates(self):
+        prices = {"regions": {"us-east-2": {"instances": {"c8i.4xlarge": {"spot": "0.2184"}}}}, "sources": {}}
+        add_guided_prices(prices)
+        instances = prices["regions"]["us-east-2"]["instances"]
+        self.assertEqual(set(instances), set(OHIO_ON_DEMAND))
+        self.assertEqual(str(instances["c7i.metal-24xl"]["on_demand"]), "4.284")
+        self.assertEqual(instances["c8i.4xlarge"]["spot"], "0.2184")
+
+    def test_reviewed_guided_types_render_with_their_virtualization_mode(self):
+        types = {
+            "c8i.2xlarge": "nested", "c8i.4xlarge": "nested", "c8i.8xlarge": "nested",
+            "m8i.2xlarge": "nested", "c7i.metal-24xl": "metal", "m7i.metal-24xl": "metal",
+            "r7i.metal-24xl": "metal", "r7iz.metal-16xl": "metal",
+        }
+        document = template(policy_fixture, PINS | {"instance_types": types},
+                            "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
+        parameter = document["Parameters"]["RuntimeInstanceType"]
+        self.assertEqual(parameter["Default"], "c8i.2xlarge")
+        self.assertEqual(parameter["AllowedValues"], sorted(types))
+        self.assertEqual(document["Mappings"]["RuntimeTypes"],
+                         {instance: {"Virtualization": mode} for instance, mode in types.items()})
+
+    def test_scaled_template_outputs_exact_capacity_for_the_selected_type(self):
+        types = {"c8i.4xlarge": "nested", "c7i.metal-24xl": "metal"}
+        hardware = {
+            "c8i.4xlarge": {"max_sandboxes": 16, "sandbox_volume_gib": 161,
+                           "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 134},
+            "c7i.metal-24xl": {"max_sandboxes": 96, "sandbox_volume_gib": 801,
+                               "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800},
+        }
+        document = template(policy_fixture, PINS | {"instance_types": types, "hardware_capacity": hardware},
+                            "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
+        metal = document["Mappings"]["RuntimeTypes"]["c7i.metal-24xl"]
+        self.assertEqual(metal, {
+            "Virtualization": "metal", "RuntimeMaxSandboxes": "96", "RuntimeSandboxVolumeGiB": "801",
+            "RuntimeSandboxVolumeIops": "9600", "RuntimeSandboxVolumeThroughput": "800",
+        })
+        for field in metal.keys() - {"Virtualization"}:
+            self.assertEqual(document["Outputs"][field]["Value"],
+                             {"Fn::FindInMap": ["RuntimeTypes", {"Ref": "RuntimeInstanceType"}, field]})
+        with self.assertRaisesRegex(ValueError, "immutable hardware capacity entry"):
+            template(policy_fixture, PINS | {"instance_types": types,
+                     "hardware_capacity": {"c8i.4xlarge": hardware["c8i.4xlarge"]}},
+                     "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
 
     def test_alpha7_socket_fallback_leaves_room_for_one_capabilities_report(self):
         started = time.monotonic()

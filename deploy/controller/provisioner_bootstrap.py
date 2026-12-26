@@ -15,6 +15,7 @@ import tempfile
 import zipfile
 
 from bootstrap import CONF, atomic_write, digest, install_identity, request, run
+from fleet_gate import SANDBOX_INTERNET_MAX_SLOTS
 from provisioner_artifact import ARCHIVE, pin_from, verify
 
 STATE = Path("/var/lib/paperplanes-fleet-ops")
@@ -134,10 +135,20 @@ def configure_installation(config, bundle, pins, aws_home):
     if digest(trust) != config["host_trust_sha256"]:
         raise ValueError("runtime trust does not match the owner-reviewed fingerprint")
     slots = json.loads(trust).get("max_sandboxes")
-    # Keep these bounds aligned with the bundled Terraform deployment contract.
-    if (type(slots) is not int or not 1 <= slots <= 16
-            or pins["deployment"].get("sandbox_volume_gib", 128) < slots * 4 + 16):
-        raise ValueError("runtime trust sandbox limit exceeds the deployment bounds")
+    hardware = pins.get("hardware_capacity")
+    if hardware is not None:
+        capacity = hardware.get(config["instance_type"], {})
+        if type(slots) is not int or slots < 1 or slots != capacity.get("max_sandboxes"):
+            raise ValueError("runtime trust sandbox limit differs from the immutable hardware capacity")
+        storage = {key: capacity[key] for key in (
+            "sandbox_volume_gib", "sandbox_volume_iops", "sandbox_volume_throughput",
+        )} | {"pin_agent_capacity": True}
+    else:
+        # The legacy module has a static 16-slot profile and a release-wide disk.
+        if (type(slots) is not int or not 1 <= slots <= 16
+                or pins["deployment"].get("sandbox_volume_gib", 128) < slots * 4 + 16):
+            raise ValueError("runtime trust sandbox limit exceeds the legacy deployment bounds")
+        storage = {}
     atomic_write(link_trust, trust)
 
     account, region, name = (config[key] for key in ("aws_account", "region", "name"))
@@ -152,7 +163,7 @@ def configure_installation(config, bundle, pins, aws_home):
                             "session_arn_prefix": f"arn:aws:sts::{account}:assumed-role/{role.rsplit('/', 1)[1]}"}
     atomic_write(aws / "config", "\n".join(profile_config).encode())
 
-    deployment = pins["deployment"] | {
+    deployment = pins["deployment"] | storage | {
         "name": name, "owner": config["console_account"], "account_id": account, "region": region,
         "max_sandboxes": slots,
         "instance_type": config["instance_type"], "virtualization": config["virtualization"], "vpc_cidr": config["vpc_cidr"],
@@ -179,8 +190,8 @@ def configure_installation(config, bundle, pins, aws_home):
         "account_id": config["console_account"], "pilot_id": config["attempt"], "stack_arn": config["stack_arn"],
         "host_id": name, "profile_ref": pins["profile_ref"], "starter_profile": pins["starter_profile"],
         "module_commit": pins["module_commit"], "bundled_module": True, "python": "/usr/bin/python3.12",
-        "sandbox_internet": pins.get("sandbox_internet") is True,
-        "sandbox_internet_toggle": pins.get("sandbox_internet_toggle") is True,
+        "sandbox_internet": slots <= SANDBOX_INTERNET_MAX_SLOTS and pins.get("sandbox_internet") is True,
+        "sandbox_internet_toggle": slots <= SANDBOX_INTERNET_MAX_SLOTS and pins.get("sandbox_internet_toggle") is True,
         "teardown_parameter": config["teardown_parameter"],
         "deployment": deployment, "authority": authority, "aws_home": str(aws_home), "passkeys": str(passkeys),
         "host_helper": str(LIB / "fleet_host.py"),
