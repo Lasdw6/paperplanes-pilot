@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Removal no longer waits on an unrelated network that uses the server's address
+  range. The final check counts such a network only when it carries the
+  installation's tags or contains a tagged or recorded resource.
+- Report what the last removal check found, and when the next one runs, in the
+  controller's readiness report.
+
 ## v0.1.0-alpha.10
 
 - Carry owner-approved upgrades to the host together with their signed release

@@ -17,7 +17,8 @@ from urllib.parse import parse_qs, urlsplit
 import zipfile
 
 from bootstrap import request
-from fleet_gate import PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, write
+from cleanup_inventory import RemainingResources
+from fleet_gate import PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, teardown_finding, write
 from fleet_host import Host
 import fleet_host_remote
 from provisioner_bootstrap import TF_SHA256, TF_URL
@@ -1423,11 +1424,29 @@ class GateTests(unittest.TestCase):
                 gate.emit.assert_called_once_with(diagnostic, 'recovery_required', reason='verify_empty_inconclusive')
                 self.assertEqual([json.loads(event.args[0])['retry_seconds'] for event in log.call_args_list], [15, 30, 60])
                 self.assertTrue(all(json.loads(event.args[0])['failure'] == 'CalledProcessError' for event in log.call_args_list))
+                saved = read(operation / 'verify-empty-retry.json')
+                self.assertEqual((saved['code'], saved['checked'], saved['after']), ('unverified', 145, 205))
+                self.assertEqual(saved['detail'], 'The check that AWS deleted every resource in the plan did not finish.')
                 clock.return_value = 205
                 gate.process_inbox(request)
             self.assertFalse(request.exists())
             gate.emit.assert_called_with(frame, "empty", inventory_verified=True)
             self.assertFalse((operation / 'verify-empty-retry.json').exists())
+
+    def test_teardown_finding_names_what_is_left_or_could_not_be_checked(self):
+        left = RemainingResources("left", ["vpc-1", *[f"eni-{n}" for n in range(9)]])
+        code, detail = teardown_finding(left, True)
+        self.assertEqual(code, "remaining")
+        self.assertEqual(detail, "AWS deleted every resource in the plan. Still in AWS: vpc-1, eni-0, eni-1, eni-2, eni-3 and 5 more.")
+        code, detail = teardown_finding(RemainingResources("unread", [], ["deployment tags"]), True)
+        self.assertEqual(code, "unverified")
+        self.assertIn("did not finish: deployment tags.", detail)
+        self.assertNotIn("Still in AWS", detail)
+        for error in (ValueError("secret detail"), OSError("socket")):
+            code, detail = teardown_finding(error, True)
+            self.assertEqual(code, "unverified")
+            self.assertIn("The check for anything left behind did not finish.", detail)
+            self.assertNotIn(str(error), detail)
 
     def test_stale_pending_fence_reacquires_for_the_same_operation_and_preserves_started_fence(self):
         for already_started in (False, True):

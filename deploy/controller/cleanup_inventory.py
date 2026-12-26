@@ -239,13 +239,54 @@ def ec2_rows(call, operation, collection, key, values, flag="--filters"):
     return inventory_rows(call("ec2", operation, flag, f"Name={key},Values={','.join(sorted(values))}"), collection)
 
 
+class RemainingResources(ValueError):
+    """The final check found resources, or could not finish looking for them."""
+
+    def __init__(self, message, remaining=(), unavailable=()):
+        super().__init__(message)
+        self.remaining, self.unavailable = list(remaining), list(unavailable)
+
+
 def runtime_vpcs(call, cidr):
-    # The controller may have lost every runtime tag and resource ID. The
-    # primary CIDR is set by CloudFormation and EC2 keeps it for the VPC's life.
+    # A runtime VPC can lose its tags and never reach the recorded state. EC2
+    # keeps the primary CIDR that CloudFormation set, so it finds such a VPC.
+    # Private ranges are not unique, so a match alone proves nothing. See
+    # attributed_vpcs.
     network = IPv4Network(cidr)
     if not 16 <= network.prefixlen <= 28:
         raise ValueError("The stack has no valid runtime VPC CIDR.")
     return {row["VpcId"] for row in ec2_rows(call, "describe-vpcs", "Vpcs", "cidr", {str(network)})}
+
+
+VPC_CONTENTS = (
+    ("describe-subnets", "Subnets", "SubnetId", "--filters"),
+    ("describe-security-groups", "SecurityGroups", "GroupId", "--filters"),
+    ("describe-network-interfaces", "NetworkInterfaces", "NetworkInterfaceId", "--filters"),
+    ("describe-nat-gateways", "NatGateways", "NatGatewayId", "--filter"),
+)
+
+
+def attributed_vpcs(call, vpcs, owner_tags, identities):
+    """Return the VPCs that carry, or contain something with, our tags or a recorded ID."""
+    recorded = {row[1] for row in identities}
+
+    def ours(row, identifier):
+        tags = {(tag["Key"], tag["Value"]) for tag in row.get("Tags") or row.get("TagSet") or []}
+        return identifier in recorded or bool(tags & owner_tags)
+
+    def contains_ours(vpc):
+        if any(ours(row, vpc) for row in ec2_rows(call, "describe-vpcs", "Vpcs", "vpc-id", {vpc})):
+            return True
+        for host in instances(call("ec2", "describe-instances", "--filters", f"Name=vpc-id,Values={vpc}")):
+            token = host.get("ClientToken")
+            if host["State"]["Name"] != "terminated" and (ours(host, host["InstanceId"]) or (
+                    token and sha256(token.encode()).hexdigest() in recorded)):
+                return True
+        return any(ours(row, row[key]) for operation, collection, key, flag in VPC_CONTENTS
+                   for row in ec2_rows(call, operation, collection, "vpc-id", {vpc}, flag)
+                   if row.get("State") != "deleted")
+
+    return {vpc for vpc in sorted(vpcs) if contains_ours(vpc)}
 
 
 def network_inventory(defer, vpcs, subnets, controller):
@@ -354,7 +395,8 @@ def byo_records(call, hostname, zone):
     return found
 
 
-def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, stack_arn, before_stack_removal, defer=None):
+def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, stack_arn, before_stack_removal, defer=None,
+                   records_complete=True):
     """Collect independent AWS findings and any checks that could not be completed."""
     remaining = set()
     unavailable = []
@@ -414,10 +456,20 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
         candidates = inspect("VPCs matching the CloudFormation runtime CIDR", runtime)
     else:
         unavailable.append("CloudFormation runtime VPC CIDR")
-    vpcs = candidates | {row[1] for row in identities | physical if row[0] == "aws_vpc"}
+    recorded_vpcs = {row[1] for row in identities | physical if row[0] == "aws_vpc"}
+    candidates -= recorded_vpcs
+    if candidates and records_complete:
+        # Another network in this account can use the same range. Count it only
+        # with evidence that this installation made it or put something in it.
+        # With incomplete records there is nothing to compare, so list them all.
+        # That inventory can never pass.
+        owner_tags = {("PaperplanesDeployment", name), ("Name", name), (CONTROLLER_STACK_TAG, stack_arn)}
+        candidates = inspect("ownership of VPCs matching the CloudFormation runtime CIDR",
+                             defer(attributed_vpcs, candidates, owner_tags, identities | physical))
+    vpcs = candidates | recorded_vpcs
     subnets = {row[1] for row in identities | physical if row[0] == "aws_subnet"}
-    remaining.update(f"{identifier} (matches the stack runtime CIDR)" for identifier in candidates
-                     if ("aws_vpc", identifier) not in expected)
+    remaining.update(candidates if records_complete else
+                     {f"{identifier} (matches the stack runtime CIDR)" for identifier in candidates})
     controller = tracked.get("Controller", [None, None])[1] if before_stack_removal else None
     attached = set()
     try:
@@ -607,7 +659,8 @@ def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_
         return result
 
     result = live_inventory(partial(observe, completed), name, hostname, cidr, tracked, identities, byo_dns,
-                            stack_arn=stack_arn, before_stack_removal=before_stack_removal, defer=defer_observed)
+                            stack_arn=stack_arn, before_stack_removal=before_stack_removal, defer=defer_observed,
+                            records_complete=not incomplete)
     if not isinstance(result, tuple) or len(result) != 3:
         raise ValueError("Cannot certify zero remaining resources. Live AWS inventory returned no evidence.")
     remaining, unavailable, attachments = result
@@ -620,7 +673,10 @@ def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_
         if not REQUIRED_INVENTORY_READS <= completed:
             missing_reads = sorted(f"{service}:{operation}" for service, operation in REQUIRED_INVENTORY_READS - completed)
             detail.append("Required live AWS reads did not complete: " + ", ".join(missing_reads))
-        raise ValueError("Cannot certify zero remaining resources without complete AWS evidence. " + "\n".join(detail))
+        raise RemainingResources("Cannot certify zero remaining resources without complete AWS evidence. " + "\n".join(detail),
+                                 # Without records, a match on the address range may be someone else's network.
+                                 () if incomplete else remaining, unavailable or ["installation records in S3" if incomplete else "required AWS lookups"])
     if remaining:
-        raise ValueError("Review and remove these remaining runtime resources before cleanup:\n" + "\n".join(remaining))
+        raise RemainingResources("Review and remove these remaining runtime resources before cleanup:\n" + "\n".join(remaining),
+                                 remaining)
     return attachments

@@ -31,7 +31,7 @@ from xml.etree import ElementTree
 from fleet_diagnostics import Handler, candidate_for, checks, elastic_ip_inventory, network_checks, network_quota, network_request, state_backend, supported
 from aws_guard import GuardDenied
 from aws_transport import request_deadline
-from cleanup_inventory import CONTROLLER_STACK_TAG, assert_inventory_empty, inspect_backend, live_inventory
+from cleanup_inventory import CONTROLLER_STACK_TAG, RemainingResources, assert_inventory_empty, inspect_backend, live_inventory
 from delete_provisioner import (
     JOURNAL_SCHEMA_VERSION, cleanup, console_teardown, console_teardown_status, inventory_reads, journal_digest,
     main as delete_provisioner,
@@ -1033,6 +1033,33 @@ class ProvisionerTests(unittest.TestCase):
             self.assertIn(denial["action"] + ": " + denial["message"], [entry["detail"] for entry in report["readiness"]])
             self.assertFalse(any(entry["id"].startswith("aws_guard:") for entry in completed["readiness"]))
             self.assertEqual(json.loads(path.read_text()), denial)
+
+    def test_diagnostics_report_what_the_last_teardown_check_found(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            operation = str(uuid4())
+            (base / "private" / operation).mkdir(parents=True)
+            retry = base / "private" / operation / "verify-empty-retry.json"
+            write(retry, {"attempts": 4, "after": 1_700_000_240, "checked": 1_700_000_000, "code": "remaining",
+                          "detail": "AWS deleted every resource in the plan. Still in AWS: " + "x" * 2000})
+            config = {"deployment": {"instance_type": "c8i.4xlarge"}}
+            gate = Mock(current={"operation_id": operation, "phase": "recovery_required"})
+            with (patch("fleet_diagnostics.STATE", base), patch("fleet_diagnostics.Gate", return_value=gate),
+                  patch("fleet_diagnostics.Host"), patch("fleet_diagnostics.supported", return_value={}),
+                  patch("fleet_diagnostics.state_backend"), patch("fleet_diagnostics.terraform"),
+                  patch("fleet_diagnostics.approval_gate"), patch("fleet_diagnostics.trust"), patch("fleet_diagnostics.vcpu_quota")):
+                def found():
+                    return [entry for entry in checks(config, {})["readiness"] if entry["id"].startswith("teardown_check:")]
+
+                entry, = found()
+                self.assertEqual((entry["id"], entry["ok"]), ("teardown_check:remaining", False))
+                self.assertTrue(entry["detail"].endswith("Last checked at 2023-11-14T22:13:20Z. Next check after 2023-11-14T22:17:20Z."))
+                self.assertLessEqual(len(entry["detail"]), 1000)
+                write(retry, {"attempts": 1, "after": 0})  # Written by an earlier version.
+                self.assertEqual(found(), [])
+                gate.current["phase"] = "empty"
+                write(retry, {"attempts": 1, "after": 0, "checked": 0, "code": "unverified", "detail": "Old."})
+                self.assertEqual(found(), [])
 
     def test_provider_warmup_uses_the_pinned_mirror_without_a_backend(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -2293,6 +2320,95 @@ except KeyboardInterrupt:
                     self.run_cleanup(fixture, output)
                 self.assertFalse(output.exists())
                 self.assertNotIn("stop-instances", fixture.actions())
+
+    def same_range_vpc(self, fixture):
+        # A network with the runtime's address range and one running instance.
+        vpc, host, subnet = "vpc-0a0a0a0a0a0a0a0a0", "i-0a0a0a0a0a0a0a0a0", "subnet-0a0a0a0a0a0a0a0a0"
+        scope = f"Name=vpc-id,Values={vpc}"
+        fixture.network.update({
+            ("describe-vpcs", f"Name=cidr,Values={fixture.cidr}"): [{"VpcId": vpc}],
+            ("describe-vpcs", scope): [{"VpcId": vpc, "Tags": [{"Key": "Name", "Value": "customer-network"}]}],
+            ("describe-instances", scope): [{"InstanceId": host, "State": {"Name": "running"}, "ClientToken": "customer"}],
+            ("describe-subnets", scope): [{"SubnetId": subnet, "Tags": []}],
+            ("describe-security-groups", scope): [{"GroupId": "sg-0a0a0a0a0a0a0a0a0"}],
+        })
+        return vpc, host, subnet, scope
+
+    def inventory(self, fixture, identities=(), **options):
+        return live_inventory(lambda *args: fixture("test", fixture.region, *args), fixture.name, fixture.hostname, fixture.cidr,
+                              fixture.resources, set(identities), None, stack_arn=fixture.arn, before_stack_removal=True, **options)
+
+    def test_unrelated_network_with_the_same_range_does_not_block_removal(self):
+        fixture = CleanupAws()
+        self.same_range_vpc(fixture)
+        self.assertEqual(self.inventory(fixture)[:2], ([], []))
+        with tempfile.TemporaryDirectory() as scratch:
+            fixture.record_runtime()
+            output = Path(scratch) / "audit.json"
+            self.run_cleanup(fixture, output)
+            self.assertEqual(json.loads(output.read_text())["remaining_resources"], 0)
+
+    def test_same_range_network_counts_when_something_in_it_is_ours(self):
+        ours = [{"Key": "PaperplanesDeployment", "Value": CleanupAws.name}]
+        evidence = ("VPC tag", "VPC name", "stack tag", "subnet tag", "interface tag", "gateway tag", "instance tag",
+                    "launch token", "recorded subnet", "recorded group")
+        for kind in evidence:
+            with self.subTest(evidence=kind):
+                fixture = CleanupAws()
+                vpc, host, subnet, scope = self.same_range_vpc(fixture)
+                rows, identities = fixture.network, set()
+                if kind == "VPC tag":
+                    rows["describe-vpcs", scope][0]["Tags"] = ours
+                elif kind == "VPC name":
+                    rows["describe-vpcs", scope][0]["Tags"] = [{"Key": "Name", "Value": fixture.name}]
+                elif kind == "stack tag":
+                    rows["describe-security-groups", scope][0]["Tags"] = [{"Key": CONTROLLER_STACK_TAG, "Value": fixture.arn}]
+                elif kind == "subnet tag":
+                    rows["describe-subnets", scope][0]["Tags"] = ours
+                elif kind == "interface tag":
+                    rows["describe-network-interfaces", scope] = [{"NetworkInterfaceId": "eni-0a0a0a0a0a0a0a0a0", "TagSet": ours}]
+                elif kind == "gateway tag":
+                    rows["describe-nat-gateways", scope] = [{"NatGatewayId": "nat-0a0a0a0a0a0a0a0a0", "State": "available", "Tags": ours}]
+                elif kind == "instance tag":
+                    rows["describe-instances", scope][0]["Tags"] = ours
+                elif kind == "launch token":
+                    identities.add(("launch_client_token_sha256", sha256(b"customer").hexdigest()))
+                elif kind == "recorded subnet":
+                    identities.add(("aws_subnet", subnet))
+                else:
+                    identities.add(("aws_security_group", "sg-0a0a0a0a0a0a0a0a0"))
+                # The network scan covers the stack's own network as well.
+                both = f"Name=vpc-id,Values={','.join(sorted((vpc, fixture.management_vpc)))}"
+                rows["describe-instances", both] = rows["describe-instances", scope]
+                remaining, unavailable, _ = self.inventory(fixture, identities)
+                self.assertEqual(unavailable, [])
+                self.assertIn(vpc, remaining)
+                self.assertIn(host, remaining, "everything inside our network counts, tagged or not")
+
+    def test_recorded_network_is_found_without_tags_or_a_matching_range(self):
+        fixture = CleanupAws()
+        fixture.live.add(fixture.vpc)
+        both = f"Name=vpc-id,Values={','.join(sorted((fixture.vpc, fixture.management_vpc)))}"
+        fixture.network["describe-instances", both] = [{"InstanceId": fixture.host, "State": {"Name": "running"}}]
+        remaining, unavailable, _ = self.inventory(fixture, {("aws_vpc", fixture.vpc)})
+        self.assertEqual((remaining, unavailable), ([fixture.host, fixture.vpc], []))
+
+    def test_same_range_network_is_never_dismissed_after_a_failed_lookup(self):
+        for action in ("describe-security-groups", "describe-nat-gateways", "describe-subnets", "describe-network-interfaces"):
+            with self.subTest(action=action):
+                fixture = CleanupAws()
+                self.same_range_vpc(fixture)
+                fixture.unreadable.add(action)
+                _, unavailable, _ = self.inventory(fixture)
+                self.assertIn("ownership of VPCs matching the CloudFormation runtime CIDR", unavailable)
+
+    def test_incomplete_records_list_every_same_range_network_without_blaming_it(self):
+        fixture = CleanupAws()
+        vpc, *_ = self.same_range_vpc(fixture)
+        with self.assertRaisesRegex(RemainingResources, vpc) as error:
+            assert_inventory_empty(lambda *args: fixture("test", fixture.region, *args), fixture.name, fixture.hostname, fixture.cidr,
+                                   fixture.resources, set(), None, stack_arn=fixture.arn, before_stack_removal=True, incomplete="No state.")
+        self.assertEqual((error.exception.remaining, error.exception.unavailable), ([], ["installation records in S3"]))
 
     def test_ec2_tag_index_matches_require_live_identity_checks(self):
         gateway = "nat-0123456789abcdef0"

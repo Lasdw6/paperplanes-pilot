@@ -296,13 +296,20 @@ launch and certificate ledgers. It also checks the exact runtime IAM role,
 instance profile and records in configured BYO Route 53 zones. The operator
 profile needs permission to list, read and delete S3 object versions and to
 inspect live EC2, ACM, CloudFormation, IAM, and Route 53 resources. The
-inventory checks the stack's physical VPCs and subnets and any live VPC that
-matches the runtime CIDR in CloudFormation. It checks instances, ENIs, attached
+inventory checks the stack's physical VPCs and subnets, every VPC in the recorded
+state, and any other live VPC that belongs to the installation. It searches for
+those by the runtime CIDR in CloudFormation, which still finds a VPC that lost
+its tags and never reached the recorded state. Private ranges are not unique, so
+a match counts only when the VPC carries the installation's tags, or contains an
+instance, subnet, security group, interface or NAT gateway with those tags or a
+recorded ID. An unrelated network with the same range does not block removal. An
+empty, untagged and unrecorded VPC cannot be attributed and is not reported. It checks instances, ENIs, attached
 EBS volumes, and associated Elastic IPs regardless of tags. Detached EBS volumes
 and unassociated Elastic IPs are checked through recorded IDs and deployment
 tags. The tool confirms EC2 tag matches by ID so a stale tag-index entry can
-clear only after EC2 confirms the resource is gone. An ambiguous VPC with the
-same CIDR needs manual review. The tool also
+clear only after EC2 confirms the resource is gone. If the recorded history is
+incomplete or a lookup fails, the check never passes. It then lists every VPC with
+the runtime CIDR for manual review. The tool also
 checks ACM primary names and SANs, even when the certificate ledger has no ARN.
 
 Before stopping the controller, the tool durably records every discovered
