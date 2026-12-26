@@ -65,6 +65,12 @@ def check_deployment(deployment, limits):
     kind = deployment["instance_type"]
     if kind not in limits["instance_types"] or not supported_instance(kind, deployment["virtualization"]):
         raise GuardDenied("instance_type", "The instance type is outside the stack's allowlist.")
+    if deployment.get("contract_version") == 2:
+        from fleet_launch import ordered_nodes
+
+        if any(node["instance_type"] not in limits["instance_types"]
+               or not supported_instance(node["instance_type"], node["virtualization"]) for node in ordered_nodes(deployment)):
+            raise GuardDenied("instance_type", "A reviewed fleet type is outside the stack's allowlist.")
     if not 0 < deployment["host_count"] <= limits["max_hosts"]:
         raise GuardDenied("host_count", "The deployment exceeds the stack's host limit.")
     if deployment.get("existing_network") or deployment["vpc_cidr"] != limits["vpc_cidr"]:
@@ -74,10 +80,19 @@ def check_deployment(deployment, limits):
 def check_plan(plan, deployment, limits):
     check_deployment(deployment, limits)
     changes = {row["address"]: row for row in plan["resource_changes"] if row["mode"] == "managed"}
+    fleet = deployment.get("contract_version") == 2
+    if fleet:
+        from fleet_launch import ordered_nodes
+
+        if plan.get("variables", {}).get("deployment", {}).get("value") != deployment:
+            raise GuardDenied("host_count", "The saved plan does not use the approved fleet deployment.")
+        nodes = {node["address"]: node for node in ordered_nodes(deployment)}
     hosts = [row for row in changes.values() if row["type"] == "aws_instance"
              and row["change"]["after"] is not None]
-    if len(hosts) != deployment["host_count"]:
+    if len(hosts) != (len(nodes) if fleet else deployment["host_count"]):
         raise GuardDenied("host_count", "The saved plan does not have the approved host count.")
+    if fleet and {row["address"] for row in hosts} != nodes.keys():
+        raise GuardDenied("host_count", "The saved plan does not have the approved fleet addresses.")
     vpc = changes.get("module.host.aws_vpc.host[0]")
     subnet = changes.get("module.host.aws_subnet.host[0]")
     group = changes.get("module.host.aws_security_group.host")
@@ -94,9 +109,10 @@ def check_plan(plan, deployment, limits):
     required_links = (
         ("aws_subnet.host", "vpc_id", "local.vpc_id"),
         ("aws_security_group.host", "vpc_id", "local.vpc_id"),
-        ("aws_instance.host", "subnet_id", "local.host_subnet"),
-        ("aws_instance.host", "vpc_security_group_ids", "aws_security_group.host.id"),
     )
+    host_resource = "aws_instance.node" if fleet else "aws_instance.host"
+    required_links += ((host_resource, "subnet_id", "local.host_subnet"),
+                       (host_resource, "vpc_security_group_ids", "aws_security_group.host.id"))
     for resource, attribute, reference in required_links:
         if reference not in definitions.get(resource, {}).get(attribute, {}).get("references", []):
             raise GuardDenied("network", "The plan does not bind the host to its dedicated network and security group.")
@@ -107,11 +123,17 @@ def check_plan(plan, deployment, limits):
             raise GuardDenied("required_tags", "The saved plan is missing required installation tags.")
     for host in hosts:
         value = host["change"]["after"]
+        pinned = nodes[host["address"]] if fleet else deployment
+        if fleet and (value["tags"].get("PaperplanesHost") != pinned["host_id"]
+                      or value["tags"].get("PaperplanesNode") != pinned["node_id"]
+                      or value.get("availability_zone") != pinned["zone"]
+                      or subnet["change"]["after"]["availability_zone"] != pinned["zone"]):
+            raise GuardDenied("required_tags", "The saved plan changes a fleet node's identity or zone.")
         if value["ami"] != deployment["ami_id"]:
             raise GuardDenied("ami_owner", "The saved plan does not use the checksum-pinned release's AMI.")
-        if value["instance_type"] != deployment["instance_type"]:
+        if value["instance_type"] != pinned["instance_type"]:
             raise GuardDenied("instance_type", "The saved plan changes the approved instance type.")
-        if deployment["virtualization"] == "nested" and not any(
+        if pinned["virtualization"] == "nested" and not any(
                 option.get("nested_virtualization") == "enabled" for option in value.get("cpu_options", [])):
             raise GuardDenied("instance_type", "The saved plan does not enable nested virtualization.")
         if value["associate_public_ip_address"] is not False:
@@ -120,8 +142,8 @@ def check_plan(plan, deployment, limits):
             disks = value.get("ebs_block_device") or []
             expected = {
                 "device_name": "/dev/sdf", "volume_type": "gp3", "encrypted": True, "delete_on_termination": True,
-                "volume_size": deployment["sandbox_volume_gib"], "iops": deployment["sandbox_volume_iops"],
-                "throughput": deployment["sandbox_volume_throughput"],
+                "volume_size": pinned["sandbox_volume_gib"], "iops": pinned["sandbox_volume_iops"],
+                "throughput": pinned["sandbox_volume_throughput"],
             }
             if len(disks) != 1 or any(disks[0].get(key) != setting for key, setting in expected.items()):
                 raise GuardDenied("sandbox_storage", "The saved plan changes the pinned sandbox volume or its performance.")
@@ -382,10 +404,23 @@ class AwsGuard:
             inventory = self.ec2(env, "describe-instances", ["--filters",
                 "Name=tag:PaperplanesDeployment,Values=" + self.deployment["name"],
                 "Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down"])
-            existing = sum(len(row["Instances"]) for row in inventory["Reservations"])
-            creating = sum(row["type"] == "aws_instance" and row["change"]["actions"] == ["create"]
-                           for row in plan["resource_changes"])
-            if inventory.get("NextToken") or existing + creating > self.limits["max_hosts"]:
+            existing = [instance for reservation in inventory["Reservations"] for instance in reservation["Instances"]]
+            creating = [row for row in plan["resource_changes"]
+                        if row["type"] == "aws_instance" and row["change"]["actions"] == ["create"]]
+            count = len(existing) + len(creating)
+            if self.deployment.get("contract_version") == 2:
+                from fleet_launch import ordered_nodes
+
+                approved = {node["node_id"]: node["host_id"] for node in ordered_nodes(self.deployment)}
+                live = {}
+                for instance in existing:
+                    tags = {tag["Key"]: tag["Value"] for tag in instance.get("Tags", [])}
+                    key = tags.get("PaperplanesNode")
+                    if key not in approved or key in live or tags.get("PaperplanesHost") != approved[key]:
+                        raise GuardDenied("host_count", "The tagged inventory contains an instance outside the approved fleet.")
+                    live[key] = instance["InstanceId"]
+                count = len(live.keys() | {row["change"]["after"]["tags"]["PaperplanesNode"] for row in creating})
+            if inventory.get("NextToken") or count > self.limits["max_hosts"]:
                 raise GuardDenied("host_count", "The tagged AWS inventory and saved plan exceed the stack's host limit.")
             now = int(time.time())
             path = self.private / "aws-apply-rate.json"
@@ -399,4 +434,4 @@ class AwsGuard:
                 self.audit("fleet.apply", "deny", error=error.code)
             raise
         self.audit("fleet.apply", "allow", resources=[ami])
-        return creating
+        return len(creating)

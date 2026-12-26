@@ -20,7 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
-from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, SandboxInternetCheckError, SandboxInternetOffNotPersistedError, SandboxInternetOffNotSavedError, digest, read, run, write
+from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, SandboxInternetCheckError, SandboxInternetOffNotPersistedError, SandboxInternetOffNotSavedError, digest, read, recorded_fleet_membership, run, write
 from aws_guard import AwsGuard, remaining_request_time
 from managed_dns import check_delegation, zone_report
 from fleet_host_remote import check_endpoint
@@ -38,6 +38,15 @@ class VcpuQuotaExceeded(ValueError):
 class NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+def node_hosted_trust(raw, node):
+    document = json.loads(raw)
+    if document['placement']['zone'] != node['zone']:
+        raise ValueError('fleet node zone differs from the pinned host trust')
+    document.update(host_id=node['host_id'], data_origin='https://' + node['hostname'], max_sandboxes=node['max_sandboxes'])
+    document['placement']['labels'] = dict(document['placement']['labels'], instance_type=node['instance_type'])
+    return json.dumps(document, ensure_ascii=False, separators=(',', ':'))
 
 
 def protected(path, limit=131_072, *, secret=False):
@@ -102,13 +111,30 @@ class Host:
                 reviewed.pop('guest_egress')
         if self.gate.get('sandbox_internet_toggle') is True and reviewed.get('managed_guest_egress') is True:
             reviewed.pop('managed_guest_egress')
+        pending = document.get('missing_nodes')
+        active = reviewed.pop('fleet_active_nodes', None)
+        if pending is not None and self.deployment.get('contract_version') == 2:
+            if active != recorded_fleet_membership(STATE / 'private'):
+                raise ValueError('preflight retry does not match the recorded fleet membership')
+        elif active is not None:
+            raise ValueError('only a dispatched fleet retry can use reduced membership')
         if reviewed != self.deployment:
             raise ValueError('preflight does not match independently pinned deployment')
+        if pending is not None:
+            from fleet_launch import ordered_nodes
+
+            pinned = {node['node_id'] for node in ordered_nodes(self.deployment)}
+            if active is not None and (not active or active != sorted(pinned.intersection(active))
+                                       or len(active) >= len(pinned)):
+                raise ValueError('preflight retry selects unapproved fleet membership')
+            if (not isinstance(pending, list) or not pending or pending != sorted(set(pending))
+                    or not set(pending) <= (set(active) if active is not None else pinned)):
+                raise ValueError('preflight retry selects an unknown fleet node')
         if self.deployment["endpoint"].get("managed_public_zone"):
             check_delegation(zone_report(self), run)
         with ThreadPoolExecutor(max_workers=2) as checks:
             offerings = checks.submit(self.check_offerings)
-            quota = checks.submit(self.check_quota)
+            quota = checks.submit(self.check_quota, pending=pending) if pending is not None else checks.submit(self.check_quota)
             self.trust()
             offerings.result()
             quota.result()
@@ -120,6 +146,16 @@ class Host:
                              '--filters', 'Name=state,Values=available')['AvailabilityZones']
         if len(set(zones)) != len(zones) or set(zones) != {row['ZoneName'] for row in available}:
             raise ValueError('the reviewed zones are not distinct and available')
+        if self.deployment.get("contract_version") == 2:
+            from fleet_launch import ordered_nodes
+
+            required = {(node["instance_type"], node["zone"]) for node in ordered_nodes(self.deployment)}
+            offerings = self.aws("ec2", "describe-instance-type-offerings", "--location-type", "availability-zone",
+                                 "--filters", "Name=instance-type,Values=" + ",".join(sorted({kind for kind, _ in required})))
+            offered = {(row["InstanceType"], row["Location"]) for row in offerings["InstanceTypeOfferings"]}
+            if offerings.get("NextToken") or not required <= offered:
+                raise ValueError("a reviewed fleet type is unavailable in its assigned zone")
+            return
         offering = self.aws('ec2', 'describe-instance-type-offerings', '--location-type', 'availability-zone',
                             '--filters', 'Name=instance-type,Values=' + kind)['InstanceTypeOfferings']
         if not set(zones).issubset(row['Location'] for row in offering):
@@ -134,14 +170,29 @@ class Host:
                 if not prices or float(prices[0]['SpotPrice']) > self.config['spot_ceiling_hourly_usd']:
                     raise ValueError('Spot exceeds the independently approved hourly ceiling')
 
-    def check_quota(self, applied_quota=None):
-        kind = self.deployment['instance_type']
-        selected, = self.aws('ec2', 'describe-instance-types', '--instance-types', kind)['InstanceTypes']
+    def check_quota(self, applied_quota=None, *, pending=None):
+        if self.deployment.get("contract_version") == 2:
+            from fleet_launch import ordered_nodes
+
+            kinds = [node["instance_type"] for node in ordered_nodes(self.deployment)
+                     if pending is None or node["node_id"] in pending]
+        else:
+            kinds = [self.deployment["instance_type"]]
+        details = self.aws("ec2", "describe-instance-types", "--instance-types", *sorted(set(kinds)))
+        types = details["InstanceTypes"]
+        # Legacy callers probe one type. Fleet quota must see every requested type exactly once.
+        if self.deployment.get("contract_version") == 2:
+            selected = {row["InstanceType"]: row for row in types}
+            if details.get("NextToken") or len(types) != len(selected) or selected.keys() != set(kinds):
+                raise ValueError("EC2 returned incomplete fleet hardware information")
+        else:
+            only, = types
+            selected = {kinds[0]: only}
         market = self.deployment['purchase']
-        if market not in selected['SupportedUsageClasses']:
+        if any(market not in row["SupportedUsageClasses"] for row in selected.values()):
             raise ValueError('instance does not support the approved purchase option')
         standard = re.compile(r'^[acdhimrtz][0-9][a-z0-9-]*\.')
-        if not standard.match(kind):
+        if any(not standard.match(kind) for kind in kinds):
             raise ValueError('instance type is not in the standard EC2 quota group')
         quota_code = 'L-34B43A08' if market == 'spot' else 'L-1216C47A'
         quota = (applied_quota(quota_code) if applied_quota is not None else
@@ -150,7 +201,7 @@ class Host:
         used = sum(item['CpuOptions']['CoreCount'] * item['CpuOptions']['ThreadsPerCore']
                    for reservation in inventory for item in reservation['Instances']
                    if standard.match(item['InstanceType']) and (item.get('InstanceLifecycle') == 'spot') == (market == 'spot'))
-        needed = selected['VCpuInfo']['DefaultVCpus']
+        needed = sum(selected[kind]["VCpuInfo"]["DefaultVCpus"] for kind in kinds)
         available = max(0, quota - used)
         if needed > available:
             raise VcpuQuotaExceeded(needed, available)
@@ -195,6 +246,10 @@ class Host:
         tls.load_cert_chain(self.config['controller_cert'], self.config['controller_key'])
         opener = build_opener(NoRedirects(), ProxyHandler({}), HTTPSHandler(context=tls))
         body = {key: context[key] for key in ('operation_id', 'manifest_sha256', 'instance_id')}
+        if 'node_id' in context:
+            body['node_id'] = context['node_id']
+        if action == 'record-deployment' and context.get('launch_generation') == 1:
+            body['launch_generation'] = 1
         request = Request(url.geturl().rstrip('/') + '/v0/fleet/host', method='POST',
                           data=json.dumps(dict(body, action=action, **fields)).encode(),
                           headers={'Content-Type': 'application/json'})
@@ -241,7 +296,7 @@ class Host:
 
     def activation_message(self, context, challenge):
         revision = context['revision']
-        return '\n'.join(['paperplanes.fleet.activation.v2', self.gate['account_id'], self.gate['host_id'],
+        return '\n'.join(['paperplanes.fleet.activation.v2', self.gate['account_id'], context.get('pilot_host_id', self.gate['host_id']),
                           context['instance_id'], context['operation_id'], str(revision), challenge])
 
     def confirm_activation(self, context, host_key):
@@ -297,20 +352,41 @@ class Host:
         progress[step] = True
         write(path, progress)
 
+    def handoff_node(self, handoff, instance):
+        if self.deployment.get('contract_version') != 2:
+            if 'node_id' in handoff:
+                raise ValueError('a single-host installation cannot enroll a fleet node')
+            return None
+        from fleet_launch import ordered_nodes
+
+        tags = {tag['Key']: tag['Value'] for tag in instance['Tags']}
+        node = next((row for row in ordered_nodes(self.deployment) if row['node_id'] == handoff.get('node_id')), None)
+        if (handoff.get('schema_version') != 2 or not node or tags.get('PaperplanesNode') != node['node_id']
+                or tags.get('PaperplanesHost') != node['host_id'] or instance['ImageId'] != node['ami_id']
+                or instance['Placement']['AvailabilityZone'] != node['zone']):
+            raise ValueError('host handoff does not identify one pinned fleet node')
+        return node
+
     def enroll(self, handoff_path, verify_only=False):
         handoff_path = Path(handoff_path)
         handoff = read(handoff_path)
         operation_dir = handoff_path.parent
         instance_id = handoff['host']['instance_id']
         instance = self.instance(instance_id)
+        node = self.handoff_node(handoff, instance)
+        expected = node or self.deployment
+        host_id = node['host_id'] if node else self.gate['host_id']
+        cache = self.node_cache(node['node_id'] if node else None)
         market = 'spot' if instance.get('InstanceLifecycle') == 'spot' else 'on-demand'
         if (handoff['account_id'] != self.account or handoff['region'] != self.region or handoff['installation'] != self.name
-                or handoff['pilot_host_id'] != self.gate['host_id'] or instance['InstanceType'] != self.deployment['instance_type']
+                or handoff['pilot_host_id'] != host_id or instance['InstanceType'] != expected['instance_type']
                 or market != self.deployment['purchase']
                 or handoff['endpoint']['mode'] != self.deployment['endpoint']['mode']
                 or handoff['enrollment']['build_digest'] != self.deployment['build_digest']):
             raise ValueError('host handoff differs from the reviewed installation')
         trust, tls = self.trust()
+        if node:
+            trust = node_hosted_trust(trust, node)
         origin = json.loads(trust)['data_origin']
         if handoff['endpoint']['data_origin'] != origin or json.loads(trust)['placement']['zone'] != instance['Placement']['AvailabilityZone']:
             raise ValueError('host origin or zone differs from the pinned enrollment')
@@ -331,15 +407,15 @@ class Host:
             self.mark_verify_step(operation_dir, 'deployment')
         if bootstrap_path.exists():
             bootstrap_material = read(bootstrap_path)
-        elif progress.get('enrollment') and self.cache.exists():
-            bootstrap_material = read(self.cache)
+        elif progress.get('enrollment') and cache.exists():
+            bootstrap_material = read(cache)
             if any(bootstrap_material.get(field) != context[field]
                    for field in ('operation_id', 'manifest_sha256', 'instance_id')):
                 raise ValueError('no matching host installation to verify')
         else:
             # SSM registration needs a booted guest, network, and instance-profile credentials.
             # On Nitro bare metal that can take 20 minutes after EC2 reports running.
-            boot_wait = 1800 if self.deployment['virtualization'] == 'metal' else 600
+            boot_wait = 1800 if expected['virtualization'] == 'metal' else 600
             output = self.retry(lambda: self.ssm(instance_id, 'Bootstrap', 400), seconds=boot_wait)
             csr, footer, ssh_key = output.partition('-----END CERTIFICATE REQUEST-----\n')
             if not footer:
@@ -354,17 +430,21 @@ class Host:
                 nonce = self.retry(lambda: self.api('enrollment-nonce', context)['nonce'])
                 binding = {'account_id': self.gate['account_id'], 'attempt_id': self.gate['pilot_id'],
                            'operation_id': context['operation_id'], 'manifest_sha256': context['manifest_sha256'], 'nonce': nonce}
+                if node:
+                    binding.update(node_id=node['node_id'], host_id=node['host_id'],
+                                   csr_sha256=digest(bootstrap_material['csr']), trust_sha256=digest(trust))
                 attestation = self.retry(lambda: self.remote(instance_id, 'enrollment-attestation', key, binding))
                 enrollment = self.retry(lambda: self.api('enroll', context, authority_key=attestation['authority_public_key'],
                                                          csr_pem=bootstrap_material['csr'], enrollment_nonce=nonce,
                                                          host_enrollment_attestation=attestation, enrollment_sha256=digest(trust)))
             write(enrollment_path, enrollment)
         if not progress.get('enrollment'):
-            write(self.cache, {field: context[field] for field in ('operation_id', 'manifest_sha256', 'instance_id')} | {'host_key': key})
+            fields = ('operation_id', 'manifest_sha256', 'instance_id', 'node_id') if node else ('operation_id', 'manifest_sha256', 'instance_id')
+            write(cache, {field: context[field] for field in fields} | {'host_key': key})
             self.mark_verify_step(operation_dir, 'enrollment')
         if not progress.get('install'):
             enrollment = read(enrollment_path)
-            options = self.install_options(enrollment)
+            options = self.install_options(enrollment, node['max_sandboxes']) if node else self.install_options(enrollment)
             bundle = {**probe, **options, 'enrollment': enrollment, 'trust': trust, 'trust_sha256': digest(trust), 'tls': tls}
             if 'release_signing_keys' in self.gate:
                 try:
@@ -375,17 +455,22 @@ class Host:
             if 'host_operations' in bundle and result.get('verified') is not True:
                 raise HostOperationsSetupError('host upgrades were not enabled')
             self.mark_verify_step(operation_dir, 'install')
-        if not progress.get('activation'):
+        if not node and not progress.get('activation'):
             self.confirm_activation(context, key)
             self.mark_verify_step(operation_dir, 'activation')
         self.retry(lambda: self.api('status', context)['verified'])
         # Check the endpoint on every resume. Only the host-side canary
         # result may be reused, and the host checks its plan and age.
-        result = self.internet_probe(instance_id, key, probe) if managed_egress else self.probe(instance_id, key, probe)
-        if not progress.get('smoke'):
+        timings = None
+        if not node or not progress.get('smoke'):
+            result = self.internet_probe(instance_id, key, probe) if managed_egress else self.probe(instance_id, key, probe)
             self.mark_verify_step(operation_dir, 'smoke')
-        if not verify_only:
-            return {'handoff_seconds': round(time.monotonic() - started, 3), 'first_sandbox_seconds': result['seconds']}
+            if not verify_only:
+                timings = {'handoff_seconds': round(time.monotonic() - started, 3), 'first_sandbox_seconds': result['seconds']}
+        if node and not progress.get('activation'):
+            self.confirm_activation(context, key)
+            self.mark_verify_step(operation_dir, 'activation')
+        return timings
 
     def probe(self, instance_id, key, probe, action='probe'):
         if probe['endpoint_mode'] == 'public' and (probe.get('managed_guest_egress') or probe['guest_egress'] == 'internet'):
@@ -409,11 +494,22 @@ class Host:
     def internet_target(self, path):
         request = read(Path(path))
         source = str(uuid.UUID(request['source_operation']))
-        handoff = read(STATE / 'private' / source / 'handoff.json')
+        original = STATE / 'private' / source
+        node = None
+        if self.deployment.get("contract_version") == 2:
+            from fleet_launch import ordered_nodes
+
+            approved = next((node for node in ordered_nodes(self.deployment) if node["host_id"] == request["host_id"]), None)
+            if not approved:
+                raise ValueError('managed sandbox internet requires an approved node')
+            node = approved["node_id"]
+            original /= node
+        handoff = read(original / 'handoff.json')
         instance_id = handoff['host']['instance_id']
-        enrolled = self.matching_enrollment(instance_id)
+        enrolled = self.matching_enrollment(instance_id, node) if node else self.matching_enrollment(instance_id)
         if (not enrolled or enrolled['operation_id'] != source or not INSTANCE_ID.fullmatch(instance_id)
-                or handoff['pilot_host_id'] != self.gate['host_id']
+                or handoff.get('node_id') != node
+                or handoff['pilot_host_id'] != (request['host_id'] if node else self.gate['host_id'])
                 or handoff['network'].get('managed_guest_egress') is not True):
             raise ValueError('managed sandbox internet does not match this installation')
         payload = {key: request[key] for key in ('operation_id', 'manifest_sha256', 'expires_at_ms', 'generation')}
@@ -450,6 +546,11 @@ class Host:
         if self.instance(instance).get('State', {}).get('Name') != 'running':
             raise ValueError('managed sandbox internet host is not running')
         trust, tls = self.trust()
+        if handoff.get('node_id'):
+            from fleet_launch import ordered_nodes
+
+            node = next(node for node in ordered_nodes(self.deployment) if node['node_id'] == handoff['node_id'])
+            trust = node_hosted_trust(trust, node)
         origin = json.loads(trust)['data_origin']
         if handoff['endpoint']['data_origin'] != origin:
             raise ValueError('managed sandbox internet endpoint changed')
@@ -468,15 +569,15 @@ class Host:
                     for component, field in (('pilot', 'archive_sha256'), ('runtime', 'checksums_sha256'))
                 }}
 
-    def install_options(self, enrollment):
+    def install_options(self, enrollment, slots=None):
         gateway = 'wss://' + urlsplit(self.config['gateway_url']).netloc + '/pilot'
         ca = self.config.get('gateway_ca')
         if not ca:
-            return {'gateway': gateway, 'pilot_toml': self.pilot_config(enrollment['pilot_id'], gateway, '')}
-        return {'gateway': gateway, 'pilot_toml': self.pilot_config(enrollment['pilot_id'], gateway, 'ca_cert = "console-ca.pem"\n'),
+            return {'gateway': gateway, 'pilot_toml': self.pilot_config(enrollment['pilot_id'], gateway, '', slots)}
+        return {'gateway': gateway, 'pilot_toml': self.pilot_config(enrollment['pilot_id'], gateway, 'ca_cert = "console-ca.pem"\n', slots),
                 'console_ca': protected(ca)}
 
-    def pilot_config(self, pilot_id, gateway, ca):
+    def pilot_config(self, pilot_id, gateway, ca, slots=None):
         return f'''[identity]
 account_id = {json.dumps(self.gate['account_id'])}
 pilot_id = {json.dumps(pilot_id)}
@@ -493,16 +594,23 @@ admin_token_env = "PILOT_RUNTIME_ADMIN_TOKEN"
 [policy]
 allowed_ops = ["runtime.health", "runtime.sandboxes.list", "runtime.sandboxes.get", "runtime.sandboxes.create", "runtime.profiles.list", "pilot.info"]
 allowed_profiles = [{json.dumps(self.gate.get("profile_ref", "agent@1").split("@")[0])}]
-max_concurrent_sandboxes = {self.deployment["max_sandboxes"]}
+max_concurrent_sandboxes = {self.deployment["max_sandboxes"] if slots is None else slots}
 requests_per_minute = 60
 '''
 
-    def matching_enrollment(self, instance_id):
+    def node_cache(self, node_id):
+        if node_id is None:
+            return self.cache
+        if not isinstance(node_id, str) or not re.fullmatch(r'n[0-9]{2}', node_id):
+            raise ValueError('invalid fleet node ID')
+        return self.cache.with_name('host-enrollment-' + node_id + '.json')
+
+    def matching_enrollment(self, instance_id, node_id=None):
         try:
-            context = read(self.cache)
+            context = read(self.node_cache(node_id))
         except FileNotFoundError:
             return None
-        return context if context['instance_id'] == instance_id else None
+        return context if context['instance_id'] == instance_id and context.get('node_id') == node_id else None
 
     def instance_host_key(self, instance_id):
         return ' '.join(self.ssm(instance_id, 'HostKey').split()[:2])
@@ -513,9 +621,10 @@ requests_per_minute = 60
         if (receipt['account_id'], receipt['region'], receipt['name']) != (self.account, self.region, self.name):
             raise ValueError('receipt is for a different installation')
         instance_id = receipt['instance_id']
-        self.instance(instance_id)
-        document = {**receipt, 'operation_id': operation.name}
-        context = self.matching_enrollment(instance_id)
+        instance = self.instance(instance_id)
+        node = self.handoff_node(receipt, instance) if receipt.get('node_id') else None
+        document = {**receipt, 'operation_id': receipt['operation_id'] if node else operation.name}
+        context = self.matching_enrollment(instance_id, node['node_id']) if node else self.matching_enrollment(instance_id)
         if context:
             if not self.api('drain', context)['verified']:
                 raise ValueError('console still holds protected or retained sandboxes')
@@ -532,17 +641,19 @@ requests_per_minute = 60
         fence = read(fence_path)
         receipt = read(fence_path.parent / 'receipt.json')
         instance_id = receipt['instance_id']
-        self.instance(instance_id)
-        document = {**fence, 'operation_id': fence_path.parent.name}
-        context = self.matching_enrollment(instance_id)
+        instance = self.instance(instance_id)
+        node = self.handoff_node(receipt, instance) if receipt.get('node_id') else None
+        operation_id = receipt['operation_id'] if node else fence_path.parent.name
+        document = {**fence, 'operation_id': operation_id}
+        context = self.matching_enrollment(instance_id, node['node_id']) if node else self.matching_enrollment(instance_id)
         key = context['host_key'] if context else self.instance_host_key(instance_id)
         if action == 'teardown-fence-begin':
-            write(fence_path, {**fence, 'destroy_started_pending': True, 'operation_id': fence_path.parent.name})
+            write(fence_path, {**fence, 'destroy_started_pending': True, 'operation_id': operation_id})
         result = self.remote(instance_id, action, key, document)
         if action == 'teardown-fence-begin' and result.get('reacquire') is True:
             self.drain(fence_path.parent / 'receipt.json')
             replacement = read(fence_path)
-            if replacement['operation_id'] != fence_path.parent.name:
+            if replacement['operation_id'] != operation_id:
                 raise ValueError('replacement fence belongs to another operation')
             if replacement['destroy_started']:
                 return
@@ -558,7 +669,7 @@ requests_per_minute = 60
         if not self.retry(lambda: self.api(action, document)['verified']):
             raise ValueError('managed host certificate is still active')
         if revoke:
-            self.cache.unlink(missing_ok=True)
+            self.node_cache(document.get('node_id')).unlink(missing_ok=True)
 
 
 def require_internet_result(result):

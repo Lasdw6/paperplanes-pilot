@@ -22,6 +22,7 @@ from provisioner_artifact import ARCHIVE, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
 
 REVISION = "pilot-controller-v2"
+FLEET_REVISION = "pilot-controller-v3"
 READINESS_LOCATION = b"""    location ^~ /data/v1/fleet-readiness/ {
         alias /run/paperplanes-fleet-readiness/;
         autoindex off;
@@ -51,7 +52,7 @@ ELB_READS = ["DescribeCapacityReservation", "DescribeListeners", "DescribeListen
              "DescribeLoadBalancerAttributes", "DescribeRules", "DescribeSSLPolicies", "DescribeTags",
              "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth"]
 FILES = (
-    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py",
+    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py", "fleet_launch.py",
     "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
     "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
@@ -226,7 +227,21 @@ def load_policy(module_tar):
     spec = importlib.util.spec_from_loader("runtime_policy", loader=None)
     runtime = importlib.util.module_from_spec(spec)
     exec(compile(source, spec.name, "exec"), runtime.__dict__)
-    return runtime.policies
+    def policies(deployment):
+        if deployment.get("contract_version") != 2:
+            return runtime.policies(deployment)
+        files = ("provisioning_policy.py", "fleet_contract.py", "guided-capacity-v1.json")
+        with tempfile.TemporaryDirectory(prefix="paperplanes-fleet-policy-") as scratch:
+            with tarfile.open(fileobj=io.BytesIO(module_tar)) as module:
+                for filename in files:
+                    (Path(scratch) / filename).write_bytes(module.extractfile("deploy/terraform/aws/" + filename).read())
+            program = "\n".join(("import json", "import sys", "from provisioning_policy import policies",
+                                  "print(json.dumps(policies(json.load(sys.stdin))))"))
+            rendered = subprocess.check_output([sys.executable, "-B", "-c", program],
+                input=json.dumps(deployment).encode(), cwd=scratch, timeout=10)
+        return json.loads(rendered)
+
+    return policies
 
 
 def vendor_python(target):
@@ -281,6 +296,7 @@ def installation_name():
 
 def role_policies(runtime_policies, pins):
     private = pins.get("test_private_endpoint")
+    fleet_limit = pins.get("fleet_max_nodes")
     deployment = pins["deployment"] | {
         "name": NAME, "owner": OWNER, "account_id": ACCOUNT, "region": REGION, "ami_id": AMI,
         "runtime_permissions_boundary_arn": f"arn:aws:iam::{ACCOUNT}:policy/{NAME}-runtime-boundary",
@@ -288,12 +304,34 @@ def role_policies(runtime_policies, pins):
                      {"mode": "public", "hostname": HOST, "certificate_mode": "acm-dns", "public_zone_id": ZONE}),
         "state": {"bucket": BUCKET, "key": f"installations/{NAME}/terraform.tfstate", "region": REGION, "use_lockfile": True},
     }
+    if fleet_limit is not None:
+        if (type(fleet_limit) is not int or not 2 <= fleet_limit <= 8 or private or deployment["purchase"] != "on-demand"
+                or "us-east-2" not in pins["runtime_amis"] or not pins.get("instance_types") or not pins.get("hardware_capacity")):
+            raise ValueError("a fleet release requires managed Ohio On-Demand instances and exact hardware pins")
+        primary = deployment["instance_type"]
+        capacity = pins["hardware_capacity"][primary]
+        node = {"instance_type": primary, "virtualization": pins["instance_types"][primary], **capacity}
+        deployment.update(node, contract_version=2, pin_agent_capacity=True, host_count=fleet_limit,
+                          fleet_identity="10000000-0000-4000-8000-000000000001", region="us-east-2",
+                          availability_zones=["us-east-2a", "us-east-2b"],
+                          additional_nodes={f"n{i:02}": node for i in range(2, fleet_limit + 1)})
+        deployment["endpoint"]["managed_public_zone"] = True
+        deployment["state"]["region"] = "us-east-2"
 
     def substitute(value):
         if isinstance(value, list):
             return [substitute(item) for item in value]
         if isinstance(value, dict):
-            return {key: substitute(item) for key, item in value.items()}
+            fields = {key: substitute(item) for key, item in value.items()}
+            if fleet_limit is not None:
+                for key, parameter in (("ec2:InstanceType", "RuntimeFleetTypes"), ("acm:DomainNames", "RuntimeFleetHostnames")):
+                    if key in fields:
+                        fields[key] = ref(parameter)
+                records = "route53:ChangeResourceRecordSetsNormalizedRecordNames"
+                if records in fields:
+                    parameter = "RuntimeFleetValidationNames" if value[records][0].startswith("_*.") else "RuntimeFleetHostnames"
+                    fields[records] = ref(parameter)
+            return fields
         if not isinstance(value, str):
             return value
         if value == INSTANCE_TYPE:
@@ -306,6 +344,8 @@ def role_policies(runtime_policies, pins):
             OWNER: "${ConsoleAccountId}", AMI: "${RuntimeAmi}",
             "ppr-host-document-fixture": "${AWS::StackName}-runtime-host",
         }
+        if fleet_limit is not None:
+            replacements["us-east-2"] = "${AWS::Region}"
         rendered = value
         for sample, variable in replacements.items():
             rendered = rendered.replace(sample, variable)
@@ -413,6 +453,10 @@ def role_policies(runtime_policies, pins):
         if statement["Action"] == ["route53:ChangeResourceRecordSets"]:
             restrict_record_actions(statement, ["DELETE"])
     teardown = backend + subset(runner + endpoint, reads) + teardown_mutations
+    if fleet_limit is not None:
+        teardown.append(allow("ec2:StopInstances", f"arn:aws:ec2:{REGION}:{ACCOUNT}:instance/*",
+                              {"StringEquals": {"aws:ResourceTag/PaperplanesDeployment": NAME,
+                                                "aws:ResourceTag/Name": NAME, "aws:ResourceTag/ppr.owner": OWNER}}))
     state_prefix = deployment["state"]["key"].rsplit("/", 1)[0] + "/"
     teardown += [
         allow(["cloudformation:DescribeStacks", "cloudformation:ListStackResources"], STACK),
@@ -472,6 +516,7 @@ def transport_operations(policies):
 
 def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN):
     private = pins.get("test_private_endpoint")
+    fleet = pins.get("fleet_max_nodes") is not None
     url = urlsplit(bundle_url)
     if (url.scheme != "https" or not url.hostname or url.username or url.fragment
             or not re.fullmatch(r"[A-Za-z0-9._~/%?=+&:-]+", bundle_url)
@@ -481,7 +526,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     if not re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?", origin):
         raise ValueError("use an HTTPS gateway origin with no path or user info")
     result = render()
-    result["Description"] = "Paperplanes Pilot controller v2 with a customer-owned fleet provisioner"
+    result["Description"] = f"Paperplanes Pilot controller {'v3' if fleet else 'v2'} with a customer-owned fleet provisioner"
     params = {
         "ApprovalPasskey": "[A-Za-z0-9+/=]{32,4096}", "HostedTrust": "[A-Za-z0-9+/=]{32,4096}",
         "HostedTrustSha256": "[0-9a-f]{64}", "RuntimeHostname": "[a-z0-9]([a-z0-9.-]{0,251}[a-z0-9])?",
@@ -512,6 +557,14 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "managed",
                                                     "AllowedValues": ["managed", "byo"],
                                                     "Description": "Managed creates the runtime zone. BYO uses your existing public zone."}
+    if fleet:
+        result["Parameters"].update({
+            "RuntimeFleetTypes": {"Type": "CommaDelimitedList", "AllowedValues": sorted(instance_types)},
+            "RuntimeFleetHostnames": {"Type": "CommaDelimitedList", "AllowedPattern": r"[a-z0-9][a-z0-9.-]{0,62}[a-z0-9]"},
+            "RuntimeFleetValidationNames": {"Type": "CommaDelimitedList", "AllowedPattern": r"_\*\.[a-z0-9][a-z0-9.-]{0,62}[a-z0-9]"},
+        })
+        result["Parameters"]["RuntimeEndpointMode"]["AllowedValues"] = ["managed"]
+        result["Parameters"]["RuntimeZones"]["AllowedPattern"] = "us-east-2[a-z],us-east-2[a-z]"
     result["Conditions"] = {"ManagedDns": {"Fn::Equals": [ref("RuntimeEndpointMode"), "managed"]}}
     result["Rules"]["Endpoint"] = {"Assertions": [{
         "Assert": {"Fn::Or": [
@@ -520,7 +573,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         ]},
         "AssertDescription": "Supply a Route 53 public zone ID only for the BYO endpoint.",
     }]}
-    result["Mappings"]["RuntimeImages"] = {region: {"ImageId": ami} for region, ami in pins["runtime_amis"].items()}
+    result["Mappings"]["RuntimeImages"] = {region: {"ImageId": ami} for region, ami in pins["runtime_amis"].items()
+                                          if not fleet or region == "us-east-2"}
     result["Mappings"]["RuntimeTypes"] = {kind: {"Virtualization": mode} for kind, mode in instance_types.items()}
     capacity_fields = {
         "RuntimeMaxSandboxes": "max_sandboxes",
@@ -610,6 +664,11 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "ami_owners": "${AmiOwners}", "applies_per_hour": "${MaxAppliesPerHour}", "vpc_cidr": "${RuntimeVpcCidr}",
         "mutations_per_minute": "${MaxAwsMutationsPerMinute}",
     }
+    fleet_parameters = {
+        "fleet_types": "RuntimeFleetTypes", "fleet_hostnames": "RuntimeFleetHostnames",
+        "fleet_validation_names": "RuntimeFleetValidationNames",
+    } if fleet else {}
+    config.update({field: "${" + name + "}" for field, name in fleet_parameters.items()})
     script = LOADER.replace("@CONFIG@", json.dumps(config)).replace("@URL@", bundle_url)
     script = script.replace("@SHA@", bundle_sha).replace("@SIZE@", str(bundle_size))
     launch = resources["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
@@ -629,6 +688,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "RuntimePublicZoneId": {"Fn::If": ["ManagedDns", ref("ManagedRuntimeZone"), ref("PublicZoneId")]},
         "RuntimeVirtualization": {"Fn::FindInMap": ["RuntimeTypes", ref("RuntimeInstanceType"), "Virtualization"]},
         "AmiOwners": {"Fn::Join": [",", ref("AllowedAmiOwners")]},
+        **{name: {"Fn::Join": [",", ref(name)]} for name in fleet_parameters.values()},
     }]}}
     resources["Controller"]["DependsOn"] += ["ControllerAssume", "StateBucketPolicy", "RuntimeBoundary", "TeardownApproval", "ControllerAuditStream"]
     result["Outputs"].update({
@@ -647,6 +707,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             output: {"Value": {"Fn::FindInMap": ["RuntimeTypes", ref("RuntimeInstanceType"), output]}}
             for output in capacity_fields
         })
+    if fleet:
+        result["Outputs"]["RuntimeFleetRevision"] = {"Value": FLEET_REVISION}
     if private:
         result["Parameters"]["RuntimeHostname"] = {"Type": "String", "AllowedValues": [private["hostname"]]}
         result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "private", "AllowedValues": ["private"]}
@@ -766,7 +828,8 @@ def main():
     policies = role_policies(runtime_policies, pins)
     pins["aws_transport"] = transport_operations(policies)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate)
+    revision = FLEET_REVISION if pins.get("fleet_max_nodes") is not None else REVISION
+    payload = bundle(args.output_dir / (revision + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate)
     manifest = template(runtime_policies, pins, args.bundle_url, sha256(payload).hexdigest(), len(payload), args.test_origin)
     output = args.output_dir / "controller.json"
     output.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")

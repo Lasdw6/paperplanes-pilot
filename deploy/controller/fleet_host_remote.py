@@ -372,9 +372,13 @@ def enrollment_attestation(binding):
     identity_signature = imds_get('/latest/dynamic/instance-identity/signature', token).strip()
     public_hex = subprocess.check_output(['openssl', 'pkey', '-inform', 'DER', '-in', str(ROOT / 'authority.der'),
                                           '-pubout', '-outform', 'DER'], stderr=subprocess.DEVNULL)[-32:].hex()
-    fields = ['paperplanes.fleet.host-enrollment.v1', document, identity_signature, public_hex,
-              binding['account_id'], binding['attempt_id'], binding['operation_id'], binding['manifest_sha256'],
-              binding['nonce']]
+    fields = [document, identity_signature, public_hex, binding['account_id'], binding['attempt_id'],
+              binding['operation_id'], binding['manifest_sha256'], binding['nonce']]
+    version = 'paperplanes.fleet.host-enrollment.v1'
+    if 'node_id' in binding:
+        version = 'paperplanes.fleet.host-enrollment.v2'
+        fields.extend(binding[key] for key in ('node_id', 'host_id', 'csr_sha256', 'trust_sha256'))
+    fields.insert(0, version)
     message = '\n'.join(fields).encode()
     with tempfile.NamedTemporaryFile('wb', delete=False) as raw:
         raw.write(message)
@@ -385,7 +389,7 @@ def enrollment_attestation(binding):
     finally:
         Path(raw_path).unlink(missing_ok=True)
     return {
-        'format': 'paperplanes.fleet.host-enrollment.v1',
+        'format': version,
         'identity_document': document,
         'identity_signature': identity_signature,
         'authority_public_key': public_hex,

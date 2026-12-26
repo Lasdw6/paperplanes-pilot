@@ -274,7 +274,7 @@ class InternetSettingsTests(unittest.TestCase):
         frame = {'operation_id': operation.name, 'revision_sha256': 'a' * 64}
         exact = encoded({**frame, 'host_id': 'fixture', 'source_operation': source.name, 'enabled': True})
         write(operation / 'internet-dispatch.json', digest(exact))
-        config = {'host_id': 'fixture', 'sandbox_internet_toggle': True}
+        config = {'host_id': 'fixture', 'sandbox_internet_toggle': True, 'deployment': {'max_sandboxes': 16}}
         gate = Gate.__new__(Gate)
         gate.private = self.path
         gate.config = config
