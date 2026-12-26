@@ -29,7 +29,7 @@ from bootstrap import NoRedirects
 
 from fleet_gate import digest, encoded, read, write
 from cleanup_inventory import (
-    INVENTORY_ERRORS, assert_inventory_empty, backend_keys, backend_versions, inspect_backend,
+    INVENTORY_ERRORS, RemainingResources, assert_inventory_empty, backend_keys, backend_versions, inspect_backend,
     missing, resource_ids, stack_identity_candidates, stack_resources,
 )
 from managed_dns import assert_parent_delegation_removed
@@ -363,7 +363,8 @@ def journal_identities(reviewed, field, *, required):
     return set()
 
 
-def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *, abandoned_fleet=False):
+def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *, abandoned_fleet=False,
+            unrelated_vpcs=frozenset()):
     pattern = r"arn:aws:cloudformation:(us-east-[12]):([0-9]{12}):stack/(ppr-onboard-[0-9a-f-]{36})/[0-9a-f-]+"
     match = re.fullmatch(pattern, stack_arn)
     if not match:
@@ -409,10 +410,24 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
 
     def check_inventory(recorded, reason=None, *, before_stack_removal=True):
         progress("Checking that no server resources remain.")
-        with read_session() as (read_only, defer):
-            return assert_inventory_empty(read_only, name, hostname, cidr, tracked, recorded | cached | prior_stack_ids,
-                                          byo_dns, stack_arn=stack_arn, before_stack_removal=before_stack_removal,
-                                          incomplete=reason, defer=defer)
+        try:
+            with read_session() as (read_only, defer):
+                return assert_inventory_empty(read_only, name, hostname, cidr, tracked, recorded | cached | prior_stack_ids,
+                                              byo_dns, stack_arn=stack_arn, before_stack_removal=before_stack_removal,
+                                              incomplete=reason, defer=defer, stack_identities=prior_stack_ids,
+                                              unrelated_vpcs=unrelated_vpcs)
+        except RemainingResources as error:
+            # S3 can't show whether every apply finished, so only the owner can rule out a network with the same range.
+            networks = [item for item in error.unattributed if item.startswith("vpc-")]
+            if not networks:
+                raise
+            # Never print one command that clears several networks. The owner has to decide about each.
+            raise ValueError("Check these networks in AWS one at a time. Each uses this server's address range, and the records "
+                             f"don't show who created it: {', '.join(networks)}\n"
+                             "- If this server created the network, delete it and everything listed in it. AWS keeps and bills an "
+                             "Elastic IP after its NAT gateway is deleted, so release each eipalloc ID too.\n"
+                             "- If you are sure it belongs to something else, delete nothing in it. Add --unrelated-vpc and its ID "
+                             f"to the same command, once for each such network.\n\n{error}") from error
 
     try:
         resources = stack_resources(call, stack_arn)
@@ -680,6 +695,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
              "abandoned_fleet": abandoned_fleet,
              "verified_at": datetime.now(timezone.utc).isoformat(), "remaining_resources": 0,
              **({"verified_runtime_identities": sorted(identities)} if abandoned_fleet else {}),
+             **({"owner_confirmed_unrelated_vpcs": sorted(unrelated_vpcs)} if unrelated_vpcs else {}),
              "retained_audit_resources": [row.get("PhysicalResourceId") for row in retained],
              "stack_resources": [{"type": row["ResourceType"], "id": row.get("PhysicalResourceId"),
                                   "status": row["ResourceStatus"]} for row in resources]}
@@ -699,14 +715,19 @@ def main(argv=None):
     parser.add_argument("--access-key")
     parser.add_argument("--abandoned-fleet", action="store_true",
                         help="Verify recorded runtime IDs and tagged inventory after manual fleet cleanup.")
+    parser.add_argument("--unrelated-vpc", action="append", default=[], metavar="VPC_ID",
+                        help="Confirm that a VPC with this server's address range belongs to something else. Repeat for more.")
     arguments = parser.parse_args(argv)
+    if not all(re.fullmatch(r"vpc-[a-f0-9]{8,17}", vpc) for vpc in arguments.unrelated_vpc):
+        parser.error("--unrelated-vpc needs a VPC ID such as vpc-0123456789abcdef0")
     if arguments.access_key and arguments.access_key.startswith("ppr_cleanup_"):
         parser.error("read the cleanup credential through PPR_CLEANUP_TOKEN")
     if arguments.output.exists():
         parser.error(f"check the existing cleanup audit at {arguments.output}; choose an unused path for another stack")
     try:
         cleanup(arguments.profile, arguments.stack_arn, arguments.output,
-                arguments.console_origin, arguments.access_key, abandoned_fleet=arguments.abandoned_fleet)
+                arguments.console_origin, arguments.access_key, abandoned_fleet=arguments.abandoned_fleet,
+                unrelated_vpcs=frozenset(arguments.unrelated_vpc))
     except KeyboardInterrupt:
         parser.exit(130, "Cleanup stopped. Rerun the same command to resume.\n")
     except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:

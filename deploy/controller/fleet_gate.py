@@ -21,7 +21,7 @@ import time
 import uuid
 
 from cleanup_inventory import (
-    INVENTORY_ERRORS, assert_inventory_empty, backend_versions, inspect_backend, resource_ids, stack_resources,
+    INVENTORY_ERRORS, RemainingResources, assert_inventory_empty, backend_versions, inspect_backend, resource_ids, stack_resources,
 )
 
 STATE = Path("/var/lib/paperplanes-fleet-ops")
@@ -35,6 +35,33 @@ ACTIVE = {"preparing", "prepared", "waiting_for_confirmation", "applying", "dest
 
 def encoded(value):
     return json.dumps(value, separators=(",", ":"), sort_keys=True, ensure_ascii=True)
+
+
+def listed(items, limit=5):
+    items = [str(item)[:140] for item in items]
+    return ", ".join(items[:limit]) + (f" and {len(items) - limit} more" if len(items) > limit else "")
+
+
+def teardown_finding(error, deleted):
+    """Say what a teardown check found, for the diagnostics that Console shows the owner."""
+    if not deleted and not isinstance(error, RemainingResources):
+        return "unverified", "The check that AWS deleted every resource in the plan did not finish."
+    detail = "AWS deleted every resource in the plan." if deleted else "The removal in AWS is not complete."
+    remaining, unavailable, unattributed = (error.remaining, error.unavailable, error.unattributed) if isinstance(
+        error, RemainingResources) else ((), (), ())
+    # Put the network and what to do about it first. Long lists get cut.
+    unattributed = sorted(unattributed, key=lambda item: not item.startswith("vpc-"))
+    if unattributed:
+        detail += (f" Might be from this server: {listed(unattributed)}. This network uses the server's address range, and the "
+                   "server's records don't show who created it. Check it in AWS before deleting anything. If it belongs to "
+                   "something else, contact Paperplanes support.")
+    if remaining:
+        detail += f" Still in AWS: {listed(remaining)}."
+    if unavailable:
+        detail += f" Some checks for anything left behind did not finish: {listed(unavailable)}."
+    if not remaining and not unavailable and not unattributed:
+        detail += " The check for anything left behind did not finish."
+    return "remaining" if remaining else "unverified", detail
 
 
 def digest(data):
@@ -114,7 +141,7 @@ def read_request(path, config):
     command = frame["command"]
     suffix = command["kind"]
     if suffix == "reconcile":
-        suffix += "-" + str(uuid.UUID(command["check_id"]))
+        suffix += "-" + str(uuid.UUID(str(command["check_id"])))
     if (frame["type"] != "fleet.operation.request" or frame["account_id"] != config["account_id"]
             or frame["operation_id"] != operation
             or frame["pilot_id"] != config["pilot_id"]
@@ -971,12 +998,15 @@ class Gate:
         path = operation / f"{command}-retry.json"
         return read(path) if path.exists() else {"attempts": 0, "after": 0}
 
-    def defer_completion(self, frame, operation, command, error, reason):
+    def defer_completion(self, frame, operation, command, error, reason, finding=None, check=None):
         attempts = self.completion_retry(operation, command)["attempts"] + 1
         delay = min(15 * (2 ** min(attempts - 1, 4)), 240)
-        write(operation / f"{command}-retry.json", {"attempts": attempts, "after": time.time() + delay})
+        now = time.time()
+        code, detail = finding or (None, None)
+        write(operation / f"{command}-retry.json", {"attempts": attempts, "after": now + delay} | (
+            {"checked": now, "code": code, "detail": detail, "check": check} if finding else {}))
         print(encoded({"operation_id": operation.name, "command": command, "failure": type(error).__name__,
-                       "attempt": attempts, "retry_seconds": delay}), flush=True)
+                       "attempt": attempts, "retry_seconds": delay} | ({"detail": detail} if finding else {})), flush=True)
         if attempts >= 3 and (getattr(self, "current", None) or {}).get("reason") != reason:
             # Report the obstacle without completing the pending reconcile request.
             self.emit({key: frame[key] for key in ("operation_id", "revision_sha256")}, "recovery_required", reason=reason)
@@ -1034,10 +1064,44 @@ class Gate:
             except INVENTORY_ERRORS as error:
                 incomplete = str(error) if type(error) is ValueError else "AWS backend versions could not be verified."
             attachments = assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,
-                                                 stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete)
+                                                 stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete,
+                                                 creation_finished=self.every_apply_finished())
             if backend_versions(call, state["bucket"], account, prefix=prefix) != versions:
                 raise ValueError("The S3 backend changed during live fleet inventory.")
             return attachments
+
+    def every_apply_finished(self):
+        """Whether the records here prove that no apply stopped partway, so state names all that was created.
+
+        A handoff is no proof. Reconciling can write one from whatever state an interrupted apply saved.
+        """
+        finished = False
+        for dispatch in self.private.glob("*/dispatch.json"):
+            complete = dispatch.with_name("apply-complete.json")
+            if json.loads(read(dispatch.with_name("prepared.json")))["action"] != "apply":
+                continue
+            if not complete.exists() or read(complete) != read(dispatch):
+                return False
+            finished = True
+        return finished
+
+    def newest_waiting_check(self, frame, operation):
+        """The latest owner request that a check starting now will answer. An older request can run it first."""
+        if not hasattr(self, "inbox"):
+            return None
+        for path in sorted(self.inbox.glob(f"{operation.name}.reconcile-*.json"),
+                           key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True):
+            try:
+                request = read_request(path, self.config)
+            except (OSError, ValueError, KeyError, TypeError):
+                continue  # The inbox loop rejects it.
+            check = request["command"]["check_id"]
+            answered = [operation / f"checked-{check}", operation / f"ack-{check}"]
+            if hasattr(self, "results"):
+                answered.append(self.results / f"{check}.json")
+            if request["revision_sha256"] == frame["revision_sha256"] and not any(path.exists() for path in answered):
+                return check
+        return None
 
     def complete_approved_teardown(self, frame, operation, env=None):
         original = self.approved_teardown(operation)
@@ -1049,8 +1113,11 @@ class Gate:
         if any(time.time() < self.completion_retry(operation, command)["after"] for command in ("verify-empty", "teardown-complete")):
             return False
 
-        def inconclusive(error):
-            return self.defer_completion(frame, operation, "verify-empty", error, "verify_empty_inconclusive")
+        asked = self.newest_waiting_check(frame, operation)
+
+        def inconclusive(error, deleted=False):
+            return self.defer_completion(frame, operation, "verify-empty", error, "verify_empty_inconclusive",
+                                         teardown_finding(error, deleted), asked)
 
         receipt = operation / "receipt.json"
         runtime_attachments = set()
@@ -1090,9 +1157,10 @@ class Gate:
                         # The Runtime counts tagged controller attachments too. The
                         # live check must identify each one as delete-on-termination.
                         runtime_attachments = set(remaining)
-                    else:
-                        retry_path.unlink(missing_ok=True)
-                        return None
+                    elif inventory.get("deployment") == self.config["deployment"]["name"]:
+                        # Terraform tracks nothing at this point, so another plan can't
+                        # remove these. Report them and keep checking until they are gone.
+                        return inconclusive(RemainingResources("Runtime found remaining resources.", map(str, remaining)))
             if not runtime_attachments:
                 return inconclusive(error)
         except (OSError, subprocess.SubprocessError) as error:
@@ -1102,7 +1170,7 @@ class Gate:
             if runtime_attachments and not runtime_attachments <= {identifier for _, identifier in attachments}:
                 raise ValueError("Runtime reported a volume or interface that live inventory could not verify as a controller attachment.")
         except INVENTORY_ERRORS as error:
-            return inconclusive(error)
+            return inconclusive(error, deleted=True)
         retry_path.unlink(missing_ok=True)
         prior = self.current or {}
         if (prior.get("phase"), prior.get("operation_id"), prior.get("revision_sha256")) != (
