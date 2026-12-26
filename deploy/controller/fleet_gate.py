@@ -190,6 +190,14 @@ def deployment_for(revision, config):
     return {"deployment": local}
 
 
+def includes_bare_metal(deployment):
+    if deployment.get("contract_version") == 2:
+        from fleet_launch import ordered_nodes
+
+        return any(node["virtualization"] == "metal" for node in ordered_nodes(deployment))
+    return deployment["virtualization"] == "metal"
+
+
 class Gate:
     def __init__(self, config, base=STATE, *, verify_paths=True, caller=None):
         self.config = config
@@ -422,9 +430,10 @@ class Gate:
 
     def runtime(self, env, *args):
         output = {"stderr": subprocess.PIPE} if args[0] in {"apply-approved", "verify-empty"} else {}
-        metal_apply = args[0] == "apply-approved" and self.config["deployment"]["virtualization"] == "metal"
+        deployment = self.config.get("deployment", {})
+        metal_apply = args[0] == "apply-approved" and includes_bare_metal(deployment)
         script = Path(__file__).with_name("provisioner_summary.py") if (
-            self.config.get("aws_guard") and args[0] == "summary") else "../deployment.py"
+            self.config.get("aws_guard") and args[0] == "summary" and deployment.get("contract_version") != 2) else "../deployment.py"
         with self.guarded_env(env) as scoped:
             try:
                 return run(*self.scoped_command(self.config.get("python", "python3"), script, "--profile", env["AWS_PROFILE"], *map(str, args)),
@@ -613,7 +622,7 @@ class Gate:
             command.insert(0, self.config["python"])
         timeout = 900
         if action in {"enroll-and-verify", "verify-enrollment"}:
-            timeout = 3600 if self.config["deployment"]["virtualization"] == "metal" else 1800
+            timeout = 3600 if includes_bare_metal(self.config["deployment"]) else 1800
         result = json.loads(run(*command, **({"env": environment} if environment else {}), timeout=timeout))
         if result.get("verified") is not True:
             if result.get("code") == HostOperationsSetupError.code:

@@ -1,4 +1,5 @@
 import hashlib
+from contextlib import nullcontext
 from copy import deepcopy
 from http.client import HTTPConnection
 import json
@@ -19,7 +20,7 @@ from xml.etree import ElementTree
 
 from aws_guard import AuditExpired, AwsGuard
 from aws_transport import DeadlineConnection, GuardDenied, GuardedTransport, deadline_addresses, http_exchange, metadata_request, request_deadline
-from fleet_gate import read, write
+from fleet_gate import Gate, includes_bare_metal, read, write
 from fleet_host import Host, VcpuQuotaExceeded
 from fleet_launch import FORMAT, FleetLaunch, launch_scope, ordered_nodes
 
@@ -540,6 +541,23 @@ class GuardedTransportTests(unittest.TestCase):
         transport.consume_mutation.assert_not_called()
         self.assertTrue(all(callable(callback) for callback in transport.authorize_certificate("RequestCertificate", request)))
         transport.consume_mutation.assert_called_once()
+
+    def test_fleet_review_uses_the_versioned_summary_and_detects_any_bare_metal_node(self):
+        self.mixed_launch()
+        deployment = self.transport.deployment
+        self.assertTrue(includes_bare_metal(deployment))
+        self.assertFalse(includes_bare_metal({**deployment, "fleet_active_nodes": ["n01"]}))
+        self.assertTrue(includes_bare_metal({"virtualization": "metal"}))
+        gate = Gate.__new__(Gate)
+        gate.config = self.transport.config
+        gate.root = self.private
+        gate.scoped_command = lambda *args: args
+        gate.guarded_env = nullcontext
+        env = {"AWS_PROFILE": "plan"}
+        with patch("fleet_gate.run", return_value="fixture") as run:
+            self.assertEqual(gate.runtime(env, "summary", "fleet.tfplan"), "fixture")
+            run.assert_called_once_with("python3", "../deployment.py", "--profile", "plan", "summary", "fleet.tfplan",
+                                        cwd=self.private, env=env, timeout=1800)
 
     def test_fleet_retries_share_reservation_across_racing_workers_and_restart(self):
         node, request = self.mixed_launch()
