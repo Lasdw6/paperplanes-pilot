@@ -29,6 +29,7 @@ CONFIG = Path("/etc/pilot/fleet-gate.json")
 PILOT = "/usr/local/bin/pilot"
 LIMIT = 256 * 1024
 FORMAT = "paperplanes.fleet.execution.v1"
+FLEET_FORMAT = "paperplanes.fleet.execution.v2"
 NETWORK_MODE = "new-vpc"
 ACTIVE = {"preparing", "prepared", "waiting_for_confirmation", "applying", "destroying"}
 
@@ -160,11 +161,21 @@ def deployment_for(revision, config):
                 host["zones"], endpoint["mode"])
     actual = (local["account_id"], local["region"], local["instance_type"], local["purchase"],
               local["host_count"], local["availability_zones"], local["endpoint"]["mode"])
+    capacity = local["max_sandboxes"]
+    if local.get("contract_version") == 2:
+        from fleet_launch import ordered_nodes
+
+        nodes = ordered_nodes(local)
+        if host.get("nodes") != nodes:
+            raise ValueError("reviewed node inventory differs from the pinned fleet")
+        capacity = sum(node["max_sandboxes"] for node in nodes)
+    elif "nodes" in host:
+        raise ValueError("this installation uses the single-host contract")
     if (expected != actual or aws["stack_arn"] != config["stack_arn"] or revision["blockers"]
             or not revision["awsChecksConfirmed"] or not endpoint["clientReachable"]
             or any(mapping["imageDigest"] != local["build_digest"] or mapping["profile"] != config["profile_ref"]
                    for mapping in revision["mappings"])
-            or sum(mapping["peak"] for mapping in revision["mappings"]) > local["max_sandboxes"]
+            or sum(mapping["peak"] for mapping in revision["mappings"]) > capacity
             or not revision["mappings"]):
         raise ValueError("reviewed revision and locally pinned deployment differ")
     if host["type"] != {"metal": "bare-metal", "nested": "nested"}.get(local["virtualization"]):
@@ -733,6 +744,16 @@ class Gate:
             summary = json.loads(self.runtime(env, "summary", saved))
             targets = summary["delete_targets"]
             saved_plan = json.loads(self.terraform(env, "show", "-json", str(saved)))
+            nodes = summary.get("nodes")
+            if deployment["deployment"].get("contract_version") == 2:
+                from aws_guard import check_plan
+                from fleet_launch import ordered_nodes
+
+                if action != "apply" or nodes != ordered_nodes(deployment["deployment"]):
+                    raise ValueError("saved plan does not identify the approved fleet")
+                check_plan(saved_plan, deployment["deployment"], self.config["aws_guard"])
+            elif nodes is not None:
+                raise ValueError("a single-host plan cannot include a fleet")
             changes = [{"address": row["address"], "action": row["change"]["actions"][0]}
                        for row in saved_plan.get("resource_changes", [])
                        if row["mode"] == "managed" and row["change"]["actions"] in (["create"], ["update"])]
@@ -748,7 +769,9 @@ class Gate:
             if action == "apply" and (estimate is None or round(estimate * 100) > cents):
                 raise ValueError("saved plan exceeds the reviewed estimate")
             manifest = encoded({
-                "format": FORMAT, "account_id": frame["account_id"], "pilot_id": frame["pilot_id"],
+                "format": FLEET_FORMAT if nodes else FORMAT,
+                **({"nodes": nodes} if nodes else {}),
+                "account_id": frame["account_id"], "pilot_id": frame["pilot_id"],
                 "aws_account_id": summary["account_id"], "region": summary["region"], "stack_arn": self.config["stack_arn"],
                 "installation": summary["deployment"], "host_id": self.config["host_id"],
                 "operation_id": frame["operation_id"], "action": action,
@@ -763,6 +786,10 @@ class Gate:
                 "data_origin": summary["data_origin"], "nonce": uuid.uuid4().hex,
                 "expires_at_ms": int(time.time() * 1000) + 900_000,
             })
+            if nodes:
+                from fleet_launch import launch_scope
+
+                launch_scope(deployment["deployment"], json.loads(manifest), digest(manifest), saved_plan)
             if action == "teardown" and original:
                 self.assert_residual_teardown(original, json.loads(manifest))
             write(operation / "prepared.json", manifest)
@@ -823,6 +850,12 @@ class Gate:
             raise ValueError("approval did not match prepared bytes or expired")
         run(PILOT, "verify-fleet-approval", "--trust", self.config["passkeys"],
             data=encoded({"manifest": exact, "assertion": command["assertion"]}), timeout=5)
+        if self.config.get("deployment", {}).get("contract_version") == 2 or manifest.get("format") == FLEET_FORMAT:
+            from fleet_launch import ordered_nodes
+
+            if manifest.get("format") != FLEET_FORMAT or manifest.get("nodes") != ordered_nodes(self.config["deployment"]):
+                raise ValueError("approved execution does not match the pinned fleet")
+            raise ValueError("fleet enrollment and teardown are not enabled by this controller")
         if manifest["action"] == "teardown":
             independently_approved = self.teardown_approval(operation)
             if (not independently_approved or independently_approved == "unapproved"
@@ -897,8 +930,14 @@ class Gate:
                 plan = json.loads(self.terraform(env, "show", "-json", str(operation / "plan.tfplan")))
                 count = AwsGuard(self.config, self.private, frame["operation_id"]).admit_apply(env, plan)
                 if self.config.get("aws_transport"):
-                    env = {**env, "PPR_AWS_LAUNCH_APPROVAL": {"plan_sha256": manifest["plan_sha256"],
-                           "host_count": count, "expires_at_ms": manifest["expires_at_ms"]}}
+                    if manifest.get("format") == FLEET_FORMAT:
+                        from fleet_launch import launch_scope
+
+                        scope = launch_scope(self.config["deployment"], manifest, digest(exact), plan)
+                    else:
+                        scope = {"plan_sha256": manifest["plan_sha256"], "host_count": count,
+                                 "expires_at_ms": manifest["expires_at_ms"]}
+                    env = {**env, "PPR_AWS_LAUNCH_APPROVAL": scope}
                 (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
             if manifest["expires_at_ms"] <= time.time() * 1000:
                 raise ValueError("approval expired during verification")

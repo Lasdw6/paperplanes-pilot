@@ -26,6 +26,7 @@ from aws_guard import AwsGuard, EC2_RESOURCE, GuardDenied, check_deployment, rem
 from bootstrap import IMDS, request
 from cleanup_inventory import CONTROL_DEFAULTS, backend_keys
 from fleet_gate import read, strict_object, write
+from fleet_launch import FleetLaunch, launch_node, validate_request
 
 
 MAX_BODY = 32 * 1024 * 1024
@@ -647,18 +648,13 @@ class GuardedTransport:
 
     def authorize_launch(self, parameters):
         approval = self.launch_approval
+        fleet = self.deployment.get("contract_version") == 2
         if (self.phase != "apply" or not approval or not re.fullmatch(r"[a-f0-9]{64}", self.session)
-                or not re.fullmatch(r"[a-f0-9]{64}", approval["plan_sha256"])
-                or approval["expires_at_ms"] <= int(time.time() * 1000) or approval["host_count"] != 1):
+                or not re.fullmatch(r"[a-f0-9]{64}", approval.get("plan_sha256", ""))
+                or approval["expires_at_ms"] <= int(time.time() * 1000) or (not fleet and approval.get("host_count") != 1)):
             raise GuardDenied("host_count", "EC2 launch requires the current owner-approved plan and host count.")
-        if parameters.get("InstanceType") != self.deployment["instance_type"]:
-            raise GuardDenied("instance_type", "EC2 must launch the stack-reviewed instance type.")
-        if parameters.get("ImageId") != self.deployment["ami_id"]:
-            raise GuardDenied("ami_owner", "EC2 must launch the stack-reviewed AMI.")
         if parameters.get("MinCount") != "1" or parameters.get("MaxCount") != "1":
-            raise GuardDenied("host_count", "The controller may launch one instance per operation.")
-        if self.deployment["virtualization"] == "nested" and parameters.get("CpuOptions.NestedVirtualization") != "enabled":
-            raise GuardDenied("instance_type", "EC2 must enable nested virtualization.")
+            raise GuardDenied("host_count", "The controller may launch one instance per EC2 request.")
         purchase = self.deployment["purchase"]
         expected_market = SPOT_MARKET_OPTIONS if purchase == "spot" else {}
         market = {key: value for key, value in parameters.items()
@@ -674,6 +670,15 @@ class GuardedTransport:
                 break
         else:
             raise GuardDenied("required_tags", "EC2 must apply the installation tags at launch.")
+        node = launch_node(self.deployment, approval, self.guard.caller, self.session, tags) if fleet else self.deployment
+        if parameters.get("InstanceType") != node["instance_type"]:
+            raise GuardDenied("instance_type", "EC2 must launch the stack-reviewed instance type.")
+        if parameters.get("ImageId") != node["ami_id"]:
+            raise GuardDenied("ami_owner", "EC2 must launch the stack-reviewed AMI.")
+        if node["virtualization"] == "nested" and parameters.get("CpuOptions.NestedVirtualization") != "enabled":
+            raise GuardDenied("instance_type", "EC2 must enable nested virtualization.")
+        if fleet:
+            validate_request(self.deployment, node, parameters, approval["allowed_launches"][node["node_id"]])
         if any(key.startswith("LaunchTemplate.") for key in parameters):
             self.validate_launch_template(parameters)
         interfaces = {key.removesuffix(".SubnetId") for key in parameters if re.fullmatch(r"NetworkInterface\.\d+\.SubnetId", key)}
@@ -684,7 +689,10 @@ class GuardedTransport:
                 or any(key.startswith("SecondaryInterface.") or key.endswith(".NetworkInterfaceId") for key in parameters)
                 or any(key.endswith(".AssociatePublicIpAddress") and value != "false" for key, value in parameters.items())):
             raise GuardDenied("network", "EC2 must launch in one private subnet and one approved security group.")
-        self.validate_launch_network(subnet, groups[0])
+        if fleet:
+            self.validate_launch_network(subnet, groups[0], zone=node["zone"])
+        else:
+            self.validate_launch_network(subnet, groups[0])
         token = parameters.get("ClientToken", "")
         if not re.fullmatch(r"[a-zA-Z0-9._-]{1,64}", token):
             raise GuardDenied("host_count", "EC2 launch requires an idempotency token.")
@@ -695,6 +703,24 @@ class GuardedTransport:
                 ("pending", "running", "stopping", "stopped", "shutting-down"), 1)},
         })
         existing = inventory.findall("{*}reservationSet/{*}item/{*}instancesSet/{*}item")
+        if fleet:
+            if status != 200 or inventory.findtext("{*}nextToken"):
+                raise GuardDenied("host_count", "The fleet's live EC2 inventory is unavailable or incomplete.")
+            launch = FleetLaunch(self, approval, node, parameters)
+            live = self.verify_launch_inventory(existing, approval)
+            if len(live) + (node["node_id"] not in live) > self.guard.limits["max_hosts"]:
+                raise GuardDenied("host_count", "The live tagged AWS inventory would exceed the approved host limit.")
+            self.consume_mutation()
+            parameters["ClientToken"] = launch.token
+
+            def record_fleet_instance(code, response):
+                if code == 200:
+                    instances = ElementTree.fromstring(response).findall("{*}instancesSet/{*}item/{*}instanceId")
+                    launch.record(instances[0].text if len(instances) == 1 else None)
+                elif 400 <= code < 500 and code not in {408, 429}:
+                    launch.publish("failed")
+
+            return launch.reserve, record_fleet_instance
         if (status != 200 or inventory.findtext("{*}nextToken")
                 or len(existing) + approval["host_count"] > self.guard.limits["max_hosts"]):
             raise GuardDenied("host_count", "The live tagged AWS inventory would exceed the approved host limit.")
@@ -741,6 +767,27 @@ class GuardedTransport:
 
         return reserve_launch, record_instance
 
+    def verify_launch_inventory(self, instances, approval):
+        ledger, _ = self.read_control("launch")
+        reservations = ledger.get("fleet", {}).get(approval["operation_id"], {})
+        approved = {node["node_id"]: node for node in approval["nodes"]}
+        live = set()
+        for instance in instances:
+            tags = {item.findtext("{*}key"): item.findtext("{*}value") for item in instance.findall("{*}tagSet/{*}item")}
+            key = tags.get("PaperplanesNode")
+            node, reservation = approved.get(key), reservations.get(key)
+            instance_id = instance.findtext("{*}instanceId")
+            token = instance.findtext("{*}clientToken", "")
+            if (not node or not reservation or key in live or tags.get("PaperplanesHost") != node["host_id"]
+                    or instance.findtext("{*}instanceType") != node["instance_type"]
+                    or instance.findtext("{*}imageId") != node["ami_id"]
+                    or instance.findtext("{*}placement/{*}availabilityZone") != node["zone"]
+                    or reservation.get("instance_id", instance_id) != instance_id
+                    or hashlib.sha256(token.encode()).hexdigest() != reservation["client_token_sha256"]):
+                raise GuardDenied("host_count", "The live EC2 inventory contains an instance outside the approved fleet.")
+            live.add(key)
+        return live
+
     def validate_launch_template(self, parameters):
         template = parameters.get("LaunchTemplate.LaunchTemplateId", "")
         version = parameters.get("LaunchTemplate.Version", "")
@@ -778,7 +825,7 @@ class GuardedTransport:
             if any(tags.get(key) != value for key, value in self.guard.limits["required_tags"].items()):
                 raise GuardDenied("required_tags", "The installation launch template must apply the required tags.")
 
-    def validate_launch_network(self, subnet, group):
+    def validate_launch_network(self, subnet, group, *, zone=None):
         host_subnet = self.ec2_inventory("DescribeSubnets", "SubnetId.1", subnet, "subnetSet/item")
         security = self.ec2_inventory("DescribeSecurityGroups", "GroupId.1", group, "securityGroupInfo/item")
         vpc = host_subnet.findtext("vpcId")
@@ -786,6 +833,7 @@ class GuardedTransport:
         private_subnet = str(next(ip_network(cidr).subnets(prefixlen_diff=2)))
         if (not vpc or not re.fullmatch(r"vpc-[0-9a-f]{8,17}", vpc) or security.findtext("vpcId") != vpc
                 or host_subnet.findtext("cidrBlock") != private_subnet or host_subnet.findtext("mapPublicIpOnLaunch") != "false"
+                or (zone is not None and host_subnet.findtext("availabilityZone") != zone)
                 or self.ec2_inventory("DescribeVpcs", "VpcId.1", vpc, "vpcSet/item").findtext("cidrBlock") != cidr):
             raise GuardDenied("network", "The EC2 subnet or security group is outside the stack-reviewed VPC.")
 
@@ -805,8 +853,13 @@ class GuardedTransport:
             if "DryRun" in parameters and not supports_dry_run:
                 raise GuardDenied("operation", "DryRun is only supported for the controller's EC2 permission probe.")
             dry_run = supports_dry_run and parameters.get("DryRun") == "true"
+            fleet_launch = service == "ec2" and operation == "RunInstances" and self.deployment.get("contract_version") == 2
+            if fleet_launch and (method != "POST" or target != "/"):
+                raise GuardDenied("operation", "A guarded fleet launch requires an EC2 form POST.")
             before_dispatch, complete = self.authorize(service, operation, parameters, headers, body,
                                                        dry_run=dry_run) or (None, None)
+            if fleet_launch:
+                body = urlencode(parameters).encode()
         except GuardDenied as error:
             self.deny(service, operation, error, ids)
             raise

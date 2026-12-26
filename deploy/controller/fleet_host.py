@@ -108,6 +108,16 @@ class Host:
                              '--filters', 'Name=state,Values=available')['AvailabilityZones']
         if len(set(zones)) != len(zones) or set(zones) != {row['ZoneName'] for row in available}:
             raise ValueError('the reviewed zones are not distinct and available')
+        if self.deployment.get("contract_version") == 2:
+            from fleet_launch import ordered_nodes
+
+            required = {(node["instance_type"], node["zone"]) for node in ordered_nodes(self.deployment)}
+            offerings = self.aws("ec2", "describe-instance-type-offerings", "--location-type", "availability-zone",
+                                 "--filters", "Name=instance-type,Values=" + ",".join(sorted({kind for kind, _ in required})))
+            offered = {(row["InstanceType"], row["Location"]) for row in offerings["InstanceTypeOfferings"]}
+            if offerings.get("NextToken") or not required <= offered:
+                raise ValueError("a reviewed fleet type is unavailable in its assigned zone")
+            return
         offering = self.aws('ec2', 'describe-instance-type-offerings', '--location-type', 'availability-zone',
                             '--filters', 'Name=instance-type,Values=' + kind)['InstanceTypeOfferings']
         if not set(zones).issubset(row['Location'] for row in offering):
@@ -123,13 +133,27 @@ class Host:
                     raise ValueError('Spot exceeds the independently approved hourly ceiling')
 
     def check_quota(self, applied_quota=None):
-        kind = self.deployment['instance_type']
-        selected, = self.aws('ec2', 'describe-instance-types', '--instance-types', kind)['InstanceTypes']
+        if self.deployment.get("contract_version") == 2:
+            from fleet_launch import ordered_nodes
+
+            kinds = [node["instance_type"] for node in ordered_nodes(self.deployment)]
+        else:
+            kinds = [self.deployment["instance_type"]]
+        details = self.aws("ec2", "describe-instance-types", "--instance-types", *sorted(set(kinds)))
+        types = details["InstanceTypes"]
+        # Legacy callers probe one type. Fleet quota must see every requested type exactly once.
+        if self.deployment.get("contract_version") == 2:
+            selected = {row["InstanceType"]: row for row in types}
+            if details.get("NextToken") or len(types) != len(selected) or selected.keys() != set(kinds):
+                raise ValueError("EC2 returned incomplete fleet hardware information")
+        else:
+            only, = types
+            selected = {kinds[0]: only}
         market = self.deployment['purchase']
-        if market not in selected['SupportedUsageClasses']:
+        if any(market not in row["SupportedUsageClasses"] for row in selected.values()):
             raise ValueError('instance does not support the approved purchase option')
         standard = re.compile(r'^[acdhimrtz][0-9][a-z0-9-]*\.')
-        if not standard.match(kind):
+        if any(not standard.match(kind) for kind in kinds):
             raise ValueError('instance type is not in the standard EC2 quota group')
         quota_code = 'L-34B43A08' if market == 'spot' else 'L-1216C47A'
         quota = (applied_quota(quota_code) if applied_quota is not None else
@@ -138,7 +162,7 @@ class Host:
         used = sum(item['CpuOptions']['CoreCount'] * item['CpuOptions']['ThreadsPerCore']
                    for reservation in inventory for item in reservation['Instances']
                    if standard.match(item['InstanceType']) and (item.get('InstanceLifecycle') == 'spot') == (market == 'spot'))
-        needed = selected['VCpuInfo']['DefaultVCpus']
+        needed = sum(selected[kind]["VCpuInfo"]["DefaultVCpus"] for kind in kinds)
         available = max(0, quota - used)
         if needed > available:
             raise VcpuQuotaExceeded(needed, available)

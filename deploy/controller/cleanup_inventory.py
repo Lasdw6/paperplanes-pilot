@@ -515,6 +515,24 @@ def download_backend_version(call, bucket, account, row, scratch, evidence_keys,
     return path
 
 
+def launch_reservations(document):
+    active = document["active"]
+    if active is not None:
+        if not isinstance(active, dict):
+            raise ValueError("The S3 launch ledger contains an invalid reservation.")
+        yield active
+    fleets = document.get("fleet", {})
+    if not isinstance(fleets, dict):
+        raise ValueError("The S3 launch ledger contains an invalid fleet.")
+    for operation, nodes in fleets.items():
+        if not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", operation) or not isinstance(nodes, dict):
+            raise ValueError("The S3 launch ledger contains an invalid fleet operation.")
+        for node, reservation in nodes.items():
+            if not re.fullmatch(r"n[0-9]{2}", node) or not isinstance(reservation, dict):
+                raise ValueError("The S3 launch ledger contains an invalid fleet node reservation.")
+            yield reservation
+
+
 def read_backend_version(path, key, state_key, records, identities):
     raw = path.read_bytes()
     if key == state_key and not raw:
@@ -525,14 +543,11 @@ def read_backend_version(path, key, state_key, records, identities):
     if key == state_key:
         identities.update(state_identities(document))
     elif records[key] == "launch":
-        active = document["active"]
-        if active is not None:
-            if not isinstance(active, dict):
-                raise ValueError("The S3 launch ledger contains an invalid reservation.")
-            if active.get("instance_id"):
-                identities.add(("aws_instance", active["instance_id"]))
+        for reservation in launch_reservations(document):
+            if reservation.get("instance_id"):
+                identities.add(("aws_instance", reservation["instance_id"]))
             else:
-                identities.add(("launch_client_token_sha256", active["client_token_sha256"]))
+                identities.add(("launch_client_token_sha256", reservation["client_token_sha256"]))
     elif document["arn"]:
         identities.add(("aws_acm_certificate", document["arn"]))
     return document
@@ -583,7 +598,7 @@ def inspect_backend(call, bucket, account, name, page, identities, *, read_sessi
         if key not in current:
             continue
         document = current[key]
-        if record == "launch" and document["active"] is not None and not document["active"].get("instance_id"):
+        if record == "launch" and any(not entry.get("instance_id") for entry in launch_reservations(document)):
             errors.append("The controller has an unresolved EC2 launch reservation.")
         if record == "certificate" and "requesting" in document:
             errors.append("The controller has an unresolved ACM certificate request.")

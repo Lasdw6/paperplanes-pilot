@@ -9,7 +9,7 @@ import socket
 import subprocess
 import sys
 import tempfile
-from threading import Event, Thread
+from threading import Barrier, Event, Lock, Thread
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -20,6 +20,8 @@ from xml.etree import ElementTree
 from aws_guard import AuditExpired, AwsGuard
 from aws_transport import DeadlineConnection, GuardDenied, GuardedTransport, deadline_addresses, http_exchange, metadata_request, request_deadline
 from fleet_gate import read, write
+from fleet_host import Host, VcpuQuotaExceeded
+from fleet_launch import FORMAT, FleetLaunch, launch_scope, ordered_nodes
 
 
 class GuardedTransportTests(unittest.TestCase):
@@ -458,6 +460,200 @@ class GuardedTransportTests(unittest.TestCase):
                 "SubnetId": "subnet-0123456789abcdef0", "SecurityGroupId.1": "sg-0123456789abcdef0",
                 "ClientToken": "probe", "TagSpecification.1.ResourceType": "instance",
                 "TagSpecification.1.Tag.1.Key": "PaperplanesDeployment", "TagSpecification.1.Tag.1.Value": "test"}
+
+    def mixed_launch(self):
+        request = {key: str(value) for key, value in self.launch_request().items()}
+        transport = self.transport
+        transport.guard.caller = "78ba38c3-f130-44ba-bdfc-1caa7edfba42"
+        capacity = {"max_sandboxes": 7, "sandbox_volume_gib": 45,
+                    "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125}
+        transport.deployment.update(capacity, contract_version=2, host_count=2,
+            fleet_identity="dd7670e4-beb1-4d82-bd3f-00336a151111", availability_zones=["us-east-2a", "us-east-2b"],
+            endpoint={"hostname": "runtime.example.test"}, additional_nodes={
+                "n02": {"instance_type": "c7i.metal-24xl", "virtualization": "metal", "max_sandboxes": 96,
+                        "sandbox_volume_gib": 401, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800}})
+        transport.guard.limits.update(max_hosts=2, instance_types=["c8i.2xlarge", "c7i.metal-24xl"])
+        primary, metal = ordered_nodes(transport.deployment)
+        self.assertNotEqual(primary["host_id"], metal["host_id"])
+        transport.launch_approval.update(format=FORMAT, operation_id=transport.guard.caller, manifest_sha256=transport.session,
+            nodes=[primary, metal], allowed_launches={"n02": hashlib.sha256(b"fixture-bootstrap").hexdigest()})
+        for field in ("SubnetId", "SecurityGroupId.1", "CpuOptions.NestedVirtualization"):
+            del request[field]
+        request.update({
+            "Version": "2016-11-15", "InstanceType": metal["instance_type"], "UserData": "fixture-bootstrap",
+            "Placement.AvailabilityZone": metal["zone"], "EbsOptimized": "true", "IamInstanceProfile.Name": "test-runtime",
+            "KeyName": "test-operator", "NetworkInterface.1.DeviceIndex": "0",
+            "NetworkInterface.1.SubnetId": "subnet-0123456789abcdef0", "NetworkInterface.1.SecurityGroupId.1": "sg-0123456789abcdef0",
+            "NetworkInterface.1.AssociatePublicIpAddress": "false", "MetadataOptions.HttpEndpoint": "enabled",
+            "MetadataOptions.HttpTokens": "required", "MetadataOptions.HttpPutResponseHopLimit": "1",
+            "MetadataOptions.HttpProtocolIpv6": "disabled", "MetadataOptions.InstanceMetadataTags": "disabled",
+            "TagSpecification.1.Tag.2.Key": "PaperplanesNode", "TagSpecification.1.Tag.2.Value": "n02",
+            "TagSpecification.1.Tag.3.Key": "PaperplanesHost", "TagSpecification.1.Tag.3.Value": metal["host_id"],
+        })
+        for index, device, volume in ((1, "/dev/sda1", 24), (2, "/dev/sdf", metal["sandbox_volume_gib"])):
+            prefix = f"BlockDeviceMapping.{index}."
+            request.update({prefix + "DeviceName": device, prefix + "Ebs.VolumeSize": str(volume),
+                            prefix + "Ebs.VolumeType": "gp3", prefix + "Ebs.Encrypted": "true",
+                            prefix + "Ebs.DeleteOnTermination": "true"})
+        request.update({"BlockDeviceMapping.2.Ebs.Iops": "9600", "BlockDeviceMapping.2.Ebs.Throughput": "800"})
+        return metal, request
+
+    def test_fleet_launch_rejects_changed_node_template_and_disks(self):
+        _, request = self.mixed_launch()
+        for field, value in (("InstanceType", "c8i.2xlarge"), ("Placement.AvailabilityZone", "us-east-2b"),
+                             ("TagSpecification.1.Tag.2.Value", "n03"), ("TagSpecification.1.Tag.3.Value", self.transport.guard.caller),
+                             ("UserData", "different"), ("BlockDeviceMapping.2.Ebs.Iops", "3000"),
+                             ("LaunchTemplate.LaunchTemplateId", "lt-0123456789abcdef0")):
+            with self.subTest(field=field), self.assertRaises(GuardDenied):
+                self.transport.dispatch("ec2", "POST", "/", {}, urlencode(request | {field: value}).encode())
+        self.upstream.assert_not_called()
+
+    def test_fleet_launch_scope_uses_the_exact_saved_bootstrap_for_each_node(self):
+        self.mixed_launch()
+        deployment = self.transport.deployment
+        manifest = self.transport.launch_approval
+        rows = [{"address": node["address"], "mode": "managed", "type": "aws_instance",
+                 "change": {"actions": ["create"], "after": {"user_data_base64": node["node_id"] + "-bootstrap"}}}
+                for node in manifest["nodes"]]
+        scope = launch_scope(deployment, manifest, self.transport.session, {"resource_changes": rows})
+        self.assertEqual(scope["allowed_launches"], {
+            node["node_id"]: hashlib.sha256((node["node_id"] + "-bootstrap").encode()).hexdigest()
+            for node in manifest["nodes"]})
+        with self.assertRaisesRegex(GuardDenied, "omitted"):
+            launch_scope(deployment, manifest, self.transport.session, {"resource_changes": rows[:1]})
+        with self.assertRaisesRegex(GuardDenied, "exactly once"):
+            launch_scope(deployment, manifest, self.transport.session, {"resource_changes": [*rows, rows[0]]})
+        with self.assertRaisesRegex(GuardDenied, "pinned fleet"):
+            launch_scope(deployment, {**manifest, "nodes": list(reversed(manifest["nodes"]))},
+                         self.transport.session, {"resource_changes": rows})
+
+    def test_fleet_retries_share_reservation_across_racing_workers_and_restart(self):
+        node, request = self.mixed_launch()
+        transport = self.transport
+        private = self.private / "private"
+        private.mkdir()
+        (self.private / "inbox").mkdir()
+        transport.guard.private = private
+        write(self.private / "progress.json", {"operation_id": transport.guard.caller,
+              "revision_sha256": "c" * 64, "sequence": 2, "phase": "applying"})
+        node_progress = self.private / "node-progress.json"
+        saved = {"active": None, "approvals": {}}
+        generation = 0
+        barrier = Barrier(2, timeout=3)
+        lock = Lock()
+
+        def read_control(_):
+            with lock:
+                return deepcopy(saved), generation
+
+        def write_control(_name, ledger, etag):
+            nonlocal generation
+            if etag == 0:
+                barrier.wait()
+            with lock:
+                if etag != generation:
+                    raise GuardDenied("resource", "racing conditional write")
+                saved.update(deepcopy(ledger))
+                generation += 1
+
+        transport.read_control = read_control
+        transport.write_control = write_control
+        failures = []
+
+        def reserve(event):
+            try:
+                FleetLaunch(transport, transport.launch_approval, node, request).reserve({"event_id": event})
+            except Exception as error:
+                failures.append(error)
+
+        workers = [Thread(target=reserve, args=(f"worker-{index}",)) for index in range(2)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=5)
+            self.assertFalse(worker.is_alive())
+        self.assertEqual(failures, [])
+        self.assertEqual(generation, 1)
+        self.assertEqual(read(node_progress)["nodes"], [{"node_id": "n02", "sequence": 1, "phase": "launching"}])
+
+        # A new transport after a lost EC2 response inherits only durable state.
+        restarted = GuardedTransport(transport.config, private, "apply", transport.guard.caller, transport.session,
+                                     launch_approval=transport.launch_approval, upstream=self.upstream)
+        restarted.read_control = read_control
+        restarted.write_control = write_control
+        replay = FleetLaunch(restarted, restarted.launch_approval, node, {**request, "ClientToken": "new-provider-token"})
+        replay.reserve({"event_id": "after-restart"})
+        self.assertEqual(generation, 1)
+        replay.record("i-0123456789abcdef0")
+        replay.record("i-0123456789abcdef0")
+        self.assertEqual(generation, 2)
+        self.assertEqual(read(node_progress)["nodes"], [{"node_id": "n02", "sequence": 2, "phase": "enrolling"}])
+        self.assertEqual(saved["fleet"][transport.guard.caller]["n02"]["instance_id"], "i-0123456789abcdef0")
+        with self.assertRaises(GuardDenied):
+            replay.record("i-0123456789abcdef1")
+        with self.assertRaises(GuardDenied):
+            FleetLaunch(restarted, restarted.launch_approval, node, {**request, "UserData": "changed"}).reserve({"event_id": "changed"})
+
+    def test_fleet_launch_replays_the_same_aws_token_after_lost_launch_response(self):
+        node, request = self.mixed_launch()
+        transport = self.transport
+        ledger = {"active": None, "approvals": {}}
+        launches = []
+        instance_id = "i-0123456789abcdef0"
+
+        def upstream(_service, _region, _credentials, _method, _target, _headers, body):
+            fields = parse_qs(body.decode())
+            if fields["Action"] == ["DescribeInstances"]:
+                row = (f"<item><instanceId>{instance_id}</instanceId><instanceType>{node['instance_type']}</instanceType>"
+                       f"<imageId>{node['ami_id']}</imageId><clientToken>{launches[0]}</clientToken>"
+                       f"<placement><availabilityZone>{node['zone']}</availabilityZone></placement>"
+                       f"<tagSet><item><key>PaperplanesNode</key><value>n02</value></item>"
+                       f"<item><key>PaperplanesHost</key><value>{node['host_id']}</value></item></tagSet></item>") if launches else ""
+                return 200, {}, ("<DescribeInstancesResponse><reservationSet><item><instancesSet>" + row
+                                 + "</instancesSet></item></reservationSet></DescribeInstancesResponse>").encode()
+            launches.append(fields["ClientToken"][0])
+            if len(launches) == 1:
+                raise OSError("EC2 accepted the request before the connection closed")
+            return 200, {}, (f"<RunInstancesResponse><instancesSet><item><instanceId>{instance_id}</instanceId>"
+                             "</item></instancesSet></RunInstancesResponse>").encode()
+
+        self.upstream.side_effect = upstream
+        transport.read_control = lambda _name: (deepcopy(ledger), "etag")
+        transport.write_control = lambda _name, value, _etag: ledger.update(deepcopy(value))
+        with self.assertRaisesRegex(OSError, "accepted"):
+            transport.dispatch("ec2", "POST", "/", {}, urlencode(request).encode())
+        self.assertNotIn("instance_id", ledger["fleet"][transport.guard.caller]["n02"])
+        status, _, _ = transport.dispatch("ec2", "POST", "/", {}, urlencode(request | {"ClientToken": "different"}).encode())
+        self.assertEqual(status, 200)
+        self.assertEqual(launches, [launches[0], launches[0]])
+        self.assertEqual(ledger["fleet"][transport.guard.caller]["n02"]["instance_id"], instance_id)
+
+    def test_fleet_preflight_includes_all_vcpus_and_each_types_zone(self):
+        self.mixed_launch()
+        host = Host.__new__(Host)
+        host.deployment = self.transport.deployment
+        present = {
+            "describe-instance-types": {"InstanceTypes": [
+                {"InstanceType": "c8i.2xlarge", "SupportedUsageClasses": ["on-demand"], "VCpuInfo": {"DefaultVCpus": 8}},
+                {"InstanceType": "c7i.metal-24xl", "SupportedUsageClasses": ["on-demand"], "VCpuInfo": {"DefaultVCpus": 96}},
+            ]},
+            "describe-availability-zones": {"AvailabilityZones": [{"ZoneName": "us-east-2a"}, {"ZoneName": "us-east-2b"}]},
+            "describe-instance-type-offerings": {"InstanceTypeOfferings": [
+                {"InstanceType": "c8i.2xlarge", "Location": "us-east-2a"},
+                {"InstanceType": "c7i.metal-24xl", "Location": "us-east-2b"},
+            ]},
+            "describe-instances": {"Reservations": [{"Instances": [
+                {"InstanceType": "t3.small", "CpuOptions": {"CoreCount": 1, "ThreadsPerCore": 2}},
+            ]}]},
+        }
+        host.aws = Mock(side_effect=lambda _service, action, *_args: present[action])
+        with self.assertRaisesRegex(ValueError, "assigned zone"):
+            host.check_offerings()
+        present["describe-instance-type-offerings"]["InstanceTypeOfferings"][1]["Location"] = "us-east-2a"
+        host.check_offerings()
+        with self.assertRaisesRegex(VcpuQuotaExceeded, "104 vCPUs required, 103 available"):
+            host.check_quota(lambda _: 105)
+        self.assertEqual(host.check_quota(lambda _: 106), "104 vCPUs required, 104 available")
 
     def test_hostless_teardown_keeps_an_unconfirmed_launch_reservation(self):
         transport = self.transport

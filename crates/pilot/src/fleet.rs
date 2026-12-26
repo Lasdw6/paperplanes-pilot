@@ -88,6 +88,24 @@ struct Progress {
     manifest_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<RecoveryReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nodes: Option<Vec<NodeProgress>>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct NodeProgress {
+    node_id: String,
+    sequence: u32,
+    phase: NodePhase,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum NodePhase {
+    Launching,
+    Enrolling,
+    Failed,
 }
 
 #[derive(Deserialize)]
@@ -307,13 +325,36 @@ fn read_progress(path: &Path) -> Option<Progress> {
         .read_to_end(&mut contents)
         .ok()?;
     let progress: Progress = serde_json::from_slice(&contents).ok()?;
-    let valid_reconcile = match (&progress.reconcile_id, &progress.manifest_sha256) {
-        (None, None) => !matches!(progress.phase, Phase::ExecutionNotStarted),
-        (Some(_), Some(hash)) => {
+    let valid_reconcile = match (
+        &progress.reconcile_id,
+        &progress.manifest_sha256,
+        &progress.nodes,
+    ) {
+        (None, None, None) => !matches!(progress.phase, Phase::ExecutionNotStarted),
+        (Some(_), Some(hash), None) => {
             matches!(
                 progress.phase,
                 Phase::Verifying | Phase::ExecutionNotStarted
             ) && digest(hash)
+        }
+        (None, Some(hash), Some(nodes)) => {
+            let mut seen = std::collections::HashSet::new();
+            matches!(
+                progress.phase,
+                Phase::Applying | Phase::Verifying | Phase::RecoveryRequired
+            ) && digest(hash)
+                && progress.check_id.is_none()
+                && progress.reason.is_none()
+                && (1..=99).contains(&nodes.len())
+                && nodes.iter().all(|node| {
+                    let valid_id =
+                        matches!(node.node_id.as_bytes(), [b'n', b'0'..=b'9', b'0'..=b'9']);
+                    node.sequence > 0
+                        && node.sequence <= i32::MAX as u32
+                        && valid_id
+                        && node.node_id != "n00"
+                        && seen.insert(&node.node_id)
+                })
         }
         _ => false,
     };
@@ -446,13 +487,22 @@ fn progress_in(state: &Path, durable_results: bool) -> Vec<Value> {
     if !snapshot_pending
         && let Some(current) = current
         && current.check_id.is_none()
+        && current.nodes.is_none()
     {
+        let node_progress = read_progress(&state.join("node-progress.json")).filter(|nodes| {
+            nodes.nodes.is_some()
+                && nodes.operation_id == current.operation_id
+                && nodes.revision_sha256 == current.revision_sha256
+        });
         frames.push(progress_frame(
             "fleet.operation.progress",
             current,
             preparation.as_ref(),
             timing.as_ref(),
         ));
+        if let Some(nodes) = node_progress {
+            frames.push(json!({"type": "fleet.operation.progress", "progress": nodes}));
+        }
     }
     frames
 }
@@ -680,6 +730,36 @@ mod tests {
                 json!({"type": "fleet.operation.reconcile.result", "progress": result}),
             ]
         );
+    }
+
+    #[test]
+    fn publishes_current_fleet_node_progress_after_the_operation_snapshot() {
+        let state = tempfile::tempdir().unwrap();
+        let operation = Uuid::new_v4();
+        let progress = json!({"operation_id": operation, "revision_sha256": "a".repeat(64),
+            "sequence": 5, "phase": "applying"});
+        let mut nodes = json!({"operation_id": operation, "revision_sha256": "a".repeat(64),
+        "sequence": 5, "phase": "applying", "manifest_sha256": "b".repeat(64), "nodes": [
+            {"node_id": "n01", "sequence": 1, "phase": "enrolling"},
+            {"node_id": "n02", "sequence": 2, "phase": "failed"},
+        ]});
+        let path = state.path().join("node-progress.json");
+        fs::write(state.path().join("progress.json"), progress.to_string()).unwrap();
+        fs::write(&path, nodes.to_string()).unwrap();
+        assert_eq!(
+            progress_in(state.path(), true),
+            vec![
+                json!({"type": "fleet.operation.progress", "progress": progress}),
+                json!({"type": "fleet.operation.progress", "progress": nodes}),
+            ]
+        );
+        nodes["operation_id"] = json!(Uuid::new_v4());
+        fs::write(&path, nodes.to_string()).unwrap();
+        assert_eq!(progress_in(state.path(), true).len(), 1);
+        nodes["operation_id"] = json!(operation);
+        nodes["nodes"][1]["node_id"] = json!("n01");
+        fs::write(&path, nodes.to_string()).unwrap();
+        assert_eq!(progress_in(state.path(), true).len(), 1);
     }
 
     #[test]
