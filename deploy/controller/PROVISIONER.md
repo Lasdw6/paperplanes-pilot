@@ -76,8 +76,11 @@ approved launch manifest records that it supports live changes. The controller
 prepares each later firewall plan against that verified installation, checks the
 owner's passkey against the exact plan bytes, and uses its pinned host identity
 to apply the change over the existing private management connection. The host
-blocks forwarding for existing and new guests together. The controller records
-success only after the guest canary checks the requested mode. Earlier hosts
+blocks forwarding for existing and new guests together. Opening access uses a
+two-minute kernel lease. If the operation stops before a successful canary and
+commit, the lease expires and the host blocks guest forwarding. A dispatched
+close can finish after passkey expiry. The controller records success after the
+guest canary checks the requested mode. Earlier hosts
 keep their original mode and lack the installed firewall control.
 
 The Console with migration 077 must be ready before a controller sends the new

@@ -715,8 +715,9 @@ def main():
     profile = subprocess.check_output(["git", "-C", str(args.runtime_tree), "show", runtime["commit"] + ":profiles/agent.json"])
     pins["sandbox_internet"] = supports_sandbox_internet(module, args.runtime_tree, runtime["commit"])
     with tarfile.open(fileobj=io.BytesIO(module)) as bundle:
-        pins["sandbox_internet_toggle"] = pins["sandbox_internet"] and (
-            "deploy/terraform/aws/host/sandbox-internet.sh" in bundle.getnames())
+        control_path = "deploy/terraform/aws/host/sandbox-internet.sh"
+        pins["sandbox_internet_toggle"] = (pins["sandbox_internet"] and control_path in bundle.getnames()
+            and b"# Paperplanes managed guest access: kernel trial lease v1" in bundle.extractfile(control_path).read().splitlines())
     module = with_small_profile(module, profile)
     runtime_certificate = None
     if args.test_private_runtime_certificate or args.test_run:

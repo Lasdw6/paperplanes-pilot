@@ -66,27 +66,32 @@ class InternetSettingsTests(unittest.TestCase):
                 patch.object(fleet_host_remote, 'INTERNET_STATE', Path(root) / 'mode'), \
                 patch.object(fleet_host_remote, 'command', return_value='') as command, \
                 patch.object(fleet_host_remote, 'internet_requirements') as check, \
-                patch.object(fleet_host_remote, 'smoke', return_value={'verified': False}) as smoke:
+                patch.object(fleet_host_remote, 'smoke', return_value={
+                    'verified': False, 'code': fleet_host_remote.SANDBOX_INTERNET_FAILURE,
+                }) as smoke:
             ordered = Mock()
             ordered.attach_mock(check, 'guard')
             ordered.attach_mock(command, 'command')
             ordered.attach_mock(smoke, 'smoke')
             document = {'guest_egress': 'internet', 'managed_guest_egress': True}
             control = fleet_host_remote.INTERNET_CONTROL
-            self.assertEqual(fleet_host_remote.change_internet(document), {'verified': False})
+            self.assertEqual(fleet_host_remote.change_internet(document), smoke.return_value)
             self.assertEqual(ordered.mock_calls, [
-                call.command(control, 'confirm', 'off'),
-                call.guard(document, 'off'),
-                call.command(control, 'set', 'on'),
+                call.guard(document),
+                call.command(control, 'trial', ''),
                 call.smoke(document),
                 call.command(control, 'close'),
             ])
+            command.side_effect = ['', subprocess.CalledProcessError(1, 'close')]
+            with self.assertRaises(subprocess.CalledProcessError):
+                fleet_host_remote.change_internet(document)
+            command.side_effect = None
             check.side_effect = subprocess.CalledProcessError(1, 'firewall')
             command.reset_mock()
             smoke.reset_mock()
             with self.assertRaises(subprocess.CalledProcessError):
                 fleet_host_remote.change_internet(document)
-            command.assert_called_once_with(control, 'confirm', 'off')
+            command.assert_not_called()
             smoke.assert_not_called()
 
     def test_host_rejects_expired_and_overlapping_operations(self):
@@ -94,14 +99,21 @@ class InternetSettingsTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as root, \
                 patch.object(fleet_host_remote, 'ROOT', Path(root)), \
-                patch.object(fleet_host_remote, 'change_internet') as apply:
+                patch.object(fleet_host_remote, 'change_internet') as apply, \
+                patch.object(fleet_host_remote, 'command') as command:
+            off = {'guest_egress': 'runtime-profile', 'managed_guest_egress': True, 'expires_at_ms': 1}
+            on = {**off, 'guest_egress': 'internet'}
             with self.assertRaises(ValueError):
-                fleet_host_remote.locked_internet_action('internet-apply', {'expires_at_ms': 1})
+                fleet_host_remote.locked_internet_action('internet-apply', on)
             with (Path(root) / 'internet-operation.lock').open('a') as other:
                 fcntl.flock(other, fcntl.LOCK_EX)
                 with self.assertRaises(BlockingIOError):
-                    fleet_host_remote.locked_internet_action('internet-apply', {})
+                    fleet_host_remote.locked_internet_action('internet-apply', off)
             apply.assert_not_called()
+            self.assertEqual(fleet_host_remote.locked_internet_action('internet-close', off), {'verified': True})
+            command.assert_called_once_with(fleet_host_remote.INTERNET_CONTROL, 'close')
+            fleet_host_remote.locked_internet_action('internet-apply', off)
+            apply.assert_called_once_with(off)
 
     def test_disabling_closes_and_stays_closed_if_canary_is_unavailable(self):
         with tempfile.TemporaryDirectory() as root, \

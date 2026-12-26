@@ -498,7 +498,7 @@ INTERNET_CONTROL = '/usr/local/sbin/paperplanes-sandbox-internet'
 INTERNET_STATE = Path('/var/lib/paperplanes-bootstrap/sandbox-internet')
 
 
-def internet_requirements(document, mode):
+def internet_requirements(document):
     # The extra host-level policy can only expose the managed Internet
     # profile. The runtime still owns and installs its per-guest policy.
     profile = json.loads(Path('/etc/paperplanes/profiles/agent.json').read_text())
@@ -506,7 +506,7 @@ def internet_requirements(document, mode):
         raise ValueError('managed sandbox internet profile unavailable')
     command('systemctl', 'is-active', 'paperplanes-node.service')
     command('nft', 'list', 'chain', 'inet', 'paperplanes_host', 'forward')
-    command(INTERNET_CONTROL, 'confirm', mode)
+    command(INTERNET_CONTROL, 'confirm', 'guard')
     if document['endpoint_mode'] == 'public':
         opener = build_opener(NoRedirects(), ProxyHandler({}))
         try:
@@ -524,31 +524,28 @@ def change_internet(document):
     previous = INTERNET_STATE.read_text().strip() if INTERNET_STATE.exists() else 'off'
     if previous not in {'on', 'off'} or document.get('managed_guest_egress') is not True:
         raise ValueError('managed sandbox internet unavailable')
-    if target == 'on':
-        # Check the existing host policy and public endpoint firewall before
-        # widening forwarding. The Off path can always close forwarding.
-        try:
-            command(INTERNET_CONTROL, 'confirm', 'off')
-            active = 'off'
-        except subprocess.CalledProcessError:
-            active = 'on'
-        internet_requirements(document, active)
+    if target == 'off':
+        command(INTERNET_CONTROL, 'close')
+        return smoke(document)
+
+    # Validate the permanent restrictions before installing temporary access.
+    # The kernel stops forwarding on lease expiry even if this process dies.
+    internet_requirements(document)
+    expires = document.get('expires_at_ms')
+    deadline = '' if expires is None else str(expires)
     try:
-        if target == 'on':
-            command(INTERNET_CONTROL, 'set', 'on')
-        else:
-            command(INTERNET_CONTROL, 'close')
+        command(INTERNET_CONTROL, 'trial', deadline)
         result = smoke(document)
         if result.get('verified') is True:
-            command(INTERNET_CONTROL, 'commit', target)
-            return result
-        if target == 'on' and previous == 'on':
-            # A retry may arrive after the host committed a successful change
-            # and lost its reply. The canary error alone proves no current mode.
+            command(INTERNET_CONTROL, 'commit', 'on', deadline)
+        elif previous == 'on':
+            # A retry may find a committed On after the previous reply was lost.
+            # The canary error alone cannot prove that forwarding is closed.
             return {'verified': False}
         return result
     finally:
-        if target == 'on' and (not INTERNET_STATE.exists() or INTERNET_STATE.read_text().strip() != 'on'):
+        if not INTERNET_STATE.exists() or INTERNET_STATE.read_text().strip() != 'on':
+            # This must succeed before a failed On can report the closed state.
             command(INTERNET_CONTROL, 'close')
 
 
@@ -557,10 +554,11 @@ def locked_internet_action(action, document):
 
     with (ROOT / 'internet-operation.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        expires = document.get('expires_at_ms')
-        if expires is not None and (type(expires) is not int or expires <= time.time() * 1000):
-            raise ValueError('sandbox internet approval expired before reaching the host')
         if action == 'internet-apply':
+            expires = document.get('expires_at_ms')
+            if (document.get('guest_egress') == 'internet' and expires is not None
+                    and (type(expires) is not int or expires <= time.time() * 1000)):
+                raise ValueError('sandbox internet approval expired before reaching the host')
             return change_internet(document)
         if document.get('managed_guest_egress') is not True or document.get('guest_egress') != 'runtime-profile':
             raise ValueError('expected a managed Off operation')

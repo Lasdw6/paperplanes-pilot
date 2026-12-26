@@ -585,9 +585,8 @@ class Gate:
         command = [self.config["host_helper"], action, str(path)]
         if self.config.get("bundled_module"):
             command.insert(0, self.config["python"])
-        result = json.loads(run(*command,
-                                **({"env": environment} if environment else {}),
-                                timeout=1800 if action in {"enroll-and-verify", "verify-enrollment"} else 900))
+        timeout = {"enroll-and-verify": 1800, "verify-enrollment": 1800, "internet-apply": 600}.get(action, 900)
+        result = json.loads(run(*command, **({"env": environment} if environment else {}), timeout=timeout))
         if result.get("verified") is not True:
             if result.get("code") == HostOperationsSetupError.code:
                 raise HostOperationsSetupError("guided host operations setup failed")
