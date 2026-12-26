@@ -21,6 +21,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Requ
 from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, digest, read, run, write
 from aws_guard import AwsGuard, remaining_request_time
 from managed_dns import check_delegation, zone_report
+from fleet_host_remote import check_endpoint
 
 HOST_CONFIG = Path('/etc/pilot/fleet-host.json')
 REMOTE = Path(__file__).with_name('fleet_host_remote.py')
@@ -354,6 +355,14 @@ class Host:
             self.mark_verify_step(operation_dir, 'activation')
         self.retry(lambda: self.api('status', context)['verified'])
         if not progress.get('smoke'):
+            if probe['endpoint_mode'] == 'public' and handoff.get('network', {}).get('guest_egress') == 'internet':
+                # The runtime's NAT address is blocked at the public listener.
+                challenge = self.remote(instance_id, 'public-probe-start', key, probe)
+                try:
+                    check_endpoint(probe, challenge=challenge)
+                finally:
+                    self.remote(instance_id, 'public-probe-stop', key, challenge)
+                probe['public_probe_verified'] = True
             result = self.remote(instance_id, 'probe', key, probe)
             if result.get('verified') is not True:
                 raise ValueError('host readiness check failed')

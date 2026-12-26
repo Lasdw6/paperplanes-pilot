@@ -55,6 +55,15 @@ parameters to get the live readiness and supported settings. Use
 `fleet.preflight.v1` with `instance_type`, `purchase` and ordered
 `availability_zones` for the exact candidate. Both return the shapes defined
 in [the fleet diagnostics contract](../../contracts/pilot-protocol/v1/fleet-capabilities.json).
+A controller with compatible runtime and Terraform release pins reports
+`supported.sandbox_internet: true`. The gate accepts internet access only
+when the reviewed revision sets `network.egress` to
+`nat-with-sandbox-internet`. Existing `nat` revisions keep their previous
+egress. The saved Terraform plan and its passkey approval cover the AWS
+security group changes and, for public endpoints, a listener rule blocking
+requests from the host NAT IP. The controller verifies the public route from
+outside that NAT before the host runs the sandbox smoke check.
+
 An EC2 dry run confirms tag-scoped VPC authorization. EC2 offering and Service
 Quotas checks confirm the configured type and available regional vCPU quota.
 Offerings confirm that a type is sold in an AZ. They cannot guarantee available

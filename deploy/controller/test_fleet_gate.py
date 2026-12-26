@@ -885,6 +885,18 @@ class GateTests(unittest.TestCase):
             "mappings": [{"imageDigest": local["build_digest"], "profile": "agent@1", "peak": 1}],
         }
         self.assertEqual(deployment_for(revision, config), {"deployment": local})
+
+        revision["network"]["egress"] = "nat-with-sandbox-internet"
+        with self.assertRaisesRegex(ValueError, "requires a controller with compatible runtime"):
+            deployment_for(revision, config)
+        config["sandbox_internet"] = True
+        self.assertEqual(deployment_for(revision, config), {"deployment": local | {"guest_egress": "internet"}})
+        self.assertNotIn("guest_egress", local)
+        revision["network"]["egress"] = "nat"
+        self.assertEqual(deployment_for(revision, config), {"deployment": local})
+        with self.assertRaisesRegex(ValueError, "explicitly selected"):
+            deployment_for(revision, config | {"deployment": local | {"guest_egress": "internet"}})
+
         revision["host"]["market"] = "on-demand"
         with self.assertRaises(ValueError):
             deployment_for(revision, config)

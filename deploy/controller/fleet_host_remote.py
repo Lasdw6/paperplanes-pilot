@@ -155,14 +155,18 @@ def check_public_endpoint(document, opener):
     PROBE_FILES.mkdir(exist_ok=True)
     PROBE_FILES.chmod(0o755)
     expected = secrets.token_hex(32).encode('ascii')
-    origin = document['data_origin']
     with tempfile.NamedTemporaryFile(dir=PROBE_FILES) as probe:
         probe.write(expected)
         probe.flush()
         os.fchmod(probe.fileno(), 0o644)
-        with opener.open(f"{origin}/data/v1/fleet-readiness/{Path(probe.name).name}", timeout=5) as response:
-            if response.status != 200 or response.read(len(expected) + 1) != expected:
-                raise ValueError('public data endpoint did not reach this runtime')
+        check_public_response(document, opener, Path(probe.name).name, expected)
+
+
+def check_public_response(document, opener, name, expected):
+    origin = document['data_origin']
+    with opener.open(f"{origin}/data/v1/fleet-readiness/{name}", timeout=5) as response:
+        if response.status != 200 or response.read(len(expected) + 1) != expected:
+            raise ValueError('public data endpoint did not reach this runtime')
     probe_id = uuid.UUID(document['operation_id'])
     try:
         with opener.open(f"{origin}/data/v1/sandboxes/{probe_id}/files", timeout=5):
@@ -185,7 +189,7 @@ def retryable_endpoint_error(error):
             isinstance(error, OSError) and error.errno in {errno.EHOSTUNREACH, errno.ENETUNREACH})
 
 
-def check_endpoint(document):
+def check_endpoint(document, *, challenge=None):
     context = ssl.create_default_context(cadata=document.get('trust_ca'))
     opener = build_opener(NoRedirects(), ProxyHandler({}), HTTPSHandler(context=context))
     deadline = time.monotonic() + ENDPOINT_CHECK_SECONDS
@@ -199,7 +203,13 @@ def check_endpoint(document):
     try:
         while True:
             try:
-                if document['endpoint_mode'] == 'public':
+                if challenge is not None:
+                    name = public_probe_path(challenge).name
+                    expected = challenge['expected']
+                    if len(expected) != 64 or any(ch not in '0123456789abcdef' for ch in expected):
+                        raise ValueError('invalid public readiness challenge')
+                    check_public_response(document, opener, name, expected.encode('ascii'))
+                elif document['endpoint_mode'] == 'public':
                     check_public_endpoint(document, opener)
                 else:
                     with opener.open(document['data_origin'] + '/healthz', timeout=5) as response:
@@ -348,9 +358,26 @@ def activation_sign(document):
     return {'signature': base64.urlsafe_b64encode(signature).decode().rstrip('=')}
 
 
+def public_probe_path(document):
+    return PROBE_FILES / str(uuid.UUID(document['name']))
+
+
+def start_public_probe():
+    runtime('GET', 'healthz')
+    PROBE_FILES.mkdir(exist_ok=True)
+    PROBE_FILES.chmod(0o755)
+    challenge = {'name': str(uuid.uuid4()), 'expected': secrets.token_hex(32)}
+    path = public_probe_path(challenge)
+    with path.open('x', encoding='ascii') as probe:
+        probe.write(challenge['expected'])
+        os.fchmod(probe.fileno(), 0o644)
+    return challenge
+
+
 def smoke(document):
     operation = str(uuid.UUID(document['operation_id']))
-    check_endpoint(document)
+    if document.get('public_probe_verified') is not True:
+        check_endpoint(document)
     marker = ROOT / 'probe.json'
     if marker.exists():
         outcome = json.loads(marker.read_text())
@@ -392,6 +419,11 @@ def main():
     document = json.loads(sys.stdin.read(196_609))
     if action == 'enroll':
         enroll(document)
+    elif action == 'public-probe-start':
+        print(json.dumps(start_public_probe()))
+        return
+    elif action == 'public-probe-stop':
+        public_probe_path(document).unlink(missing_ok=True)
     elif action == 'probe':
         print(json.dumps({'verified': True, 'seconds': smoke(document)}))
         return

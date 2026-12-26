@@ -142,9 +142,16 @@ def deployment_for(revision, config):
         raise ValueError("reviewed revision and locally pinned deployment differ")
     if host["type"] != {"bare-metal": "metal", "nested": "nested"}.get(local["virtualization"]):
         raise ValueError("virtualization mode differs")
-    if (network["mode"] != NETWORK_MODE or network["egress"] != "nat"
+    egress = network["egress"]
+    if (network["mode"] != NETWORK_MODE or egress not in {"nat", "nat-with-sandbox-internet"}
             or network["vpcCidr"] != local.get("vpc_cidr") or local.get("existing_network")):
         raise ValueError("this gate supports a new VPC with NAT")
+    if egress == "nat-with-sandbox-internet":
+        if config.get("sandbox_internet") is not True:
+            raise ValueError("Sandbox internet requires a controller with compatible runtime and Terraform releases.")
+        local = local | {"guest_egress": "internet"}
+    elif local.get("guest_egress", "runtime-profile") != "runtime-profile":
+        raise ValueError("Sandbox internet must be explicitly selected in the reviewed plan.")
     if (endpoint["mode"] == "public" or config.get("test_runtime_key_parameter")) and (
             endpoint["domain"] != local["endpoint"]["hostname"]
             or endpoint.get("certificateArn") != local["endpoint"].get("public_certificate_arn")):

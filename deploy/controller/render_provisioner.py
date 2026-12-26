@@ -132,6 +132,18 @@ def external_module(root, commit):
     return subprocess.check_output(["git", "-C", str(root), "archive", commit, "deploy/terraform/aws"])
 
 
+def supports_sandbox_internet(module_tar, runtime_tree, runtime_commit):
+    with tarfile.open(fileobj=io.BytesIO(module_tar)) as supplied:
+        module_schema = json.load(supplied.extractfile("deploy/terraform/aws/deployment-v1.schema.json"))
+    egress = module_schema["properties"]["deployment"]["properties"]["guest_egress"]
+    if "internet" not in egress.get("enum", []):
+        return False
+    profile_schema = json.loads(subprocess.check_output([
+        "git", "-C", str(runtime_tree), "show", runtime_commit + ":contracts/profile/v0/profile.schema.json",
+    ]))
+    return "internet" in profile_schema["$defs"]["EgressMode"].get("enum", [])
+
+
 def with_small_profile(module_tar, default_profile):
     profile = json.loads(default_profile)
     if profile["id"] != "agent" or profile["start"]["mode"] != "warm":
@@ -701,6 +713,7 @@ def main():
     if not re.fullmatch(r"[0-9a-f]{40}", runtime["commit"]):
         parser.error("the runtime release requires a full commit pin")
     profile = subprocess.check_output(["git", "-C", str(args.runtime_tree), "show", runtime["commit"] + ":profiles/agent.json"])
+    pins["sandbox_internet"] = supports_sandbox_internet(module, args.runtime_tree, runtime["commit"])
     module = with_small_profile(module, profile)
     runtime_certificate = None
     if args.test_private_runtime_certificate or args.test_run:
