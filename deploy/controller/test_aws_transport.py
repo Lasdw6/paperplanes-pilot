@@ -20,10 +20,10 @@ from xml.etree import ElementTree
 
 from aws_guard import AuditExpired, AwsGuard
 from aws_transport import DeadlineConnection, GuardDenied, GuardedTransport, deadline_addresses, http_exchange, metadata_request, request_deadline
-from fleet_host import Host
 from fleet_gate import Gate, includes_bare_metal, read, write
 from fleet_host import Host, VcpuQuotaExceeded
-from fleet_launch import FORMAT, FleetLaunch, launch_scope, ordered_nodes
+from fleet_launch import CAPACITY, FORMAT, FleetLaunch, launch_scope, ordered_nodes
+from provisioner_bootstrap import pin_runtime_fleet
 
 
 class GuardedTransportTests(unittest.TestCase):
@@ -543,6 +543,30 @@ class GuardedTransportTests(unittest.TestCase):
         self.assertTrue(all(callable(callback) for callback in transport.authorize_certificate("RequestCertificate", request)))
         transport.consume_mutation.assert_called_once()
 
+    def test_bootstrap_pins_the_ordered_fleet_from_a_scaled_bundle(self):
+        self.mixed_launch()
+        source = self.transport.deployment
+        nodes = ordered_nodes(source)
+        deployment = {key: value for key, value in source.items() if key not in ("additional_nodes", "fleet_identity")}
+        deployment.update(contract_version=1, host_count=1, purchase="on-demand", pin_agent_capacity=True)
+        deployment["endpoint"]["managed_public_zone"] = True
+        config = {"attempt": source["fleet_identity"], "endpoint_mode": "managed", "instance_type": nodes[0]["instance_type"],
+                  "fleet_types": ",".join(node["instance_type"] for node in nodes),
+                  "fleet_hostnames": ",".join(node["hostname"] for node in nodes),
+                  "fleet_validation_names": ",".join("_*." + node["hostname"] for node in nodes)}
+        pins = {"fleet_max_nodes": 3, "instance_types": {node["instance_type"]: node["virtualization"] for node in nodes},
+                "aws_transport": {"version": 1}, "hardware_capacity": {node["instance_type"]:
+                    {field: node[field] for field in CAPACITY} for node in nodes}}
+        fleet, allowed = pin_runtime_fleet(deployment, config, pins)
+        self.assertEqual(ordered_nodes(fleet), nodes)
+        self.assertEqual(allowed, ["c7i.metal-24xl", "c8i.2xlarge"])
+        with self.assertRaisesRegex(ValueError, "hostnames"):
+            pin_runtime_fleet(deployment, {**config, "fleet_hostnames": config["fleet_hostnames"].split(",")[0]}, pins)
+        with self.assertRaisesRegex(ValueError, "unsupported fleet type"):
+            pin_runtime_fleet(deployment, {**config, "fleet_types": "c8i.2xlarge,c8i.16xlarge"}, pins)
+        with self.assertRaisesRegex(ValueError, "does not support a fleet"):
+            pin_runtime_fleet(deployment, config, {})
+
     def test_enroll_pins_each_node_and_activates_only_after_its_canary(self):
         node, _ = self.mixed_launch()
         deployment = self.transport.deployment
@@ -602,6 +626,53 @@ class GuardedTransportTests(unittest.TestCase):
             host.instance.return_value["Tags"][1]["Value"] = "another-host"
             with self.assertRaisesRegex(ValueError, "does not identify one pinned fleet node"):
                 host.enroll(handoff)
+
+    def test_resumes_enrolling_the_known_nodes_of_a_partial_apply(self):
+        self.mixed_launch()
+        deployment = self.transport.deployment
+        deployment["build_digest"] = "sha256:" + "a" * 64
+        nodes = ordered_nodes(deployment)
+        gate = Gate.__new__(Gate)
+        gate.config = {"deployment": deployment}
+        gate.environment = Mock(return_value={})
+        gate.emit = Mock()
+        gate.hook = Mock()
+        with tempfile.TemporaryDirectory() as scratch:
+            gate.private = Path(scratch)
+            operation = gate.private / self.transport.guard.caller
+            operation.mkdir()
+            manifest = {"format": "paperplanes.fleet.execution.v2", "action": "apply", "operation_id": operation.name,
+                        "revision": 1, "nodes": nodes, "installation": deployment["name"], "region": deployment["region"],
+                        "aws_account_id": deployment["account_id"], "state_lineage": None, "state_serial": 0}
+            exact = json.dumps(manifest)
+            approval = hashlib.sha256(exact.encode()).hexdigest()
+            write(operation / "prepared.json", exact)
+            write(operation / "dispatch.json", approval)
+            receipt = {"schema_version": 3, "account_id": deployment["account_id"], "region": deployment["region"],
+                       "name": deployment["name"], "serial": 1, "lineage": "test-state",
+                       "nodes": {node["node_id"]: {"host_id": node["host_id"], "hostname": node["hostname"],
+                                  "instance_id": f"i-0123456789abcdef{index}"} for index, node in enumerate(nodes)}}
+            pending = receipt["nodes"].pop("n02")
+            gate.runtime = Mock(side_effect=lambda *_args: json.dumps(receipt))
+            gate.current = {"phase": "verifying", "operation_id": operation.name}
+            gate.resume_verifying()
+            gate.hook.assert_called_once_with("verify-enrollment", operation / "n01" / "handoff.json")
+            gate.emit.assert_called_with(gate.current, "recovery_required")
+            saved = read(operation / "n01" / "handoff.json")
+            self.assertEqual(saved["manifest_sha256"], approval)
+            self.assertEqual(saved["pilot_host_id"], nodes[0]["host_id"])
+            receipt["nodes"]["n02"] = pending
+            write(operation / "apply-complete.json", approval)
+            gate.hook.reset_mock()
+            gate.resume_verifying()
+            self.assertEqual({args[1].parent.name for args, _kwargs in gate.hook.call_args_list}, {"n01", "n02"})
+            gate.emit.assert_called_with(gate.current, "verified")
+            receipt["nodes"]["n01"]["instance_id"] = "i-11111111111111111"
+            gate.hook.reset_mock()
+            gate.resume_verifying()
+            gate.hook.assert_not_called()
+            gate.emit.assert_called_with(gate.current, "recovery_required", reason=None)
+            self.assertEqual(read(operation / "n01" / "handoff.json"), saved)
 
     def test_fleet_review_uses_the_versioned_summary_and_detects_any_bare_metal_node(self):
         self.mixed_launch()

@@ -42,7 +42,7 @@ from managed_dns import assert_parent_delegation_removed, check_delegation, zone
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
 from provisioner_summary import OHIO_ON_DEMAND, add_guided_prices
 import provisioner_bootstrap
-from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, role_policies, template, with_public_readiness
+from render_provisioner import ACCOUNT, AMI, BUCKET, FLEET_REVISION, NAME, REGION, REVISION, load_policy, role_policies, template, with_public_readiness
 
 
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
@@ -1383,6 +1383,35 @@ class ProvisionerTests(unittest.TestCase):
         self.assertTrue({"ec2:TerminateInstances", "ec2:ReleaseAddress", "acm:DeleteCertificate"}
                         .isdisjoint(iam["Plan"] | iam["Apply"] | iam["Host"] | iam["Bootstrap"]))
         self.assertNotIn("ec2:RunInstances", iam["Teardown"])
+
+    @unittest.skipUnless(os.environ.get("PPR_TEST_RUNTIME_POLICY"), "requires the reviewed runtime policy source")
+    def test_rendered_fleet_stack_scopes_launches_and_dns_to_the_ordered_parameters(self):
+        module = Path(os.environ["PPR_TEST_RUNTIME_POLICY"]).parent
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w") as archive:
+            for name in ("provisioning_policy.py", "fleet_contract.py", "guided-capacity-v1.json"):
+                archive.add(module / name, arcname=f"deploy/terraform/aws/{name}")
+        runtime_policies = load_policy(buffer.getvalue())
+        pins = PINS | {"hardware_capacity": json.loads((module / "guided-capacity-v1.json").read_bytes()),
+                       "fleet_max_nodes": 8, "instance_types": {"c8i.4xlarge": "nested", "c7i.metal-24xl": "metal"}}
+        document = template(runtime_policies, pins, "https://release.example/pilot-controller-v3.tar.gz", "a" * 64, 12345)
+        original = template(policy_fixture, PINS, "https://release.example/pilot-controller-v2.tar.gz", "b" * 64, 12345)
+        self.assertEqual(document["Outputs"]["ControllerBootstrapRevision"]["Value"], FLEET_REVISION)
+        self.assertEqual(document["Resources"]["ManagementVpc"], original["Resources"]["ManagementVpc"])
+        self.assertEqual(document["Parameters"]["RuntimeEndpointMode"]["AllowedValues"], ["managed"])
+        self.assertEqual(set(document["Mappings"]["RuntimeImages"]), {"us-east-2"})
+        self.assertEqual(document["Parameters"]["RuntimeFleetTypes"]["AllowedValues"], ["c7i.metal-24xl", "c8i.4xlarge"])
+        policies = role_policies(runtime_policies, pins)
+        apply = [statement for policy in policies["Apply"] for statement in policy["Statement"]]
+        self.assertLessEqual(len(policies["Apply"]), 10)
+        self.assertNotIn("ec2:TerminateInstances", {action for statement in apply for action in statement["Action"]})
+        launch, = [statement for statement in apply if "ec2:InstanceType" in statement.get("Condition", {}).get("StringEquals", {})]
+        self.assertEqual(launch["Condition"]["StringEquals"]["ec2:InstanceType"], {"Ref": "RuntimeFleetTypes"})
+        certificate, = [statement for statement in apply if "acm:RequestCertificate" in statement["Action"]]
+        self.assertEqual(certificate["Condition"]["ForAllValues:StringEquals"]["acm:DomainNames"], {"Ref": "RuntimeFleetHostnames"})
+        record_names = [statement["Condition"]["ForAllValues:StringLike"]["route53:ChangeResourceRecordSetsNormalizedRecordNames"]
+                        for statement in apply if "route53:ChangeResourceRecordSets" in statement["Action"]]
+        self.assertCountEqual(record_names, [{"Ref": "RuntimeFleetHostnames"}, {"Ref": "RuntimeFleetValidationNames"}])
 
     def test_rendered_stack_uses_a_pinned_bundle_and_scoped_customer_roles(self):
         document = template(policy_fixture, PINS, "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)

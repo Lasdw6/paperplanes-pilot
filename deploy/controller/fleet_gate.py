@@ -962,9 +962,21 @@ class Gate:
                     self.hook("teardown-fence-begin", fence_state)
                 return self.finish_teardown(frame, operation, manifest, env, host_gone)
             else:
-                self.runtime(env, "apply-approved", operation / "plan.tfplan", "--sha256", manifest["plan_sha256"])
+                arguments = ["apply-approved", operation / "plan.tfplan", "--sha256", manifest["plan_sha256"]]
+                fleet = manifest.get("format") == FLEET_FORMAT
+                if fleet:
+                    arguments.extend(["--approval-manifest", operation / "prepared.json", "--approval-sha256", digest(exact)])
+                try:
+                    self.runtime(env, *arguments)
+                except subprocess.CalledProcessError:
+                    if fleet:
+                        self.verify_fleet_nodes(frame, operation, exact)
+                    raise
                 write(operation / "apply-complete.json", digest(exact))
                 self.onboarding_time(frame, "apply_finished")
+                if fleet:
+                    self.verify_fleet_nodes(frame, operation, exact)
+                    return True
                 handoff = self.capture_handoff(env, operation, tfvars)
                 self.emit(frame, "verifying")
                 self.hook("enroll-and-verify", handoff)
@@ -1037,6 +1049,56 @@ class Gate:
                             "manifest_sha256": digest(exact),
                             "revision": prepared.get("revision")})
         return handoff
+
+    def verify_fleet_nodes(self, frame, operation, exact):
+        from fleet_launch import INSTANCE, ordered_nodes
+
+        manifest = json.loads(exact)
+        deployment = self.config["deployment"]
+        nodes = ordered_nodes(deployment)
+        approval = digest(exact)
+        if (manifest["format"] != FLEET_FORMAT or manifest["action"] != "apply" or manifest["operation_id"] != operation.name
+                or manifest["nodes"] != nodes or read(operation / "dispatch.json") != approval):
+            raise ValueError("fleet enrollment did not match the dispatched apply")
+        receipt = json.loads(self.runtime(self.environment("plan"), "receipt", operation / "deployment.tfvars.json"))
+        identity = (receipt["account_id"], receipt["region"], receipt["name"])
+        expected = (manifest["aws_account_id"], manifest["region"], manifest["installation"])
+        if (receipt["schema_version"] != 3 or identity != expected
+                or manifest["state_lineage"] not in (None, receipt["lineage"]) or receipt["serial"] < manifest["state_serial"]):
+            raise ValueError("fleet receipt did not match the approved installation state")
+        actual = receipt["nodes"]
+        approved = {node["node_id"]: node for node in nodes}
+        instance_ids = {instance["instance_id"] for instance in actual.values()}
+        if not set(actual) <= set(approved) or len(instance_ids) != len(actual):
+            raise ValueError("fleet receipt includes an unapproved node or a duplicated instance")
+        paths = []
+        for key, runtime in sorted(actual.items()):
+            node = approved[key]
+            if (not INSTANCE.fullmatch(runtime["instance_id"]) or runtime["hostname"] != node["hostname"]
+                    or runtime["host_id"] != node["host_id"]):
+                raise ValueError("fleet receipt does not identify the approved node")
+            path = operation / key / "handoff.json"
+            handoff = {"schema_version": 2, "account_id": identity[0], "region": identity[1], "installation": identity[2],
+                       "operation_id": operation.name, "manifest_sha256": approval, "revision": manifest["revision"],
+                       "node_id": key, "pilot_host_id": node["host_id"], "host": {"instance_id": runtime["instance_id"]},
+                       "endpoint": {"mode": "public", "data_origin": "https://" + node["hostname"]},
+                       "enrollment": {"build_digest": deployment["build_digest"]}}
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            if path.exists() and read(path) != handoff:
+                raise ValueError("a saved node handoff changed before its former instance was fenced")
+            write(path, handoff)
+            paths.append(path)
+        reconciliation = exact if frame.get("command", {}).get("kind") == "reconcile" else None
+        self.emit(frame, "verifying", reconcile_manifest=reconciliation)
+        complete = len(paths) == len(nodes)
+        with ThreadPoolExecutor(max_workers=3) as tasks:
+            for result in [tasks.submit(self.hook, "verify-enrollment", path) for path in paths]:
+                try:
+                    result.result()
+                except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                    complete = False
+        finished = operation / "apply-complete.json"
+        self.emit(frame, "verified" if complete and finished.exists() and read(finished) == approval else "recovery_required")
 
     def teardown_handoff(self, operation, receipt, manifest):
         handoff = operation / "teardown-handoff.json"
@@ -1248,6 +1310,9 @@ class Gate:
             return True
         if read(dispatch) != digest(exact):
             raise ValueError("dispatch receipt did not match the prepared apply")
+        if manifest.get("format") == FLEET_FORMAT:
+            self.verify_fleet_nodes(frame, operation, exact)
+            return
         handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
         self.emit(frame, "verifying", reconcile_manifest=exact)
         self.hook("verify-enrollment", handoff)
@@ -1373,13 +1438,16 @@ class Gate:
             return
         operation = self.private / self.current["operation_id"]
         handoff = operation / "handoff.json"
-        if not handoff.exists():
-            self.emit(self.current, "recovery_required")
-            return
         try:
             prepared = operation / "prepared.json"
-            if prepared.exists():
-                exact = read(prepared)
+            exact = read(prepared) if prepared.exists() else None
+            if exact and json.loads(exact).get("format") == FLEET_FORMAT:
+                self.verify_fleet_nodes(self.current, operation, exact)
+                return
+            if not handoff.exists():
+                self.emit(self.current, "recovery_required")
+                return
+            if exact:
                 saved = read(handoff)
                 if saved.get("manifest_sha256") == digest(prepared.read_bytes()):
                     if read(operation / "dispatch.json") != digest(exact):
@@ -1394,10 +1462,14 @@ class Gate:
     def resume_applying(self):
         operation = self.private / self.current["operation_id"]
         try:
+            prepared = operation / "prepared.json"
+            exact = read(prepared) if prepared.exists() else None
+            if exact and json.loads(exact).get("format") == FLEET_FORMAT:
+                self.emit(self.current, "verifying")
+                return
             if not (operation / "handoff.json").exists():
                 completed = operation / "apply-complete.json"
-                exact = read(operation / "prepared.json")
-                if not completed.exists() or read(completed) != digest(exact):
+                if not exact or not completed.exists() or read(completed) != digest(exact):
                     raise ValueError("saved apply completion is unavailable")
                 self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
             self.emit(self.current, "verifying")

@@ -14,7 +14,9 @@ import tarfile
 import tempfile
 import zipfile
 
+from aws_guard import supported_instance
 from bootstrap import CONF, atomic_write, digest, install_identity, request, run
+from fleet_launch import CAPACITY, ordered_nodes
 from provisioner_artifact import ARCHIVE, pin_from, verify
 
 STATE = Path("/var/lib/paperplanes-fleet-ops")
@@ -116,6 +118,36 @@ def configure(config, bundle, user):
     initialize_installation(config, document, host_config, manifest)
 
 
+def pin_runtime_fleet(deployment, config, pins):
+    limit = pins.get("fleet_max_nodes")
+    if limit is None:
+        if any(key in config for key in ("fleet_types", "fleet_hostnames", "fleet_validation_names")):
+            raise ValueError("the controller bundle does not support a fleet topology")
+        return deployment, [config["instance_type"]]
+    if (type(limit) is not int or not 2 <= limit <= 8 or config["endpoint_mode"] != "managed"
+            or deployment["region"] != "us-east-2" or deployment["purchase"] != "on-demand"
+            or not deployment.get("pin_agent_capacity") or pins.get("test_private_endpoint") or not pins.get("aws_transport")):
+        raise ValueError("fleet controllers require a scoped, scaled Ohio On-Demand release")
+    kinds = config["fleet_types"].split(",")
+    modes = pins["instance_types"]
+    hardware = pins["hardware_capacity"]
+    if (not 1 <= len(kinds) <= limit or kinds[0] != deployment["instance_type"]
+            or any(kind not in modes or kind not in hardware or not supported_instance(kind, modes[kind]) for kind in kinds)):
+        raise ValueError("the stack selects an unsupported fleet type or node count")
+    extras = {f"n{index:02}": {"instance_type": kind, "virtualization": modes[kind],
+                             **{field: hardware[kind][field] for field in CAPACITY}}
+              for index, kind in enumerate(kinds[1:], start=2)}
+    fleet = deployment | {"contract_version": 2, "fleet_identity": config["attempt"], "host_count": len(kinds),
+                          "additional_nodes": extras}
+    nodes = ordered_nodes(fleet)
+    hostnames = [node["hostname"] for node in nodes]
+    if (hostnames != config["fleet_hostnames"].split(",")
+            or [f"_*.{name}" for name in hostnames] != config["fleet_validation_names"].split(",")
+            or nodes[0]["virtualization"] != modes[kinds[0]]):
+        raise ValueError("fleet hostnames or virtualization do not match the stack pins")
+    return fleet, sorted(set(kinds))
+
+
 def configure_installation(config, bundle, pins, aws_home):
     ssh = aws_home / "operator"
     if not ssh.exists():
@@ -184,6 +216,7 @@ def configure_installation(config, bundle, pins, aws_home):
     managed_dns = config["endpoint_mode"] == "managed"
     if managed_dns:
         deployment["endpoint"]["managed_public_zone"] = True
+    deployment, instance_types = pin_runtime_fleet(deployment, config, pins)
     document = {
         **({"release_signing_keys": pins["release_signing_keys"]} if "release_signing_keys" in pins else {}),
         "account_id": config["console_account"], "pilot_id": config["attempt"], "stack_arn": config["stack_arn"],
@@ -195,7 +228,8 @@ def configure_installation(config, bundle, pins, aws_home):
         "host_document": config["host_document"],
         "aws_transport": pins["aws_transport"],
         "aws_guard": {
-            "regions": [region], "instance_types": [config["instance_type"]], "max_hosts": 1,
+            "regions": [region], "instance_types": instance_types,
+            "max_hosts": deployment["host_count"] if deployment.get("contract_version") == 2 else 1,
             "vpc_cidr": config["vpc_cidr"], "ami_owners": config["ami_owners"].split(","),
             "required_tags": {"PaperplanesDeployment": name, "Name": name, "ppr.owner": config["console_account"]},
             "applies_per_hour": int(config["applies_per_hour"]), "mutations_per_minute": int(config["mutations_per_minute"]),
