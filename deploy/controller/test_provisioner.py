@@ -334,7 +334,7 @@ class ProvisionerTests(unittest.TestCase):
                     raw_trust = json.dumps(trust | {"max_sandboxes": slots}).encode()
                     scaled = instance.endswith("24xl")
                     kind = "metal" if scaled else "nested"
-                    storage = {"sandbox_volume_gib": 401, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800}
+                    storage = {"sandbox_volume_gib": 801, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800}
                     release = pins | {"hardware_capacity": {instance: storage | {"max_sandboxes": slots}}} if scaled else pins
                     config.update(instance_type=instance, host_trust=base64.b64encode(raw_trust).decode(),
                                   host_trust_sha256=digest(raw_trust), virtualization=kind)
@@ -1020,16 +1020,16 @@ class ProvisionerTests(unittest.TestCase):
     def test_scaled_template_outputs_exact_capacity_for_the_selected_type(self):
         types = {"c8i.4xlarge": "nested", "c7i.metal-24xl": "metal"}
         hardware = {
-            "c8i.4xlarge": {"max_sandboxes": 16, "sandbox_volume_gib": 81,
+            "c8i.4xlarge": {"max_sandboxes": 16, "sandbox_volume_gib": 161,
                            "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 134},
-            "c7i.metal-24xl": {"max_sandboxes": 96, "sandbox_volume_gib": 401,
+            "c7i.metal-24xl": {"max_sandboxes": 96, "sandbox_volume_gib": 801,
                                "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800},
         }
         document = template(policy_fixture, PINS | {"instance_types": types, "hardware_capacity": hardware},
                             "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
         metal = document["Mappings"]["RuntimeTypes"]["c7i.metal-24xl"]
         self.assertEqual(metal, {
-            "Virtualization": "metal", "RuntimeMaxSandboxes": "96", "RuntimeSandboxVolumeGiB": "401",
+            "Virtualization": "metal", "RuntimeMaxSandboxes": "96", "RuntimeSandboxVolumeGiB": "801",
             "RuntimeSandboxVolumeIops": "9600", "RuntimeSandboxVolumeThroughput": "800",
         })
         for field in metal.keys() - {"Virtualization"}:
