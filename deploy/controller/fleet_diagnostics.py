@@ -81,6 +81,8 @@ def supported(config):
     return {
         "max_hosts": deployment["host_count"],
         "network_modes": [NETWORK_MODE.replace("-", "_")],
+        **({"sandbox_internet": True} if config.get("sandbox_internet") is True else {}),
+        **({"sandbox_internet_toggle": True} if config.get("sandbox_internet_toggle") is True else {}),
         "purchase_options": [deployment["purchase"]],
         "instance_types": [deployment["instance_type"]],
         "starter_profiles": [{
