@@ -56,6 +56,10 @@ class InternetSettingsTests(unittest.TestCase):
                 gate.execute(frame, operation)
             gate.hook.assert_called_once_with("internet-apply", operation / "internet-request.json")
             self.assertEqual(gate.emit.call_args.args[1], "verified")
+            gate.current = {"phase": "recovery_required"}
+            gate.verify_execute_approvals = Mock(return_value=True)
+            self.assertTrue(gate.execute(frame, operation))
+            gate.hook.assert_called_once()
 
     def test_enabling_checks_guard_and_rolls_back_on_canary_failure(self):
         with tempfile.TemporaryDirectory() as root, \
@@ -84,6 +88,20 @@ class InternetSettingsTests(unittest.TestCase):
                 fleet_host_remote.change_internet(document)
             command.assert_called_once_with(control, 'confirm', 'off')
             smoke.assert_not_called()
+
+    def test_host_rejects_expired_and_overlapping_operations(self):
+        import fcntl
+
+        with tempfile.TemporaryDirectory() as root, \
+                patch.object(fleet_host_remote, 'ROOT', Path(root)), \
+                patch.object(fleet_host_remote, 'change_internet') as apply:
+            with self.assertRaises(ValueError):
+                fleet_host_remote.locked_internet_action('internet-apply', {'expires_at_ms': 1})
+            with (Path(root) / 'internet-operation.lock').open('a') as other:
+                fcntl.flock(other, fcntl.LOCK_EX)
+                with self.assertRaises(BlockingIOError):
+                    fleet_host_remote.locked_internet_action('internet-apply', {})
+            apply.assert_not_called()
 
     def test_disabling_closes_and_stays_closed_if_canary_is_unavailable(self):
         with tempfile.TemporaryDirectory() as root, \

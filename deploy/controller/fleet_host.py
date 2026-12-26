@@ -415,6 +415,7 @@ class Host:
             raise ValueError('managed sandbox internet does not match this installation')
         self.internet_probe(instance_id, enrolled['host_key'], {
             'operation_id': request['operation_id'], 'manifest_sha256': request['manifest_sha256'],
+            'expires_at_ms': request['expires_at_ms'],
             'endpoint_mode': handoff['endpoint']['mode'], 'trust_ca': tls and tls['trust_ca'], 'data_origin': origin,
             'guest_egress': 'internet' if request['enabled'] else 'runtime-profile', 'managed_guest_egress': True,
         })

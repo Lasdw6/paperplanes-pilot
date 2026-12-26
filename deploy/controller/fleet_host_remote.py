@@ -552,6 +552,22 @@ def change_internet(document):
             command(INTERNET_CONTROL, 'close')
 
 
+def locked_internet_action(action, document):
+    import fcntl
+
+    with (ROOT / 'internet-operation.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        expires = document.get('expires_at_ms')
+        if expires is not None and (type(expires) is not int or expires <= time.time() * 1000):
+            raise ValueError('sandbox internet approval expired before reaching the host')
+        if action == 'internet-apply':
+            return change_internet(document)
+        if document.get('managed_guest_egress') is not True or document.get('guest_egress') != 'runtime-profile':
+            raise ValueError('expected a managed Off operation')
+        command(INTERNET_CONTROL, 'close')
+        return {'verified': True}
+
+
 def main():
     os.umask(0o077)
     action = sys.argv[1]
@@ -563,12 +579,8 @@ def main():
         return
     elif action == 'public-probe-stop':
         public_probe_path(document).unlink(missing_ok=True)
-    elif action == 'internet-close':
-        if document.get('managed_guest_egress') is not True or document.get('guest_egress') != 'runtime-profile':
-            raise ValueError('expected a managed Off operation')
-        command(INTERNET_CONTROL, 'close')
-    elif action == 'internet-apply':
-        print(json.dumps(change_internet(document)))
+    elif action in {'internet-close', 'internet-apply'}:
+        print(json.dumps(locked_internet_action(action, document)))
         return
     elif action == 'probe':
         print(json.dumps(smoke(document)))

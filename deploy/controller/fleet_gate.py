@@ -892,7 +892,12 @@ class Gate:
         if not self.verify_execute_approvals(frame, operation, exact, manifest, command):
             return False
         if manifest.get("format") == "paperplanes.sandbox-internet.v1":
-            write(operation / "internet-dispatch.json", digest(exact))
+            dispatch = operation / "internet-dispatch.json"
+            if dispatch.exists() and self.current and self.current["phase"] != "prepared":
+                # Once a result is published, only a fresh owner approval can
+                # apply another change. In-flight work resumes from its receipt.
+                return True
+            write(dispatch, digest(exact))
             self.emit(frame, "applying")
             return self.apply_internet(frame, operation, exact)
         receipt = operation / "receipt.json"
@@ -1339,8 +1344,9 @@ class Gate:
         if (operation / "internet-dispatch.json").exists():
             try:
                 self.apply_internet(self.current, operation, read(operation / "prepared.json"))
-            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-                self.emit(self.current, "recovery_required")
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                self.emit(self.current, "recovery_required",
+                          reason=error.code if isinstance(error, SandboxInternetCheckError) else None)
             return
         handoff = operation / "handoff.json"
         if not handoff.exists():
