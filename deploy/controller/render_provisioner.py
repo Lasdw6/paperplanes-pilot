@@ -6,6 +6,7 @@ from hashlib import sha256
 import importlib.util
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -22,6 +23,7 @@ from provisioner_artifact import ARCHIVE, download, pin_from
 from render import HERE, ORIGIN, ROOT_DEVICE, getatt, ref, render, resource, sub
 
 REVISION = "pilot-controller-v2"
+RUNTIME_REPOSITORY = "https://github.com/Lasdw6/Paperplanes.git"
 READINESS_LOCATION = b"""    location ^~ /data/v1/fleet-readiness/ {
         alias /run/paperplanes-fleet-readiness/;
         autoindex off;
@@ -124,6 +126,26 @@ def allow(actions, resources, condition=None):
 
 def policy(statements):
     return {"Version": "2012-10-17", "Statement": statements}
+
+
+def check_public_tag(tag, commit):
+    # A new server clones this tag and stops unless it is the pinned commit.
+    names = [f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"]
+    try:
+        # Run outside any checkout and without saved credentials, as a new server does.
+        with tempfile.TemporaryDirectory() as scratch:
+            listed = subprocess.check_output(
+                ["git", "-c", "credential.helper=", "ls-remote", RUNTIME_REPOSITORY, *names], cwd=scratch,
+                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError(f"could not read the public runtime tag {tag}") from error
+    found = {name: value for value, name in (line.split("\t", 1) for line in listed.splitlines())}
+    # An annotated tag lists its commit under the peeled name.
+    actual = found.get(names[1]) or found.get(names[0])
+    if actual is None:
+        raise ValueError(f"the public runtime tag {tag} does not exist")
+    if actual != commit:
+        raise ValueError(f"the public runtime tag {tag} is {actual}, not the pinned commit {commit}")
 
 
 def external_module(root, commit):
@@ -781,12 +803,16 @@ def main():
     if (set(resources) != {"slots", "cpu_millis", "memory_bytes", "disk_bytes"}
             or any(type(value) is not int or not 0 <= value <= (1 << 53) - 1 for value in resources.values())):
         parser.error("starter profile resources require integer slots, CPU, memory and disk")
+    if not re.fullmatch(r"[0-9a-f]{40}", runtime["commit"]):
+        parser.error("the runtime release requires a full commit pin")
+    try:
+        check_public_tag(runtime["tag"], runtime["commit"])
+    except ValueError as error:
+        parser.error(str(error))
     # A build cannot substitute authenticated draft assets or locally built binaries.
     pilot = download(pin_from(pins))
     module = external_module(args.runtime_tree, args.runtime_commit)
     runtime_policies = load_policy(module)
-    if not re.fullmatch(r"[0-9a-f]{40}", runtime["commit"]):
-        parser.error("the runtime release requires a full commit pin")
     profile = subprocess.check_output(["git", "-C", str(args.runtime_tree), "show", runtime["commit"] + ":profiles/agent.json"])
     module = with_small_profile(module, profile)
     runtime_certificate = None

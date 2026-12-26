@@ -442,6 +442,12 @@ verified public release assets.
 | `--runtime-commit` | The full reviewed runtime module commit containing `deploy/terraform/aws`. Use the selected public runtime tag commit when reviewing the module as shipped. |
 | `--bundle-url` | The publication URL for the exact rendered bundle |
 
+The renderer reads the public runtime tag from GitHub and stops unless it
+resolves to `deployment.runtime.commit`. A new server makes the same check when
+it starts, so a stale pin would leave it unable to install. The check needs
+outbound HTTPS to GitHub and also runs for private acceptance templates,
+because their hosts install the same public release.
+
 For the regional guided release, pass `--regional-images deploy/controller/regional-images.json`.
 The controller IDs are the regional copies of the Amazon Linux 2023 build that
 Ohio's controller uses. Its startup script needs `dnf` and a `/dev/xvda` root
