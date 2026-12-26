@@ -44,15 +44,19 @@ def listed(items, limit=5):
 
 def teardown_finding(error, deleted):
     """Say what a teardown check found, for the diagnostics that Console shows the owner."""
-    if not deleted:
+    if not deleted and not isinstance(error, RemainingResources):
         return "unverified", "The check that AWS deleted every resource in the plan did not finish."
-    detail = "AWS deleted every resource in the plan."
-    remaining, unavailable = (error.remaining, error.unavailable) if isinstance(error, RemainingResources) else ((), ())
+    detail = "AWS deleted every resource in the plan." if deleted else "The removal in AWS is not complete."
+    remaining, unavailable, unattributed = (error.remaining, error.unavailable, error.unattributed) if isinstance(
+        error, RemainingResources) else ((), (), ())
     if remaining:
         detail += f" Still in AWS: {listed(remaining)}."
+    if unattributed:
+        detail += (f" Might be from this server: {listed(unattributed)}. This network uses the server's address range, and the "
+                   "server's records don't show who created it. Check it in AWS before deleting anything.")
     if unavailable:
         detail += f" Some checks for anything left behind did not finish: {listed(unavailable)}."
-    if not remaining and not unavailable:
+    if not remaining and not unavailable and not unattributed:
         detail += " The check for anything left behind did not finish."
     return "remaining" if remaining else "unverified", detail
 
@@ -991,13 +995,13 @@ class Gate:
         path = operation / f"{command}-retry.json"
         return read(path) if path.exists() else {"attempts": 0, "after": 0}
 
-    def defer_completion(self, frame, operation, command, error, reason, finding=None):
+    def defer_completion(self, frame, operation, command, error, reason, finding=None, check=None):
         attempts = self.completion_retry(operation, command)["attempts"] + 1
         delay = min(15 * (2 ** min(attempts - 1, 4)), 240)
         now = time.time()
         code, detail = finding or (None, None)
         write(operation / f"{command}-retry.json", {"attempts": attempts, "after": now + delay} | (
-            {"checked": now, "code": code, "detail": detail} if finding else {}))
+            {"checked": now, "code": code, "detail": detail, "check": check} if finding else {}))
         print(encoded({"operation_id": operation.name, "command": command, "failure": type(error).__name__,
                        "attempt": attempts, "retry_seconds": delay} | ({"detail": detail} if finding else {})), flush=True)
         if attempts >= 3 and (getattr(self, "current", None) or {}).get("reason") != reason:
@@ -1057,10 +1061,20 @@ class Gate:
             except INVENTORY_ERRORS as error:
                 incomplete = str(error) if type(error) is ValueError else "AWS backend versions could not be verified."
             attachments = assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,
-                                                 stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete)
+                                                 stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete,
+                                                 creation_finished=not self.unfinished_apply())
             if backend_versions(call, state["bucket"], account, prefix=prefix) != versions:
                 raise ValueError("The S3 backend changed during live fleet inventory.")
             return attachments
+
+    def unfinished_apply(self):
+        """Whether an apply started here without reaching its handoff, so state may miss what it created."""
+        for dispatch in self.private.glob("*/dispatch.json"):
+            operation = dispatch.parent
+            if (json.loads(read(operation / "prepared.json"))["action"] == "apply"
+                    and not (operation / "apply-complete.json").exists() and not (operation / "handoff.json").exists()):
+                return True
+        return False
 
     def complete_approved_teardown(self, frame, operation, env=None):
         original = self.approved_teardown(operation)
@@ -1072,9 +1086,13 @@ class Gate:
         if any(time.time() < self.completion_retry(operation, command)["after"] for command in ("verify-empty", "teardown-complete")):
             return False
 
+        # A waiting prepare request can run this check first, so note which owner request the result answers.
+        waiting = sorted(self.inbox.glob(f"{operation.name}.reconcile-*.json")) if hasattr(self, "inbox") else []
+        asked = waiting[-1].stem.partition(".reconcile-")[2] if waiting else None
+
         def inconclusive(error, deleted=False):
             return self.defer_completion(frame, operation, "verify-empty", error, "verify_empty_inconclusive",
-                                         teardown_finding(error, deleted))
+                                         teardown_finding(error, deleted), asked)
 
         receipt = operation / "receipt.json"
         runtime_attachments = set()
@@ -1114,9 +1132,10 @@ class Gate:
                         # The Runtime counts tagged controller attachments too. The
                         # live check must identify each one as delete-on-termination.
                         runtime_attachments = set(remaining)
-                    else:
-                        retry_path.unlink(missing_ok=True)
-                        return None
+                    elif inventory.get("deployment") == self.config["deployment"]["name"]:
+                        # Terraform tracks nothing at this point, so another plan can't
+                        # remove these. Report them and keep checking until they are gone.
+                        return inconclusive(RemainingResources("Runtime found remaining resources.", map(str, remaining)))
             if not runtime_attachments:
                 return inconclusive(error)
         except (OSError, subprocess.SubprocessError) as error:

@@ -1433,6 +1433,72 @@ class GateTests(unittest.TestCase):
             gate.emit.assert_called_with(frame, "empty", inventory_verified=True)
             self.assertFalse((operation / 'verify-empty-retry.json').exists())
 
+    def test_known_leftover_is_reported_and_stays_pending(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            wire = (Path(__file__).resolve().parents[2] / "contracts/fleet-operation-requests.ndjson").read_text().splitlines()[1]
+            frame = json.loads(wire)
+            gate = Gate.__new__(Gate)
+            gate.private = Path(scratch)
+            gate.config = {**{key: frame[key] for key in ("account_id", "pilot_id")}, "deployment": {"name": "fleet"}}
+            gate.current = {**frame, "phase": "recovery_required"}
+            operation = gate.private / frame["operation_id"]
+            operation.mkdir()
+            receipt, retry = operation / "receipt.json", operation / "verify-empty-retry.json"
+            write(receipt, {"instance_id": "i-0123456789abcdef0"})
+            write(operation / "original-teardown.json", encoded({
+                "operation_id": operation.name, "revision_sha256": frame["revision_sha256"], "receipt_sha256": digest(receipt.read_bytes()),
+            }))
+            gate.inbox = gate.private / "inbox"
+            gate.inbox.mkdir()
+            request = gate.inbox / f"{operation.name}.prepare.json"
+            request.write_text(wire)
+            gateway, check = "nat-0123456789abcdef0", None
+            left = subprocess.CalledProcessError(1, ["verify-empty"], stderr="Review these resources.", output=json.dumps(
+                {"deployment": "fleet", "empty": False, "remaining": [gateway]}))
+            tracked = subprocess.CalledProcessError(1, ["verify-empty"], stderr="Terraform still tracks resources in this deployment.")
+            gate.environment, gate.verify_teardown_inventory = Mock(return_value={}), Mock()
+            gate.runtime = Mock(side_effect=[left, left, left, tracked])
+            gate.prepare, gate.emit, gate.hook = Mock(), Mock(), Mock()
+            with patch("fleet_gate.time.time", return_value=100) as clock, patch("builtins.print"):
+                for moment in (100, 115, 145):
+                    clock.return_value = moment
+                    if moment == 145:
+                        # The owner asks for a check. The older request still runs first and must answer it.
+                        check = "11111111-1111-4111-8111-111111111111"
+                        (gate.inbox / f"{operation.name}.reconcile-{check}.json").write_text("{}")
+                    gate.process_inbox(request)
+                    self.assertTrue(request.exists(), "the check is still pending")
+                    saved = read(retry)
+                    self.assertEqual((saved["code"], saved["checked"], saved["check"]), ("remaining", moment, check))
+                    self.assertNotIn("deleted every resource", saved["detail"])
+                    self.assertIn(f"Still in AWS: {gateway}.", saved["detail"])
+                gate.prepare.assert_not_called()
+                gate.emit.assert_called_once_with({key: frame[key] for key in ("operation_id", "revision_sha256")},
+                                                  "recovery_required", reason="verify_empty_inconclusive")
+                # Only resources that Terraform still tracks can be planned again.
+                clock.return_value = 205
+                gate.process_inbox(request)
+            gate.prepare.assert_called_once()
+            self.assertFalse(retry.exists())
+
+    def test_unfinished_apply_leaves_the_records_in_doubt(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            gate = Gate.__new__(Gate)
+            gate.private = Path(scratch)
+
+            def started(name, action):
+                (gate.private / name).mkdir()
+                write(gate.private / name / "prepared.json", encoded({"action": action}))
+                write(gate.private / name / "dispatch.json", "digest")
+
+            self.assertFalse(gate.unfinished_apply())
+            started("teardown", "teardown")
+            self.assertFalse(gate.unfinished_apply())
+            started("apply", "apply")
+            self.assertTrue(gate.unfinished_apply())
+            write(gate.private / "apply" / "handoff.json", {})
+            self.assertFalse(gate.unfinished_apply())
+
     def test_teardown_finding_names_what_is_left_or_could_not_be_checked(self):
         left = RemainingResources("left", ["vpc-1", *[f"eni-{n}" for n in range(9)]])
         code, detail = teardown_finding(left, True)
@@ -1441,6 +1507,11 @@ class GateTests(unittest.TestCase):
         code, detail = teardown_finding(RemainingResources("unread", [], ["deployment tags"]), True)
         self.assertEqual(code, "unverified")
         self.assertIn("did not finish: deployment tags.", detail)
+        self.assertNotIn("Still in AWS", detail)
+        code, detail = teardown_finding(RemainingResources("doubt", unattributed=["nat-1", "vpc-1"]), True)
+        self.assertEqual(code, "unverified")
+        self.assertIn("Might be from this server: nat-1, vpc-1.", detail)
+        self.assertIn("before deleting anything", detail)
         self.assertNotIn("Still in AWS", detail)
         for error in (ValueError("secret detail"), OSError("socket")):
             code, detail = teardown_finding(error, True)

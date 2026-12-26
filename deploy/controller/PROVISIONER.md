@@ -297,19 +297,20 @@ instance profile and records in configured BYO Route 53 zones. The operator
 profile needs permission to list, read and delete S3 object versions and to
 inspect live EC2, ACM, CloudFormation, IAM, and Route 53 resources. The
 inventory checks the stack's physical VPCs and subnets, every VPC in the recorded
-state, and any other live VPC that belongs to the installation. It searches for
-those by the runtime CIDR in CloudFormation, which still finds a VPC that lost
-its tags and never reached the recorded state. Private ranges are not unique, so
-a match counts only when the VPC carries the installation's tags, or contains an
-instance, subnet, security group, interface or NAT gateway with those tags or a
-recorded ID. An unrelated network with the same range does not block removal. An
-empty, untagged and unrecorded VPC cannot be attributed and is not reported. It checks instances, ENIs, attached
+state, and any live VPC that matches the runtime CIDR in CloudFormation. An
+installation creates exactly one runtime VPC. If the recorded state has its ID and
+AWS confirms that the ID is gone, another VPC with the same CIDR belongs to someone
+else and does not block cleanup. Otherwise the check stays inconclusive and names
+that VPC with the NAT gateways, Elastic IPs, interfaces and instances in it, because
+they may be the runtime's. This includes an apply that stopped partway on the
+controller. Terraform saves state to S3 at most every 20 seconds during an apply, so
+a stopped apply can leave a VPC that no record names. Confirm who owns those
+resources before deleting them. The inventory checks instances, ENIs, attached
 EBS volumes, and associated Elastic IPs regardless of tags. Detached EBS volumes
 and unassociated Elastic IPs are checked through recorded IDs and deployment
 tags. The tool confirms EC2 tag matches by ID so a stale tag-index entry can
 clear only after EC2 confirms the resource is gone. If the recorded history is
-incomplete or a lookup fails, the check never passes. It then lists every VPC with
-the runtime CIDR for manual review. The tool also
+incomplete or a lookup fails, the check never passes. The tool also
 checks ACM primary names and SANs, even when the certificate ledger has no ARN.
 
 Before stopping the controller, the tool durably records every discovered

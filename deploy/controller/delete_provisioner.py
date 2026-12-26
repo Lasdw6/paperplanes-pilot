@@ -412,7 +412,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         with read_session() as (read_only, defer):
             return assert_inventory_empty(read_only, name, hostname, cidr, tracked, recorded | cached | prior_stack_ids,
                                           byo_dns, stack_arn=stack_arn, before_stack_removal=before_stack_removal,
-                                          incomplete=reason, defer=defer)
+                                          incomplete=reason, defer=defer, stack_identities=prior_stack_ids)
 
     try:
         resources = stack_resources(call, stack_arn)

@@ -3,10 +3,12 @@
 ## Unreleased
 
 - Removal no longer waits on an unrelated network that uses the server's address
-  range. The final check counts such a network only when it carries the
-  installation's tags or contains a tagged or recorded resource.
-- Report what the last removal check found, and when the next one runs, in the
-  controller's readiness report.
+  range, once AWS confirms that the server's own recorded network is gone. Without
+  that record the check stays inconclusive and names what it found.
+- Report what the last removal check found, which request it answers, and when the
+  next one runs, in the controller's readiness report.
+- Keep checking, and report what is left, when resources remain that Terraform no
+  longer tracks.
 
 ## v0.1.0-alpha.10
 
