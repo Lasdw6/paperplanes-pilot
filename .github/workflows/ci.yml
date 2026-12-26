@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: Lasdw6/Paperplanes
-          ref: 95153a3c607a0d29f1b67a2e6aec15d854662696
+          ref: d4701b8d96e5b331b71e2f95976cd6267f5f5169
           path: pinned-runtime
           persist-credentials: false
           sparse-checkout: deploy/terraform/aws
