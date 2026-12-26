@@ -465,13 +465,13 @@ class GuardedTransportTests(unittest.TestCase):
         request = {key: str(value) for key, value in self.launch_request().items()}
         transport = self.transport
         transport.guard.caller = "78ba38c3-f130-44ba-bdfc-1caa7edfba42"
-        capacity = {"max_sandboxes": 7, "sandbox_volume_gib": 45,
+        capacity = {"max_sandboxes": 7, "sandbox_volume_gib": 89,
                     "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125}
         transport.deployment.update(capacity, contract_version=2, host_count=2,
             fleet_identity="dd7670e4-beb1-4d82-bd3f-00336a151111", availability_zones=["us-east-2a", "us-east-2b"],
             endpoint={"hostname": "runtime.example.test"}, additional_nodes={
                 "n02": {"instance_type": "c7i.metal-24xl", "virtualization": "metal", "max_sandboxes": 96,
-                        "sandbox_volume_gib": 401, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800}})
+                        "sandbox_volume_gib": 801, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800}})
         transport.guard.limits.update(max_hosts=2, instance_types=["c8i.2xlarge", "c7i.metal-24xl"])
         primary, metal = ordered_nodes(transport.deployment)
         self.assertNotEqual(primary["host_id"], metal["host_id"])
