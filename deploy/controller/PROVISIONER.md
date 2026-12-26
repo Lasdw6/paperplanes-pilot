@@ -83,10 +83,12 @@ close can finish after passkey expiry. The controller records success after the
 guest canary checks the requested mode. Earlier hosts
 keep their original mode and lack the installed firewall control.
 
-The Console with migration 077 must be ready before a controller sends the new
+The Console with migration 079 must be ready before a controller sends the new
 launch manifest field. Build the controller against the compatible Terraform
 module and a pinned runtime and guest image that support the guarded Internet
-profile. The configuration changes use the existing Pilot fleet transport.
+profile. The configuration changes use the existing Pilot fleet transport. Check
+`journalctl -t paperplanes-fleet-host` for background close outcomes and SSH over
+SSM timings against the eight-second command budget.
 
 An EC2 dry run confirms tag-scoped VPC authorization. EC2 offering and Service
 Quotas checks confirm the configured type and available regional vCPU quota.

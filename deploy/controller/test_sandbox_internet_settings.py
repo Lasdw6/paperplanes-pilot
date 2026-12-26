@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import fleet_host_remote
+from fleet_host import Host
 from fleet_gate import Gate, SandboxInternetOffNotPersistedError, digest, encoded, read, write
 
 
@@ -201,6 +202,29 @@ class InternetSettingsTests(unittest.TestCase):
         with patch("fleet_gate.run", return_value='{"verified":true}') as run:
             gate.hook("internet-close", self.path / "request.json")
         self.assertLessEqual(run.call_args.kwargs["timeout"], 10)
+
+    def test_background_close_logs_only_the_ssh_duration_and_outcome(self):
+        host = Host.__new__(Host)
+        host.internet_target = Mock(return_value=(None, None, 'i-0123456789abcdef0', 'secret-key', {'token': 'secret'}))
+        for outcome, result in (
+            ('verified', {'verified': True}),
+            ('superseded', {'superseded': True}),
+            ('timeout', subprocess.TimeoutExpired(['ssh', 'sensitive'], 8)),
+        ):
+            with self.subTest(outcome=outcome), patch('fleet_host.syslog') as log, \
+                    patch('fleet_host.time.monotonic', side_effect=[10, 17.5]):
+                host.remote = Mock(return_value=result)
+                if isinstance(result, Exception):
+                    host.remote.side_effect = result
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        host.close_internet(self.path)
+                else:
+                    self.assertEqual(host.close_internet(self.path), result)
+                self.assertEqual(host.remote.call_args.kwargs, {'timeout': 8})
+                self.assertEqual(json.loads(log.syslog.call_args.args[1]), {
+                    'event': 'sandbox_internet_background_close', 'outcome': outcome,
+                    'duration_ms': 7500, 'timeout_ms': 8000,
+                })
 
     def test_only_a_confirmed_commit_survives_recovery_and_fences_old_closes(self):
         on = {'guest_egress': 'internet', 'managed_guest_egress': True,

@@ -12,6 +12,7 @@ import ssl
 import stat
 import subprocess
 import sys
+import syslog
 import tempfile
 import time
 import uuid
@@ -421,8 +422,26 @@ class Host:
 
     def close_internet(self, path):
         _, _, instance, key, payload = self.internet_target(path)
-        result = self.remote(instance, 'internet-close', key, payload, timeout=8)
-        return result if result.get('superseded') is True else require_internet_result(result)
+        timeout = 8
+        started = time.monotonic()
+        outcome = 'failed'
+        try:
+            result = self.remote(instance, 'internet-close', key, payload, timeout=timeout)
+            if result.get('superseded') is True:
+                outcome = 'superseded'
+                return result
+            result = require_internet_result(result)
+            outcome = 'verified'
+            return result
+        except subprocess.TimeoutExpired:
+            outcome = 'timeout'
+            raise
+        finally:
+            syslog.openlog('paperplanes-fleet-host')
+            syslog.syslog(syslog.LOG_INFO, json.dumps({
+                'event': 'sandbox_internet_background_close', 'outcome': outcome,
+                'duration_ms': round((time.monotonic() - started) * 1000), 'timeout_ms': timeout * 1000,
+            }))
 
     def apply_internet(self, path):
         request, handoff, instance, key, payload = self.internet_target(path)
