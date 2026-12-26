@@ -527,6 +527,20 @@ class GuardedTransportTests(unittest.TestCase):
             launch_scope(deployment, {**manifest, "nodes": list(reversed(manifest["nodes"]))},
                          self.transport.session, {"resource_changes": rows})
 
+    def test_fleet_certificate_requires_exactly_the_approved_hostnames(self):
+        node, _ = self.mixed_launch()
+        transport = self.transport
+        transport.deployment["endpoint"]["mode"] = "public"
+        transport.consume_mutation = Mock()
+        request = {"DomainName": "runtime.example.test", "SubjectAlternativeNames": [node["hostname"]],
+                   "ValidationMethod": "DNS", "Tags": [{"Key": "PaperplanesDeployment", "Value": "test"}]}
+        for alternatives in ([], [node["hostname"], "unreviewed.example.test"], [node["hostname"]] * 2):
+            with self.assertRaisesRegex(GuardDenied, "reviewed runtime hostname"):
+                transport.authorize_certificate("RequestCertificate", {**request, "SubjectAlternativeNames": alternatives})
+        transport.consume_mutation.assert_not_called()
+        self.assertTrue(all(callable(callback) for callback in transport.authorize_certificate("RequestCertificate", request)))
+        transport.consume_mutation.assert_called_once()
+
     def test_fleet_retries_share_reservation_across_racing_workers_and_restart(self):
         node, request = self.mixed_launch()
         transport = self.transport

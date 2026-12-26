@@ -26,7 +26,7 @@ from aws_guard import AwsGuard, EC2_RESOURCE, GuardDenied, check_deployment, rem
 from bootstrap import IMDS, request
 from cleanup_inventory import CONTROL_DEFAULTS, backend_keys
 from fleet_gate import read, strict_object, write
-from fleet_launch import FleetLaunch, launch_node, validate_request
+from fleet_launch import FleetLaunch, approved_nodes, launch_node, validate_request
 
 
 MAX_BODY = 32 * 1024 * 1024
@@ -595,7 +595,16 @@ class GuardedTransport:
                 raise GuardDenied("required_tags", "ACM requires the installation tags.")
         if operation == "RequestCertificate":
             options = parameters.get("Options", {})
-            if (parameters.get("DomainName") != hostname or parameters.get("SubjectAlternativeNames", []) not in ([], [hostname])
+            alternatives = parameters.get("SubjectAlternativeNames", [])
+            if self.deployment.get("contract_version") == 2:
+                nodes = approved_nodes(self.deployment, self.launch_approval, self.guard.caller, self.session)
+                expected = {node["hostname"] for node in nodes if node["hostname"] != hostname}
+                exact_alternatives = (isinstance(alternatives, list) and all(isinstance(name, str) for name in alternatives)
+                                      and len(alternatives) == len(set(alternatives))
+                                      and set(alternatives) - {hostname} == expected)
+            else:
+                exact_alternatives = alternatives in ([], [hostname])
+            if (parameters.get("DomainName") != hostname or not exact_alternatives
                     or parameters.get("ValidationMethod") != "DNS" or parameters.get("CertificateAuthorityArn")
                     or not isinstance(options, dict) or options.get("Export", "DISABLED") != "DISABLED"):
                 raise GuardDenied("resource", "The ACM request must match the reviewed runtime hostname.")

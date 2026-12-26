@@ -59,15 +59,20 @@ def ordered_nodes(deployment):
     ]
 
 
-def launch_node(deployment, approval, operation, session, tags):
+def approved_nodes(deployment, approval, operation, session):
     if (not isinstance(approval, dict) or approval.get("format") != FORMAT or not OPERATION.fullmatch(operation)
             or approval.get("operation_id") != operation or not DIGEST.fullmatch(session)
             or approval.get("manifest_sha256") != session or not DIGEST.fullmatch(approval.get("plan_sha256", ""))
             or type(approval.get("expires_at_ms")) is not int or approval["expires_at_ms"] <= int(time.time() * 1000)
             or approval.get("nodes") != ordered_nodes(deployment)):
         raise GuardDenied("host_count", "EC2 requires the current approval for the exact fleet.")
+    return approval["nodes"]
+
+
+def launch_node(deployment, approval, operation, session, tags):
     key = tags.get("PaperplanesNode")
-    node = next((row for row in approval["nodes"] if row["node_id"] == key), None)
+    nodes = approved_nodes(deployment, approval, operation, session)
+    node = next((row for row in nodes if row["node_id"] == key), None)
     if not node or node["host_id"] != tags.get("PaperplanesHost") or key not in approval.get("allowed_launches", {}):
         raise GuardDenied("required_tags", "EC2 may only launch a node bound to the approved fleet.")
     return node
