@@ -10,6 +10,7 @@ from fleet_gate import read, write
 
 
 FORMAT = "paperplanes.fleet.launch.v2"
+NODE_PROGRESS_PHASES = ("launching", "enrolling", "replacing", "failed")
 CAPACITY = ("sandbox_volume_gib", "sandbox_volume_iops", "sandbox_volume_throughput", "max_sandboxes")
 INSTANCE = re.compile(r"i-[0-9a-f]{17}")
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -254,6 +255,8 @@ class FleetLaunch:
         self.publish("enrolling")
 
     def publish(self, phase):
+        if phase not in NODE_PROGRESS_PHASES:
+            raise ValueError("Unknown fleet node progress phase.")
         guard = self.transport.guard
         if guard.private.name != "private":
             return

@@ -105,6 +105,7 @@ struct NodeProgress {
 enum NodePhase {
     Launching,
     Enrolling,
+    Replacing,
     Failed,
 }
 
@@ -158,6 +159,7 @@ enum RecoveryReason {
     SandboxInternetOffNotPersisted,
     SandboxInternetOffNotSaved,
     SandboxInternetClosed,
+    NodeUnreachableBeforeDestroy,
     HostOperationsSetupFailed,
 }
 
@@ -513,6 +515,12 @@ fn progress_in(state: &Path, durable_results: bool) -> Vec<Value> {
             frames.push(json!({"type": "fleet.operation.progress", "progress": nodes}));
         }
     }
+    if let Some(off) = read_progress(&state.join("internet-off-progress.json"))
+        && off.check_id.is_none()
+        && off.nodes.is_none()
+    {
+        frames.push(json!({"type": "fleet.operation.progress", "progress": off}));
+    }
     frames
 }
 
@@ -782,6 +790,18 @@ mod tests {
     }
 
     #[test]
+    fn accepts_each_phase_in_the_fleet_node_progress_contract() {
+        let phases: Vec<String> =
+            serde_json::from_str(include_str!("../../../contracts/fleet-node-phases.json"))
+                .unwrap();
+        for phase in phases {
+            let progress = json!({"node_id": "n01", "sequence": 1, "phase": phase});
+            let parsed: NodeProgress = serde_json::from_value(progress.clone()).unwrap();
+            assert_eq!(serde_json::to_value(parsed).unwrap(), progress);
+        }
+    }
+
+    #[test]
     fn publishes_current_fleet_node_progress_after_the_operation_snapshot() {
         let state = tempfile::tempdir().unwrap();
         let operation = Uuid::new_v4();
@@ -790,7 +810,7 @@ mod tests {
         let mut nodes = json!({"operation_id": operation, "revision_sha256": "a".repeat(64),
         "sequence": 5, "phase": "applying", "manifest_sha256": "b".repeat(64), "nodes": [
             {"node_id": "n01", "sequence": 1, "phase": "enrolling"},
-            {"node_id": "n02", "sequence": 2, "phase": "failed"},
+            {"node_id": "n02", "sequence": 2, "phase": "replacing"},
         ]});
         let path = state.path().join("node-progress.json");
         fs::write(state.path().join("progress.json"), progress.to_string()).unwrap();

@@ -453,6 +453,10 @@ def role_policies(runtime_policies, pins):
         if statement["Action"] == ["route53:ChangeResourceRecordSets"]:
             restrict_record_actions(statement, ["DELETE"])
     teardown = backend + subset(runner + endpoint, reads) + teardown_mutations
+    if fleet_limit is not None:
+        teardown.append(allow("ec2:StopInstances", f"arn:aws:ec2:{REGION}:{ACCOUNT}:instance/*",
+                              {"StringEquals": {"aws:ResourceTag/PaperplanesDeployment": NAME,
+                                                "aws:ResourceTag/Name": NAME, "aws:ResourceTag/ppr.owner": OWNER}}))
     state_prefix = deployment["state"]["key"].rsplit("/", 1)[0] + "/"
     teardown += [
         allow(["cloudformation:DescribeStacks", "cloudformation:ListStackResources"], STACK),

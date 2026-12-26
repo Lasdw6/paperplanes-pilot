@@ -26,7 +26,7 @@ from aws_guard import AwsGuard, EC2_RESOURCE, GuardDenied, check_deployment, rem
 from bootstrap import IMDS, request
 from cleanup_inventory import CONTROL_DEFAULTS, backend_keys
 from fleet_gate import read, strict_object, write
-from fleet_launch import FleetLaunch, approved_nodes, launch_node, validate_request
+from fleet_launch import FleetLaunch, approved_nodes, launch_node, ordered_nodes, validate_request
 
 
 MAX_BODY = 32 * 1024 * 1024
@@ -299,6 +299,7 @@ class GuardedTransport:
         self.credentials = None
         self.lock = threading.Lock()
         self.launch_approval = launch_approval
+        self.force_stop_scope = None
         self.ssm_session = None
         self.ssm_commands = {}
 
@@ -487,6 +488,11 @@ class GuardedTransport:
             raise GuardDenied("network", "EC2 must create the stack-reviewed VPC CIDR.")
         elif service == "ec2" and operation == "RunInstances":
             return self.authorize_launch(parameters)
+        elif service == "ec2" and operation == "StopInstances":
+            if (self.phase != "teardown" or self.force_stop_scope is None or
+                    parameters != {"Action": "StopInstances", "Version": "2016-11-15", "InstanceId.1": self.force_stop_scope[0]}):
+                raise GuardDenied("resource", "Stopping a fleet instance requires its exact removal approval.")
+            self.validate_ssm_instance(*self.force_stop_scope)
         elif service == "ec2" and operation == "ModifyInstanceAttribute":
             raise GuardDenied("operation", "The controller cannot change instance attributes after launch.")
         elif service == "ssm" and operation in {"StartSession", "SendCommand"}:
@@ -564,11 +570,34 @@ class GuardedTransport:
             raise GuardDenied("required_tags", "The AWS resource does not carry the installation tags.")
         return matches[0]
 
-    def validate_ssm_instance(self, instance):
+    def validate_ssm_instance(self, instance, expected_node=None):
         value = self.ec2_inventory("DescribeInstances", "InstanceId.1", instance,
                                    "reservationSet/item/instancesSet/item")
-        if value.findtext("instanceId") != instance or value.findtext("instanceType") != self.deployment["instance_type"]:
+        if value.findtext("instanceId") != instance:
             raise GuardDenied("resource", "SSM can only target the stack-reviewed runtime host.")
+        if self.deployment.get("contract_version") != 2:
+            if expected_node is not None or value.findtext("instanceType") != self.deployment["instance_type"]:
+                raise GuardDenied("resource", "SSM can only target the stack-reviewed runtime host.")
+            return
+        tags = {item.findtext("key"): item.findtext("value") for item in value.findall("tagSet/item")}
+        node = next((node for node in ordered_nodes(self.deployment)
+                     if (node["node_id"], node["host_id"]) == (tags.get("PaperplanesNode"), tags.get("PaperplanesHost"))), None)
+        if (not node or expected_node is not None and node["node_id"] != expected_node
+                or value.findtext("instanceType") != node["instance_type"]
+                or value.findtext("imageId") != node["ami_id"]
+                or value.findtext("placement/availabilityZone") != node["zone"]):
+            raise GuardDenied("resource", "SSM can only target a stack-reviewed fleet node.")
+
+    def stop_approved_fleet_node(self, instance, node):
+        self.force_stop_scope = (instance, node)
+        try:
+            status, reply = self.query("ec2", "StopInstances", "2016-11-15", **{"InstanceId.1": instance})
+        finally:
+            self.force_stop_scope = None
+        changed = reply.findall("{*}instancesSet/{*}item")
+        if (status != 200 or len(changed) != 1 or changed[0].findtext("{*}instanceId") != instance
+                or changed[0].findtext("{*}currentState/{*}name") not in {"stopping", "stopped"}):
+            raise GuardDenied("resource", "AWS could not confirm it accepted the approved stop.")
 
     def is_certificate_arn(self, arn):
         account = self.deployment["account_id"]
