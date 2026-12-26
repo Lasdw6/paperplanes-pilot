@@ -298,14 +298,19 @@ profile needs permission to list, read and delete S3 object versions and to
 inspect live EC2, ACM, CloudFormation, IAM, and Route 53 resources. The
 inventory checks the stack's physical VPCs and subnets, every VPC in the recorded
 state, and any live VPC that matches the runtime CIDR in CloudFormation. An
-installation creates exactly one runtime VPC. If the recorded state has its ID and
-AWS confirms that the ID is gone, another VPC with the same CIDR belongs to someone
-else and does not block cleanup. Otherwise the check stays inconclusive and names
+installation creates exactly one runtime VPC. During teardown the controller knows
+whether every apply finished. If it did, the recorded state has the VPC's ID, and AWS
+confirms that the ID is gone, another VPC with the same CIDR belongs to someone else
+and does not block removal. Otherwise the check stays inconclusive and names
 that VPC with the NAT gateways, Elastic IPs, interfaces and instances in it, because
 they may be the runtime's. This includes an apply that stopped partway on the
 controller. Terraform saves state to S3 at most every 20 seconds during an apply, so
 a stopped apply can leave a VPC that no record names. Confirm who owns those
-resources before deleting them. The inventory checks instances, ENIs, attached
+resources before deleting them. The cleanup tool can't see whether every apply
+finished, so it always stops on such a VPC. If the VPC belongs to something else,
+rerun the same command with `--unrelated-vpc` and its ID. The audit records that
+choice. The option never clears a VPC that carries the installation's tags or is in
+its records. The inventory checks instances, ENIs, attached
 EBS volumes, and associated Elastic IPs regardless of tags. Detached EBS volumes
 and unassociated Elastic IPs are checked through recorded IDs and deployment
 tags. The tool confirms EC2 tag matches by ID so a stale tag-index entry can

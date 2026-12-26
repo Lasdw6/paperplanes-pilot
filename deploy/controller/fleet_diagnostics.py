@@ -591,7 +591,7 @@ def checks(config, host_config, candidate=None, *, deadline=None):
             readiness.append({"id": ":".join(filter(None, ("teardown_check", last["code"], gate.current["operation_id"], last.get("check")))), "ok": False,
                               "detail": f"{last['detail'][:880]} Last checked at {checked}. Next check after {following}.",
                               "remediation": "The manager repeats this check by itself." + (
-                                  " Delete anything it lists in AWS." if last["code"] == "remaining" else "")})
+                                  " Delete what it lists as still in AWS." if last["code"] == "remaining" else "")})
     if candidate is not None:
         return {"ready": all(entry["ok"] for entry in readiness), "readiness": readiness}
     result = {"readiness": readiness, "supported": supported(config)}

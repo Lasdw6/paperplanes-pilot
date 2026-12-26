@@ -1086,9 +1086,10 @@ class Gate:
         if any(time.time() < self.completion_retry(operation, command)["after"] for command in ("verify-empty", "teardown-complete")):
             return False
 
-        # A waiting prepare request can run this check first, so note which owner request the result answers.
-        waiting = sorted(self.inbox.glob(f"{operation.name}.reconcile-*.json")) if hasattr(self, "inbox") else []
-        asked = waiting[-1].stem.partition(".reconcile-")[2] if waiting else None
+        # An older request can run this check first. The result answers the newest owner request that was already waiting.
+        waiting = self.inbox.glob(f"{operation.name}.reconcile-*.json") if hasattr(self, "inbox") else ()
+        newest = max(waiting, key=lambda path: (path.stat().st_mtime_ns, path.name), default=None)
+        asked = newest.stem.partition(".reconcile-")[2] if newest else None
 
         def inconclusive(error, deleted=False):
             return self.defer_completion(frame, operation, "verify-empty", error, "verify_empty_inconclusive",

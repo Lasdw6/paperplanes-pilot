@@ -1531,7 +1531,8 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn(b"add_header Cache-Control no-store always;", script)
         self.assertTrue(script.endswith(body))
 
-    def run_cleanup(self, fixture, output, *, abandoned=True, authorization=None, dig="/usr/bin/dig"):
+    def run_cleanup(self, fixture, output, *, abandoned=True, authorization=None, dig="/usr/bin/dig",
+                    unrelated=()):
         if authorization is None:
             authorization = {"abandoned": True, "abandonment_approved": True, "stack_arn": fixture.arn}
         with (
@@ -1542,7 +1543,8 @@ class ProvisionerTests(unittest.TestCase):
             patch("delete_provisioner.console_teardown", side_effect=fixture.console_clearance),
             patch("delete_provisioner.assert_parent_delegation_removed", side_effect=fixture.authoritative),
         ):
-            cleanup("fixture", fixture.arn, output, "https://console.example", "fixture", abandoned_fleet=abandoned)
+            cleanup("fixture", fixture.arn, output, "https://console.example", "fixture", abandoned_fleet=abandoned,
+                    unrelated_vpcs=frozenset(unrelated))
 
     def test_cleanup_progress_uses_stderr_and_preserves_the_stdout_prompt(self):
         fixture = CleanupAws()
@@ -2361,8 +2363,8 @@ except KeyboardInterrupt:
             "records name only the management network": ({management}, {}),
             "journal names a deleted management network": (
                 {("aws_vpc", "vpc-0123456789abcdef9")}, {"stack_identities": {("aws_vpc", "vpc-0123456789abcdef9")}}),
-            "creation stopped before its records were saved": ({recorded}, {"creation_finished": False}),
-            "records are incomplete": ({recorded}, {"incomplete": "No state."}),
+            "creation stopped before its records were saved": ({recorded}, {}),
+            "records are incomplete": ({recorded}, {"incomplete": "No state.", "creation_finished": True}),
         }
         for name, (identities, options) in cases.items():
             with self.subTest(name):
@@ -2378,15 +2380,45 @@ except KeyboardInterrupt:
     def test_unrelated_network_does_not_block_once_aws_confirms_ours_is_gone(self):
         fixture = CleanupAws()
         self.same_range_vpc(fixture)
-        self.assertEqual(self.verify_empty(fixture, {("aws_vpc", fixture.vpc)}), set())
-        with tempfile.TemporaryDirectory() as scratch:
-            output = Path(scratch) / "audit.json"
-            with self.assertRaisesRegex(ValueError, "nat-0a0a0a0a0a0a0a0a0"):
-                self.run_cleanup(fixture, output)
-            self.assertNotIn("stop-instances", fixture.actions())
-            fixture.record_runtime()
-            self.run_cleanup(fixture, output)
-            self.assertEqual(json.loads(output.read_text())["remaining_resources"], 0)
+        self.assertEqual(self.verify_empty(fixture, {("aws_vpc", fixture.vpc)}, creation_finished=True), set())
+
+    def test_cleanup_needs_the_owner_to_rule_out_a_same_range_network(self):
+        # S3 can hold the ID of an earlier network that is gone while a later apply left another one behind.
+        for recorded in (False, True):
+            for abandoned in (False, True):
+                with self.subTest(recorded=recorded, abandoned=abandoned), tempfile.TemporaryDirectory() as scratch:
+                    fixture = CleanupAws()
+                    vpc = self.same_range_vpc(fixture)[-1]
+                    if recorded:
+                        fixture.record_runtime()
+                        fixture.snapshots[fixture.launch_key]["3"] = {"active": None}
+                    output = Path(scratch) / "audit.json"
+                    with self.assertRaises(ValueError) as error:
+                        self.run_cleanup(fixture, output, abandoned=abandoned)
+                    self.assertIn("nat-0a0a0a0a0a0a0a0a0", str(error.exception))
+                    self.assertIn(f"rerun the same command with --unrelated-vpc {vpc}", str(error.exception))
+                    self.assertFalse(output.exists())
+                    self.assertNotIn("stop-instances", fixture.actions())
+                    self.run_cleanup(fixture, output, abandoned=abandoned, unrelated={vpc})
+                    audit = json.loads(output.read_text())
+                    self.assertEqual((audit["remaining_resources"], audit["owner_confirmed_unrelated_vpcs"]), (0, [vpc]))
+
+    def test_owner_cannot_rule_out_a_network_that_tags_or_records_show_is_ours(self):
+        for evidence in ("tag", "record"):
+            with self.subTest(evidence), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                vpc = self.same_range_vpc(fixture)[-1]
+                if evidence == "tag":
+                    fixture.network["describe-vpcs", f"Name=tag:Name,Values={fixture.name}"] = [{"VpcId": vpc}]
+                else:
+                    fixture.vpc = vpc
+                    fixture.record_runtime()
+                    fixture.live.add(vpc)
+                output = Path(scratch) / "audit.json"
+                with self.assertRaisesRegex(ValueError, vpc):
+                    self.run_cleanup(fixture, output, unrelated={vpc})
+                self.assertFalse(output.exists())
+                self.assertNotIn("stop-instances", fixture.actions())
 
     def test_recorded_network_still_in_aws_or_unreadable_keeps_the_other_in_doubt(self):
         for failure in ("live", "unreadable"):
@@ -2403,7 +2435,8 @@ except KeyboardInterrupt:
 
                 with self.assertRaises(RemainingResources) as error:
                     assert_inventory_empty(call, fixture.name, fixture.hostname, fixture.cidr, fixture.resources,
-                                           {("aws_vpc", fixture.vpc)}, None, stack_arn=fixture.arn, before_stack_removal=True)
+                                           {("aws_vpc", fixture.vpc)}, None, stack_arn=fixture.arn, before_stack_removal=True,
+                                           creation_finished=True)
                 self.assertEqual(error.exception.unattributed, billable)
                 self.assertEqual(error.exception.remaining, [fixture.vpc] if failure == "live" else [])
 
@@ -2415,7 +2448,7 @@ except KeyboardInterrupt:
         # A second network is ours even when the recorded one is gone.
         for identities in (set(), {("aws_vpc", fixture.vpc)}):
             with self.assertRaises(RemainingResources) as error:
-                self.verify_empty(fixture, identities)
+                self.verify_empty(fixture, identities, creation_finished=True)
             self.assertIn(vpc, error.exception.remaining)
             self.assertEqual(error.exception.unattributed, [])
 

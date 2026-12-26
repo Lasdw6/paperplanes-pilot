@@ -370,7 +370,7 @@ def byo_records(call, hostname, zone):
 
 
 def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, stack_arn, before_stack_removal, defer=None,
-                   records_complete=True, stack_identities=frozenset()):
+                   records_complete=True, stack_identities=frozenset(), unrelated_vpcs=frozenset()):
     """Collect independent AWS findings and any checks that could not be completed."""
     remaining = set()
     unavailable = []
@@ -433,7 +433,8 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
     vpcs = {row[1] for row in identities | physical if row[0] == "aws_vpc"}
     # The management VPC is recorded too, but it says nothing about the runtime's.
     runtime_vpc = {row for row in identities - physical - stack_identities if row[0] == "aws_vpc"}
-    candidates -= vpcs
+    # The owner can rule out a network that only shares the range. Tags and records still count as ours.
+    candidates -= vpcs | unrelated_vpcs
     if candidates and runtime_vpc and records_complete:
         # An installation creates one runtime VPC. Once AWS confirms that the
         # recorded one is gone, another VPC with the same range is not ours.
@@ -618,11 +619,11 @@ REQUIRED_INVENTORY_READS = {
 
 def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_dns, *,
                            stack_arn, before_stack_removal, incomplete=None, defer=partial,
-                           creation_finished=True, stack_identities=frozenset()):
+                           creation_finished=False, stack_identities=frozenset(), unrelated_vpcs=frozenset()):
     """Raise unless AWS confirms that nothing from this installation is left.
 
-    Pass creation_finished=False when an apply stopped partway. It can create a
-    second VPC before Terraform saves its ID, so the records may not name it.
+    Pass creation_finished=True only with evidence that every apply finished. One
+    that stopped partway can leave a VPC that no record names.
     """
     completed = set()
 
@@ -647,7 +648,8 @@ def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_
 
     result = live_inventory(partial(observe, completed), name, hostname, cidr, tracked, identities, byo_dns,
                             stack_arn=stack_arn, before_stack_removal=before_stack_removal, defer=defer_observed,
-                            records_complete=not incomplete and creation_finished, stack_identities=stack_identities)
+                            records_complete=not incomplete and creation_finished, stack_identities=stack_identities,
+                            unrelated_vpcs=unrelated_vpcs)
     if not isinstance(result, tuple) or len(result) != 3:
         raise ValueError("Cannot certify zero remaining resources. Live AWS inventory returned no evidence.")
     remaining, unavailable, attachments = result

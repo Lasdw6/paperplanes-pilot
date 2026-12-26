@@ -4,7 +4,9 @@
 
 - Removal no longer waits on an unrelated network that uses the server's address
   range, once AWS confirms that the server's own recorded network is gone. Without
-  that record the check stays inconclusive and names what it found.
+  that record the check stays inconclusive and names what it found. The cleanup
+  command always asks: rerun it with `--unrelated-vpc` to confirm that a network with
+  the same range belongs to something else.
 - Report what the last removal check found, which request it answers, and when the
   next one runs, in the controller's readiness report.
 - Keep checking, and report what is left, when resources remain that Terraform no

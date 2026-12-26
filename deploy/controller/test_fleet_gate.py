@@ -1466,6 +1466,10 @@ class GateTests(unittest.TestCase):
                         # The owner asks for a check. The older request still runs first and must answer it.
                         check = "11111111-1111-4111-8111-111111111111"
                         (gate.inbox / f"{operation.name}.reconcile-{check}.json").write_text("{}")
+                        # An earlier request can have an ID that sorts last.
+                        earlier = gate.inbox / f"{operation.name}.reconcile-99999999-9999-4999-8999-999999999999.json"
+                        earlier.write_text("{}")
+                        os.utime(earlier, (1, 1))
                     gate.process_inbox(request)
                     self.assertTrue(request.exists(), "the check is still pending")
                     saved = read(retry)
