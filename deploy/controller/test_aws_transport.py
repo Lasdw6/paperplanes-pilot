@@ -20,6 +20,7 @@ from xml.etree import ElementTree
 
 from aws_guard import AuditExpired, AwsGuard
 from aws_transport import DeadlineConnection, GuardDenied, GuardedTransport, deadline_addresses, http_exchange, metadata_request, request_deadline
+from fleet_host import Host
 from fleet_gate import Gate, includes_bare_metal, read, write
 from fleet_host import Host, VcpuQuotaExceeded
 from fleet_launch import FORMAT, FleetLaunch, launch_scope, ordered_nodes
@@ -541,6 +542,66 @@ class GuardedTransportTests(unittest.TestCase):
         transport.consume_mutation.assert_not_called()
         self.assertTrue(all(callable(callback) for callback in transport.authorize_certificate("RequestCertificate", request)))
         transport.consume_mutation.assert_called_once()
+
+    def test_enroll_pins_each_node_and_activates_only_after_its_canary(self):
+        node, _ = self.mixed_launch()
+        deployment = self.transport.deployment
+        deployment.update(purchase="on-demand", build_digest="sha256:" + "a" * 64)
+        deployment["endpoint"]["mode"] = "public"
+        instance = "i-0123456789abcdef0"
+        events = []
+        host = Host.__new__(Host)
+        host.deployment = deployment
+        host.gate = {"host_id": "base-host", "account_id": "test", "pilot_id": "test-manager"}
+        host.account, host.region, host.name = deployment["account_id"], deployment["region"], deployment["name"]
+        host.instance = Mock(return_value={"ImageId": node["ami_id"], "InstanceType": node["instance_type"],
+            "Placement": {"AvailabilityZone": node["zone"]}, "Tags": [
+                {"Key": "PaperplanesNode", "Value": node["node_id"]}, {"Key": "PaperplanesHost", "Value": node["host_id"]},
+            ]})
+        host.trust = Mock(return_value=(json.dumps({"host_id": "base-host", "max_sandboxes": 7,
+            "placement": {"zone": node["zone"], "labels": {"instance_type": "c8i.2xlarge"}}}), None))
+        host.retry = lambda check, **_options: check()
+        host.wait_for_launch_evidence = Mock()
+        host.ssm = Mock(return_value="-----END CERTIFICATE REQUEST-----\nssh-ed25519 fake-key\n")
+        enrollment = {"pilot_id": "test-pilot", "certificate": "test-cert", "client_ca": "test-ca"}
+        host.api = Mock(side_effect=lambda action, *_args, **_fields: {
+            "enrollment-status": {"enrollment": None}, "enrollment-nonce": {"nonce": "b" * 64},
+            "enroll": enrollment, "status": {"verified": True},
+        }[action])
+        host.install_options = Mock(return_value={})
+
+        def remote(_instance, action, _key, payload):
+            events.append(action)
+            if action == "enrollment-attestation":
+                self.assertEqual(payload["node_id"], node["node_id"])
+                self.assertEqual(payload["host_id"], node["host_id"])
+                return {"authority_public_key": "c" * 64}
+            if action == "enroll":
+                trust = json.loads(payload["trust"])
+                self.assertEqual((trust["host_id"], trust["data_origin"], trust["max_sandboxes"]),
+                                 (node["host_id"], "https://" + node["hostname"], 96))
+            return {"verified": True, "seconds": 1}
+
+        host.remote = remote
+        host.confirm_activation = Mock(side_effect=lambda *_args: events.append("activate"))
+        with tempfile.TemporaryDirectory() as scratch:
+            host.cache = Path(scratch) / "host-enrollment.json"
+            handoff = Path(scratch) / "handoff.json"
+            handoff.write_text(json.dumps({"schema_version": 2, "node_id": node["node_id"], "pilot_host_id": node["host_id"],
+                "account_id": host.account, "region": host.region, "installation": host.name, "operation_id": "test-op",
+                "manifest_sha256": "a" * 64, "host": {"instance_id": instance},
+                "endpoint": {"mode": "public", "data_origin": "https://" + node["hostname"]},
+                "enrollment": {"build_digest": deployment["build_digest"]}}))
+            host.enroll(handoff)
+            self.assertEqual(events, ["enrollment-attestation", "enroll", "probe", "activate"])
+            host.install_options.assert_called_once_with(enrollment, 96)
+            self.assertTrue(host.cache.with_name("host-enrollment-n02.json").exists())
+            self.assertFalse(host.cache.exists())
+            host.enroll(handoff, verify_only=True)
+            self.assertEqual(events, ["enrollment-attestation", "enroll", "probe", "activate"])
+            host.instance.return_value["Tags"][1]["Value"] = "another-host"
+            with self.assertRaisesRegex(ValueError, "does not identify one pinned fleet node"):
+                host.enroll(handoff)
 
     def test_fleet_review_uses_the_versioned_summary_and_detects_any_bare_metal_node(self):
         self.mixed_launch()

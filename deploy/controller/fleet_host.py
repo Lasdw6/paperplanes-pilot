@@ -37,6 +37,15 @@ class NoRedirects(HTTPRedirectHandler):
         return None
 
 
+def node_hosted_trust(raw, node):
+    document = json.loads(raw)
+    if document['placement']['zone'] != node['zone']:
+        raise ValueError('fleet node zone differs from the pinned host trust')
+    document.update(host_id=node['host_id'], data_origin='https://' + node['hostname'], max_sandboxes=node['max_sandboxes'])
+    document['placement']['labels'] = dict(document['placement']['labels'], instance_type=node['instance_type'])
+    return json.dumps(document, ensure_ascii=False, separators=(',', ':'))
+
+
 def protected(path, limit=131_072, *, secret=False):
     target = Path(path)
     with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as stream:
@@ -207,6 +216,8 @@ class Host:
         tls.load_cert_chain(self.config['controller_cert'], self.config['controller_key'])
         opener = build_opener(NoRedirects(), ProxyHandler({}), HTTPSHandler(context=tls))
         body = {key: context[key] for key in ('operation_id', 'manifest_sha256', 'instance_id')}
+        if 'node_id' in context:
+            body['node_id'] = context['node_id']
         request = Request(url.geturl().rstrip('/') + '/v0/fleet/host', method='POST',
                           data=json.dumps(dict(body, action=action, **fields)).encode(),
                           headers={'Content-Type': 'application/json'})
@@ -253,7 +264,7 @@ class Host:
 
     def activation_message(self, context, challenge):
         revision = context['revision']
-        return '\n'.join(['paperplanes.fleet.activation.v2', self.gate['account_id'], self.gate['host_id'],
+        return '\n'.join(['paperplanes.fleet.activation.v2', self.gate['account_id'], context.get('pilot_host_id', self.gate['host_id']),
                           context['instance_id'], context['operation_id'], str(revision), challenge])
 
     def confirm_activation(self, context, host_key):
@@ -309,20 +320,41 @@ class Host:
         progress[step] = True
         write(path, progress)
 
+    def handoff_node(self, handoff, instance):
+        if self.deployment.get('contract_version') != 2:
+            if 'node_id' in handoff:
+                raise ValueError('a single-host installation cannot enroll a fleet node')
+            return None
+        from fleet_launch import ordered_nodes
+
+        tags = {tag['Key']: tag['Value'] for tag in instance['Tags']}
+        node = next((row for row in ordered_nodes(self.deployment) if row['node_id'] == handoff.get('node_id')), None)
+        if (handoff.get('schema_version') != 2 or not node or tags.get('PaperplanesNode') != node['node_id']
+                or tags.get('PaperplanesHost') != node['host_id'] or instance['ImageId'] != node['ami_id']
+                or instance['Placement']['AvailabilityZone'] != node['zone']):
+            raise ValueError('host handoff does not identify one pinned fleet node')
+        return node
+
     def enroll(self, handoff_path, verify_only=False):
         handoff_path = Path(handoff_path)
         handoff = read(handoff_path)
         operation_dir = handoff_path.parent
         instance_id = handoff['host']['instance_id']
         instance = self.instance(instance_id)
+        node = self.handoff_node(handoff, instance)
+        expected = node or self.deployment
+        host_id = node['host_id'] if node else self.gate['host_id']
+        cache = self.cache.with_name('host-enrollment-' + node['node_id'] + '.json') if node else self.cache
         market = 'spot' if instance.get('InstanceLifecycle') == 'spot' else 'on-demand'
         if (handoff['account_id'] != self.account or handoff['region'] != self.region or handoff['installation'] != self.name
-                or handoff['pilot_host_id'] != self.gate['host_id'] or instance['InstanceType'] != self.deployment['instance_type']
+                or handoff['pilot_host_id'] != host_id or instance['InstanceType'] != expected['instance_type']
                 or market != self.deployment['purchase']
                 or handoff['endpoint']['mode'] != self.deployment['endpoint']['mode']
                 or handoff['enrollment']['build_digest'] != self.deployment['build_digest']):
             raise ValueError('host handoff differs from the reviewed installation')
         trust, tls = self.trust()
+        if node:
+            trust = node_hosted_trust(trust, node)
         origin = json.loads(trust)['data_origin']
         if handoff['endpoint']['data_origin'] != origin or json.loads(trust)['placement']['zone'] != instance['Placement']['AvailabilityZone']:
             raise ValueError('host origin or zone differs from the pinned enrollment')
@@ -338,15 +370,15 @@ class Host:
             self.mark_verify_step(operation_dir, 'deployment')
         if bootstrap_path.exists():
             bootstrap_material = read(bootstrap_path)
-        elif progress.get('enrollment') and self.cache.exists():
-            bootstrap_material = read(self.cache)
+        elif progress.get('enrollment') and cache.exists():
+            bootstrap_material = read(cache)
             if any(bootstrap_material.get(field) != context[field]
                    for field in ('operation_id', 'manifest_sha256', 'instance_id')):
                 raise ValueError('no matching host installation to verify')
         else:
             # SSM registration needs a booted guest, network, and instance-profile credentials.
             # On Nitro bare metal that can take 20 minutes after EC2 reports running.
-            boot_wait = 1800 if self.deployment['virtualization'] == 'metal' else 600
+            boot_wait = 1800 if expected['virtualization'] == 'metal' else 600
             output = self.retry(lambda: self.ssm(instance_id, 'Bootstrap', 400), seconds=boot_wait)
             csr, footer, ssh_key = output.partition('-----END CERTIFICATE REQUEST-----\n')
             if not footer:
@@ -361,17 +393,20 @@ class Host:
                 nonce = self.retry(lambda: self.api('enrollment-nonce', context)['nonce'])
                 binding = {'account_id': self.gate['account_id'], 'attempt_id': self.gate['pilot_id'],
                            'operation_id': context['operation_id'], 'manifest_sha256': context['manifest_sha256'], 'nonce': nonce}
+                if node:
+                    binding.update(node_id=node['node_id'], host_id=node['host_id'],
+                                   csr_sha256=digest(bootstrap_material['csr']), trust_sha256=digest(trust))
                 attestation = self.retry(lambda: self.remote(instance_id, 'enrollment-attestation', key, binding))
                 enrollment = self.retry(lambda: self.api('enroll', context, authority_key=attestation['authority_public_key'],
                                                          csr_pem=bootstrap_material['csr'], enrollment_nonce=nonce,
                                                          host_enrollment_attestation=attestation, enrollment_sha256=digest(trust)))
             write(enrollment_path, enrollment)
         if not progress.get('enrollment'):
-            write(self.cache, {field: context[field] for field in ('operation_id', 'manifest_sha256', 'instance_id')} | {'host_key': key})
+            write(cache, {field: context[field] for field in ('operation_id', 'manifest_sha256', 'instance_id')} | {'host_key': key})
             self.mark_verify_step(operation_dir, 'enrollment')
         if not progress.get('install'):
             enrollment = read(enrollment_path)
-            options = self.install_options(enrollment)
+            options = self.install_options(enrollment, node['max_sandboxes']) if node else self.install_options(enrollment)
             bundle = {**probe, **options, 'enrollment': enrollment, 'trust': trust, 'trust_sha256': digest(trust), 'tls': tls}
             if 'release_signing_keys' in self.gate:
                 try:
@@ -382,17 +417,22 @@ class Host:
             if 'host_operations' in bundle and result.get('verified') is not True:
                 raise HostOperationsSetupError('host upgrades were not enabled')
             self.mark_verify_step(operation_dir, 'install')
-        if not progress.get('activation'):
+        if not node and not progress.get('activation'):
             self.confirm_activation(context, key)
             self.mark_verify_step(operation_dir, 'activation')
         self.retry(lambda: self.api('status', context)['verified'])
+        timings = None
         if not progress.get('smoke'):
             result = self.remote(instance_id, 'probe', key, probe)
             if result.get('verified') is not True:
                 raise ValueError('host readiness check failed')
             self.mark_verify_step(operation_dir, 'smoke')
             if not verify_only:
-                return {'handoff_seconds': round(time.monotonic() - started, 3), 'first_sandbox_seconds': result['seconds']}
+                timings = {'handoff_seconds': round(time.monotonic() - started, 3), 'first_sandbox_seconds': result['seconds']}
+        if node and not progress.get('activation'):
+            self.confirm_activation(context, key)
+            self.mark_verify_step(operation_dir, 'activation')
+        return timings
 
     def host_operations(self):
         # Use the controller's own pins (also used to verify the setup plan).
@@ -405,15 +445,15 @@ class Host:
                     for component, field in (('pilot', 'archive_sha256'), ('runtime', 'checksums_sha256'))
                 }}
 
-    def install_options(self, enrollment):
+    def install_options(self, enrollment, slots=None):
         gateway = 'wss://' + urlsplit(self.config['gateway_url']).netloc + '/pilot'
         ca = self.config.get('gateway_ca')
         if not ca:
-            return {'gateway': gateway, 'pilot_toml': self.pilot_config(enrollment['pilot_id'], gateway, '')}
-        return {'gateway': gateway, 'pilot_toml': self.pilot_config(enrollment['pilot_id'], gateway, 'ca_cert = "console-ca.pem"\n'),
+            return {'gateway': gateway, 'pilot_toml': self.pilot_config(enrollment['pilot_id'], gateway, '', slots)}
+        return {'gateway': gateway, 'pilot_toml': self.pilot_config(enrollment['pilot_id'], gateway, 'ca_cert = "console-ca.pem"\n', slots),
                 'console_ca': protected(ca)}
 
-    def pilot_config(self, pilot_id, gateway, ca):
+    def pilot_config(self, pilot_id, gateway, ca, slots=None):
         return f'''[identity]
 account_id = {json.dumps(self.gate['account_id'])}
 pilot_id = {json.dumps(pilot_id)}
@@ -430,7 +470,7 @@ admin_token_env = "PILOT_RUNTIME_ADMIN_TOKEN"
 [policy]
 allowed_ops = ["runtime.health", "runtime.sandboxes.list", "runtime.sandboxes.get", "runtime.sandboxes.create", "runtime.profiles.list", "pilot.info"]
 allowed_profiles = [{json.dumps(self.gate.get("profile_ref", "agent@1").split("@")[0])}]
-max_concurrent_sandboxes = {self.deployment["max_sandboxes"]}
+max_concurrent_sandboxes = {self.deployment["max_sandboxes"] if slots is None else slots}
 requests_per_minute = 60
 '''
 
