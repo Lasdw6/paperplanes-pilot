@@ -320,7 +320,10 @@ class Host:
                    for field in ('operation_id', 'manifest_sha256', 'instance_id')):
                 raise ValueError('no matching host installation to verify')
         else:
-            output = self.retry(lambda: self.ssm(instance_id, 'Bootstrap', 400), seconds=600)
+            # SSM registration needs a booted guest, network, and instance-profile credentials.
+            # On Nitro bare metal that can take 20 minutes after EC2 reports running.
+            boot_wait = 1800 if self.deployment['virtualization'] == 'metal' else 600
+            output = self.retry(lambda: self.ssm(instance_id, 'Bootstrap', 400), seconds=boot_wait)
             csr, footer, ssh_key = output.partition('-----END CERTIFICATE REQUEST-----\n')
             if not footer:
                 raise ValueError('host bootstrap did not return a CSR')

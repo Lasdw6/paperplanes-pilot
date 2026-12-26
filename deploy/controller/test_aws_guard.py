@@ -37,10 +37,10 @@ class AwsGuardTests(unittest.TestCase):
         self.plan = {"resource_changes": resources, "configuration": {"root_module": {"module_calls": {"host": {"module": module}}}}}
 
     def test_scaled_storage_is_bound_to_the_plan(self):
-        self.deployment.update(pin_agent_capacity=True, sandbox_volume_gib=401,
+        self.deployment.update(pin_agent_capacity=True, sandbox_volume_gib=801,
                                sandbox_volume_iops=9600, sandbox_volume_throughput=800)
         disk = {"device_name": "/dev/sdf", "volume_type": "gp3", "encrypted": True, "delete_on_termination": True,
-                "volume_size": 401, "iops": 9600, "throughput": 800}
+                "volume_size": 801, "iops": 9600, "throughput": 800}
         instance = self.plan["resource_changes"][-1]["change"]["after"]
         instance["ebs_block_device"] = [disk]
         check_plan(self.plan, self.deployment, self.limits)

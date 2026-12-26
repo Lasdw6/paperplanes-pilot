@@ -411,12 +411,13 @@ class Gate:
 
     def runtime(self, env, *args):
         output = {"stderr": subprocess.PIPE} if args[0] in {"apply-approved", "verify-empty"} else {}
+        metal_apply = args[0] == "apply-approved" and self.config["deployment"]["virtualization"] == "metal"
         script = Path(__file__).with_name("provisioner_summary.py") if (
             self.config.get("aws_guard") and args[0] == "summary") else "../deployment.py"
         with self.guarded_env(env) as scoped:
             try:
                 return run(*self.scoped_command(self.config.get("python", "python3"), script, "--profile", env["AWS_PROFILE"], *map(str, args)),
-                           cwd=self.root, env=scoped, **output)
+                           cwd=self.root, env=scoped, timeout=2700 if metal_apply else 1800, **output)
             except subprocess.CalledProcessError as error:
                 if args[0] == "apply-approved":
                     print(encoded({"operation_id": self.current["operation_id"],
@@ -599,9 +600,10 @@ class Gate:
         command = [self.config["host_helper"], action, str(path)]
         if self.config.get("bundled_module"):
             command.insert(0, self.config["python"])
-        result = json.loads(run(*command,
-                                **({"env": environment} if environment else {}),
-                                timeout=1800 if action in {"enroll-and-verify", "verify-enrollment"} else 900))
+        timeout = 900
+        if action in {"enroll-and-verify", "verify-enrollment"}:
+            timeout = 3600 if self.config["deployment"]["virtualization"] == "metal" else 1800
+        result = json.loads(run(*command, **({"env": environment} if environment else {}), timeout=timeout))
         if result.get("verified") is not True:
             if result.get("code") == HostOperationsSetupError.code:
                 raise HostOperationsSetupError("guided host operations setup failed")
@@ -609,7 +611,7 @@ class Gate:
         if action == "enroll-and-verify":
             timings = result.get("timings", {})
             names = {"handoff_seconds", "first_sandbox_seconds"}
-            if timings.keys() != names or any(type(value) not in {int, float} or not 0 <= value <= 1800 for value in timings.values()):
+            if timings.keys() != names or any(type(value) not in {int, float} or not 0 <= value <= timeout for value in timings.values()):
                 raise ValueError("host verification timings were missing or invalid")
             print(encoded({"operation_id": self.current["operation_id"], **timings}), flush=True)
 
