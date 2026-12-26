@@ -300,7 +300,8 @@ class Host:
         context = {**handoff, 'instance_id': instance_id, 'data_origin': origin}
         probe = {'operation_id': handoff['operation_id'], 'data_origin': origin,
                  'endpoint_mode': handoff['endpoint']['mode'], 'trust_ca': tls and tls['trust_ca'],
-                 'guest_egress': handoff.get('network', {}).get('guest_egress', 'runtime-profile')}
+                 'guest_egress': handoff.get('network', {}).get('guest_egress', 'runtime-profile'),
+                 'manifest_sha256': handoff['manifest_sha256']}
         started = time.monotonic()
         enrollment_path = operation_dir / 'enrollment-response.json'
         bootstrap_path = operation_dir / 'bootstrap.json'
@@ -355,23 +356,25 @@ class Host:
             self.confirm_activation(context, key)
             self.mark_verify_step(operation_dir, 'activation')
         self.retry(lambda: self.api('status', context)['verified'])
+        # Check the endpoint on every resume. Only the host-side canary
+        # result may be reused, and the host checks its plan and age.
+        if probe['endpoint_mode'] == 'public' and probe['guest_egress'] == 'internet':
+            # The listener returns 403 to the runtime's NAT address.
+            challenge = self.remote(instance_id, 'public-probe-start', key, probe)
+            try:
+                check_endpoint(probe, challenge=challenge)
+            finally:
+                self.remote(instance_id, 'public-probe-stop', key, challenge)
+            probe['public_probe_verified'] = True
+        result = self.remote(instance_id, 'probe', key, probe)
+        if result.get('verified') is not True:
+            if result.get('code') == SandboxInternetCheckError.code:
+                raise SandboxInternetCheckError('Sandbox networking did not match the approved setting.')
+            raise ValueError('host readiness check failed')
         if not progress.get('smoke'):
-            if probe['endpoint_mode'] == 'public' and probe['guest_egress'] == 'internet':
-                # The listener returns 403 to the runtime's NAT address.
-                challenge = self.remote(instance_id, 'public-probe-start', key, probe)
-                try:
-                    check_endpoint(probe, challenge=challenge)
-                finally:
-                    self.remote(instance_id, 'public-probe-stop', key, challenge)
-                probe['public_probe_verified'] = True
-            result = self.remote(instance_id, 'probe', key, probe)
-            if result.get('verified') is not True:
-                if result.get('code') == SandboxInternetCheckError.code:
-                    raise SandboxInternetCheckError('Sandbox networking did not match the approved setting.')
-                raise ValueError('host readiness check failed')
             self.mark_verify_step(operation_dir, 'smoke')
-            if not verify_only:
-                return {'handoff_seconds': round(time.monotonic() - started, 3), 'first_sandbox_seconds': result['seconds']}
+        if not verify_only:
+            return {'handoff_seconds': round(time.monotonic() - started, 3), 'first_sandbox_seconds': result['seconds']}
 
     def host_operations(self):
         # Use the controller's own pins (also used to verify the setup plan).

@@ -30,6 +30,7 @@ HOST_OPS = '/usr/local/sbin/paperplanes-host-ops'
 PILOT_VERSION = '0.1.0-alpha.10'
 PROBE_FILES = Path('/run/paperplanes-fleet-readiness')
 ENDPOINT_CHECK_SECONDS = 30
+CANARY_MAX_AGE_SECONDS = 120
 SANDBOX_INTERNET_FAILURE = 'sandbox_internet_check_failed'
 # These commands run inside the canary. Connecting to literal IPs tests TCP
 # independently of DNS and never sends an HTTP request to metadata.
@@ -422,6 +423,12 @@ def start_public_probe():
     return challenge
 
 
+def canary_current(outcome, mode, manifest):
+    checked = outcome.get('network_checked_at')
+    return (bool(manifest) and outcome.get('manifest_sha256') == manifest and outcome.get('network_mode') == mode
+            and type(checked) in (int, float) and 0 <= time.time() - checked <= CANARY_MAX_AGE_SECONDS)
+
+
 def smoke(document):
     operation = str(uuid.UUID(document['operation_id']))
     mode = document.get('guest_egress', 'runtime-profile')
@@ -433,12 +440,13 @@ def smoke(document):
     outcome = json.loads(marker.read_text()) if marker.exists() else None
     if outcome and outcome['operation_id'] != operation:
         raise ValueError('sandbox probe belongs to a different operation')
-    if not outcome or (outcome['cleaned'] and outcome.get('network_mode') != mode):
+    manifest = document['manifest_sha256']
+    if not outcome or (outcome['cleaned'] and not canary_current(outcome, mode, manifest)):
         generation = outcome.get('generation', 0) + 1 if outcome else 0
         outcome = {'operation_id': operation, 'generation': generation, 'cleaned': False}
         write(marker, json.dumps(outcome))
     started = time.monotonic()
-    if 'sandbox_id' not in outcome:
+    if not outcome['cleaned'] and 'sandbox_id' not in outcome:
         key = 'fleet-canary-' + operation
         if outcome['generation']:
             key += '-' + str(outcome['generation'])
@@ -462,7 +470,9 @@ def smoke(document):
             labels = existing.get('labels', {})
             if 'ppr.ignore' in labels or labels.get('ppr.fleet-canary') != operation:
                 raise ValueError('probe cleanup would touch a different or protected sandbox')
-            if 'network_mode' not in outcome:
+            if not canary_current(outcome, mode, manifest):
+                outcome.pop('network_checked_at', None)
+                write(marker, json.dumps(outcome))
                 try:
                     result = runtime('POST', f'sandboxes/{sandbox}/exec', 'operate',
                                      {'argv': ['python3', '-c', CANARY_NETWORK_PROBE, mode], 'timeout_ms': 24000})
@@ -472,12 +482,14 @@ def smoke(document):
                 else:
                     if result['exit_code'] == 0 and result['stdout'].strip() == 'paperplanes-fleet-ready':
                         outcome['network_mode'] = mode
+                        outcome['manifest_sha256'] = manifest
+                        outcome['network_checked_at'] = time.time()
                         outcome['seconds'] = round(time.monotonic() - started, 3)
                         write(marker, json.dumps(outcome))
             runtime('DELETE', f'sandboxes/{sandbox}')
             outcome['cleaned'] = True
             write(marker, json.dumps(outcome))
-    if outcome.get('network_mode') != mode:
+    if not canary_current(outcome, mode, manifest):
         return {'verified': False, 'code': SANDBOX_INTERNET_FAILURE}
     return {'verified': True, 'seconds': outcome['seconds']}
 

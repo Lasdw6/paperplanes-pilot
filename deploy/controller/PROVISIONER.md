@@ -65,7 +65,9 @@ requests from the host NAT IP. The controller verifies the public route from
 outside that NAT before the host runs the sandbox smoke check. The canary
 checks public DNS and TCP against independent public providers and probes
 the metadata address without sending an HTTP request. Pilot marks the server
-verified only when the results match the approved mode.
+verified only when the results match the approved mode. Resumed verification
+always rechecks the endpoint. It reuses the sandbox check only for the same
+approved plan and mode, for up to two minutes.
 
 An EC2 dry run confirms tag-scoped VPC authorization. EC2 offering and Service
 Quotas checks confirm the configured type and available regional vCPU quota.
