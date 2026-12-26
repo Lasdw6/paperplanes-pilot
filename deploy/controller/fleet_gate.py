@@ -122,6 +122,10 @@ class SandboxInternetOffNotPersistedError(ValueError):
     code = "sandbox_internet_off_not_persisted"
 
 
+class SandboxInternetOffNotSavedError(ValueError):
+    code = "sandbox_internet_off_not_saved"
+
+
 class HostOperationsSetupError(ValueError):
     code = "host_operations_setup_failed"
 
@@ -618,7 +622,7 @@ class Gate:
         command = [self.config["host_helper"], action, str(path)]
         if self.config.get("bundled_module"):
             command.insert(0, self.config["python"])
-        timeout = {"enroll-and-verify": 1800, "verify-enrollment": 1800, "internet-apply": 600, "internet-close": 45}.get(action, 900)
+        timeout = {"enroll-and-verify": 1800, "verify-enrollment": 1800, "internet-apply": 600, "internet-close": 10}.get(action, 900)
         result = json.loads(run(*command, **({"env": environment} if environment else {}), timeout=timeout))
         if action == "internet-close" and result.get("superseded") is True:
             return result
@@ -629,6 +633,8 @@ class Gate:
                 raise SandboxInternetCheckError("Sandbox networking did not match the approved setting.")
             if result.get("code") == SandboxInternetOffNotPersistedError.code:
                 raise SandboxInternetOffNotPersistedError("Sandbox internet is off but could not be saved.")
+            if result.get("code") == SandboxInternetOffNotSavedError.code:
+                raise SandboxInternetOffNotSavedError("Sandbox internet is off but the setting was not saved.")
             raise ValueError("host verification did not succeed")
         if action == "enroll-and-verify":
             timings = result.get("timings", {})
@@ -754,16 +760,35 @@ class Gate:
             work.update(phase="recovery_required", reason=error.code, done=True)
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             work.update(phase="recovery_required")
-            if isinstance(error, SandboxInternetOffNotPersistedError):
+            self.log_internet_failure(work, "internet-apply", error)
+            if isinstance(error, (SandboxInternetOffNotPersistedError, SandboxInternetOffNotSavedError)):
                 work["reason"] = error.code
         write(journal, work)
         self.emit(frame, work["phase"], reason=work.get("reason"))
         return True
 
+    @staticmethod
+    def log_internet_failure(work, action, error):
+        print(encoded({"operation_id": work["operation_id"], "action": action,
+                       "failure": type(error).__name__}), flush=True)
+
+    def stop_internet_recovery(self):
+        # One manager owns one runtime host. An empty teardown has already
+        # verified that this host and its resources are gone.
+        for journal in self.private.glob("*/internet-work.json"):
+            work = read(journal)
+            if not work.get("done"):
+                write(journal, {**work, "done": True})
+
     def recover_internet(self):
         if self.config.get("sandbox_internet_toggle") is not True:
             return
+        if getattr(self, "current", None) and self.current["phase"] == "empty":
+            self.stop_internet_recovery()
+            return
         for journal in self.private.glob("*/internet-work.json"):
+            if hasattr(self, "inbox") and next(self.inbox.glob("*.json"), None) is not None:
+                return
             work = read(journal)
             if work.get("done") or work["after"] > time.time():
                 self.publish_internet_work(work)
@@ -782,9 +807,11 @@ class Gate:
                     work.pop("reason", None)
                 else:
                     work.update(phase="recovery_required", reason="sandbox_internet_closed", done=True)
-            except SandboxInternetOffNotPersistedError as error:
+            except (SandboxInternetOffNotPersistedError, SandboxInternetOffNotSavedError) as error:
+                self.log_internet_failure(work, "internet-close", error)
                 work.update(phase="recovery_required", reason=error.code)
-            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                self.log_internet_failure(work, "internet-close", error)
                 # The previous kernel-Off warning still applies without a new receipt.
                 work["phase"] = "recovery_required"
             write(journal, work)
@@ -1325,6 +1352,8 @@ class Gate:
                 return self.defer_completion(frame, operation, "teardown-complete", error, "host_revocation_unconfirmed")
         (operation / "teardown-complete-retry.json").unlink(missing_ok=True)
         self.emit(frame, "empty", inventory_verified=True)
+        if self.config.get("sandbox_internet_toggle") is True:
+            self.stop_internet_recovery()
         return True
 
     def reconcile(self, frame, operation):

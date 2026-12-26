@@ -19,7 +19,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
-from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, SandboxInternetCheckError, SandboxInternetOffNotPersistedError, digest, read, run, write
+from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, SandboxInternetCheckError, SandboxInternetOffNotPersistedError, SandboxInternetOffNotSavedError, digest, read, run, write
 from aws_guard import AwsGuard, remaining_request_time
 from managed_dns import check_delegation, zone_report
 from fleet_host_remote import check_endpoint
@@ -412,23 +412,22 @@ class Host:
 
     def close_internet(self, path):
         _, _, instance, key, payload = self.internet_target(path)
-        result = self.remote(instance, 'internet-close', key, payload, timeout=35)
+        result = self.remote(instance, 'internet-close', key, payload, timeout=8)
         return result if result.get('superseded') is True else require_internet_result(result)
 
     def apply_internet(self, path):
         request, handoff, instance, key, payload = self.internet_target(path)
         if not request['enabled']:
-            require_internet_result(self.remote(instance, 'internet-close', key, payload, timeout=35))
-        elif self.instance(instance).get('State', {}).get('Name') != 'running':
+            return require_internet_result(self.remote(instance, 'internet-close', key, payload, timeout=35))
+        if self.instance(instance).get('State', {}).get('Name') != 'running':
             raise ValueError('managed sandbox internet host is not running')
         trust, tls = self.trust()
         origin = json.loads(trust)['data_origin']
         if handoff['endpoint']['data_origin'] != origin:
             raise ValueError('managed sandbox internet endpoint changed')
         payload.update(endpoint_mode=handoff['endpoint']['mode'], trust_ca=tls and tls['trust_ca'], data_origin=origin)
-        if request['enabled']:
-            payload['guest_egress'] = 'internet'
-        return self.probe(instance, key, payload, action='internet-apply' if request['enabled'] else 'probe')
+        payload['guest_egress'] = 'internet'
+        return self.probe(instance, key, payload, action='internet-apply')
 
     def host_operations(self):
         # Use the controller's own pins (also used to verify the setup plan).
@@ -538,6 +537,8 @@ def require_internet_result(result):
     if result.get('verified') is not True:
         if result.get('code') == SandboxInternetOffNotPersistedError.code:
             raise SandboxInternetOffNotPersistedError('Sandbox internet is off but could not be saved.')
+        if result.get('code') == SandboxInternetOffNotSavedError.code:
+            raise SandboxInternetOffNotSavedError('Sandbox internet is off but the setting was not saved.')
         if result.get('code') == SandboxInternetCheckError.code:
             raise SandboxInternetCheckError('Sandbox networking did not match the approved setting.')
         raise ValueError('host readiness check failed')
@@ -570,7 +571,8 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (HostOperationsSetupError, SandboxInternetCheckError, SandboxInternetOffNotPersistedError) as error:
+    except (HostOperationsSetupError, SandboxInternetCheckError, SandboxInternetOffNotPersistedError,
+            SandboxInternetOffNotSavedError) as error:
         print(json.dumps({'verified': False, 'code': error.code}))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         sys.exit('Fleet host handoff failed')

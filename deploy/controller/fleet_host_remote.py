@@ -498,6 +498,8 @@ INTERNET_CONTROL = '/usr/local/sbin/paperplanes-sandbox-internet'
 INTERNET_LOCK = Path('/run/paperplanes-internet-operation.lock')
 INTERNET_VOLATILE = Path('/run/paperplanes-internet-operation.json')
 INTERNET_RECEIPT = ROOT / 'internet-operation.json'
+INTERNET_MODE = ROOT.parent / 'sandbox-internet'
+INTERNET_OFF_NOT_SAVED = 'sandbox_internet_off_not_saved'
 INTERNET_OFF_NOT_PERSISTED = 'sandbox_internet_off_not_persisted'
 # The runtime returns 3 only after it has verified kernel Off with a stale On record.
 INTERNET_OFF_NOT_PERSISTED_EXIT = 3
@@ -507,9 +509,18 @@ def close_internet():
     try:
         command(INTERNET_CONTROL, 'close')
     except subprocess.CalledProcessError as error:
-        if error.returncode != INTERNET_OFF_NOT_PERSISTED_EXIT:
+        if error.returncode == INTERNET_OFF_NOT_PERSISTED_EXIT:
+            return {'verified': False, 'code': INTERNET_OFF_NOT_PERSISTED}
+        if error.returncode != 1:
             raise
-        return {'verified': False, 'code': INTERNET_OFF_NOT_PERSISTED}
+        command(INTERNET_CONTROL, 'confirm', 'off')
+        try:
+            mode = INTERNET_MODE.read_text().strip()
+        except FileNotFoundError:
+            mode = 'off'
+        if mode != 'off':
+            raise
+        return {'verified': False, 'code': INTERNET_OFF_NOT_SAVED}
     return {'verified': True}
 
 

@@ -138,6 +138,7 @@ enum RecoveryReason {
     HostRevocationUnconfirmed,
     SandboxInternetCheckFailed,
     SandboxInternetOffNotPersisted,
+    SandboxInternetOffNotSaved,
     SandboxInternetClosed,
     HostOperationsSetupFailed,
 }
@@ -671,6 +672,7 @@ mod tests {
         let path = dir.path().join("progress.json");
         for reason in [
             "sandbox_internet_off_not_persisted",
+            "sandbox_internet_off_not_saved",
             "sandbox_internet_closed",
         ] {
             let progress = json!({
