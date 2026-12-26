@@ -137,6 +137,8 @@ enum RecoveryReason {
     VerifyEmptyInconclusive,
     HostRevocationUnconfirmed,
     SandboxInternetCheckFailed,
+    SandboxInternetOffNotPersisted,
+    SandboxInternetClosed,
     HostOperationsSetupFailed,
 }
 
@@ -661,6 +663,26 @@ mod tests {
         progress["reason"] = json!("verify_empty_inconclusive");
         fs::write(&path, progress.to_string()).unwrap();
         assert!(read_progress(&path).is_none());
+    }
+
+    #[test]
+    fn keeps_internet_close_outcomes_on_settings_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        for reason in [
+            "sandbox_internet_off_not_persisted",
+            "sandbox_internet_closed",
+        ] {
+            let progress = json!({
+                "operation_id": Uuid::new_v4(),
+                "revision_sha256": "a".repeat(64),
+                "sequence": 3,
+                "phase": "recovery_required",
+                "reason": reason,
+            });
+            fs::write(&path, progress.to_string()).unwrap();
+            assert!(read_progress(&path).is_some(), "{reason}");
+        }
     }
 
     #[test]

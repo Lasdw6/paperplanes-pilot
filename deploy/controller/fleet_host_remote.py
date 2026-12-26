@@ -495,7 +495,49 @@ def smoke(document):
 
 
 INTERNET_CONTROL = '/usr/local/sbin/paperplanes-sandbox-internet'
-INTERNET_STATE = Path('/var/lib/paperplanes-bootstrap/sandbox-internet')
+INTERNET_LOCK = Path('/run/paperplanes-internet-operation.lock')
+INTERNET_VOLATILE = Path('/run/paperplanes-internet-operation.json')
+INTERNET_RECEIPT = ROOT / 'internet-operation.json'
+INTERNET_OFF_NOT_PERSISTED = 'sandbox_internet_off_not_persisted'
+# The runtime returns 3 only after it has verified kernel Off with a stale On record.
+INTERNET_OFF_NOT_PERSISTED_EXIT = 3
+
+
+def close_internet():
+    try:
+        command(INTERNET_CONTROL, 'close')
+    except subprocess.CalledProcessError as error:
+        if error.returncode != INTERNET_OFF_NOT_PERSISTED_EXIT:
+            raise
+        return {'verified': False, 'code': INTERNET_OFF_NOT_PERSISTED}
+    return {'verified': True}
+
+
+def internet_receipt():
+    receipts = []
+    for path in (INTERNET_RECEIPT, INTERNET_VOLATILE):
+        try:
+            receipts.append(json.loads(path.read_text()))
+        except FileNotFoundError:
+            pass
+    # A terminal receipt wins over a pending receipt of the same generation.
+    # A volatile close can be newer than a durable confirmation.
+    states = {'pending': 0, 'confirmed': 1, 'closed': 2}
+    return max(receipts, key=lambda receipt: (receipt['generation'], states[receipt['state']]), default=None)
+
+
+def record_internet(intent, state, *, durable=False):
+    content = json.dumps({**intent, 'state': state})
+    if state != 'confirmed':
+        write(INTERNET_VOLATILE, content)
+    if durable:
+        write(INTERNET_RECEIPT, content)
+        fd = os.open(INTERNET_RECEIPT.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
 
 
 def internet_requirements(document):
@@ -519,51 +561,79 @@ def internet_requirements(document):
         raise ValueError('public endpoint guard is not active')
 
 
-def change_internet(document):
+def change_internet(document, intent=None):
     target = {'internet': 'on', 'runtime-profile': 'off'}[document['guest_egress']]
-    previous = INTERNET_STATE.read_text().strip() if INTERNET_STATE.exists() else 'off'
-    if previous not in {'on', 'off'} or document.get('managed_guest_egress') is not True:
+    if document.get('managed_guest_egress') is not True:
         raise ValueError('managed sandbox internet unavailable')
     if target == 'off':
-        command(INTERNET_CONTROL, 'close')
-        return smoke(document)
+        closed = close_internet()
+        if intent is not None:
+            record_internet(intent, 'closed', durable=closed['verified'])
+        return smoke(document) if closed['verified'] else closed
 
-    # Validate the permanent restrictions before installing temporary access.
-    # The kernel stops forwarding on lease expiry even if this process dies.
-    internet_requirements(document)
     expires = document.get('expires_at_ms')
     deadline = '' if expires is None else str(expires)
+    committed = False
+    result = {'verified': False, 'code': SANDBOX_INTERNET_FAILURE}
     try:
-        command(INTERNET_CONTROL, 'trial', deadline)
-        result = smoke(document)
-        if result.get('verified') is True:
-            command(INTERNET_CONTROL, 'commit', 'on', deadline)
-        elif previous == 'on':
-            # A retry may find a committed On after the previous reply was lost.
-            # The canary error alone cannot prove that forwarding is closed.
-            return {'verified': False}
-        return result
+        if expires is None or type(expires) is int and expires > time.time() * 1000:
+            if intent is not None:
+                record_internet(intent, 'pending', durable=True)
+            internet_requirements(document)
+            command(INTERNET_CONTROL, 'trial', deadline)
+            result = smoke(document)
+            if result.get('verified') is True:
+                command(INTERNET_CONTROL, 'commit', 'on', deadline)
+                command(INTERNET_CONTROL, 'confirm', 'on')
+                if intent is not None:
+                    record_internet(intent, 'confirmed', durable=True)
+                committed = True
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        result = {'verified': False, 'code': SANDBOX_INTERNET_FAILURE}
     finally:
-        if not INTERNET_STATE.exists() or INTERNET_STATE.read_text().strip() != 'on':
-            # This must succeed before a failed On can report the closed state.
-            command(INTERNET_CONTROL, 'close')
+        if not committed:
+            closed = close_internet()
+            if intent is not None:
+                record_internet(intent, 'closed', durable=closed['verified'])
+            if not closed['verified']:
+                result = closed
+    return result
 
 
 def locked_internet_action(action, document):
     import fcntl
 
-    with (ROOT / 'internet-operation.lock').open('a') as lock:
+    if document.get('managed_guest_egress') is not True or (action == 'internet-close'
+            and document.get('guest_egress') != 'runtime-profile'):
+        raise ValueError('expected a managed internet operation')
+    generation = document.get('generation')
+    intent = None
+    if generation is not None:
+        if type(generation) is not int or generation < 1:
+            raise ValueError('invalid internet operation generation')
+        intent = {'generation': generation, 'operation_id': str(uuid.UUID(document['operation_id']))}
+
+    with INTERNET_LOCK.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if action == 'internet-apply':
-            expires = document.get('expires_at_ms')
-            if (document.get('guest_egress') == 'internet' and expires is not None
-                    and (type(expires) is not int or expires <= time.time() * 1000)):
-                raise ValueError('sandbox internet approval expired before reaching the host')
-            return change_internet(document)
-        if document.get('managed_guest_egress') is not True or document.get('guest_egress') != 'runtime-profile':
-            raise ValueError('expected a managed Off operation')
-        command(INTERNET_CONTROL, 'close')
-        return {'verified': True}
+        latest = internet_receipt()
+        if latest is not None and (intent is None or generation < latest['generation']):
+            return {'verified': False, 'superseded': True}
+        same = latest is not None and generation == latest['generation']
+        if same and intent['operation_id'] != latest['operation_id']:
+            raise ValueError('internet generation belongs to another operation')
+        if same and latest['state'] == 'confirmed':
+            # The receipt protects a confirmed approval from rollback. The
+            # live firewall still has to agree before reporting On again.
+            command(INTERNET_CONTROL, 'confirm', 'on')
+            return {'verified': True, 'confirmed_on': True}
+        if action == 'internet-close' or same and latest['state'] == 'closed':
+            result = close_internet()
+            if intent is not None:
+                record_internet(intent, 'closed', durable=result['verified'])
+            if action == 'internet-apply' and result['verified']:
+                return {'verified': False, 'code': SANDBOX_INTERNET_FAILURE}
+            return result
+        return change_internet(document, intent)
 
 
 def main():

@@ -8,10 +8,23 @@ from pathlib import Path
 from unittest.mock import Mock, call, patch
 
 import fleet_host_remote
-from fleet_gate import Gate, digest, encoded, read, write
+from fleet_gate import Gate, SandboxInternetOffNotPersistedError, digest, encoded, read, write
 
 
 class InternetSettingsTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.path = Path(temporary.name)
+        for name, value in {
+            'INTERNET_LOCK': self.path / 'internet-operation.lock',
+            'INTERNET_VOLATILE': self.path / 'volatile.json',
+            'INTERNET_RECEIPT': self.path / 'receipt.json',
+        }.items():
+            patcher = patch.object(fleet_host_remote, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
     def test_gate_binds_the_host_and_requires_approval_before_applying(self):
         with tempfile.TemporaryDirectory() as root:
             gate = Gate.__new__(Gate)
@@ -63,7 +76,6 @@ class InternetSettingsTests(unittest.TestCase):
 
     def test_enabling_checks_guard_and_rolls_back_on_canary_failure(self):
         with tempfile.TemporaryDirectory() as root, \
-                patch.object(fleet_host_remote, 'INTERNET_STATE', Path(root) / 'mode'), \
                 patch.object(fleet_host_remote, 'command', return_value='') as command, \
                 patch.object(fleet_host_remote, 'internet_requirements') as check, \
                 patch.object(fleet_host_remote, 'smoke', return_value={
@@ -89,38 +101,140 @@ class InternetSettingsTests(unittest.TestCase):
             check.side_effect = subprocess.CalledProcessError(1, 'firewall')
             command.reset_mock()
             smoke.reset_mock()
-            with self.assertRaises(subprocess.CalledProcessError):
-                fleet_host_remote.change_internet(document)
-            command.assert_not_called()
+            self.assertEqual(fleet_host_remote.change_internet(document), {
+                'verified': False, 'code': fleet_host_remote.SANDBOX_INTERNET_FAILURE,
+            })
+            command.assert_called_once_with(control, 'close')
             smoke.assert_not_called()
 
-    def test_host_rejects_expired_and_overlapping_operations(self):
+    def test_host_closes_expired_approvals_and_serializes_concurrent_changes(self):
         import fcntl
 
-        with tempfile.TemporaryDirectory() as root, \
-                patch.object(fleet_host_remote, 'ROOT', Path(root)), \
-                patch.object(fleet_host_remote, 'change_internet') as apply, \
+        off = {'guest_egress': 'runtime-profile', 'managed_guest_egress': True, 'expires_at_ms': 1}
+        on = {**off, 'guest_egress': 'internet'}
+        with patch.object(fleet_host_remote, 'internet_requirements') as guard, \
                 patch.object(fleet_host_remote, 'command') as command:
-            off = {'guest_egress': 'runtime-profile', 'managed_guest_egress': True, 'expires_at_ms': 1}
-            on = {**off, 'guest_egress': 'internet'}
-            with self.assertRaises(ValueError):
-                fleet_host_remote.locked_internet_action('internet-apply', on)
-            with (Path(root) / 'internet-operation.lock').open('a') as other:
+            self.assertEqual(fleet_host_remote.locked_internet_action('internet-apply', on), {
+                'verified': False, 'code': fleet_host_remote.SANDBOX_INTERNET_FAILURE,
+            })
+            guard.assert_not_called()
+            command.assert_called_once_with(fleet_host_remote.INTERNET_CONTROL, 'close')
+            with fleet_host_remote.INTERNET_LOCK.open('a') as other:
                 fcntl.flock(other, fcntl.LOCK_EX)
                 with self.assertRaises(BlockingIOError):
-                    fleet_host_remote.locked_internet_action('internet-apply', off)
-            apply.assert_not_called()
-            self.assertEqual(fleet_host_remote.locked_internet_action('internet-close', off), {'verified': True})
+                    fleet_host_remote.locked_internet_action('internet-close', off)
+
+    def test_off_can_replace_an_on_waiting_for_approval(self):
+        source = str(uuid.uuid4())
+        prior = {"phase": "prepared", "manifest": encoded({
+            "format": "paperplanes.sandbox-internet.v1", "enabled": True, "source_operation": source,
+            "expires_at_ms": int(time.time() * 1000) + 100_000,
+        })}
+        gate = Gate.__new__(Gate)
+        change = lambda enabled: {"command": {"action": "apply", "revision_json": encoded({
+            "sandbox_internet_change": {"source_operation": source, "enabled": enabled},
+        })}}
+        self.assertTrue(gate.busy_for_prepare(prior, change(True)))
+        self.assertFalse(gate.busy_for_prepare(prior, change(False)))
+
+    def test_read_only_root_still_closes_and_reports_the_runtime_exit_code(self):
+        off = {'guest_egress': 'runtime-profile', 'managed_guest_egress': True,
+               'operation_id': str(uuid.uuid4()), 'generation': 1}
+        original = fleet_host_remote.write
+
+        def write_if_writable(path, contents):
+            if path == fleet_host_remote.INTERNET_RECEIPT:
+                raise OSError('read-only root')
+            original(path, contents)
+
+        error = subprocess.CalledProcessError(3, 'close')
+        with patch.object(fleet_host_remote, 'write', side_effect=write_if_writable), \
+                patch.object(fleet_host_remote, 'command', side_effect=error) as command:
+            self.assertEqual(fleet_host_remote.locked_internet_action('internet-close', off), {
+                'verified': False, 'code': 'sandbox_internet_off_not_persisted',
+            })
             command.assert_called_once_with(fleet_host_remote.INTERNET_CONTROL, 'close')
-            fleet_host_remote.locked_internet_action('internet-apply', off)
-            apply.assert_called_once_with(off)
+
+    def test_only_a_confirmed_commit_survives_recovery_and_fences_old_closes(self):
+        on = {'guest_egress': 'internet', 'managed_guest_egress': True,
+              'operation_id': str(uuid.uuid4()), 'generation': 2}
+        close = {**on, 'guest_egress': 'runtime-profile'}
+        control = fleet_host_remote.INTERNET_CONTROL
+        with patch.object(fleet_host_remote, 'internet_requirements'), \
+                patch.object(fleet_host_remote, 'smoke', return_value={'verified': True}), \
+                patch.object(fleet_host_remote, 'command') as command:
+            command.side_effect = ['', '', subprocess.CalledProcessError(1, 'confirm'), '']
+            self.assertFalse(fleet_host_remote.locked_internet_action('internet-apply', on)['verified'])
+            self.assertEqual(command.mock_calls, [
+                call(control, 'trial', ''), call(control, 'commit', 'on', ''),
+                call(control, 'confirm', 'on'), call(control, 'close'),
+            ])
+            newer = {**on, 'operation_id': str(uuid.uuid4()), 'generation': 3}
+            command.reset_mock(side_effect=True)
+            self.assertTrue(fleet_host_remote.locked_internet_action('internet-apply', newer)['verified'])
+            self.assertEqual(command.mock_calls, [
+                call(control, 'trial', ''), call(control, 'commit', 'on', ''), call(control, 'confirm', 'on'),
+            ])
+            fleet_host_remote.INTERNET_VOLATILE.unlink()
+            command.reset_mock()
+            self.assertEqual(fleet_host_remote.locked_internet_action('internet-close', close),
+                             {'verified': False, 'superseded': True})
+            command.assert_not_called()
+            rollback = {**newer, 'guest_egress': 'runtime-profile'}
+            self.assertEqual(fleet_host_remote.locked_internet_action('internet-close', rollback),
+                             {'verified': True, 'confirmed_on': True})
+            command.assert_called_once_with(control, 'confirm', 'on')
+            command.reset_mock()
+            command.side_effect = subprocess.CalledProcessError(1, 'confirm')
+            with self.assertRaises(subprocess.CalledProcessError):
+                fleet_host_remote.locked_internet_action('internet-close', rollback)
+            command.assert_called_once_with(control, 'confirm', 'on')
+            command.reset_mock(side_effect=True)
+            retry = {**newer, 'operation_id': str(uuid.uuid4()), 'generation': 4}
+            with patch.object(fleet_host_remote, 'smoke', return_value={
+                    'verified': False, 'code': fleet_host_remote.SANDBOX_INTERNET_FAILURE}):
+                self.assertFalse(fleet_host_remote.locked_internet_action('internet-apply', retry)['verified'])
+            self.assertEqual(command.mock_calls, [call(control, 'trial', ''), call(control, 'close')])
+
+    def test_recovery_survives_manager_restart_and_retries_until_off_is_saved(self):
+        source, operation = (self.path / str(uuid.uuid4()) for _ in range(2))
+        source.mkdir()
+        operation.mkdir()
+        frame = {'operation_id': operation.name, 'revision_sha256': 'a' * 64}
+        exact = encoded({**frame, 'host_id': 'fixture', 'source_operation': source.name, 'enabled': True})
+        write(operation / 'internet-dispatch.json', digest(exact))
+        config = {'host_id': 'fixture', 'sandbox_internet_toggle': True}
+        gate = Gate.__new__(Gate)
+        gate.private = self.path
+        gate.config = config
+        gate.emit = Mock()
+        gate.hook = Mock(side_effect=TimeoutError)
+        gate.apply_internet(frame, operation, exact)
+        pending = source / 'internet-work.json'
+        self.assertFalse(read(pending).get('done', False))
+
+        restarted = Gate.__new__(Gate)
+        restarted.private = self.path
+        restarted.config = config
+        restarted.current = {**frame, 'phase': 'recovery_required'}
+        restarted.emit = Mock()
+        restarted.hook = Mock(side_effect=[SandboxInternetOffNotPersistedError('persistence'), {'verified': True}])
+        with patch('fleet_gate.time.time', return_value=1000):
+            restarted.recover_internet()
+            self.assertEqual(read(pending)['reason'], 'sandbox_internet_off_not_persisted')
+            restarted.recover_internet()
+        restarted.hook.assert_called_once_with('internet-close', operation / 'internet-request.json')
+        with patch('fleet_gate.time.time', return_value=1010):
+            restarted.recover_internet()
+            self.assertTrue(read(pending)['done'])
+            self.assertEqual(read(pending)['reason'], 'sandbox_internet_closed')
+            restarted.recover_internet()
+        self.assertEqual(restarted.hook.call_count, 2)
 
     def test_disabling_closes_and_stays_closed_if_canary_is_unavailable(self):
         with tempfile.TemporaryDirectory() as root, \
-                patch.object(fleet_host_remote, 'INTERNET_STATE', Path(root) / 'mode'), \
                 patch.object(fleet_host_remote, 'command', return_value='') as command, \
                 patch.object(fleet_host_remote, 'smoke', side_effect=TimeoutError):
-            fleet_host_remote.INTERNET_STATE.write_text('on')
             with self.assertRaises(TimeoutError):
                 fleet_host_remote.change_internet({'guest_egress': 'runtime-profile', 'managed_guest_egress': True})
             command.assert_called_once_with(fleet_host_remote.INTERNET_CONTROL, 'close')

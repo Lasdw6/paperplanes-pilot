@@ -14,11 +14,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
-from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, SandboxInternetCheckError, digest, read, run, write
+from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, SandboxInternetCheckError, SandboxInternetOffNotPersistedError, digest, read, run, write
 from aws_guard import AwsGuard, remaining_request_time
 from managed_dns import check_delegation, zone_report
 from fleet_host_remote import check_endpoint
@@ -214,7 +215,7 @@ class Host:
             time.sleep(2)
         raise TimeoutError('host SSM setup timed out')
 
-    def remote(self, instance_id, action, host_key, payload=None):
+    def remote(self, instance_id, action, host_key, payload=None, *, timeout=300):
         if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/=]{40,120}', host_key):
             raise ValueError('invalid host SSH key')
         proxy = shlex.join([self.gate['python'], str(Path(__file__).with_name('ssm_transport.py')), '%h']
@@ -229,7 +230,7 @@ class Host:
                                   '-o', 'UserKnownHostsFile=' + known.name, '-o', 'ProxyCommand=' + proxy,
                                   '-i', self.config['ssh_key'], 'ubuntu@' + instance_id, remote,
                                   env={**self.env, 'PPR_FLEET_CALLER': os.environ.get('PPR_FLEET_CALLER', 'controller')},
-                                  data=json.dumps(payload or {}), timeout=300))
+                                  data=json.dumps(payload or {}), timeout=timeout))
 
     def activation_message(self, context, challenge):
         revision = context['revision']
@@ -386,39 +387,48 @@ class Host:
                 self.remote(instance_id, 'public-probe-stop', key, challenge)
             probe['public_probe_verified'] = True
         result = self.remote(instance_id, action, key, probe)
-        if result.get('verified') is not True:
-            if result.get('code') == SandboxInternetCheckError.code:
-                raise SandboxInternetCheckError('Sandbox networking did not match the approved setting.')
-            raise ValueError('host readiness check failed')
-        return result
+        return require_internet_result(result)
 
     def internet_probe(self, instance_id, key, probe):
         if probe['guest_egress'] == 'runtime-profile':
             # Close forwarding before endpoint checks. A broken data endpoint
             # can stop verification, but should never stop us closing access.
-            self.remote(instance_id, 'internet-close', key, probe)
+            require_internet_result(self.remote(instance_id, 'internet-close', key, probe))
         return self.probe(instance_id, key, probe, action='internet-apply')
 
-    def apply_internet(self, path):
+    def internet_target(self, path):
         request = read(Path(path))
-        source = request['source_operation']
+        source = str(uuid.UUID(request['source_operation']))
         handoff = read(STATE / 'private' / source / 'handoff.json')
         instance_id = handoff['host']['instance_id']
-        instance = self.instance(instance_id)
         enrolled = self.matching_enrollment(instance_id)
-        trust, tls = self.trust()
-        origin = json.loads(trust)['data_origin']
-        if (not enrolled or enrolled['operation_id'] != source or instance.get('State', {}).get('Name') != 'running'
+        if (not enrolled or enrolled['operation_id'] != source or not INSTANCE_ID.fullmatch(instance_id)
                 or handoff['pilot_host_id'] != self.gate['host_id']
-                or handoff['endpoint']['data_origin'] != origin
                 or handoff['network'].get('managed_guest_egress') is not True):
             raise ValueError('managed sandbox internet does not match this installation')
-        self.internet_probe(instance_id, enrolled['host_key'], {
-            'operation_id': request['operation_id'], 'manifest_sha256': request['manifest_sha256'],
-            'expires_at_ms': request['expires_at_ms'],
-            'endpoint_mode': handoff['endpoint']['mode'], 'trust_ca': tls and tls['trust_ca'], 'data_origin': origin,
-            'guest_egress': 'internet' if request['enabled'] else 'runtime-profile', 'managed_guest_egress': True,
-        })
+        payload = {key: request[key] for key in ('operation_id', 'manifest_sha256', 'expires_at_ms', 'generation')}
+        payload.update(guest_egress='runtime-profile', managed_guest_egress=True)
+        return request, handoff, instance_id, enrolled['host_key'], payload
+
+    def close_internet(self, path):
+        _, _, instance, key, payload = self.internet_target(path)
+        result = self.remote(instance, 'internet-close', key, payload, timeout=35)
+        return result if result.get('superseded') is True else require_internet_result(result)
+
+    def apply_internet(self, path):
+        request, handoff, instance, key, payload = self.internet_target(path)
+        if not request['enabled']:
+            require_internet_result(self.remote(instance, 'internet-close', key, payload, timeout=35))
+        elif self.instance(instance).get('State', {}).get('Name') != 'running':
+            raise ValueError('managed sandbox internet host is not running')
+        trust, tls = self.trust()
+        origin = json.loads(trust)['data_origin']
+        if handoff['endpoint']['data_origin'] != origin:
+            raise ValueError('managed sandbox internet endpoint changed')
+        payload.update(endpoint_mode=handoff['endpoint']['mode'], trust_ca=tls and tls['trust_ca'], data_origin=origin)
+        if request['enabled']:
+            payload['guest_egress'] = 'internet'
+        return self.probe(instance, key, payload, action='internet-apply' if request['enabled'] else 'probe')
 
     def host_operations(self):
         # Use the controller's own pins (also used to verify the setup plan).
@@ -524,6 +534,16 @@ requests_per_minute = 60
             self.cache.unlink(missing_ok=True)
 
 
+def require_internet_result(result):
+    if result.get('verified') is not True:
+        if result.get('code') == SandboxInternetOffNotPersistedError.code:
+            raise SandboxInternetOffNotPersistedError('Sandbox internet is off but could not be saved.')
+        if result.get('code') == SandboxInternetCheckError.code:
+            raise SandboxInternetCheckError('Sandbox networking did not match the approved setting.')
+        raise ValueError('host readiness check failed')
+    return result
+
+
 def main():
     os.umask(0o077)
     action, path = sys.argv[1:]
@@ -533,8 +553,9 @@ def main():
         host.preflight(read(Path(path)))
     elif action in {'enroll-and-verify', 'verify-enrollment'}:
         timings = host.enroll(path, verify_only=action == 'verify-enrollment')
-    elif action == 'internet-apply':
-        host.apply_internet(path)
+    elif action in {'internet-apply', 'internet-close'}:
+        print(json.dumps(host.apply_internet(path) if action == 'internet-apply' else host.close_internet(path)))
+        return
     elif action == 'drain-check':
         host.drain(path)
     elif action in {'teardown-fence-renew', 'teardown-fence-release', 'teardown-fence-begin'}:
@@ -549,7 +570,7 @@ def main():
 if __name__ == '__main__':
     try:
         main()
-    except (HostOperationsSetupError, SandboxInternetCheckError) as error:
+    except (HostOperationsSetupError, SandboxInternetCheckError, SandboxInternetOffNotPersistedError) as error:
         print(json.dumps({'verified': False, 'code': error.code}))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         sys.exit('Fleet host handoff failed')
