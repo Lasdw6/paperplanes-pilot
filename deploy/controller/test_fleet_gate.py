@@ -304,7 +304,7 @@ class GateTests(unittest.TestCase):
 
     def test_apply_failure_reports_the_category_without_terraform_stderr(self):
         gate = Gate.__new__(Gate)
-        gate.config = {}
+        gate.config = {"deployment": {"virtualization": "nested"}}
         gate.root = Path(".")
         gate.current = {"operation_id": "approved-operation"}
         failed = subprocess.CalledProcessError(1, ["terraform"], stderr="sensitive value\nError: context deadline exceeded")
@@ -312,6 +312,21 @@ class GateTests(unittest.TestCase):
             with self.assertRaises(subprocess.CalledProcessError):
                 gate.runtime({"AWS_PROFILE": "apply"}, "apply-approved", "plan.tfplan")
         report.assert_called_once_with('{"operation_id":"approved-operation","terraform_failure":"request_timeout"}', flush=True)
+
+    def test_apply_and_verify_timeouts_cover_metal_boot(self):
+        for kind, apply_timeout, verify_timeout in (("nested", 1800, 1800), ("metal", 2700, 3600)):
+            with self.subTest(kind=kind), patch("fleet_gate.run") as run:
+                gate = Gate.__new__(Gate)
+                gate.config = {"deployment": {"virtualization": kind}, "host_helper": "fixture-helper"}
+                gate.root = Path(".")
+                gate.current = {"operation_id": "approved-operation"}
+                gate.runtime({"AWS_PROFILE": "apply"}, "apply-approved", "plan.tfplan")
+                self.assertEqual(run.call_args.kwargs["timeout"], apply_timeout)
+                run.return_value = '{"verified":true}'
+                gate.hook("verify-enrollment", Path("handoff.json"))
+                self.assertEqual(run.call_args.kwargs["timeout"], verify_timeout)
+                gate.hook("verify-empty", Path("receipt.json"))
+                self.assertEqual(run.call_args.kwargs["timeout"], 900)
 
     def test_bundled_host_helper_uses_the_checksum_pinned_controller_environment(self):
         with tempfile.TemporaryDirectory() as scratch:

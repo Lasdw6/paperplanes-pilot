@@ -12,7 +12,7 @@ from urllib.parse import quote, urlencode
 from xml.etree import ElementTree
 
 from fleet_gate import CONFIG, NETWORK_MODE, PILOT, STATE, Gate, encoded, read, run, strict_object
-from fleet_host import HOST_CONFIG, Host, protected
+from fleet_host import HOST_CONFIG, Host, VcpuQuotaExceeded, protected
 from managed_dns import check_delegation, zone_report
 from aws_guard import GuardDenied, remaining_request_time, request_deadline
 from aws_transport import AUTHORIZATION_CODES, aws_error_code
@@ -57,6 +57,8 @@ def check(check_id, action, detail, remediation):
     except (TimeoutError, subprocess.TimeoutExpired):
         outcome = "timeout"
         return {"id": check_id, "ok": False, "detail": detail + " check timed out", "remediation": remediation}
+    except VcpuQuotaExceeded as error:
+        return {"id": check_id, "ok": False, "detail": str(error), "remediation": remediation}
     except (OSError, HTTPException, KeyError, TypeError, ValueError, ElementTree.ParseError, subprocess.SubprocessError):
         return {"id": check_id, "ok": False, "detail": detail + " check failed", "remediation": remediation}
     finally:
