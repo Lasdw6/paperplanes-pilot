@@ -1,18 +1,38 @@
-"""Add the reviewed Ohio Try price to the pinned runtime estimator."""
+"""Use the reviewed Ohio Linux On-Demand snapshot for guided capacity."""
 from decimal import Decimal
 from pathlib import Path
 import sys
+
+OHIO_PRICE_SOURCE = (
+    "https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/ec2/USD/current/"
+    "ec2-ondemand-without-sec-sel/US%20East%20%28Ohio%29/Linux/index.json"
+)
+# AWS metered-unit map published 2026-12-24T17:23:08Z.
+OHIO_ON_DEMAND = {
+    "c8i.2xlarge": "0.37484",
+    "c8i.4xlarge": "0.74968",
+    "c8i.8xlarge": "1.49936",
+    "m8i.2xlarge": "0.42336",
+    "c5d.metal": "4.608",
+    "c7i.metal-24xl": "4.284",
+    "m7i.metal-24xl": "4.83840",
+    "r7i.metal-24xl": "6.35040",
+    "r7iz.metal-16xl": "5.952",
+}
+
+
+def add_guided_prices(prices):
+    instances = prices["regions"]["us-east-2"]["instances"]
+    for instance, hourly in OHIO_ON_DEMAND.items():
+        instances.setdefault(instance, {})["on_demand"] = Decimal(hourly)
+        prices["sources"].setdefault(instance, OHIO_PRICE_SOURCE)
 
 
 def main():
     sys.path.insert(0, str(Path.cwd().parent))
     import deployment
 
-    deployment.PRICES["regions"]["us-east-2"]["instances"]["c8i.2xlarge"] = {"on_demand": Decimal("0.37484")}
-    deployment.PRICES["sources"]["c8i.2xlarge"] = (
-        "https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/ec2/USD/current/"
-        "ec2-ondemand-without-sec-sel/US%20East%20%28Ohio%29/Linux/index.json"
-    )
+    add_guided_prices(deployment.PRICES)
     deployment.main()
 
 

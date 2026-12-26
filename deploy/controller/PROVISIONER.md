@@ -436,6 +436,11 @@ a release pins JSON document with these fields:
   The On-Demand C8i defaults include `c8i.2xlarge` and `c8i.4xlarge`. The
   16 GiB instance uses the pinned agent profile with `start.pool_size=2` before
   runtime installation. Its Ohio compute price is $0.37484 per hour.
+  The [guided price snapshot](provisioner_summary.py) includes larger nested
+  and metal options in Ohio. Allowlist a type after verifying the pinned
+  Ubuntu amd64 AMI, the intended Availability Zones, enrollment and removal
+  on that type. Match the Console's `PPR_AWS_SETUP_INSTANCE_TYPES` list to
+  the immutable template's `RuntimeInstanceType.AllowedValues`.
 - `deployment` with the fixed runtime contract fields. Include contract version
   1, host count 1, instance type, virtualization, purchase, sandbox volume and
   capacity, VPC CIDR, management and guest egress, runtime and Pilot artifact
