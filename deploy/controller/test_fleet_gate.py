@@ -17,7 +17,8 @@ from urllib.parse import parse_qs, urlsplit
 import zipfile
 
 from bootstrap import request
-from fleet_gate import PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, write
+from cleanup_inventory import RemainingResources
+from fleet_gate import PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, teardown_finding, write
 from fleet_host import Host
 import fleet_host_remote
 from provisioner_bootstrap import TF_SHA256, TF_URL
@@ -1435,11 +1436,126 @@ class GateTests(unittest.TestCase):
                 gate.emit.assert_called_once_with(diagnostic, 'recovery_required', reason='verify_empty_inconclusive')
                 self.assertEqual([json.loads(event.args[0])['retry_seconds'] for event in log.call_args_list], [15, 30, 60])
                 self.assertTrue(all(json.loads(event.args[0])['failure'] == 'CalledProcessError' for event in log.call_args_list))
+                saved = read(operation / 'verify-empty-retry.json')
+                self.assertEqual((saved['code'], saved['checked'], saved['after']), ('unverified', 145, 205))
+                self.assertEqual(saved['detail'], 'The check that AWS deleted every resource in the plan did not finish.')
                 clock.return_value = 205
                 gate.process_inbox(request)
             self.assertFalse(request.exists())
             gate.emit.assert_called_with(frame, "empty", inventory_verified=True)
             self.assertFalse((operation / 'verify-empty-retry.json').exists())
+
+    def test_known_leftover_is_reported_and_stays_pending(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            wire = (Path(__file__).resolve().parents[2] / "contracts/fleet-operation-requests.ndjson").read_text().splitlines()[1]
+            frame = json.loads(wire)
+            gate = Gate.__new__(Gate)
+            gate.private = Path(scratch)
+            gate.config = {**{key: frame[key] for key in ("account_id", "pilot_id")}, "deployment": {"name": "fleet"}}
+            gate.current = {**frame, "phase": "recovery_required"}
+            operation = gate.private / frame["operation_id"]
+            operation.mkdir()
+            receipt, retry = operation / "receipt.json", operation / "verify-empty-retry.json"
+            write(receipt, {"instance_id": "i-0123456789abcdef0"})
+            write(operation / "original-teardown.json", encoded({
+                "operation_id": operation.name, "revision_sha256": frame["revision_sha256"], "receipt_sha256": digest(receipt.read_bytes()),
+            }))
+            gate.inbox = gate.private / "inbox"
+            gate.inbox.mkdir()
+            request = gate.inbox / f"{operation.name}.prepare.json"
+            request.write_text(wire)
+            gateway, check = "nat-0123456789abcdef0", None
+            left = subprocess.CalledProcessError(1, ["verify-empty"], stderr="Review these resources.", output=json.dumps(
+                {"deployment": "fleet", "empty": False, "remaining": [gateway]}))
+            tracked = subprocess.CalledProcessError(1, ["verify-empty"], stderr="Terraform still tracks resources in this deployment.")
+            gate.environment, gate.verify_teardown_inventory = Mock(return_value={}), Mock()
+            gate.runtime = Mock(side_effect=[left, left, left, tracked])
+            gate.prepare, gate.emit, gate.hook = Mock(), Mock(), Mock()
+            with patch("fleet_gate.time.time", return_value=100) as clock, patch("builtins.print"):
+                for moment in (100, 115, 145):
+                    clock.return_value = moment
+                    if moment == 145:
+                        # The owner asks for a check. The older request still runs first and must answer it.
+                        check = "11111111-1111-4111-8111-111111111111"
+                        # An earlier request can have an ID that sorts last, and a newer one can be for another plan.
+                        for number, (asked, revision) in enumerate(((("9" * 8 + "-9999-4999-8999-" + "9" * 12), frame["revision_sha256"]),
+                                                                    (check, frame["revision_sha256"]),
+                                                                    ("22222222-2222-4222-8222-222222222222", "f" * 64)), 1):
+                            path = gate.inbox / f"{operation.name}.reconcile-{asked}.json"
+                            path.write_text(encoded({**frame, "revision_sha256": revision,
+                                                     "command": {"kind": "reconcile", "check_id": asked}}))
+                            os.utime(path, (number, number))
+                        # A check that already has a saved result, and a malformed one, can't take the credit either.
+                        gate.results = gate.private / "results"
+                        gate.results.mkdir()
+                        saved_check = "33333333-3333-4333-8333-333333333333"
+                        (gate.results / f"{saved_check}.json").write_text("{}")
+                        for asked in (saved_check, 7):
+                            (gate.inbox / f"{operation.name}.reconcile-{asked}.json").write_text(encoded(
+                                {**frame, "command": {"kind": "reconcile", "check_id": asked}}))
+                    gate.process_inbox(request)
+                    self.assertTrue(request.exists(), "the check is still pending")
+                    saved = read(retry)
+                    self.assertEqual((saved["code"], saved["checked"], saved["check"]), ("remaining", moment, check))
+                    self.assertNotIn("deleted every resource", saved["detail"])
+                    self.assertIn(f"Still in AWS: {gateway}.", saved["detail"])
+                gate.prepare.assert_not_called()
+                gate.emit.assert_called_once_with({key: frame[key] for key in ("operation_id", "revision_sha256")},
+                                                  "recovery_required", reason="verify_empty_inconclusive")
+                # Only resources that Terraform still tracks can be planned again.
+                clock.return_value = 205
+                gate.process_inbox(request)
+            gate.prepare.assert_called_once()
+            self.assertFalse(retry.exists())
+
+    def test_only_completed_applies_prove_that_records_name_everything(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            gate = Gate.__new__(Gate)
+            gate.private = Path(scratch)
+
+            def started(name, action):
+                (gate.private / name).mkdir()
+                write(gate.private / name / "prepared.json", encoded({"action": action}))
+                write(gate.private / name / "dispatch.json", "digest")
+
+            self.assertFalse(gate.every_apply_finished(), "missing records prove nothing")
+            started("teardown", "teardown")
+            self.assertFalse(gate.every_apply_finished())
+            started("apply", "apply")
+            self.assertFalse(gate.every_apply_finished())
+            write(gate.private / "apply" / "handoff.json", {})
+            self.assertFalse(gate.every_apply_finished(), "reconciling can write a handoff after an interrupted apply")
+            write(gate.private / "apply" / "apply-complete.json", "older digest")
+            self.assertFalse(gate.every_apply_finished())
+            write(gate.private / "apply" / "apply-complete.json", "digest")
+            self.assertTrue(gate.every_apply_finished())
+            started("second", "apply")
+            self.assertFalse(gate.every_apply_finished())
+
+    def test_teardown_finding_names_what_is_left_or_could_not_be_checked(self):
+        left = RemainingResources("left", ["vpc-1", *[f"eni-{n}" for n in range(9)]])
+        code, detail = teardown_finding(left, True)
+        self.assertEqual(code, "remaining")
+        self.assertEqual(detail, "AWS deleted every resource in the plan. Still in AWS: vpc-1, eni-0, eni-1, eni-2, eni-3 and 5 more.")
+        code, detail = teardown_finding(RemainingResources("unread", [], ["deployment tags"]), True)
+        self.assertEqual(code, "unverified")
+        self.assertIn("did not finish: deployment tags.", detail)
+        self.assertNotIn("Still in AWS", detail)
+        code, detail = teardown_finding(RemainingResources("doubt", unattributed=[*(f"eni-{n}" for n in range(6)), "vpc-1"]), True)
+        self.assertEqual(code, "unverified")
+        self.assertIn("Might be from this server: vpc-1, eni-0,", detail)
+        self.assertIn("before deleting anything", detail)
+        self.assertIn("contact Paperplanes support", detail)
+        self.assertNotIn("Still in AWS", detail)
+        long = RemainingResources("both", ["x" * 140] * 5, unattributed=["vpc-1", "vpc-2"])
+        code, detail = teardown_finding(long, False)
+        self.assertEqual(code, "remaining")
+        self.assertIn("contact Paperplanes support", detail[:880], "readiness keeps 880 characters")
+        for error in (ValueError("secret detail"), OSError("socket")):
+            code, detail = teardown_finding(error, True)
+            self.assertEqual(code, "unverified")
+            self.assertIn("The check for anything left behind did not finish.", detail)
+            self.assertNotIn(str(error), detail)
 
     def test_stale_pending_fence_reacquires_for_the_same_operation_and_preserves_started_fence(self):
         for already_started in (False, True):

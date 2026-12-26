@@ -582,6 +582,18 @@ def checks(config, host_config, candidate=None, *, deadline=None):
             detail = f"{last['action']}: {last['message']}" if last.get("action") else last["message"]
             readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": detail,
                               "remediation": "Review the stack limits and the customer CloudWatch audit log."})
+    if candidate is None and gate.current and gate.current.get("phase") == "recovery_required":
+        retry = STATE / "private" / gate.current["operation_id"] / "verify-empty-retry.json"
+        try:
+            last = read(retry)
+        except FileNotFoundError:  # The gate removes it as soon as a check passes.
+            last = {}
+        if last.get("detail"):
+            checked, following = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last[key])) for key in ("checked", "after"))
+            readiness.append({"id": ":".join(filter(None, ("teardown_check", last["code"], gate.current["operation_id"], last.get("check")))), "ok": False,
+                              "detail": f"{last['detail'][:880]} Last checked at {checked}. Next check after {following}.",
+                              "remediation": "The manager repeats this check by itself." + (
+                                  " Delete what it lists as still in AWS." if last["code"] == "remaining" else "")})
     if candidate is not None:
         return {"ready": all(entry["ok"] for entry in readiness), "readiness": readiness}
     result = {"readiness": readiness, "supported": supported(config)}
