@@ -41,6 +41,9 @@ enum Command {
         manifest: String,
         assertion: FleetAssertion,
     },
+    CancelRemoval {
+        manifest_sha256: String,
+    },
     Reconcile {
         check_id: Uuid,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -160,6 +163,9 @@ enum RecoveryReason {
     SandboxInternetOffNotSaved,
     SandboxInternetClosed,
     NodeUnreachableBeforeDestroy,
+    NodeRemovalCancelled,
+    NodeDestroyStarted,
+    FleetApplyCompletionPending,
     HostOperationsSetupFailed,
 }
 
@@ -245,6 +251,9 @@ fn enqueue_in(inbox: &Path, text: &str, identity: &Identity) -> std::io::Result<
             && assertion.signature.len() <= 172 =>
         {
             "execute".to_owned()
+        }
+        Command::CancelRemoval { manifest_sha256 } if digest(manifest_sha256) => {
+            "cancel_removal".to_owned()
         }
         Command::Reconcile { check_id, .. } => format!("reconcile-{check_id}"),
         _ => return Ok(false),
@@ -364,16 +373,24 @@ fn read_progress(path: &Path) -> Option<Progress> {
         }
         _ => false,
     };
+    let valid_reason = match progress.reason {
+        None => true,
+        Some(RecoveryReason::NodeDestroyStarted) => {
+            matches!(progress.phase, Phase::Destroying) && progress.check_id.is_none()
+        }
+        Some(RecoveryReason::FleetApplyCompletionPending) => {
+            matches!(progress.phase, Phase::Verified) && progress.check_id.is_none()
+        }
+        Some(ref reason) => {
+            matches!(progress.phase, Phase::RecoveryRequired)
+                && (progress.check_id.is_none()
+                    || matches!(reason, RecoveryReason::SandboxInternetCheckFailed))
+        }
+    };
     if progress.sequence == 0
         || !valid_reconcile
         || !digest(&progress.revision_sha256)
-        || (progress.reason.is_some()
-            && (!matches!(progress.phase, Phase::RecoveryRequired)
-                || (progress.check_id.is_some()
-                    && !matches!(
-                        progress.reason,
-                        Some(RecoveryReason::SandboxInternetCheckFailed)
-                    ))))
+        || !valid_reason
         || match &progress.manifest {
             Some(manifest) => {
                 !matches!(progress.phase, Phase::Prepared) || manifest.len() > DOCUMENT_LIMIT
@@ -515,12 +532,31 @@ fn progress_in(state: &Path, durable_results: bool) -> Vec<Value> {
             frames.push(json!({"type": "fleet.operation.progress", "progress": nodes}));
         }
     }
+    let mut off_frames = Vec::new();
+    if let Ok(files) = fs::read_dir(state.join("internet-off-progress")) {
+        for entry in files.flatten().take(100) {
+            if let Some(off) = read_progress(&entry.path())
+                && off.check_id.is_none()
+                && off.nodes.is_none()
+            {
+                off_frames.push(off);
+            }
+        }
+    }
     if let Some(off) = read_progress(&state.join("internet-off-progress.json"))
         && off.check_id.is_none()
         && off.nodes.is_none()
+        && !off_frames
+            .iter()
+            .any(|current| current.operation_id == off.operation_id)
     {
-        frames.push(json!({"type": "fleet.operation.progress", "progress": off}));
+        off_frames.push(off);
     }
+    frames.extend(
+        off_frames
+            .into_iter()
+            .map(|off| json!({"type": "fleet.operation.progress", "progress": off})),
+    );
     frames
 }
 
@@ -722,6 +758,30 @@ mod tests {
         progress["reason"] = json!("verify_empty_inconclusive");
         fs::write(&path, progress.to_string()).unwrap();
         assert!(read_progress(&path).is_none());
+    }
+
+    #[test]
+    fn retains_removal_receipts_only_with_the_matching_phase() {
+        let state = tempfile::tempdir().unwrap();
+        let path = state.path().join("progress.json");
+        for (reason, phase) in [
+            ("node_removal_cancelled", "recovery_required"),
+            ("node_destroy_started", "destroying"),
+            ("fleet_apply_completion_pending", "verified"),
+        ] {
+            let mut progress = json!({
+                "operation_id": Uuid::new_v4(),
+                "revision_sha256": "a".repeat(64),
+                "sequence": 2,
+                "phase": phase,
+                "reason": reason
+            });
+            fs::write(&path, progress.to_string()).unwrap();
+            assert!(read_progress(&path).is_some());
+            progress["phase"] = json!("prepared");
+            fs::write(&path, progress.to_string()).unwrap();
+            assert!(read_progress(&path).is_none());
+        }
     }
 
     #[test]

@@ -802,6 +802,7 @@ class GuardedTransportTests(unittest.TestCase):
             frame = {"operation_id": operation.name}
             gate.teardown_approval = Mock(return_value=approval)
             gate.controller_instance_gone = Mock(return_value=False)
+            gate.controller_instance_stopped = Mock(return_value=False)
             events = []
 
             def hook(action, path):
@@ -823,6 +824,14 @@ class GuardedTransportTests(unittest.TestCase):
             self.assertTrue(gate.execute_fleet_teardown(frame, operation, exact, resume=True))
             self.assertEqual(events, [("teardown-fence-begin", "n02"), ("destroy", "shared")])
             self.assertEqual(read(operation / "original-teardown.json"), exact)
+
+            # The remaining node can have been stopped by the owner when
+            # its readiness or drain endpoint is unreachable.
+            gate.complete_approved_teardown.side_effect = [None, True]
+            gate.controller_instance_stopped = Mock(return_value=True)
+            events.clear()
+            self.assertTrue(gate.execute_fleet_teardown(frame, operation, exact, resume=True))
+            self.assertEqual(events, [("destroy", "shared")])
 
     def test_fleet_review_uses_the_versioned_summary_and_detects_any_bare_metal_node(self):
         self.mixed_launch()
@@ -889,6 +898,104 @@ class GuardedTransportTests(unittest.TestCase):
         with self.assertRaises(GuardDenied):
             FleetLaunch(transport, {**approval, "replacements": {node["node_id"]: new}}, node, request).reserve({"event_id": "third"})
 
+    def test_urgent_off_rejects_recovery_teardown_and_unrelated_settings(self):
+        revision = {"sandbox_internet_change": {"enabled": False, "source_operation": str(UUID(int=1)),
+                    "host_id": str(UUID(int=2)), "expires_at_ms": 9_999_999_999_999}}
+        command = {"kind": "prepare", "action": "apply", "revision_json": json.dumps(revision)}
+        self.assertTrue(Gate.is_internet_off(command))
+        for bad in ({**command, "recovery": True}, {**command, "action": "teardown"},
+                    {**command, "revision_json": json.dumps({**revision, "remove_fleet_node": {}})}):
+            with self.subTest(command=bad):
+                self.assertFalse(Gate.is_internet_off(bad))
+
+    def test_urgent_inbox_rejects_ambiguous_frames_before_step(self):
+        node, _ = self.mixed_launch()
+        base = self.private / "manager"
+        (base / "inbox").mkdir(parents=True)
+        (base / "private").mkdir()
+        config = {"deployment": self.transport.deployment, "module_commit": "a" * 40,
+                  "host_id": node["host_id"], "account_id": "fixture",
+                  "pilot_id": str(UUID(int=1)), "sandbox_internet_toggle": True}
+        gate = Gate(config, base, verify_paths=False, urgent_off=True)
+        standard = Gate(config, base, verify_paths=False)
+        gate.step = standard.step = Mock()
+        operation = str(UUID(int=2))
+        path = gate.inbox / f"{operation}.prepare.json"
+        frame = {"type": "fleet.operation.request", "account_id": config["account_id"], "pilot_id": config["pilot_id"],
+                 "revision_sha256": "a" * 64, "operation_id": operation}
+        exact = json.dumps({"sandbox_internet_change": {"enabled": False, "source_operation": config["pilot_id"],
+                            "host_id": node["host_id"], "expires_at_ms": int(time.time() * 1000) + 60_000}})
+        for request in ({"recovery": True}, {"action": "teardown"}, {"override": True}):
+            with self.subTest(request=request):
+                write(path, {**frame, "command": {"kind": "prepare", "action": "apply", "revision": 1,
+                      "revision_json": exact, **request}})
+                gate.process_inbox(path)
+                standard.process_inbox(path)
+                gate.step.assert_not_called()
+                standard.step.assert_not_called()
+                self.assertFalse(path.exists())
+
+    def test_urgent_execute_schedules_two_hosts_without_waiting_for_first(self):
+        from fleet_launch import ordered_nodes
+
+        self.mixed_launch()
+        base = self.private / "manager"
+        (base / "inbox").mkdir(parents=True)
+        (base / "private").mkdir()
+        config = {"deployment": self.transport.deployment, "module_commit": "a" * 40,
+                  "host_id": "manager", "account_id": "fixture",
+                  "pilot_id": str(UUID(int=1)), "sandbox_internet_toggle": True}
+        gate = Gate(config, base, verify_paths=False, urgent_off=True)
+        release = Event()
+        started = [Event(), Event()]
+        for index, node in enumerate(ordered_nodes(gate.config["deployment"])):
+            operation = str(UUID(int=index + 2))
+            scope = {"format": "paperplanes.sandbox-internet.v1", "action": "apply",
+                     "account_id": config["account_id"], "pilot_id": config["pilot_id"],
+                     "operation_id": operation, "revision_sha256": "a" * 64, "host_id": node["host_id"],
+                     "source_operation": str(UUID(int=1)), "enabled": False,
+                     "expires_at_ms": int(time.time() * 1000) + 240_000}
+            write(gate.inbox / f"{operation}.execute.json", {
+                "type": "fleet.operation.request", **{key: scope[key] for key in
+                    ("account_id", "pilot_id", "operation_id", "revision_sha256")},
+                "command": {"kind": "execute", "manifest": json.dumps(scope), "assertion": {}},
+            })
+
+        def work(_gate, path):
+            operation = UUID(path.name.split(".")[0])
+            started[operation.int - 2].set()
+            release.wait(5)
+
+        original = Gate
+        def local_gate(*args, **kwargs):
+            return original(*args, **kwargs, verify_paths=False)
+
+        workers = {}
+        with patch.object(Gate, "process_inbox", work), patch("fleet_gate.Gate", side_effect=local_gate):
+            try:
+                gate.dispatch_urgent_inbox(workers)
+                self.assertEqual(len(workers), 2)
+                self.assertTrue(all(event.wait(2) for event in started))
+            finally:
+                release.set()
+                for worker, _ in workers.values():
+                    worker.join(2)
+
+    def test_urgent_startup_failure_still_drains_inbox(self):
+        gate = Gate.__new__(Gate)
+        gate.inbox = self.private
+        request = self.private / "request.json"
+        write(request, {})
+        gate.recover_off_startup = Mock(side_effect=[ValueError, True])
+        gate.dispatch_urgent_inbox = Mock()
+        gate.recover_internet = Mock()
+        with (patch("fleet_gate.time.sleep", side_effect=[None, KeyboardInterrupt]), patch("builtins.print") as logs,
+              self.assertRaises(KeyboardInterrupt)):
+            gate.serve_internet_off()
+        self.assertEqual(gate.recover_off_startup.call_count, 2)
+        self.assertEqual(gate.dispatch_urgent_inbox.call_count, 2)
+        self.assertFalse(json.loads(logs.call_args.args[0])["healthy"])
+
     def test_single_node_removal_resumes_after_fence_or_apply_failure(self):
         node, _ = self.mixed_launch()
         operation = self.private / self.transport.guard.caller
@@ -930,6 +1037,214 @@ class GuardedTransportTests(unittest.TestCase):
             gate.execute_node_removal(frame, operation, exact)
             self.assertEqual(gate.runtime.call_count, 2)
             verify.assert_called_once()
+
+    def test_reduced_retry_hands_real_preflight_the_recorded_membership(self):
+        from fleet_gate import digest
+
+        removed, _ = self.mixed_launch()
+        config_deployment = deepcopy(self.transport.deployment)
+        config_deployment["host_count"] = 3
+        config_deployment["additional_nodes"]["n03"] = deepcopy(config_deployment["additional_nodes"]["n02"])
+        config = {"deployment": config_deployment, "passkeys": "fixture"}
+        gate = Gate.__new__(Gate)
+        gate.config, gate.private = config, self.private / "private"
+        gate.private.mkdir()
+        operation = gate.private / self.transport.guard.caller
+        operation.mkdir()
+        pinned = {"deployment": config_deployment}
+        write(operation / "deployment.tfvars.json", pinned)
+        exact = json.dumps({"plan_sha256": "a" * 64})
+        write(operation / "dispatch.json", digest(exact))
+        removal = gate.private / str(UUID(int=3))
+        removal.mkdir()
+        removal_exact = json.dumps({"node": removed})
+        approval = digest(removal_exact)
+        write(removal / "prepared.json", removal_exact)
+        write(removal / "removal-dispatch.json", approval)
+        write(removal / "removal-complete.json", {"approval": approval})
+        active = ["n01", "n03"]
+        write(removal / "reduced.tfvars.json", {"deployment": {"fleet_active_nodes": active}})
+        write(gate.private / "fleet-membership.json",
+              {"operation_id": removal.name, "approval": approval, "active_nodes": active})
+        host = Host.__new__(Host)
+        host.gate, host.deployment = config, config_deployment
+        host.check_offerings, host.check_quota, host.trust = Mock(), Mock(), Mock()
+        gate.environment = Mock(return_value={})
+        gate.approved_apply_environment = Mock(return_value={})
+
+        def terraform(_env, action, *args):
+            if action == "plan":
+                Path(args[-1].removeprefix("-out=")).write_bytes(b"saved retry")
+            else:
+                return "{}"
+
+        gate.terraform = terraform
+        gate.runtime = Mock(side_effect=[json.dumps({"nodes": [{"node_id": "n03", "replaces": None}]}), ""])
+        gate.hook = lambda action, path: host.preflight(read(path))
+        with (patch("fleet_host.STATE", self.private), patch("fleet_host.check_delegation"),
+              patch("fleet_host.zone_report"), patch("fleet_launch.launch_scope", return_value="approved"),
+              patch("aws_guard.AwsGuard")):
+            gate.retry_fleet_apply({"operation_id": operation.name}, operation, exact)
+            host.check_quota.assert_called_once_with(pending=["n03"])
+            retry = read(operation / "retry-preflight.json")
+            retry["deployment"]["fleet_active_nodes"] = ["n01", "n02", "n03"]
+            with self.assertRaises(ValueError):
+                host.preflight(retry)
+        self.assertEqual(read(operation / "apply-complete.json"), digest(exact))
+
+    def test_dispatched_removal_with_unreachable_drain_can_be_reapproved(self):
+        node, _ = self.mixed_launch()
+        operation = self.private / self.transport.guard.caller
+        operation.mkdir()
+        gate = Gate.__new__(Gate)
+        gate.private = self.private
+        gate.config = {"passkeys": "fixture"}
+        gate.emit = Mock()
+        gate.hook = Mock(side_effect=KeyboardInterrupt)
+        gate.environment = Mock(return_value={})
+        gate.controller_instance_gone = Mock(return_value=False)
+        gate.controller_instance_stopped = Mock(return_value=False)
+        gate.runtime = Mock()
+        gate.plan_node_removal = Mock(return_value={"plan_sha256": "b" * 64})
+        exact = json.dumps({"format": "paperplanes.fleet.node-removal.v1", "operation_id": operation.name,
+            "revision_sha256": "a" * 64, "expires_at_ms": 9_999_999_999_999, "node": node, "plan_sha256": "c" * 64,
+            "state_lineage": self.transport.deployment["fleet_identity"]})
+        write(operation / "prepared.json", exact)
+        write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
+        write(operation / "before.tfvars.json", {"deployment": {}})
+        write(operation / "reduced.tfvars.json", {"deployment": {"fleet_active_nodes": ["n01"]}})
+        frame = {"revision_sha256": "a" * 64, "command": {"manifest": exact, "assertion": {}}}
+        with patch("fleet_gate.run") as verify:
+            with self.assertRaises(KeyboardInterrupt):
+                gate.execute_node_removal(frame, operation, exact)
+            gate.runtime.assert_not_called()
+            self.assertTrue((operation / "removal-dispatch.json").exists())
+            gate.hook = Mock(side_effect=TimeoutError)
+            gate.execute_node_removal(frame, operation, exact)
+            self.assertTrue((operation / "removal-unreachable.json").exists())
+            self.assertEqual(gate.emit.call_args.kwargs["reason"], "node_unreachable_before_destroy")
+            gate.runtime.assert_not_called()
+
+    def test_node_removal_recovery_matrix_keeps_the_original_scope(self):
+        from fleet_gate import digest
+
+        node, _ = self.mixed_launch()
+        lineage = self.transport.deployment["fleet_identity"]
+        disrupted = [
+            (checkpoint, False, "running", failure, cancel)
+            for checkpoint, failure in (("after dispatch", "drain"), ("during fence", "fence"),
+                                        ("during drain", None))
+            for cancel in (False, True) if failure or cancel
+        ]
+        resumed = [
+            (checkpoint, force, state, None, cancel)
+            for checkpoint, force, state in (("after stop", True, "stopped"),
+                ("mid-destroy", False, "missing"), ("mid-destroy", True, "stopped"),
+                ("after destroy before receipt", False, "missing"),
+                ("after receipt before membership", False, "missing"))
+            for cancel in (False, True)
+        ]
+        states = disrupted + resumed
+        for count, (checkpoint, force, instance_state, failure, cancel) in enumerate(states, 1):
+            with self.subTest(checkpoint=checkpoint, force=force, cancel=cancel):
+                base = self.private / f"recovery-{count}"
+                base.mkdir()
+                operation = base / str(UUID(int=count))
+                operation.mkdir()
+                gate = Gate.__new__(Gate)
+                gate.private = base
+                gate.config = {"passkeys": "fixture"}
+                gate.emit = Mock()
+                gate.environment = Mock(return_value={})
+                gate.controller_instance_gone = Mock(return_value=instance_state == "missing")
+                gate.controller_instance_stopped = Mock(return_value=instance_state == "stopped")
+                gate.stop_removed_node = Mock()
+                gate.plan_node_removal = Mock(return_value={"plan_sha256": "b" * 64})
+                result = {"removed_node": node["node_id"], "state_lineage": lineage}
+                gate.runtime = Mock(return_value=json.dumps(result))
+
+                def hook(action, _path):
+                    if action == ("drain-check" if failure == "drain" else "teardown-fence-begin") and failure:
+                        raise TimeoutError
+
+                gate.hook = Mock(side_effect=hook)
+                exact = json.dumps({"format": "paperplanes.fleet.node-removal.v1", "operation_id": operation.name,
+                    "revision_sha256": "a" * 64, "expires_at_ms": 1, "node": node, "plan_sha256": "c" * 64,
+                    "state_lineage": lineage, **({"force_stop": True} if force else {})})
+                approval = digest(exact)
+                started = checkpoint in {"mid-destroy", "after destroy before receipt", "after receipt before membership"}
+                write(operation / "prepared.json", exact)
+                write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
+                write(operation / "before.tfvars.json", {"deployment": {}})
+                write(operation / "reduced.tfvars.json", {"deployment": {"fleet_active_nodes": ["n01"]}})
+                write(operation / "removal-dispatch.json", approval)
+                write(operation / "removal-stage.json", {"approval": approval, "destroy_started": started})
+                if checkpoint == "after receipt before membership":
+                    write(operation / "removal-complete.json", {"approval": approval, "result": result})
+                frame = {"operation_id": operation.name, "revision_sha256": "a" * 64,
+                         "command": {"manifest": exact, "assertion": {}}}
+                if cancel:
+                    gate.cancel_node_removal({**frame, "command": {"manifest_sha256": approval}}, operation)
+                    self.assertEqual(gate.emit.call_args.kwargs["reason"],
+                                     "node_destroy_started" if started else "node_removal_cancelled")
+                gate.execute_node_removal(frame, operation, exact)
+                if failure or cancel and not started:
+                    self.assertIsNone(gate.active_fleet())
+                    gate.runtime.assert_not_called()
+                    self.assertEqual(gate.emit.call_args.kwargs["reason"],
+                                     "node_removal_cancelled" if cancel else "node_unreachable_before_destroy")
+                else:
+                    self.assertEqual(gate.active_fleet(), ["n01"])
+                    self.assertEqual(gate.emit.call_args.args[1], "verified")
+                    self.assertEqual(gate.runtime.call_count, 0 if checkpoint == "after receipt before membership" else 1)
+                    if gate.runtime.called:
+                        self.assertEqual(gate.runtime.call_args.args[-2:], ("--dispatch", operation / "removal-dispatch.json"))
+                gate.stop_removed_node.assert_not_called()
+
+    def test_specialized_execute_waits_for_source_reconcile_and_then_restores_approval(self):
+        base = self.private / "manager"
+        (base / "inbox").mkdir(parents=True)
+        config = {"account_id": "fixture", "pilot_id": str(UUID(int=1)), "module_commit": "a" * 40,
+                  "host_id": "fixture", "deployment": {"contract_version": 2}}
+        for num, format_name in enumerate(("paperplanes.fleet.node-removal.v1", "paperplanes.sandbox-internet.v1"), 2):
+            with self.subTest(format=format_name):
+                gate = Gate(config, base, verify_paths=False)
+                operation = gate.private / str(UUID(int=num))
+                operation.mkdir(parents=True)
+                frame = {"operation_id": operation.name, "revision_sha256": "a" * 64}
+                exact = json.dumps({"format": format_name, "enabled": True})
+                write(operation / "prepared.json", exact)
+                gate.save_progress({**frame, "phase": "prepared", "sequence": 2, "manifest": exact})
+                gate.save_progress({"operation_id": config["pilot_id"], "revision_sha256": "b" * 64,
+                                    "phase": "applying", "sequence": 8})
+                request = {**frame, "command": {"kind": "execute", "manifest": exact, "assertion": {}}}
+                gate.execute = Mock(return_value=True)
+                self.assertFalse(gate.step(request))
+                gate.execute.assert_not_called()
+                gate.save_progress({**gate.current, "phase": "recovery_required"})
+                self.assertTrue(gate.step(request))
+                gate.execute.assert_called_once_with(request, operation)
+
+    def test_reduction_completes_the_apply_only_if_survivors_need_no_work(self):
+        from fleet_gate import digest
+
+        base = self.private / "completion"
+        base.mkdir()
+        source = base / str(UUID(int=1))
+        source.mkdir()
+        gate = Gate.__new__(Gate)
+        gate.private = base
+        gate.environment = Mock(return_value={})
+        gate.active_fleet_tfvars = Mock(return_value=(source / "active.tfvars.json", ["--active-node", "n01"]))
+        exact = json.dumps({"plan_sha256": "a" * 64})
+        write(source / "prepared.json", exact)
+        write(source / "dispatch.json", digest(exact))
+        gate.terraform = lambda _env, *args: Path(args[-1].removeprefix("-out=")).write_bytes(b"residual")
+        gate.runtime = Mock(side_effect=[json.dumps({"nodes": [{"node_id": "n03"}]}), json.dumps({"nodes": []})])
+        self.assertFalse(gate.finish_reduced_apply(source.name))
+        self.assertFalse((source / "apply-complete.json").exists())
+        self.assertTrue(gate.finish_reduced_apply(source.name))
+        self.assertEqual(read(source / "apply-complete.json"), digest(exact))
 
     def test_approved_force_removal_confirms_stop_before_destroy(self):
         node, _ = self.mixed_launch()

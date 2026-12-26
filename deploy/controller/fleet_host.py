@@ -20,7 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
-from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, SandboxInternetCheckError, SandboxInternetOffNotPersistedError, SandboxInternetOffNotSavedError, digest, read, run, write
+from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, SandboxInternetCheckError, SandboxInternetOffNotPersistedError, SandboxInternetOffNotSavedError, digest, read, recorded_fleet_membership, run, write
 from aws_guard import AwsGuard, remaining_request_time
 from managed_dns import check_delegation, zone_report
 from fleet_host_remote import check_endpoint
@@ -111,14 +111,24 @@ class Host:
                 reviewed.pop('guest_egress')
         if self.gate.get('sandbox_internet_toggle') is True and reviewed.get('managed_guest_egress') is True:
             reviewed.pop('managed_guest_egress')
+        pending = document.get('missing_nodes')
+        active = reviewed.pop('fleet_active_nodes', None)
+        if pending is not None and self.deployment.get('contract_version') == 2:
+            if active != recorded_fleet_membership(STATE / 'private'):
+                raise ValueError('preflight retry does not match the recorded fleet membership')
+        elif active is not None:
+            raise ValueError('only a dispatched fleet retry can use reduced membership')
         if reviewed != self.deployment:
             raise ValueError('preflight does not match independently pinned deployment')
-        pending = document.get('missing_nodes')
         if pending is not None:
             from fleet_launch import ordered_nodes
 
+            pinned = {node['node_id'] for node in ordered_nodes(self.deployment)}
+            if active is not None and (not active or active != sorted(pinned.intersection(active))
+                                       or len(active) >= len(pinned)):
+                raise ValueError('preflight retry selects unapproved fleet membership')
             if (not isinstance(pending, list) or not pending or pending != sorted(set(pending))
-                    or not set(pending) <= {node['node_id'] for node in ordered_nodes(self.deployment)}):
+                    or not set(pending) <= (set(active) if active is not None else pinned)):
                 raise ValueError('preflight retry selects an unknown fleet node')
         if self.deployment["endpoint"].get("managed_public_zone"):
             check_delegation(zone_report(self), run)

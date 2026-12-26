@@ -165,6 +165,22 @@ def read_request(path, config):
     return frame
 
 
+def recorded_fleet_membership(private):
+    path = private / "fleet-membership.json"
+    if not path.exists():
+        return None
+    membership = read(path)
+    operation = private / str(uuid.UUID(membership["operation_id"]))
+    exact = read(operation / "prepared.json")
+    if (digest(exact) != membership["approval"] or read(operation / "removal-dispatch.json") != membership["approval"]
+            or read(operation / "removal-complete.json")["approval"] != membership["approval"]):
+        raise ValueError("fleet membership is missing its completed removal approval")
+    active = read(operation / "reduced.tfvars.json")["deployment"]["fleet_active_nodes"]
+    if active != membership["active_nodes"]:
+        raise ValueError("the recorded fleet membership changed")
+    return active
+
+
 def deployment_for(revision, config):
     host, endpoint, network = (revision[key] for key in ("host", "endpoint", "network"))
     local = config["deployment"].copy()
@@ -235,6 +251,11 @@ class Gate:
         self.results = base / "reconcile-results"
         self.progress = base / ("internet-off-progress.json" if urgent_off else "progress.json")
         self.group = self.inbox.stat().st_gid
+        if urgent_off:
+            self.off_progress = base / "internet-off-progress"
+            self.off_progress.mkdir(mode=0o750, exist_ok=True)
+            os.chown(self.off_progress, -1, self.group)
+            self.off_progress.chmod(0o750)
         self.results.mkdir(mode=0o750, exist_ok=True)
         os.chown(self.results, -1, self.group)
         self.results.chmod(0o750)
@@ -279,6 +300,9 @@ class Gate:
         if operation.is_dir():
             write(operation / "progress.json", progress)
         write(self.progress, progress, mode=0o640, group=self.group)
+        if getattr(self, "urgent_off", False) and (scope := operation / "internet-off-host.json").exists():
+            host = str(uuid.UUID(read(scope)))
+            write(self.off_progress / f"{host}.json", progress, mode=0o640, group=self.group)
         self.current = progress
 
     def restore_onboarding_timing(self):
@@ -330,6 +354,10 @@ class Gate:
         if phase == "empty" and not inventory_verified:
             raise ValueError("A fleet can report empty only after live inventory verification.")
         prior = self.current
+        if getattr(self, "urgent_off", False):
+            saved = self.private / frame["operation_id"] / "progress.json"
+            if saved.exists():
+                prior = read(saved)
         seq = prior["sequence"] + 1 if prior and prior["operation_id"] == frame["operation_id"] else 1
         progress = {"operation_id": frame["operation_id"], "revision_sha256": frame["revision_sha256"],
                     "sequence": seq, "phase": phase}
@@ -774,6 +802,8 @@ class Gate:
             "enabled": settings["enabled"], "expires_at_ms": expires,
         })
         write(operation / "prepared.json", exact)
+        if getattr(self, "urgent_off", False):
+            write(operation / "internet-off-host.json", host_id)
         self.emit(frame, "prepared", exact)
         return True
 
@@ -814,6 +844,9 @@ class Gate:
     def publish_internet_work(self, work):
         current = self.current
         phase, reason = work.get("phase"), work.get("reason")
+        if getattr(self, "urgent_off", False):
+            stored = self.private / work["operation_id"] / "progress.json"
+            current = read(stored) if stored.exists() else None
         if (phase and current and current["operation_id"] == work["operation_id"]
                 and (current["phase"], current.get("reason")) != (phase, reason)):
             self.emit(work, phase, reason=reason)
@@ -851,7 +884,7 @@ class Gate:
         yield from self.private.glob("*/internet-work.json")
         yield from self.private.glob("*/n[0-9][0-9]/internet-work.json")
 
-    def recover_internet(self):
+    def recover_internet(self, *, skip=()):
         if self.config.get("sandbox_internet_toggle") is not True:
             return
         if getattr(self, "current", None) and self.current["phase"] == "empty":
@@ -862,6 +895,8 @@ class Gate:
             if not urgent and hasattr(self, "inbox") and next(self.inbox.glob("*.json"), None) is not None:
                 return
             work = read(journal)
+            if work["operation_id"] in skip:
+                continue
             if self.config.get("deployment", {}).get("contract_version") == 2 and urgent == work["enabled"]:
                 continue
             if journal.parent.name.startswith("n") and (active := self.active_fleet()) is not None and journal.parent.name not in active:
@@ -1519,19 +1554,7 @@ class Gate:
         return paths
 
     def active_fleet(self):
-        path = self.private / "fleet-membership.json"
-        if not path.exists():
-            return None
-        membership = read(path)
-        operation = self.private / str(uuid.UUID(membership["operation_id"]))
-        exact = read(operation / "prepared.json")
-        if (digest(exact) != membership["approval"] or read(operation / "removal-dispatch.json") != membership["approval"]
-                or read(operation / "removal-complete.json")["approval"] != membership["approval"]):
-            raise ValueError("fleet membership is missing its completed removal approval")
-        active = read(operation / "reduced.tfvars.json")["deployment"]["fleet_active_nodes"]
-        if active != membership["active_nodes"]:
-            raise ValueError("the recorded fleet membership changed")
-        return active
+        return recorded_fleet_membership(self.private)
 
     def active_fleet_tfvars(self, operation):
         original = operation / "deployment.tfvars.json"
@@ -1598,6 +1621,7 @@ class Gate:
             "aws_account_id": deployed["aws_account_id"], "region": deployed["region"], "installation": deployed["installation"],
             "state_lineage": state[0], "state_serial": state[1], "plan_sha256": review["plan_sha256"],
             "deployment_sha256": review["deployment_sha256"], "delete_targets": review["delete_targets"], "expires_at_ms": expires,
+            **({"observed_drift": review["observed_drift"]} if review.get("observed_drift") else {}),
             **({"force_stop": True} if settings.get("force_stop") is True else {}),
         })
         write(operation / "prepared.json", manifest)
@@ -1638,6 +1662,39 @@ class Gate:
         if not self.controller_instance_stopped(receipt):
             raise ValueError("EC2 has not confirmed that the approved instance stopped.")
 
+    def cancel_node_removal(self, frame, operation):
+        if not (operation / "prepared.json").exists():
+            return False
+        exact = read(operation / "prepared.json")
+        manifest = json.loads(exact)
+        approval = digest(exact)
+        if (manifest.get("format") != "paperplanes.fleet.node-removal.v1"
+                or manifest["operation_id"] != operation.name or manifest["revision_sha256"] != frame["revision_sha256"]
+                or frame["command"]["manifest_sha256"] != approval):
+            raise ValueError("the cancellation does not match the approved removal")
+        dispatch = operation / "removal-dispatch.json"
+        stage = operation / "removal-stage.json"
+        if (operation / "removal-complete.json").exists():
+            self.emit(frame, "destroying", reason="node_destroy_started")
+            return True
+        if dispatch.exists() and not (stage.exists() and read(stage) == {"approval": approval, "destroy_started": False}):
+            self.emit(frame, "destroying", reason="node_destroy_started")
+            return True
+        write(operation / "removal-cancelled.json", approval)
+        self.emit(frame, "recovery_required", reason="node_removal_cancelled")
+        return True
+
+    def pending_removal_cancel(self, frame, operation):
+        path = self.inbox / f"{operation.name}.cancel_removal.json"
+        if not path.exists():
+            return False
+        cancellation = read_request(path, self.config)
+        if cancellation["revision_sha256"] != frame["revision_sha256"]:
+            return False
+        if self.cancel_node_removal(cancellation, operation):
+            path.unlink(missing_ok=True)
+        return (operation / "removal-cancelled.json").exists()
+
     def execute_node_removal(self, frame, operation, exact):
         command = frame["command"]
         manifest = json.loads(exact)
@@ -1645,9 +1702,16 @@ class Gate:
         dispatch = operation / "removal-dispatch.json"
         done = operation / "removal-complete.json"
         unreachable = operation / "removal-unreachable.json"
+        stage_path = operation / "removal-stage.json"
         if (command["manifest"] != exact or manifest["revision_sha256"] != frame["revision_sha256"]
                 or manifest["operation_id"] != operation.name):
             raise ValueError("the node removal approval did not match")
+        cancelled = operation / "removal-cancelled.json"
+        if cancelled.exists() and read(cancelled) == approval:
+            self.emit(frame, "recovery_required", reason="node_removal_cancelled")
+            return True
+        if hasattr(self, "inbox") and self.pending_removal_cancel(frame, operation):
+            return True
         if unreachable.exists() and read(unreachable) == approval:
             self.emit(frame, "recovery_required", reason="node_unreachable_before_destroy")
             return True
@@ -1665,7 +1729,13 @@ class Gate:
                 raise ValueError("the node removal approval expired")
             run(PILOT, "verify-fleet-approval", "--trust", self.config["passkeys"],
                 data=encoded({"manifest": exact, "assertion": command["assertion"]}), timeout=5)
+            write(stage_path, {"approval": approval, "destroy_started": False})
             write(dispatch, approval)
+        # A dispatch from a controller without the stage journal may already
+        # have reached Terraform. Recover it conservatively as an in-flight destroy.
+        stage = read(stage_path) if stage_path.exists() else {"approval": approval, "destroy_started": True}
+        if stage.get("approval") != approval or type(stage.get("destroy_started")) is not bool:
+            raise ValueError("the node removal checkpoint does not match its approval")
         self.emit(frame, "destroying")
         if not done.exists():
             receipt = operation / "receipt.json"
@@ -1679,22 +1749,23 @@ class Gate:
                 self.stop_removed_node(artifact, manifest)
                 needs_fence = False
             if needs_fence:
-                if not fence.exists():
-                    try:
+                try:
+                    if not fence.exists():
                         self.hook("drain-check", artifact)
-                    except (OSError, ValueError, subprocess.SubprocessError):
-                        # Only an unstarted destroy can give way to a fresh stop-and-remove approval.
-                        if resumed or fence.exists():
-                            raise
-                        write(unreachable, approval)
-                        self.emit(frame, "recovery_required", reason="node_unreachable_before_destroy")
-                        return True
-                self.hook("teardown-fence-begin", fence)
+                    self.hook("teardown-fence-begin", fence)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    if stage["destroy_started"] or manifest.get("force_stop") is True:
+                        raise
+                    write(unreachable, approval)
+                    self.emit(frame, "recovery_required", reason="node_unreachable_before_destroy")
+                    return True
             saved = operation / "plan.tfplan"
             plan_hash = manifest["plan_sha256"]
             if resumed:
                 saved = operation / "removal-retry.tfplan"
                 plan_hash = self.plan_node_removal(operation, saved)["plan_sha256"]
+            if hasattr(self, "inbox") and self.pending_removal_cancel(frame, operation):
+                return True
             stop = threading.Event()
 
             def renew():
@@ -1708,9 +1779,12 @@ class Gate:
             if worker:
                 worker.start()
             try:
+                write(stage_path, {"approval": approval, "destroy_started": True})
+                self.emit(frame, "destroying", reason="node_destroy_started")
+                dispatched = resumed or manifest["expires_at_ms"] <= time.time() * 1000
                 result = json.loads(self.runtime(self.environment("teardown"), "apply-fleet-reduction",
                     operation / "before.tfvars.json", saved, "--sha256", plan_hash, "--approval-manifest", operation / "prepared.json",
-                    "--approval-sha256", approval, *(("--dispatch", dispatch) if resumed else ())))
+                    "--approval-sha256", approval, *(("--dispatch", dispatch) if dispatched else ())))
             finally:
                 stop.set()
                 if worker:
@@ -1722,7 +1796,38 @@ class Gate:
             raise ValueError("the node removal completion did not match")
         write(self.private / "fleet-membership.json",
               {"operation_id": operation.name, "approval": approval, "active_nodes": active})
-        self.emit(frame, "verified")
+        # A reduction may have removed the only failed node. Record completion
+        # only after checking the surviving Terraform state against the original plan.
+        completion_pending = False
+        if manifest.get("source_operation"):
+            try:
+                completion_pending = not self.finish_reduced_apply(manifest["source_operation"])
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                completion_pending = True
+                print(encoded({"action": "reduced-apply-completion", "failure": type(error).__name__}), flush=True)
+        self.emit(frame, "verified", **({"reason": "fleet_apply_completion_pending"} if completion_pending else {}))
+        return True
+
+    def finish_reduced_apply(self, source_id):
+        source = self.private / str(uuid.UUID(source_id))
+        exact = read(source / "prepared.json")
+        approval = digest(exact)
+        completed = source / "apply-complete.json"
+        if completed.exists():
+            if read(completed) != approval:
+                raise ValueError("the saved apply completion belongs to another approval")
+            return True
+        if read(source / "dispatch.json") != approval:
+            raise ValueError("the reduction must belong to the dispatched apply")
+        env = self.environment("plan")
+        tfvars, membership_args = self.active_fleet_tfvars(source)
+        plan = source / "reduced-completion.tfplan"
+        self.terraform(env, "plan", "-input=false", "-lock-timeout=5m", "-var-file=" + str(tfvars), "-out=" + str(plan))
+        review = json.loads(self.runtime(env, "review-fleet-retry", source / "plan.tfplan", plan,
+            "--approved-sha256", json.loads(exact)["plan_sha256"], "--retry-sha256", digest(plan.read_bytes()), *membership_args))
+        if review["nodes"]:
+            return False
+        write(completed, approval)
         return True
 
     def execute_fleet_teardown(self, frame, operation, exact, resume=False):
@@ -1762,7 +1867,7 @@ class Gate:
             self.emit(frame, "destroying")
         fences = []
         for path in paths:
-            if self.controller_instance_gone(path):
+            if self.controller_instance_gone(path) or self.controller_instance_stopped(path):
                 continue
             fence = path.parent / "teardown-fence.json"
             if not fence.exists():
@@ -2031,7 +2136,7 @@ class Gate:
         self.emit(frame, "verified")
 
     def busy_for_prepare(self, prior, frame=None):
-        if not prior or prior["phase"] not in ACTIVE:
+        if getattr(self, "urgent_off", False) or not prior or prior["phase"] not in ACTIVE:
             return False
         if prior["phase"] == "prepared" and prior.get("manifest"):
             manifest = json.loads(prior["manifest"])
@@ -2055,13 +2160,63 @@ class Gate:
         prior = self.current
         recovery_prepare = kind == "prepare" and command.get("recovery") is True
         durable_result = kind == "reconcile" and command.get("durable_result") is True
-        if kind == "prepare":
-            if not recovery_prepare and (operation.exists() or self.busy_for_prepare(prior, frame)):
+        if kind == "cancel_removal":
+            prior_snapshot = operation / "progress.json"
+            try:
+                if prior_snapshot.exists():
+                    self.current = read(prior_snapshot)
+                return self.cancel_node_removal(frame, operation)
+            except (KeyError, TypeError, ValueError):
+                self.current = prior
                 return True
+        if kind == "prepare":
+            specialized = False
+            if not recovery_prepare and command["action"] == "apply":
+                try:
+                    requested = json.loads(command["revision_json"])
+                    specialized = set(requested) in ({"remove_fleet_node"}, {"sandbox_internet_change"})
+                except (KeyError, TypeError, ValueError):
+                    pass
+            history = operation / "progress.json"
+            own_prior = prior and prior.get("operation_id") == frame["operation_id"]
+            if not recovery_prepare and not own_prior and self.busy_for_prepare(prior, frame):
+                return not specialized
+            if not recovery_prepare and operation.exists():
+                if not specialized:
+                    return True
+                saved = read(history) if history.exists() else None
+                if saved and (saved["revision_sha256"] != frame["revision_sha256"]
+                              or saved["phase"] not in {"preparing", "prepared"}):
+                    return True
+                if saved:
+                    self.current = prior = saved
+                prepared = operation / "prepared.json"
+                if prepared.exists():
+                    exact = read(prepared)
+                    manifest = json.loads(exact)
+                    if (manifest["revision_sha256"] == frame["revision_sha256"]
+                            and manifest["expires_at_ms"] > time.time() * 1000):
+                        self.emit(frame, "prepared", exact)
+                    return True
             if recovery_prepare and prior and prior["phase"] == "empty" and prior["operation_id"] == frame["operation_id"]:
                 return True
             if not operation.exists():
                 operation.mkdir(mode=0o700)
+        elif kind == "execute" and (not prior or prior["operation_id"] != frame["operation_id"]):
+            try:
+                saved = read(operation / "progress.json")
+                exact = read(operation / "prepared.json")
+                manifest = json.loads(exact)
+            except FileNotFoundError:
+                return False
+            except (ValueError, TypeError):
+                return True
+            isolated = manifest.get("format") in {"paperplanes.sandbox-internet.v1", "paperplanes.fleet.node-removal.v1"}
+            if (not isolated or command["manifest"] != exact or saved["revision_sha256"] != frame["revision_sha256"]):
+                return True
+            if not getattr(self, "urgent_off", False) and prior and prior["phase"] in ACTIVE:
+                return False
+            self.current = prior = saved
         elif not prior or prior["operation_id"] != frame["operation_id"] or prior["revision_sha256"] != frame["revision_sha256"]:
             # Later settings and removal reviews use separate operation IDs.
             # A dispatched fleet apply remains eligible for owner reconciliation.
@@ -2171,7 +2326,14 @@ class Gate:
             else:
                 frame = read_request(path, self.config)
                 if self.config.get("deployment", {}).get("contract_version") == 2 and self.config.get("sandbox_internet_toggle"):
-                    if self.is_internet_off(frame["command"]) != urgent:
+                    command = frame["command"]
+                    off = self.off_document(command)
+                    if off is not None and not self.is_internet_off(command):
+                        raise ValueError("ambiguous Internet Off request")
+                    if (off is not None) != urgent:
+                        return
+                    if urgent and not self.fresh_off(off):
+                        path.unlink(missing_ok=True)
                         return
         except FileNotFoundError:
             return
@@ -2191,30 +2353,114 @@ class Gate:
         os.replace(path, rejected / f"{uuid.uuid4()}.json")
 
     @staticmethod
-    def is_internet_off(command):
+    def fresh_off(document):
+        expiry = document.get("expires_at_ms")
+        now = time.time() * 1000
+        return type(expiry) is int and now < expiry <= now + 300_000
+
+    @staticmethod
+    def off_document(command):
         try:
             if command["kind"] == "prepare":
-                return json.loads(command["revision_json"])["sandbox_internet_change"]["enabled"] is False
-            if command["kind"] == "execute":
+                manifest = json.loads(command["revision_json"]).get("sandbox_internet_change")
+            elif command["kind"] == "execute":
                 manifest = json.loads(command["manifest"])
-                return manifest.get("format") == "paperplanes.sandbox-internet.v1" and manifest["enabled"] is False
+                if manifest.get("format") != "paperplanes.sandbox-internet.v1":
+                    return None
+            else:
+                return None
+            return manifest if manifest and manifest.get("enabled") is False else None
+        except (AttributeError, KeyError, TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def is_internet_off(command):
+        try:
+            if command["kind"] == "prepare" and command["action"] == "apply" and command.get("recovery", False) is False:
+                revision = json.loads(command["revision_json"])
+                settings = revision["sandbox_internet_change"]
+                return (set(command) <= {"kind", "action", "revision", "revision_json", "recovery"}
+                        and set(revision) == {"sandbox_internet_change"}
+                        and set(settings) == {"source_operation", "host_id", "enabled", "expires_at_ms"}
+                        and settings["enabled"] is False)
+            if command["kind"] == "execute" and set(command) == {"kind", "manifest", "assertion"}:
+                manifest = json.loads(command["manifest"])
+                return (set(manifest) == {"format", "action", "account_id", "pilot_id", "operation_id",
+                                         "revision_sha256", "host_id", "source_operation", "enabled", "expires_at_ms"}
+                        and manifest["action"] == "apply"
+                        and manifest["format"] == "paperplanes.sandbox-internet.v1" and manifest["enabled"] is False)
         except (KeyError, TypeError, ValueError):
             pass
         return False
 
+    def recover_off_startup(self):
+        okay = True
+        for dispatch in sorted(self.private.glob("*/internet-dispatch.json")):
+            operation = dispatch.parent
+            try:
+                prepared = read(operation / "prepared.json")
+                if self.off_document({"kind": "execute", "manifest": prepared}) is None:
+                    continue
+                active = read(operation / "progress.json")
+                if active["phase"] not in {"applying", "verifying", "recovery_required", "quarantined"}:
+                    continue
+                self.current = active
+                self.resume_verifying()
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                okay = False
+                print(encoded({"failure": type(error).__name__, "action": "internet-off-startup", "healthy": False}),
+                      flush=True)
+        return okay
+
+    def dispatch_urgent_inbox(self, workers):
+        """Give each fresh approved host its own worker and snapshot context."""
+        for host, (thread, _operation) in list(workers.items()):
+            if not thread.is_alive():
+                thread.join()
+                del workers[host]
+        for path in sorted(self.inbox.glob("*.json")):
+            try:
+                frame = read_request(path, self.config)
+                command = frame["command"]
+                off = self.off_document(command)
+                if not (off and command["kind"] == "execute" and self.is_internet_off(command) and self.fresh_off(off)):
+                    self.process_inbox(path)
+                    continue
+                host = str(uuid.UUID(off["host_id"]))
+                self.internet_node(host)
+                if host in workers:
+                    continue
+            except (FileNotFoundError, OSError, KeyError, TypeError, ValueError):
+                continue
+
+            def handle(request):
+                try:
+                    worker = Gate(self.config, self.base, caller=self.caller, urgent_off=True)
+                    worker.process_inbox(request)
+                except Exception as error:
+                    print(encoded({"failure": type(error).__name__, "action": "internet-off-execute",
+                                   "healthy": False}), flush=True)
+
+            thread = threading.Thread(target=handle, args=(path,), daemon=True)
+            workers[host] = (thread, frame["operation_id"])
+            thread.start()
+
     def serve_internet_off(self):
-        self.resume_verifying()
+        startup = True
+        workers = {}
         while True:
             try:
-                if self.current and self.current["phase"] == "prepared":
-                    operation = self.private / self.current["operation_id"]
-                    if json.loads(read(operation / "prepared.json"))["expires_at_ms"] <= time.time() * 1000:
-                        self.emit(self.current, "recovery_required")
-                for path in sorted(self.inbox.glob("*.json")):
-                    self.process_inbox(path)
-                self.recover_internet()
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                print(encoded({"failure": type(error).__name__, "action": "internet-off-worker"}), flush=True)
+                if startup:
+                    startup = not self.recover_off_startup()
+            except Exception as error:
+                print(encoded({"failure": type(error).__name__, "action": "internet-off-startup", "healthy": False}),
+                      flush=True)
+            try:
+                self.dispatch_urgent_inbox(workers)
+                self.recover_internet(skip={operation for _, operation in workers.values()})
+            except Exception as error:
+                print(encoded({"failure": type(error).__name__, "action": "internet-off-worker", "healthy": False}),
+                      flush=True)
             time.sleep(1)
 
     def resume_verifying(self):
