@@ -126,6 +126,7 @@ def check_plan(plan, deployment, limits):
         pinned = nodes[host["address"]] if fleet else deployment
         if fleet and (value["tags"].get("PaperplanesHost") != pinned["host_id"]
                       or value["tags"].get("PaperplanesNode") != pinned["node_id"]
+                      or value.get("availability_zone") != pinned["zone"]
                       or subnet["change"]["after"]["availability_zone"] != pinned["zone"]):
             raise GuardDenied("required_tags", "The saved plan changes a fleet node's identity or zone.")
         if value["ami"] != deployment["ami_id"]:
@@ -403,10 +404,23 @@ class AwsGuard:
             inventory = self.ec2(env, "describe-instances", ["--filters",
                 "Name=tag:PaperplanesDeployment,Values=" + self.deployment["name"],
                 "Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down"])
-            existing = sum(len(row["Instances"]) for row in inventory["Reservations"])
-            creating = sum(row["type"] == "aws_instance" and row["change"]["actions"] == ["create"]
-                           for row in plan["resource_changes"])
-            if inventory.get("NextToken") or existing + creating > self.limits["max_hosts"]:
+            existing = [instance for reservation in inventory["Reservations"] for instance in reservation["Instances"]]
+            creating = [row for row in plan["resource_changes"]
+                        if row["type"] == "aws_instance" and row["change"]["actions"] == ["create"]]
+            count = len(existing) + len(creating)
+            if self.deployment.get("contract_version") == 2:
+                from fleet_launch import ordered_nodes
+
+                approved = {node["node_id"]: node["host_id"] for node in ordered_nodes(self.deployment)}
+                live = {}
+                for instance in existing:
+                    tags = {tag["Key"]: tag["Value"] for tag in instance.get("Tags", [])}
+                    key = tags.get("PaperplanesNode")
+                    if key not in approved or key in live or tags.get("PaperplanesHost") != approved[key]:
+                        raise GuardDenied("host_count", "The tagged inventory contains an instance outside the approved fleet.")
+                    live[key] = instance["InstanceId"]
+                count = len(live.keys() | {row["change"]["after"]["tags"]["PaperplanesNode"] for row in creating})
+            if inventory.get("NextToken") or count > self.limits["max_hosts"]:
                 raise GuardDenied("host_count", "The tagged AWS inventory and saved plan exceed the stack's host limit.")
             now = int(time.time())
             path = self.private / "aws-apply-rate.json"
@@ -420,4 +434,4 @@ class AwsGuard:
                 self.audit("fleet.apply", "deny", error=error.code)
             raise
         self.audit("fleet.apply", "allow", resources=[ami])
-        return creating
+        return len(creating)

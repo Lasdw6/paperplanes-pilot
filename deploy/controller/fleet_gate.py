@@ -429,9 +429,10 @@ class Gate:
         return "Scoped runner roles and EC2 VPC creation authorization verified"
 
     def runtime(self, env, *args):
-        output = {"stderr": subprocess.PIPE} if args[0] in {"apply-approved", "verify-empty"} else {}
+        applying = args[0] in {"apply-approved", "apply-fleet-retry"}
+        output = {"stderr": subprocess.PIPE} if applying or args[0] == "verify-empty" else {}
         deployment = self.config.get("deployment", {})
-        metal_apply = args[0] == "apply-approved" and includes_bare_metal(deployment)
+        metal_apply = applying and includes_bare_metal(deployment)
         script = Path(__file__).with_name("provisioner_summary.py") if (
             self.config.get("aws_guard") and args[0] == "summary" and deployment.get("contract_version") != 2) else "../deployment.py"
         with self.guarded_env(env) as scoped:
@@ -439,7 +440,7 @@ class Gate:
                 return run(*self.scoped_command(self.config.get("python", "python3"), script, "--profile", env["AWS_PROFILE"], *map(str, args)),
                            cwd=self.root, env=scoped, timeout=2700 if metal_apply else 1800, **output)
             except subprocess.CalledProcessError as error:
-                if args[0] == "apply-approved":
+                if applying:
                     print(encoded({"operation_id": self.current["operation_id"],
                                    "terraform_failure": terraform_apply_failure(error.stderr)}), flush=True)
                 raise
@@ -711,10 +712,12 @@ class Gate:
             self.onboarding_time(frame, "preparing", generation=generation)
         revision = json.loads(revision_json)
         deployment = deployment_for(revision, self.config)
+        fleet = deployment["deployment"].get("contract_version") == 2
         if self.config.get("aws_guard"):
             (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
         fence_acquired = False
         host_gone = False
+        fleet_fences = []
         try:
             self.pin_module()
             env = self.environment("plan")
@@ -741,28 +744,35 @@ class Gate:
                 original = self.approved_teardown(operation) if recovery else None
                 plan_receipt = operation / "plan-receipt.json" if recovery and receipt.exists() else receipt
                 write(plan_receipt, json.loads(self.runtime(env, "receipt", tfvars)))
-                host_instance_id = read(receipt)["instance_id"]
-                fence_state = operation / "teardown-fence.json"
-                started = fence_state.exists() and read(fence_state).get("destroy_started") is True
-                host_gone = self.controller_instance_gone(receipt)
-                if not started and not host_gone:
-                    self.sync_teardown_fence(operation)
-                    if not (fence_state.exists() and read(fence_state).get("destroy_started") is True):
-                        self.hook("drain-check", receipt)
-                    fence_acquired = True
+                if fleet:
+                    fleet_fences = self.fleet_teardown_receipts(operation, receipt)
+                    for path in fleet_fences:
+                        if not self.controller_instance_gone(path):
+                            self.hook("drain-check", path)
+                else:
+                    host_instance_id = read(receipt)["instance_id"]
+                    fence_state = operation / "teardown-fence.json"
+                    started = fence_state.exists() and read(fence_state).get("destroy_started") is True
+                    host_gone = self.controller_instance_gone(receipt)
+                    if not started and not host_gone:
+                        self.sync_teardown_fence(operation)
+                        if not (fence_state.exists() and read(fence_state).get("destroy_started") is True):
+                            self.hook("drain-check", receipt)
+                        fence_acquired = True
                 plan_args.append("-destroy")
             self.terraform(env, *plan_args)
             summary = json.loads(self.runtime(env, "summary", saved))
             targets = summary["delete_targets"]
             saved_plan = json.loads(self.terraform(env, "show", "-json", str(saved)))
             nodes = summary.get("nodes")
-            if deployment["deployment"].get("contract_version") == 2:
+            if fleet:
                 from aws_guard import check_plan
                 from fleet_launch import ordered_nodes
 
-                if action != "apply" or nodes != ordered_nodes(deployment["deployment"]):
+                if nodes != ordered_nodes(deployment["deployment"]):
                     raise ValueError("saved plan does not identify the approved fleet")
-                check_plan(saved_plan, deployment["deployment"], self.config["aws_guard"])
+                if action == "apply":
+                    check_plan(saved_plan, deployment["deployment"], self.config["aws_guard"])
             elif nodes is not None:
                 raise ValueError("a single-host plan cannot include a fleet")
             changes = [{"address": row["address"], "action": row["change"]["actions"][0]}
@@ -789,7 +799,7 @@ class Gate:
                 "revision": command["revision"], "revision_sha256": frame["revision_sha256"], "module_commit": self.module_commit,
                 "plan_sha256": summary["plan_sha256"], "deployment_sha256": summary["deployment_sha256"],
                 "receipt_sha256": digest(plan_receipt.read_bytes()) if action == "teardown" else None,
-                **({"host_instance_id": host_instance_id} if action == "teardown" else {}),
+                **({"host_instance_id": host_instance_id} if action == "teardown" and not fleet else {}),
                 "delete_targets": targets, "changes": changes, "state_lineage": lineage, "state_serial": serial,
                 "canary": "create-exec-cleanup-one" if action == "apply" else None,
                 "monthly_limit_cents": cents,
@@ -797,7 +807,7 @@ class Gate:
                 "data_origin": summary["data_origin"], "nonce": uuid.uuid4().hex,
                 "expires_at_ms": int(time.time() * 1000) + 900_000,
             })
-            if nodes:
+            if nodes and action == "apply":
                 from fleet_launch import launch_scope
 
                 launch_scope(deployment["deployment"], json.loads(manifest), digest(manifest), saved_plan)
@@ -808,6 +818,11 @@ class Gate:
                 (operation / "dispatch.json").unlink(missing_ok=True)
             self.emit(frame, "prepared", manifest)
         except Exception as error:
+            for path in fleet_fences:
+                try:
+                    self.release_teardown_fence(path.parent)
+                except Exception as release_error:
+                    raise error from release_error
             if fence_acquired and not host_gone:
                 try:
                     self.release_teardown_fence(operation)
@@ -866,7 +881,6 @@ class Gate:
 
             if manifest.get("format") != FLEET_FORMAT or manifest.get("nodes") != ordered_nodes(self.config["deployment"]):
                 raise ValueError("approved execution does not match the pinned fleet")
-            raise ValueError("fleet enrollment and teardown are not enabled by this controller")
         if manifest["action"] == "teardown":
             independently_approved = self.teardown_approval(operation)
             if (not independently_approved or independently_approved == "unapproved"
@@ -905,6 +919,8 @@ class Gate:
         receipt = operation / "receipt.json"
         tfvars = operation / "deployment.tfvars.json"
         action = manifest["action"]
+        if action == "teardown" and manifest.get("format") == FLEET_FORMAT:
+            return self.execute_fleet_teardown(frame, operation, exact)
         if action == "apply":
             self.onboarding_time(frame, "execute_started")
         host_gone = action == "teardown" and self.controller_instance_gone(receipt)
@@ -1064,12 +1080,13 @@ class Gate:
         identity = (receipt["account_id"], receipt["region"], receipt["name"])
         expected = (manifest["aws_account_id"], manifest["region"], manifest["installation"])
         if (receipt["schema_version"] != 3 or identity != expected
-                or manifest["state_lineage"] not in (None, receipt["lineage"]) or receipt["serial"] < manifest["state_serial"]):
+                or receipt["lineage"] != manifest["state_lineage"] or receipt["serial"] < manifest["state_serial"]):
             raise ValueError("fleet receipt did not match the approved installation state")
         actual = receipt["nodes"]
+        tainted = set(receipt.get("tainted_nodes", []))
         approved = {node["node_id"]: node for node in nodes}
         instance_ids = {instance["instance_id"] for instance in actual.values()}
-        if not set(actual) <= set(approved) or len(instance_ids) != len(actual):
+        if not tainted <= set(actual) <= set(approved) or len(instance_ids) != len(actual):
             raise ValueError("fleet receipt includes an unapproved node or a duplicated instance")
         paths = []
         for key, runtime in sorted(actual.items()):
@@ -1077,6 +1094,8 @@ class Gate:
             if (not INSTANCE.fullmatch(runtime["instance_id"]) or runtime["hostname"] != node["hostname"]
                     or runtime["host_id"] != node["host_id"]):
                 raise ValueError("fleet receipt does not identify the approved node")
+            if key in tainted:
+                continue
             path = operation / key / "handoff.json"
             handoff = {"schema_version": 2, "account_id": identity[0], "region": identity[1], "installation": identity[2],
                        "operation_id": operation.name, "manifest_sha256": approval, "revision": manifest["revision"],
@@ -1100,11 +1119,139 @@ class Gate:
         finished = operation / "apply-complete.json"
         self.emit(frame, "verified" if complete and finished.exists() and read(finished) == approval else "recovery_required")
 
+    def retry_fleet_apply(self, frame, operation, exact):
+        from aws_guard import AwsGuard
+        from fleet_launch import launch_scope
+
+        complete = operation / "apply-complete.json"
+        approval = digest(exact)
+        if complete.exists():
+            if read(complete) != approval:
+                raise ValueError("The apply completion belongs to another approval.")
+            return
+        dispatch = operation / "dispatch.json"
+        if read(dispatch) != approval:
+            raise ValueError("A fleet retry must match the original dispatch.")
+        manifest = json.loads(exact)
+        original = operation / "plan.tfplan"
+        retry = operation / "retry.tfplan"
+        env = self.environment("plan")
+        self.terraform(env, "plan", "-input=false", "-lock-timeout=5m",
+                       "-var-file=" + str(operation / "deployment.tfvars.json"), "-out=" + str(retry))
+        retry_sha = digest(retry.read_bytes())
+        review = json.loads(self.runtime(env, "review-fleet-retry", original, retry,
+                                        "--approved-sha256", manifest["plan_sha256"], "--retry-sha256", retry_sha))
+        pending = review["nodes"]
+        if pending:
+            plan = json.loads(self.terraform(env, "show", "-json", str(retry)))
+            deployment = self.config["deployment"]
+            scope = launch_scope(deployment, manifest, approval, plan, retry=review)
+            preflight = operation / "retry-preflight.json"
+            write(preflight, {"deployment": deployment, "missing_nodes": [node["node_id"] for node in pending]})
+            self.hook("preflight", preflight)
+            apply = self.approved_apply_environment(self.environment("apply"), operation, exact)
+            AwsGuard(self.config, self.private, frame["operation_id"]).admit_apply(apply, plan)
+            apply["PPR_AWS_LAUNCH_APPROVAL"] = scope
+            self.runtime(apply, "apply-fleet-retry", original, retry, "--original-sha256", manifest["plan_sha256"],
+                         "--sha256", retry_sha, "--approval-manifest", operation / "prepared.json",
+                         "--approval-sha256", approval, "--dispatch", dispatch)
+        write(complete, approval)
+
     def teardown_handoff(self, operation, receipt, manifest):
         handoff = operation / "teardown-handoff.json"
         write(handoff, {"instance_id": read(receipt)["instance_id"], "operation_id": operation.name,
                         "manifest_sha256": digest(manifest)})
         return handoff
+
+    def fleet_teardown_receipts(self, operation, receipt):
+        from fleet_launch import INSTANCE, ordered_nodes
+
+        approved = {node["node_id"]: node for node in ordered_nodes(self.config["deployment"])}
+        document = read(receipt)
+        if document["schema_version"] != 3 or not set(document["nodes"]) <= set(approved):
+            raise ValueError("The cleanup receipt includes nodes outside the pinned fleet.")
+        paths = []
+        for key, instance in sorted(document["nodes"].items()):
+            node = approved[key]
+            if (instance["host_id"] != node["host_id"] or instance["hostname"] != node["hostname"]
+                    or not INSTANCE.fullmatch(instance["instance_id"])):
+                raise ValueError("The cleanup receipt could not identify the approved instance.")
+            path = operation / key / "receipt.json"
+            artifact = {field: document[field] for field in ("account_id", "region", "name")} | {
+                "schema_version": 2, "node_id": key, "instance_id": instance["instance_id"], "operation_id": operation.name,
+            }
+            path.parent.mkdir(mode=0o700, exist_ok=True)
+            if path.exists() and read(path) != artifact:
+                raise ValueError("The saved node cleanup receipt differs from the original approval.")
+            write(path, artifact)
+            paths.append(path)
+        return paths
+
+    def execute_fleet_teardown(self, frame, operation, exact, resume=False):
+        manifest = json.loads(exact)
+        receipt = operation / "receipt.json"
+        approval = digest(exact)
+        dispatch = operation / "dispatch.json"
+        if digest(receipt.read_bytes()) != manifest["receipt_sha256"] or read(operation / "prepared.json") != exact:
+            raise ValueError("The saved fleet plan or cleanup receipt differs from the original approval.")
+        if self.teardown_approval(operation) != approval:
+            return False
+        env = self.environment("teardown")
+        if resume:
+            if not dispatch.exists() or read(dispatch) != approval:
+                raise ValueError("A residual fleet teardown needs the original dispatch.")
+            finished = self.complete_approved_teardown(frame, operation, env)
+            if finished is not None:
+                return finished
+            saved = operation / "teardown-retry.tfplan"
+            self.terraform(self.environment("plan"), "plan", "-destroy", "-input=false", "-lock-timeout=5m",
+                           "-var-file=" + str(operation / "deployment.tfvars.json"), "-out=" + str(saved))
+            plan_hash = digest(saved.read_bytes())
+        else:
+            saved = operation / "plan.tfplan"
+            plan_hash = manifest["plan_sha256"]
+            if digest(saved.read_bytes()) != plan_hash or self.state_version(env) != (manifest["state_lineage"], manifest["state_serial"]):
+                raise ValueError("State or plan changed after fleet teardown was approved.")
+        paths = self.fleet_teardown_receipts(operation, receipt)
+        exact_path = operation / "original-teardown.json"
+        if exact_path.exists() and read(exact_path) != exact:
+            raise ValueError("The original fleet teardown approval changed.")
+        if not exact_path.exists():
+            write(exact_path, exact)
+        if not dispatch.exists():
+            write(dispatch, approval)
+        if not resume:
+            self.emit(frame, "destroying")
+        fences = []
+        for path in paths:
+            if self.controller_instance_gone(path):
+                continue
+            fence = path.parent / "teardown-fence.json"
+            if not fence.exists():
+                self.hook("drain-check", path)
+            self.hook("teardown-fence-begin", fence)
+            fences.append(fence)
+
+        stop = threading.Event()
+
+        def renew():
+            while not stop.wait(45):
+                for fence in fences:
+                    try:
+                        self.hook("teardown-fence-renew", fence)
+                    except (OSError, ValueError, subprocess.SubprocessError):
+                        pass
+
+        worker = threading.Thread(target=renew, daemon=True)
+        worker.start()
+        try:
+            self.runtime(env, "destroy", saved, "--sha256", plan_hash, "--receipt", receipt,
+                         "--receipt-sha256", manifest["receipt_sha256"], "--approval-manifest", exact_path,
+                         "--approval-sha256", approval)
+        finally:
+            stop.set()
+            worker.join(timeout=5)
+        return self.complete_approved_teardown(frame, operation, env)
 
     def completion_retry(self, operation, command):
         path = operation / f"{command}-retry.json"
@@ -1129,6 +1276,7 @@ class Gate:
         stack_arn = self.config["stack_arn"]
         account, region, name = (deployment[key] for key in ("account_id", "region", "name"))
         endpoint, state = deployment["endpoint"], deployment["state"]
+        fleet = deployment.get("contract_version") == 2
         with self.guarded_env(env) as scoped:
             def call(*args):
                 command = self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", region,
@@ -1150,6 +1298,7 @@ class Gate:
             if (stack["StackId"] != stack_arn or answer.get("NextToken") or stack["StackStatus"] not in {
                     "CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE"}
                     or outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2"
+                    or fleet and outputs.get("RuntimeFleetRevision") != "pilot-controller-v3"
                     or outputs.get("Installation") != name or not hostname or hostname != endpoint["hostname"]
                     or outputs.get("RuntimeHostname") != hostname
                     or not cidr or cidr != deployment["vpc_cidr"] or outputs.get("RuntimeVpcCidr") != cidr
@@ -1165,9 +1314,20 @@ class Gate:
                 raise ValueError("CloudFormation could not verify the runtime hosted zone.")
             dns = {"hostname": hostname, "zones": [zone]} if zone else None
             recorded = set()
-            instance_id = read(receipt)["instance_id"]
-            if instance_id is not None:
-                recorded.add(("aws_instance", instance_id))
+            inventory = read(receipt)
+            if fleet:
+                from fleet_launch import ordered_nodes
+
+                nodes = ordered_nodes(deployment)
+                names = [node["hostname"] for node in nodes]
+                if (inventory["schema_version"] != 3
+                        or parameters.get("RuntimeFleetTypes") != ",".join(node["instance_type"] for node in nodes)
+                        or parameters.get("RuntimeFleetHostnames") != ",".join(names)
+                        or parameters.get("RuntimeFleetValidationNames") != ",".join("_*." + name for name in names)):
+                    raise ValueError("CloudFormation could not verify the fleet inventory scope.")
+                recorded.update(("aws_instance", node["instance_id"]) for node in inventory["nodes"].values())
+            elif inventory["instance_id"] is not None:
+                recorded.add(("aws_instance", inventory["instance_id"]))
             prefix = state["key"].rsplit("/", 1)[0] + "/"
             incomplete = None
             try:
@@ -1289,9 +1449,16 @@ class Gate:
                 "empty", frame["operation_id"], frame["revision_sha256"]):
             exact = read(operation / "original-teardown.json")
             try:
-                self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
-                if self.config.get("aws_transport"):
-                    self.aws_transport({"AWS_PROFILE": "teardown"}).release_launch(read(receipt)["instance_id"])
+                if original.get("format") == FLEET_FORMAT:
+                    for node in original["nodes"]:
+                        handoff = operation / f"revoke-{node['node_id']}.json"
+                        write(handoff, {"node_id": node["node_id"], "instance_id": None, "operation_id": operation.name,
+                                        "manifest_sha256": digest(exact)})
+                        self.hook("teardown-complete", handoff)
+                else:
+                    self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
+                    if self.config.get("aws_transport"):
+                        self.aws_transport({"AWS_PROFILE": "teardown"}).release_launch(read(receipt)["instance_id"])
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                 return self.defer_completion(frame, operation, "teardown-complete", error, "host_revocation_unconfirmed")
         (operation / "teardown-complete-retry.json").unlink(missing_ok=True)
@@ -1302,6 +1469,8 @@ class Gate:
         exact = read(operation / "prepared.json")
         manifest = json.loads(exact)
         if manifest["action"] == "teardown":
+            if manifest.get("format") == FLEET_FORMAT:
+                return self.execute_fleet_teardown(frame, operation, exact, resume=True)
             return self.complete_approved_teardown(frame, operation)
         dispatch = operation / "dispatch.json"
         if not dispatch.exists():
@@ -1311,7 +1480,10 @@ class Gate:
         if read(dispatch) != digest(exact):
             raise ValueError("dispatch receipt did not match the prepared apply")
         if manifest.get("format") == FLEET_FORMAT:
-            self.verify_fleet_nodes(frame, operation, exact)
+            try:
+                self.retry_fleet_apply(frame, operation, exact)
+            finally:
+                self.verify_fleet_nodes(frame, operation, exact)
             return
         handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
         self.emit(frame, "verifying", reconcile_manifest=exact)

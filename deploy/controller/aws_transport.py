@@ -729,7 +729,7 @@ class GuardedTransport:
                 elif 400 <= code < 500 and code not in {408, 429}:
                     launch.publish("failed")
 
-            return launch.reserve, record_fleet_instance
+            return lambda event: launch.reserve(event, live), record_fleet_instance
         if (status != 200 or inventory.findtext("{*}nextToken")
                 or len(existing) + approval["host_count"] > self.guard.limits["max_hosts"]):
             raise GuardDenied("host_count", "The live tagged AWS inventory would exceed the approved host limit.")
@@ -788,6 +788,7 @@ class GuardedTransport:
             instance_id = instance.findtext("{*}instanceId")
             token = instance.findtext("{*}clientToken", "")
             if (not node or not reservation or key in live or tags.get("PaperplanesHost") != node["host_id"]
+                    or reservation.get("approval_sha256") != approval["manifest_sha256"]
                     or instance.findtext("{*}instanceType") != node["instance_type"]
                     or instance.findtext("{*}imageId") != node["ami_id"]
                     or instance.findtext("{*}placement/{*}availabilityZone") != node["zone"]

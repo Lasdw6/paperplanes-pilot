@@ -483,6 +483,7 @@ class GuardedTransportTests(unittest.TestCase):
             del request[field]
         request.update({
             "Version": "2016-11-15", "InstanceType": metal["instance_type"], "UserData": "fixture-bootstrap",
+            "Monitoring.Enabled": "false",
             "Placement.AvailabilityZone": metal["zone"], "EbsOptimized": "true", "IamInstanceProfile.Name": "test-runtime",
             "KeyName": "test-operator", "NetworkInterface.1.DeviceIndex": "0",
             "NetworkInterface.1.SubnetId": "subnet-0123456789abcdef0", "NetworkInterface.1.SecurityGroupId.1": "sg-0123456789abcdef0",
@@ -503,6 +504,7 @@ class GuardedTransportTests(unittest.TestCase):
     def test_fleet_launch_rejects_changed_node_template_and_disks(self):
         _, request = self.mixed_launch()
         for field, value in (("InstanceType", "c8i.2xlarge"), ("Placement.AvailabilityZone", "us-east-2b"),
+                             ("Monitoring.Enabled", "true"),
                              ("TagSpecification.1.Tag.2.Value", "n03"), ("TagSpecification.1.Tag.3.Value", self.transport.guard.caller),
                              ("UserData", "different"), ("BlockDeviceMapping.2.Ebs.Iops", "3000"),
                              ("LaunchTemplate.LaunchTemplateId", "lt-0123456789abcdef0")):
@@ -643,13 +645,13 @@ class GuardedTransportTests(unittest.TestCase):
             operation.mkdir()
             manifest = {"format": "paperplanes.fleet.execution.v2", "action": "apply", "operation_id": operation.name,
                         "revision": 1, "nodes": nodes, "installation": deployment["name"], "region": deployment["region"],
-                        "aws_account_id": deployment["account_id"], "state_lineage": None, "state_serial": 0}
+                        "aws_account_id": deployment["account_id"], "state_lineage": deployment["fleet_identity"], "state_serial": 0}
             exact = json.dumps(manifest)
             approval = hashlib.sha256(exact.encode()).hexdigest()
             write(operation / "prepared.json", exact)
             write(operation / "dispatch.json", approval)
             receipt = {"schema_version": 3, "account_id": deployment["account_id"], "region": deployment["region"],
-                       "name": deployment["name"], "serial": 1, "lineage": "test-state",
+                       "name": deployment["name"], "serial": 1, "lineage": deployment["fleet_identity"],
                        "nodes": {node["node_id"]: {"host_id": node["host_id"], "hostname": node["hostname"],
                                   "instance_id": f"i-0123456789abcdef{index}"} for index, node in enumerate(nodes)}}
             pending = receipt["nodes"].pop("n02")
@@ -662,7 +664,13 @@ class GuardedTransportTests(unittest.TestCase):
             self.assertEqual(saved["manifest_sha256"], approval)
             self.assertEqual(saved["pilot_host_id"], nodes[0]["host_id"])
             receipt["nodes"]["n02"] = pending
+            receipt["tainted_nodes"] = ["n02"]
             write(operation / "apply-complete.json", approval)
+            gate.hook.reset_mock()
+            gate.resume_verifying()
+            gate.hook.assert_called_once_with("verify-enrollment", operation / "n01" / "handoff.json")
+            gate.emit.assert_called_with(gate.current, "recovery_required")
+            receipt["tainted_nodes"] = []
             gate.hook.reset_mock()
             gate.resume_verifying()
             self.assertEqual({args[1].parent.name for args, _kwargs in gate.hook.call_args_list}, {"n01", "n02"})
@@ -673,6 +681,56 @@ class GuardedTransportTests(unittest.TestCase):
             gate.hook.assert_not_called()
             gate.emit.assert_called_with(gate.current, "recovery_required", reason=None)
             self.assertEqual(read(operation / "n01" / "handoff.json"), saved)
+
+    def test_fleet_teardown_fences_each_present_node_and_resumes_missing_nodes(self):
+        self.mixed_launch()
+        deployment = self.transport.deployment
+        nodes = ordered_nodes(deployment)
+        gate = Gate.__new__(Gate)
+        gate.config = {"deployment": deployment}
+        gate.environment = Mock(return_value={})
+        gate.emit = Mock()
+        gate.state_version = Mock(return_value=(deployment["fleet_identity"], 2))
+        gate.complete_approved_teardown = Mock(return_value=True)
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch) / "test-teardown"
+            operation.mkdir()
+            receipt = operation / "receipt.json"
+            plan = operation / "plan.tfplan"
+            plan.write_bytes(b"original full destroy plan")
+            write(receipt, {"schema_version": 3, "account_id": deployment["account_id"], "region": deployment["region"],
+                            "name": deployment["name"], "nodes": {
+                                node["node_id"]: {"host_id": node["host_id"], "hostname": node["hostname"],
+                                    "instance_id": f"i-0123456789abcdef{index}"} for index, node in enumerate(nodes)}})
+            exact = json.dumps({"receipt_sha256": hashlib.sha256(receipt.read_bytes()).hexdigest(),
+                "plan_sha256": hashlib.sha256(plan.read_bytes()).hexdigest(),
+                "state_lineage": deployment["fleet_identity"], "state_serial": 2})
+            approval = hashlib.sha256(exact.encode()).hexdigest()
+            write(operation / "prepared.json", exact)
+            frame = {"operation_id": operation.name}
+            gate.teardown_approval = Mock(return_value=approval)
+            gate.controller_instance_gone = Mock(return_value=False)
+            events = []
+
+            def hook(action, path):
+                events.append((action, path.parent.name))
+                if action == "drain-check":
+                    write(path.parent / "teardown-fence.json", {"operation_id": operation.name})
+
+            gate.hook = hook
+            gate.runtime = Mock(side_effect=lambda env, action, _saved, *_args: events.append((action, "shared")))
+            self.assertTrue(gate.execute_fleet_teardown(frame, operation, exact))
+            self.assertEqual(events, [("drain-check", "n01"), ("teardown-fence-begin", "n01"),
+                                     ("drain-check", "n02"), ("teardown-fence-begin", "n02"), ("destroy", "shared")])
+            self.assertEqual(read(operation / "dispatch.json"), approval)
+            self.assertEqual(read(operation / "original-teardown.json"), exact)
+            gate.controller_instance_gone = Mock(side_effect=lambda path: path.parent.name == "n01")
+            gate.complete_approved_teardown.side_effect = [None, True]
+            gate.terraform = Mock(side_effect=lambda *_args: (operation / "teardown-retry.tfplan").write_bytes(b"residual"))
+            events.clear()
+            self.assertTrue(gate.execute_fleet_teardown(frame, operation, exact, resume=True))
+            self.assertEqual(events, [("teardown-fence-begin", "n02"), ("destroy", "shared")])
+            self.assertEqual(read(operation / "original-teardown.json"), exact)
 
     def test_fleet_review_uses_the_versioned_summary_and_detects_any_bare_metal_node(self):
         self.mixed_launch()
@@ -753,6 +811,11 @@ class GuardedTransportTests(unittest.TestCase):
         self.assertEqual(generation, 2)
         self.assertEqual(read(node_progress)["nodes"], [{"node_id": "n02", "sequence": 2, "phase": "enrolling"}])
         self.assertEqual(saved["fleet"][transport.guard.caller]["n02"]["instance_id"], "i-0123456789abcdef0")
+        with self.assertRaisesRegex(GuardDenied, "missing from live inventory"):
+            replay.reserve({"event_id": "missing-confirmed-instance"})
+        saved["fleet"][transport.guard.caller]["n02"]["reservation_expires_at_ms"] = 0
+        with self.assertRaisesRegex(GuardDenied, "reservation expired"):
+            replay.reserve({"event_id": "replay-after-expiry"}, {"n02"})
         with self.assertRaises(GuardDenied):
             replay.record("i-0123456789abcdef1")
         with self.assertRaises(GuardDenied):

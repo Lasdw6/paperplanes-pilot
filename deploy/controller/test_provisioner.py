@@ -1396,7 +1396,8 @@ class ProvisionerTests(unittest.TestCase):
                        "fleet_max_nodes": 8, "instance_types": {"c8i.4xlarge": "nested", "c7i.metal-24xl": "metal"}}
         document = template(runtime_policies, pins, "https://release.example/pilot-controller-v3.tar.gz", "a" * 64, 12345)
         original = template(policy_fixture, PINS, "https://release.example/pilot-controller-v2.tar.gz", "b" * 64, 12345)
-        self.assertEqual(document["Outputs"]["ControllerBootstrapRevision"]["Value"], FLEET_REVISION)
+        self.assertEqual(document["Outputs"]["ControllerBootstrapRevision"]["Value"], REVISION)
+        self.assertEqual(document["Outputs"]["RuntimeFleetRevision"]["Value"], FLEET_REVISION)
         self.assertEqual(document["Resources"]["ManagementVpc"], original["Resources"]["ManagementVpc"])
         self.assertEqual(document["Parameters"]["RuntimeEndpointMode"]["AllowedValues"], ["managed"])
         self.assertEqual(set(document["Mappings"]["RuntimeImages"]), {"us-east-2"})

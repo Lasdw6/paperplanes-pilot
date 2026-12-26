@@ -20,6 +20,7 @@ SIMPLE_FIELDS = {
     "LaunchTemplate.LaunchTemplateId", "LaunchTemplate.Version",
     "SubnetId", "SecurityGroupId.1",
     "CpuOptions.NestedVirtualization", "DisableApiTermination", "InstanceInitiatedShutdownBehavior",
+    "Monitoring.Enabled",
     "MetadataOptions.HttpEndpoint", "MetadataOptions.HttpTokens", "MetadataOptions.HttpPutResponseHopLimit",
     "MetadataOptions.HttpProtocolIpv6", "MetadataOptions.InstanceMetadataTags",
 }
@@ -78,27 +79,39 @@ def launch_node(deployment, approval, operation, session, tags):
     return node
 
 
-def launch_scope(deployment, manifest, manifest_sha256, plan):
+def launch_scope(deployment, manifest, manifest_sha256, plan, retry=None):
     nodes = ordered_nodes(deployment)
     if manifest.get("nodes") != nodes:
         raise GuardDenied("host_count", "The signed manifest does not match the pinned fleet.")
     by_address = {node["address"]: node for node in nodes}
+    pending = {node["node_id"] for node in nodes}
+    plan_sha = manifest["plan_sha256"]
+    expires = manifest["expires_at_ms"]
+    if retry is not None:
+        pending = {row["node_id"] for row in retry["nodes"]}
+        if (retry["approved_plan_sha256"] != plan_sha or not pending or len(pending) != len(retry["nodes"])
+                or not pending <= {node["node_id"] for node in nodes} or any(row["replaces"] is not None for row in retry["nodes"])):
+            raise GuardDenied("host_count", "The fleet retry is outside the approved set of missing instances.")
+        plan_sha = retry["retry_plan_sha256"]
+        expires = int(time.time() * 1000) + 900_000
     launches = {}
     for row in plan["resource_changes"]:
         if row["mode"] != "managed" or row["type"] != "aws_instance":
             continue
         node = by_address.get(row["address"])
         change = row["change"]
-        if not node or node["node_id"] in launches or change["actions"] != ["create"]:
+        if retry is not None and change["actions"] == ["no-op"]:
+            continue
+        if not node or node["node_id"] not in pending or node["node_id"] in launches or change["actions"] != ["create"]:
             raise GuardDenied("host_count", "The initial launch plan must create each approved node exactly once.")
         user_data = change["after"].get("user_data_base64")
         if not isinstance(user_data, str) or not user_data:
             raise GuardDenied("resource", "The saved plan must pin the bootstrap for each node.")
         launches[node["node_id"]] = sha256(user_data.encode()).hexdigest()
-    if len(launches) != len(nodes):
+    if launches.keys() != pending:
         raise GuardDenied("host_count", "The saved plan omitted a node from the approved fleet.")
     return {"format": FORMAT, "operation_id": manifest["operation_id"], "manifest_sha256": manifest_sha256,
-            "plan_sha256": manifest["plan_sha256"], "expires_at_ms": manifest["expires_at_ms"],
+            "plan_sha256": plan_sha, "expires_at_ms": expires,
             "nodes": nodes, "allowed_launches": launches}
 
 
@@ -107,13 +120,13 @@ def validate_request(deployment, node, request, user_data_hash):
         raise GuardDenied("operation", "EC2 launch includes an option outside the approved fleet contract.")
     name = deployment["name"]
     defaults = {
-        "Action": "RunInstances", "Version": "2016-11-15", "EbsOptimized": "true",
+        "Action": "RunInstances", "Version": "2016-11-15", "EbsOptimized": "true", "Placement.AvailabilityZone": node["zone"],
         "IamInstanceProfile.Name": f"{name}-runtime", "KeyName": f"{name}-operator",
         "MetadataOptions.HttpEndpoint": "enabled", "MetadataOptions.HttpTokens": "required",
         "MetadataOptions.HttpPutResponseHopLimit": "1", "MetadataOptions.HttpProtocolIpv6": "disabled",
         "MetadataOptions.InstanceMetadataTags": "disabled",
     }
-    optional = {"Placement.AvailabilityZone": node["zone"], "Placement.Tenancy": "default",
+    optional = {"Placement.Tenancy": "default", "Monitoring.Enabled": "false",
                 "NetworkInterface.1.DeleteOnTermination": "true", "DisableApiTermination": "false",
                 "InstanceInitiatedShutdownBehavior": "stop"}
     interfaces = any(key.startswith("NetworkInterface.") for key in request)
@@ -186,7 +199,8 @@ class FleetLaunch:
             if saved is None:
                 if event_id is None:
                     raise GuardDenied("host_count", "EC2 returned an instance without a launch reservation.")
-                nodes[self.node] = {**self.expected, "event_id": event_id}
+                nodes[self.node] = {**self.expected, "event_id": event_id,
+                                    "reservation_expires_at_ms": self.approval["expires_at_ms"]}
             elif instance_id is not None and "instance_id" not in saved:
                 nodes[self.node] = {**saved, "instance_id": instance_id}
             elif instance_id is not None and saved["instance_id"] != instance_id:
@@ -201,10 +215,12 @@ class FleetLaunch:
             return nodes[self.node]
         raise GuardDenied("host_count", "EC2 launch reservation could not be confirmed.")
 
-    def reserve(self, event):
+    def reserve(self, event, live=()):
         saved = self.update(event_id=event["event_id"])
-        if self.approval["expires_at_ms"] <= int(time.time() * 1000):
-            raise GuardDenied("host_count", "The fleet approval expired before EC2 dispatch.")
+        if min(self.approval["expires_at_ms"], saved.get("reservation_expires_at_ms", 0)) <= int(time.time() * 1000):
+            raise GuardDenied("host_count", "The fleet launch reservation expired before EC2 dispatch.")
+        if "instance_id" in saved and self.node not in live:
+            raise GuardDenied("host_count", "A previously confirmed fleet instance is missing from live inventory.")
         self.publish("enrolling" if "instance_id" in saved else "launching")
 
     def record(self, instance):

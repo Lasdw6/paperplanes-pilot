@@ -501,7 +501,6 @@ def transport_operations(policies):
 def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN):
     private = pins.get("test_private_endpoint")
     fleet = pins.get("fleet_max_nodes") is not None
-    revision = FLEET_REVISION if fleet else REVISION
     url = urlsplit(bundle_url)
     if (url.scheme != "https" or not url.hostname or url.username or url.fragment
             or not re.fullmatch(r"[A-Za-z0-9._~/%?=+&:-]+", bundle_url)
@@ -677,7 +676,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     }]}}
     resources["Controller"]["DependsOn"] += ["ControllerAssume", "StateBucketPolicy", "RuntimeBoundary", "TeardownApproval", "ControllerAuditStream"]
     result["Outputs"].update({
-        "ControllerBootstrapRevision": {"Value": revision}, "StateBucket": {"Value": ref("StateBucket")},
+        "ControllerBootstrapRevision": {"Value": REVISION}, "StateBucket": {"Value": ref("StateBucket")},
         "Installation": {"Value": installation}, "TeardownApprovalParameter": {"Value": ref("TeardownApproval")},
         "RuntimeHostname": {"Value": ref("RuntimeHostname")},
         "RuntimeInstanceType": {"Value": ref("RuntimeInstanceType")},
@@ -692,6 +691,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             output: {"Value": {"Fn::FindInMap": ["RuntimeTypes", ref("RuntimeInstanceType"), output]}}
             for output in capacity_fields
         })
+    if fleet:
+        result["Outputs"]["RuntimeFleetRevision"] = {"Value": FLEET_REVISION}
     if private:
         result["Parameters"]["RuntimeHostname"] = {"Type": "String", "AllowedValues": [private["hostname"]]}
         result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "private", "AllowedValues": ["private"]}

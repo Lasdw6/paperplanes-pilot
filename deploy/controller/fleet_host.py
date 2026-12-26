@@ -101,11 +101,18 @@ class Host:
     def preflight(self, document):
         if document['deployment'] != self.deployment:
             raise ValueError('preflight does not match independently pinned deployment')
+        pending = document.get('missing_nodes')
+        if pending is not None:
+            from fleet_launch import ordered_nodes
+
+            if (not isinstance(pending, list) or not pending or pending != sorted(set(pending))
+                    or not set(pending) <= {node['node_id'] for node in ordered_nodes(self.deployment)}):
+                raise ValueError('preflight retry selects an unknown fleet node')
         if self.deployment["endpoint"].get("managed_public_zone"):
             check_delegation(zone_report(self), run)
         with ThreadPoolExecutor(max_workers=2) as checks:
             offerings = checks.submit(self.check_offerings)
-            quota = checks.submit(self.check_quota)
+            quota = checks.submit(self.check_quota, pending=pending) if pending is not None else checks.submit(self.check_quota)
             self.trust()
             offerings.result()
             quota.result()
@@ -141,11 +148,12 @@ class Host:
                 if not prices or float(prices[0]['SpotPrice']) > self.config['spot_ceiling_hourly_usd']:
                     raise ValueError('Spot exceeds the independently approved hourly ceiling')
 
-    def check_quota(self, applied_quota=None):
+    def check_quota(self, applied_quota=None, *, pending=None):
         if self.deployment.get("contract_version") == 2:
             from fleet_launch import ordered_nodes
 
-            kinds = [node["instance_type"] for node in ordered_nodes(self.deployment)]
+            kinds = [node["instance_type"] for node in ordered_nodes(self.deployment)
+                     if pending is None or node["node_id"] in pending]
         else:
             kinds = [self.deployment["instance_type"]]
         details = self.aws("ec2", "describe-instance-types", "--instance-types", *sorted(set(kinds)))
@@ -344,7 +352,7 @@ class Host:
         node = self.handoff_node(handoff, instance)
         expected = node or self.deployment
         host_id = node['host_id'] if node else self.gate['host_id']
-        cache = self.cache.with_name('host-enrollment-' + node['node_id'] + '.json') if node else self.cache
+        cache = self.node_cache(node['node_id'] if node else None)
         market = 'spot' if instance.get('InstanceLifecycle') == 'spot' else 'on-demand'
         if (handoff['account_id'] != self.account or handoff['region'] != self.region or handoff['installation'] != self.name
                 or handoff['pilot_host_id'] != host_id or instance['InstanceType'] != expected['instance_type']
@@ -402,7 +410,8 @@ class Host:
                                                          host_enrollment_attestation=attestation, enrollment_sha256=digest(trust)))
             write(enrollment_path, enrollment)
         if not progress.get('enrollment'):
-            write(cache, {field: context[field] for field in ('operation_id', 'manifest_sha256', 'instance_id')} | {'host_key': key})
+            fields = ('operation_id', 'manifest_sha256', 'instance_id', 'node_id') if node else ('operation_id', 'manifest_sha256', 'instance_id')
+            write(cache, {field: context[field] for field in fields} | {'host_key': key})
             self.mark_verify_step(operation_dir, 'enrollment')
         if not progress.get('install'):
             enrollment = read(enrollment_path)
@@ -474,12 +483,19 @@ max_concurrent_sandboxes = {self.deployment["max_sandboxes"] if slots is None el
 requests_per_minute = 60
 '''
 
-    def matching_enrollment(self, instance_id):
+    def node_cache(self, node_id):
+        if node_id is None:
+            return self.cache
+        if not isinstance(node_id, str) or not re.fullmatch(r'n[0-9]{2}', node_id):
+            raise ValueError('invalid fleet node ID')
+        return self.cache.with_name('host-enrollment-' + node_id + '.json')
+
+    def matching_enrollment(self, instance_id, node_id=None):
         try:
-            context = read(self.cache)
+            context = read(self.node_cache(node_id))
         except FileNotFoundError:
             return None
-        return context if context['instance_id'] == instance_id else None
+        return context if context['instance_id'] == instance_id and context.get('node_id') == node_id else None
 
     def instance_host_key(self, instance_id):
         return ' '.join(self.ssm(instance_id, 'HostKey').split()[:2])
@@ -490,9 +506,10 @@ requests_per_minute = 60
         if (receipt['account_id'], receipt['region'], receipt['name']) != (self.account, self.region, self.name):
             raise ValueError('receipt is for a different installation')
         instance_id = receipt['instance_id']
-        self.instance(instance_id)
-        document = {**receipt, 'operation_id': operation.name}
-        context = self.matching_enrollment(instance_id)
+        instance = self.instance(instance_id)
+        node = self.handoff_node(receipt, instance) if receipt.get('node_id') else None
+        document = {**receipt, 'operation_id': receipt['operation_id'] if node else operation.name}
+        context = self.matching_enrollment(instance_id, node['node_id']) if node else self.matching_enrollment(instance_id)
         if context:
             if not self.api('drain', context)['verified']:
                 raise ValueError('console still holds protected or retained sandboxes')
@@ -509,17 +526,19 @@ requests_per_minute = 60
         fence = read(fence_path)
         receipt = read(fence_path.parent / 'receipt.json')
         instance_id = receipt['instance_id']
-        self.instance(instance_id)
-        document = {**fence, 'operation_id': fence_path.parent.name}
-        context = self.matching_enrollment(instance_id)
+        instance = self.instance(instance_id)
+        node = self.handoff_node(receipt, instance) if receipt.get('node_id') else None
+        operation_id = receipt['operation_id'] if node else fence_path.parent.name
+        document = {**fence, 'operation_id': operation_id}
+        context = self.matching_enrollment(instance_id, node['node_id']) if node else self.matching_enrollment(instance_id)
         key = context['host_key'] if context else self.instance_host_key(instance_id)
         if action == 'teardown-fence-begin':
-            write(fence_path, {**fence, 'destroy_started_pending': True, 'operation_id': fence_path.parent.name})
+            write(fence_path, {**fence, 'destroy_started_pending': True, 'operation_id': operation_id})
         result = self.remote(instance_id, action, key, document)
         if action == 'teardown-fence-begin' and result.get('reacquire') is True:
             self.drain(fence_path.parent / 'receipt.json')
             replacement = read(fence_path)
-            if replacement['operation_id'] != fence_path.parent.name:
+            if replacement['operation_id'] != operation_id:
                 raise ValueError('replacement fence belongs to another operation')
             if replacement['destroy_started']:
                 return
@@ -535,7 +554,7 @@ requests_per_minute = 60
         if not self.retry(lambda: self.api(action, document)['verified']):
             raise ValueError('managed host certificate is still active')
         if revoke:
-            self.cache.unlink(missing_ok=True)
+            self.node_cache(document.get('node_id')).unlink(missing_ok=True)
 
 
 def main():
