@@ -973,6 +973,25 @@ class GuardedTransportTests(unittest.TestCase):
             gate.runtime.assert_called_once()
             transport.stop_approved_fleet_node.assert_called_once()
 
+    def test_force_stop_request_is_scoped_to_the_approved_node(self):
+        node, _ = self.mixed_launch()
+        transport = self.transport
+        transport.phase = "teardown"
+        transport.config["aws_transport"]["teardown"] = ["ec2:StopInstances"]
+        instance = "i-0123456789abcdef0"
+        with self.assertRaises(GuardDenied):
+            transport.query("ec2", "StopInstances", "2016-11-15", **{"InstanceId.1": instance, "Force": "true"})
+        self.upstream.assert_not_called()
+        transport.validate_ssm_instance = Mock()
+        self.upstream.return_value = (200, {}, (
+            f"<StopInstancesResponse><instancesSet><item><instanceId>{instance}</instanceId>"
+            "<currentState><name>stopping</name></currentState></item></instancesSet></StopInstancesResponse>"
+        ).encode())
+        transport.stop_approved_fleet_node(instance, node["node_id"])
+        transport.validate_ssm_instance.assert_called_once_with(instance, node["node_id"])
+        self.assertEqual(parse_qs(self.upstream.call_args.args[6].decode())["Force"], ["true"])
+        self.assertIsNone(transport.force_stop_scope)
+
     def test_off_prepare_and_execute_while_the_standard_gate_is_applying(self):
         node, _ = self.mixed_launch()
         source = self.transport.guard.caller

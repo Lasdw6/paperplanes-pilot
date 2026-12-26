@@ -490,7 +490,8 @@ class GuardedTransport:
             return self.authorize_launch(parameters)
         elif service == "ec2" and operation == "StopInstances":
             if (self.phase != "teardown" or self.force_stop_scope is None or
-                    parameters != {"Action": "StopInstances", "Version": "2016-11-15", "InstanceId.1": self.force_stop_scope[0]}):
+                    parameters != {"Action": "StopInstances", "Version": "2016-11-15",
+                                   "Force": "true", "InstanceId.1": self.force_stop_scope[0]}):
                 raise GuardDenied("resource", "Stopping a fleet instance requires its exact removal approval.")
             self.validate_ssm_instance(*self.force_stop_scope)
         elif service == "ec2" and operation == "ModifyInstanceAttribute":
@@ -591,7 +592,7 @@ class GuardedTransport:
     def stop_approved_fleet_node(self, instance, node):
         self.force_stop_scope = (instance, node)
         try:
-            status, reply = self.query("ec2", "StopInstances", "2016-11-15", **{"InstanceId.1": instance})
+            status, reply = self.query("ec2", "StopInstances", "2016-11-15", **{"Force": "true", "InstanceId.1": instance})
         finally:
             self.force_stop_scope = None
         changed = reply.findall("{*}instancesSet/{*}item")

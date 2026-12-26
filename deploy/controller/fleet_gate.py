@@ -1632,7 +1632,7 @@ class Gate:
             raise ValueError("The approved stop does not match the current Terraform instance.")
         env = self.environment("teardown")
         state = self.controller_instance_state(receipt)
-        if state not in {"stopping", "stopped"}:
+        if state != "stopped":
             self.aws_transport(env).stop_approved_fleet_node(instance, node["node_id"])
         self.aws(env, "ec2", "wait", "instance-stopped", "--instance-ids", instance, timeout=180, check=True)
         if not self.controller_instance_stopped(receipt):
