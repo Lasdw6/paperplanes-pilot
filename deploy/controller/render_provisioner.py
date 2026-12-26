@@ -132,11 +132,17 @@ def check_public_tag(tag, commit):
     # A new server clones this tag and stops unless it is the pinned commit.
     names = [f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"]
     try:
-        # Run outside any checkout and without saved credentials, as a new server does.
-        with tempfile.TemporaryDirectory() as scratch:
+        # Read GitHub as a new server does: no checkout, no saved credentials and no Git
+        # settings from this machine, which could point the address at a mirror.
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = os.path.realpath(directory)
+            environment = {name: value for name, value in os.environ.items() if not name.upper().startswith("GIT_")}
+            environment |= {"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_SYSTEM": os.devnull,
+                            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CEILING_DIRECTORIES": os.path.dirname(scratch),
+                            "HOME": scratch}
             listed = subprocess.check_output(
                 ["git", "-c", "credential.helper=", "ls-remote", RUNTIME_REPOSITORY, *names], cwd=scratch,
-                env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, text=True, timeout=60)
+                env=environment, text=True, timeout=60)
     except (OSError, subprocess.SubprocessError) as error:
         raise ValueError(f"could not read the public runtime tag {tag}") from error
     found = {name: value for value, name in (line.split("\t", 1) for line in listed.splitlines())}
@@ -463,9 +469,16 @@ def role_policies(runtime_policies, pins):
             apply.append(allow("ec2:RunInstances", instance_arn, {"StringEquals": {
                 **tags, "aws:RequestTag/ppr.owner": OWNER, "aws:RequestTag/Name": NAME,
                 "aws:RequestedRegion": REGION, "ec2:InstanceType": INSTANCE_TYPE}}))
+    boundary = rendered["runtime_boundary"]
+    if "controller_amis" in pins:
+        # The runtime policy allows Session Manager channels everywhere. A host only uses its own region's
+        # endpoint. The published Ohio template keeps the policy it was released with.
+        boundary = policy([dict(statement, Condition=regional_reads)
+                           if statement["Resource"] == "*" and "Condition" not in statement
+                           else statement for statement in boundary["Statement"]])
     return {"Plan": list(compact(plan)), "Bootstrap": list(compact(bootstrap)), "Apply": list(compact(apply)),
             "Teardown": list(compact(teardown)), "Host": list(compact(host_access)),
-            "Boundary": substitute(rendered["runtime_boundary"])}
+            "Boundary": substitute(boundary)}
 
 
 def transport_operations(policies):

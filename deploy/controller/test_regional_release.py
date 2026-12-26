@@ -7,6 +7,7 @@ import tarfile
 import tempfile
 import unittest
 from pathlib import Path
+from runpy import run_path
 from unittest.mock import Mock
 
 from fleet_host import Host
@@ -25,8 +26,12 @@ REGIONAL_PINS = {
 }
 
 
-def template_fixture(pins=REGIONAL_PINS):
-    return template(policy_fixture, pins, "https://release.example/v2.tar.gz", "a" * 64, 12345)
+def template_fixture(pins=REGIONAL_PINS, policies=policy_fixture):
+    return template(policies, pins, "https://release.example/v2.tar.gz", "a" * 64, 12345)
+
+
+def runtime_boundary(document):
+    return document["Resources"]["RuntimeBoundary"]["Properties"]["PolicyDocument"]["Statement"]
 
 
 def module_prices(regions):
@@ -72,6 +77,28 @@ class RegionalReleaseTests(unittest.TestCase):
             incomplete = {key: value for key, value in rates.items() if key != field}
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, f"{region} is missing"):
                 regional_catalog(module_prices({**prices, region: incomplete}), REGIONAL_PINS, types)
+
+    def check_boundary(self, policies, deployment):
+        legacy = runtime_boundary(template_fixture({**PINS, "deployment": {**PINS["deployment"], **deployment}}, policies))
+        regional = runtime_boundary(template_fixture(
+            {**REGIONAL_PINS, "deployment": {**REGIONAL_PINS["deployment"], **deployment}}, policies))
+        channels = {"Effect": "Allow", "Resource": "*", "Action": ["ssmmessages:" + action for action in (
+            "CreateControlChannel", "CreateDataChannel", "OpenControlChannel", "OpenDataChannel")]}
+        self.assertIn(channels, legacy)
+        self.assertEqual(regional, [
+            {**statement, "Condition": {"StringEquals": {"aws:RequestedRegion": {"Fn::Sub": "${AWS::Region}"}}}}
+            if statement == channels else statement for statement in legacy])
+        for statement in regional:
+            self.assertTrue(statement["Resource"] != "*" or "aws:RequestedRegion" in json.dumps(statement), statement)
+        return legacy
+
+    def test_regional_boundary_limits_session_channels_to_the_stack_region(self):
+        self.check_boundary(policy_fixture, {})
+
+    @unittest.skipUnless(os.environ.get("PPR_TEST_RUNTIME_POLICY"), "pinned runtime checkout required")
+    def test_pinned_runtime_boundary_is_limited_to_the_stack_region(self):
+        policies = run_path(os.environ["PPR_TEST_RUNTIME_POLICY"])["policies"]
+        self.assertEqual(self.check_boundary(policies, {"contract_version": 1}), self.check_boundary(policy_fixture, {}))
 
     @unittest.skipUnless(os.environ.get("PPR_TEST_RUNTIME_POLICY"), "pinned runtime checkout required")
     def test_pinned_runtime_prices_cover_every_regional_image(self):

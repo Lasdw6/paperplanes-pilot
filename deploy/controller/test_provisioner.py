@@ -83,6 +83,13 @@ def policy_fixture(deployment):
     assert deployment["endpoint"]["certificate_mode"] == "acm-dns"
     policies = {key: {"Version": "2012-10-17", "Statement": []}
                 for key in ("provisioner", "public_endpoint", "runtime_boundary", "backend")}
+    # The pinned runtime policy grants exactly this, which test_regional_release checks.
+    policies["runtime_boundary"]["Statement"] = [
+        {"Effect": "Allow", "Action": ["ssmmessages:" + action for action in (
+            "CreateControlChannel", "CreateDataChannel", "OpenControlChannel", "OpenDataChannel")], "Resource": "*"},
+        {"Effect": "Allow", "Action": "ssm:UpdateInstanceInformation", "Resource": f"arn:aws:ec2:{REGION}:{ACCOUNT}:instance/*",
+         "Condition": {"StringEquals": {"ssm:resourceTag/PaperplanesDeployment": NAME}}},
+    ]
     policies["provisioner"]["Statement"] = [{
         "Effect": "Allow", "Action": ["ec2:RunInstances"], "Resource": [f"arn:aws:ec2:{REGION}::image/{AMI}"],
     }, {"Effect": "Allow", "Action": ["ec2:TerminateInstances", "ec2:ModifyInstanceAttribute"],

@@ -446,7 +446,9 @@ The renderer reads the public runtime tag from GitHub and stops unless it
 resolves to `deployment.runtime.commit`. A new server makes the same check when
 it starts, so a stale pin would leave it unable to install. The check needs
 outbound HTTPS to GitHub and also runs for private acceptance templates,
-because their hosts install the same public release.
+because their hosts install the same public release. It ignores this machine's
+Git settings and saved credentials, so a mirror or a private login cannot
+change the answer. Proxy environment variables still apply.
 
 For the regional guided release, pass `--regional-images deploy/controller/regional-images.json`.
 The controller IDs are the regional copies of the Amazon Linux 2023 build that
@@ -467,6 +469,9 @@ is unnecessary. The renderer emits `regional-release.json` only for the public
 regional template. Each entry carries the bundle's `profile_revision`, which the
 Console compares with its own setting. Add the versioned controller and connection template URLs
 from each region to that manifest before enabling the region in the Console.
+In the regional template, the runtime permissions boundary allows Session
+Manager channels only in the stack's own region. The Ohio template keeps the
+boundary it was published with.
 Use a content-addressed key ending in `/<template_sha256>/controller.json` for
 the controller template. Keep the Ohio and earlier template URLs pinned.
 

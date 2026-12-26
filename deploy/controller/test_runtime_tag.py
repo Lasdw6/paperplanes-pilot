@@ -73,6 +73,46 @@ class RuntimeTagTests(unittest.TestCase):
             download.assert_not_called()
             self.assertFalse(output.exists())
 
+    def test_ignores_every_local_git_setting(self):
+        def git(root, *arguments):
+            return subprocess.check_output(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
+                                            "-C", str(root), *arguments], text=True).strip()
+
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory).resolve()
+            commits = {}
+            for name in ("public", "mirror"):
+                (scratch / name).mkdir()
+                git(scratch / name, "init", "-q")
+                git(scratch / name, "commit", "-q", "--allow-empty", "-m", name)
+                git(scratch / name, "tag", TAG)
+                commits[name] = git(scratch / name, "rev-parse", "HEAD")
+            public, mirror = ((scratch / name).as_uri() for name in ("public", "mirror"))
+            home, checkout = scratch / "home", scratch / "checkout"
+            home.mkdir()
+            checkout.mkdir()
+            git(checkout, "init", "-q")
+            git(checkout, "config", f"url.{mirror}.insteadOf", public)
+            rewrite = home / ".gitconfig"
+            rewrite.write_text((checkout / ".git" / "config").read_text())
+            key = f"url.{mirror}.insteadOf"
+            clean = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+            for source, settings in {
+                "home": {"HOME": str(home)},
+                "global": {"GIT_CONFIG_GLOBAL": str(rewrite)},
+                "system": {"GIT_CONFIG_SYSTEM": str(rewrite)},
+                "numbered": {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": key, "GIT_CONFIG_VALUE_0": public},
+                "parameters": {"GIT_CONFIG_PARAMETERS": f"'{key}={public}'"},
+                "repository": {"GIT_DIR": str(checkout / ".git")},
+                "parent": {},
+            }.items():
+                # A temporary folder can itself sit inside a checkout.
+                parent = str(checkout if source == "parent" else scratch)
+                with (self.subTest(source=source), patch.dict(os.environ, {**clean, **settings}, clear=True),
+                      patch("render_provisioner.RUNTIME_REPOSITORY", public),
+                      patch("render_provisioner.tempfile.tempdir", parent)):
+                    check_public_tag(TAG, commits["public"])
+
     @unittest.skipUnless(os.environ.get("PPR_TEST_PUBLIC_RUNTIME_TAG"), "TAG=COMMIT and network access required")
     def test_public_tag_matches_the_supplied_commit(self):
         tag, commit = os.environ["PPR_TEST_PUBLIC_RUNTIME_TAG"].split("=")
