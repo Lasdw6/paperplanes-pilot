@@ -10,7 +10,7 @@
       "archive_sha256": "FILL_SAME_PUBLIC_PILOT_ARCHIVE_SHA256"
     },
     "runtime": {
-      "tag": "v0.1.0-alpha.22",
+      "tag": "v0.1.0-alpha.23",
       "commit": "FILL_PEELED_RUNTIME_TAG_COMMIT",
       "checksums_sha256": "FILL_PUBLIC_RUNTIME_SHA256SUMS_FILE_SHA256"
     }

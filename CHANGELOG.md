@@ -4,7 +4,8 @@
 
 - Turn sandbox internet access on or off on a running server after an owner's
   passkey approval. The controller confirms the firewall state and keeps retrying
-  the close after a change it could not confirm. Needs runtime v0.1.0-alpha.22 and
+  the close after a change it could not confirm. The public AWS setup pairs this
+  with runtime v0.1.0-alpha.23 and
   a Console that accepts `managed_guest_egress`.
 - Set sandbox limits and disks from the chosen server's hardware when
   `scale_with_hardware` is set, and allow longer for bare metal setup.
