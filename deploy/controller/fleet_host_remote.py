@@ -188,12 +188,12 @@ def enroll(document):
     write(ROOT / 'installed', document['operation_id'])
 
 
-def runtime(method, path, purpose='admin', payload=None, **headers):
+def runtime(method, path, purpose='admin', payload=None, *, timeout=90, **headers):
     token = (RUNTIME / purpose).read_text().strip()
     request = Request('http://127.0.0.1:8080/v0/' + path, method=method,
                       data=json.dumps(payload).encode() if payload is not None else None,
                       headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', **headers})
-    with build_opener(NoRedirects(), ProxyHandler({})).open(request, timeout=90) as response:
+    with build_opener(NoRedirects(), ProxyHandler({})).open(request, timeout=timeout) as response:
         return json.load(response) if response.status != 204 else None
 
 
@@ -494,6 +494,96 @@ def smoke(document):
     return {'verified': True, 'seconds': outcome['seconds']}
 
 
+def backup_probe(document):
+    operation = str(uuid.UUID(document['operation_id']))
+    path = ROOT / f'backup-probe-{operation}.json'
+    state = json.loads(path.read_text()) if path.exists() else {'token': secrets.token_hex(32)}
+    if state.get('result') == 'passed':
+        return {'backup_check': 'passed'}
+    def save():
+        write(path, json.dumps(state))
+
+    save()
+    token = state['token']
+    labels = {'ppr.fleet-canary': operation, 'ppr.backup-probe': token}
+    deadline = time.monotonic() + 85
+
+    def api(method, route, *, purpose='admin', payload=None, **headers):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError('backup readiness check expired')
+        return runtime(method, route, purpose, payload, timeout=min(remaining, 60), **headers)
+
+    def owned(sandbox):
+        actual = sandbox.get('labels', {})
+        return 'ppr.ignore' not in actual and all(actual.get(key) == value for key, value in labels.items())
+
+    def restored_sandbox(items):
+        return next((item for item in items if item['id'] != state.get('source') and owned(item)), None)
+
+    result = 'failed'
+    try:
+        if 'source' not in state:
+            created = api('POST', 'sandboxes', purpose='operate', payload={'profile_id': 'agent', 'labels': labels},
+                          **{'Idempotency-Key': f'fleet-backup-{operation}'})
+            if not owned(created):
+                raise ValueError('backup check source belongs to another operation')
+            state['source'] = str(uuid.UUID(created['id']))
+            save()
+        source = state['source']
+        if 'snapshot' not in state:
+            marker = api('POST', f'sandboxes/{source}/exec', purpose='operate', payload={
+                'argv': ['python3', '-c', 'from pathlib import Path; import sys; '
+                         '(Path.home()/".ppr-backup-probe").write_text(sys.argv[1])', token],
+                'timeout_ms': 8000,
+            })
+            if marker.get('exit_code') != 0:
+                raise ValueError('could not write the backup check file')
+            snapshot = api('POST', f'sandboxes/{source}/snapshots')
+            state['snapshot'] = str(uuid.UUID(snapshot['id']))
+            save()
+        snapshot_path = f'snapshots/{state["snapshot"]}'
+        while True:
+            snapshot = api('GET', snapshot_path)
+            if snapshot.get('status') == 'complete' and snapshot.get('source', {}).get('id') == source:
+                break
+            if snapshot.get('status') != 'pending':
+                raise ValueError('the backup check snapshot did not complete')
+            time.sleep(min(2, max(0, deadline - time.monotonic())))
+        if state.get('restore_requested'):
+            restored = restored_sandbox(api('GET', 'sandboxes')['items'])
+        else:
+            # This endpoint cannot deduplicate a restore. Save the intent before
+            # dispatch so a lost response can only be recovered by finding its label.
+            state['restore_requested'] = True
+            save()
+            try:
+                restored = api('POST', snapshot_path + '/restore')
+            except OSError:
+                restored = restored_sandbox(api('GET', 'sandboxes')['items'])
+        if not restored or not owned(restored) or restored['id'] == source:
+            raise ValueError('could not identify the restored backup check sandbox')
+        restored_id = str(uuid.UUID(restored['id']))
+        check = api('POST', f'sandboxes/{restored_id}/exec', purpose='operate', payload={
+            'argv': ['python3', '-c', 'from pathlib import Path; import sys; '
+                     'sys.stdout.write((Path.home()/".ppr-backup-probe").read_text())'], 'timeout_ms': 8000,
+        })
+        if check.get('exit_code') == 0 and check.get('stdout') == token:
+            result = 'passed'
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    finally:
+        try:
+            for sandbox in runtime('GET', 'sandboxes', timeout=4)['items']:
+                if owned(sandbox):
+                    runtime('DELETE', f'sandboxes/{uuid.UUID(sandbox["id"])}', timeout=4)
+        except (OSError, ValueError, KeyError, TypeError):
+            result = 'failed'
+    state['result'] = result
+    save()
+    return {'backup_check': result}
+
+
 INTERNET_CONTROL = '/usr/local/sbin/paperplanes-sandbox-internet'
 INTERNET_LOCK = Path('/run/paperplanes-internet-operation.lock')
 INTERNET_VOLATILE = Path('/run/paperplanes-internet-operation.json')
@@ -663,6 +753,9 @@ def main():
         return
     elif action == 'probe':
         print(json.dumps(smoke(document)))
+        return
+    elif action == 'backup-probe':
+        print(json.dumps(backup_probe(document)))
         return
     elif action == 'verify':
         check_endpoint(document)

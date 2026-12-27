@@ -18,6 +18,7 @@ from zipfile import ZipFile
 from aws_guard import supported_instance
 from bootstrap import request
 from cleanup_inventory import CONTROLLER_STACK_TAG
+from guided_backup import BUCKET_NAME, PREFIX, RETENTION_DAYS
 from provisioner_artifact import ARCHIVE, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
 
@@ -51,7 +52,7 @@ ELB_READS = ["DescribeCapacityReservation", "DescribeListeners", "DescribeListen
              "DescribeLoadBalancerAttributes", "DescribeRules", "DescribeSSLPolicies", "DescribeTags",
              "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth"]
 FILES = (
-    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py",
+    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py", "guided_backup.py",
     "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
     "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
@@ -130,6 +131,46 @@ def external_module(root, commit):
     if not re.fullmatch(r"[a-f0-9]{40}", commit):
         raise ValueError("use a full runtime module commit")
     return subprocess.check_output(["git", "-C", str(root), "archive", commit, "deploy/terraform/aws"])
+
+
+def with_guided_backup(module):
+    root = "deploy/terraform/aws/"
+    updates = {
+        root + "root/main.tf": (
+            b'module "host" {',
+            b'variable "guided_backup" {\n  type = any\n  default = null\n}\n\n'
+            b'module "host" {\n  guided_backup = var.guided_backup',
+        ),
+        root + "compute.tf": (
+            b'write_files = concat([',
+            b'write_files = concat(local.backup_files, [',
+        ),
+    }
+    output = io.BytesIO()
+    with tarfile.open(fileobj=io.BytesIO(module)) as supplied, tarfile.open(fileobj=output, mode="w") as archive:
+        for entry in supplied:
+            data = supplied.extractfile(entry).read() if entry.isfile() else None
+            if entry.name in updates:
+                before, after = updates.pop(entry.name)
+                if data.count(before) != 1:
+                    raise ValueError("the pinned runtime module changed its guided host layout")
+                data = data.replace(before, after, 1)
+                if entry.name == root + "compute.tf":
+                    before = b'depends_on = [aws_iam_role_policy.session, aws_vpc_security_group_egress_rule.host_https]'
+                    if data.count(before) != 1:
+                        raise ValueError("the pinned runtime module changed its instance dependencies")
+                    data = data.replace(before, before[:-1] + b', aws_iam_role_policy.guided_backup, aws_vpc_endpoint.guided_backup]')
+                entry.size = len(data)
+            if entry.name.endswith(".tf") and data and b'resource "aws_vpc_endpoint"' in data:
+                raise ValueError("review the runtime's existing VPC endpoint before enabling guided backups")
+            archive.addfile(entry, io.BytesIO(data) if data is not None else None)
+        if updates:
+            raise ValueError("the pinned runtime module does not support guided backups")
+        data = (HERE / "guided-backup.tf").read_bytes()
+        entry = tarfile.TarInfo(root + "guided-backup.tf")
+        entry.size = len(data)
+        archive.addfile(entry, io.BytesIO(data))
+    return output.getvalue()
 
 
 def supports_sandbox_internet(module_tar, runtime_tree, runtime_commit):
@@ -458,16 +499,81 @@ def role_policies(runtime_policies, pins):
             "Boundary": substitute(rendered["runtime_boundary"])}
 
 
-def transport_operations(policies):
+def backup_endpoint_policies(installation):
+    region = {"aws:RequestedRegion": ref("AWS::Region")}
+    tag = {"aws:ResourceTag/PaperplanesDeployment": installation}
+    request_tag = {"aws:RequestTag/PaperplanesDeployment": installation}
+    service = {"ec2:VpceServiceName": sub("com.amazonaws.${AWS::Region}.s3")}
+    ec2 = "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:"
+    endpoint = sub(ec2 + "vpc-endpoint/*")
+    read = allow(["ec2:DescribeVpcEndpoints", "ec2:DescribeVpcEndpointServices"], "*", {"StringEquals": region})
+    return {
+        "Plan": [read],
+        "Apply": [read,
+                  allow("ec2:CreateVpcEndpoint", [sub(ec2 + "vpc/*"), sub(ec2 + "route-table/*")],
+                        {"StringEquals": region | tag}),
+                  allow("ec2:CreateVpcEndpoint", endpoint, {"StringEquals": region | request_tag | service}),
+                  allow("ec2:CreateTags", endpoint, {"StringEquals": region | request_tag | {"ec2:CreateAction": "CreateVpcEndpoint"}})],
+        "Teardown": [read, allow("ec2:DeleteVpcEndpoints", endpoint, {"StringEquals": region | tag | service})],
+    }
+
+
+def transport_operations(policies, backups=False):
     def actions(statement):
         values = statement["Action"]
         return values if isinstance(values, list) else [values]
 
+    extra = backup_endpoint_policies(installation_name()) if backups else {}
     return {
         role.lower(): sorted({action for document in policies[role] for statement in document["Statement"]
-                              for action in actions(statement)})
+                              for action in actions(statement)}
+                             | {action for statement in extra.get(role, []) for action in actions(statement)})
         for role in ("Plan", "Bootstrap", "Apply", "Teardown", "Host")
     }
+
+
+def attach_backups(result, config, substitutions):
+    parameters, conditions, resources, outputs = (result[name] for name in ("Parameters", "Conditions", "Resources", "Outputs"))
+    parameters.update(
+        SandboxBackups={"Type": "String", "Default": "off", "AllowedValues": ["on", "off"]},
+        ExistingSandboxBackupBucket={"Type": "String", "Default": "", "AllowedPattern": f"(?:{BUCKET_NAME})?"},
+    )
+    conditions.update(
+        BackupsEnabled={"Fn::Equals": [ref("SandboxBackups"), "on"]},
+        CreateSandboxBackupBucket={"Fn::And": [{"Condition": "BackupsEnabled"},
+                                               {"Fn::Equals": [ref("ExistingSandboxBackupBucket"), ""]}]},
+    )
+    bucket = {"Fn::If": ["CreateSandboxBackupBucket", ref("SandboxBackupBucket"), ref("ExistingSandboxBackupBucket")]}
+    security = resources["StateBucket"]["Properties"]
+    resources["SandboxBackupBucket"] = resource("S3::Bucket", **{
+        key: security[key] for key in ("BucketEncryption", "PublicAccessBlockConfiguration", "OwnershipControls")
+    })
+    resources["SandboxBackupBucketPolicy"] = resource(
+        "S3::BucketPolicy", Bucket=ref("SandboxBackupBucket"), PolicyDocument=policy([
+            allow("s3:*", [getatt("SandboxBackupBucket", "Arn"), sub("${SandboxBackupBucket.Arn}/*")],
+                  {"Bool": {"aws:SecureTransport": "false"}}) | {"Effect": "Deny", "Principal": "*"},
+        ]))
+    for name in ("SandboxBackupBucket", "SandboxBackupBucketPolicy"):
+        resources[name].update(Condition="CreateSandboxBackupBucket", DeletionPolicy="RetainExceptOnCreate", UpdateReplacePolicy="Retain")
+    namespace = f"{PREFIX}/hosted/${{ConsoleAccountId}}/v1/*"
+    bucket_arn = {"Fn::Sub": ["arn:${AWS::Partition}:s3:::${BackupBucket}", {"BackupBucket": bucket}]}
+    object_arn = {"Fn::Sub": ["arn:${AWS::Partition}:s3:::${BackupBucket}/" + namespace, {"BackupBucket": bucket}]}
+    boundary = resources["RuntimeBoundary"]["Properties"]["PolicyDocument"]["Statement"]
+    account = {"StringEquals": {"s3:ResourceAccount": ref("AWS::AccountId")}}
+    for statement in (allow("s3:ListBucket", bucket_arn, account | {"StringLike": {"s3:prefix": sub(namespace)}}),
+                      allow(["s3:GetObject", "s3:PutObject"], object_arn, account)):
+        boundary.append({"Fn::If": ["BackupsEnabled", statement, ref("AWS::NoValue")]})
+    for phase, statements in backup_endpoint_policies(installation_name()).items():
+        logical = phase + "BackupEndpointPolicy"
+        resources[logical] = dict(resource("IAM::ManagedPolicy", PolicyDocument=policy(statements)), Condition="BackupsEnabled")
+        resources[phase + "Role"]["Properties"]["ManagedPolicyArns"].append(
+            {"Fn::If": ["BackupsEnabled", ref(logical), ref("AWS::NoValue")]})
+    outputs["SandboxBackups"] = {"Value": ref("SandboxBackups")}
+    outputs["SandboxBackupBucket"] = {"Value": bucket, "Condition": "BackupsEnabled"}
+    outputs["SandboxBackupRetentionDays"] = {"Value": str(RETENTION_DAYS), "Condition": "BackupsEnabled"}
+    config["sandbox_backups"] = "${SandboxBackups}"
+    config["sandbox_backup_bucket"] = "${GuidedBackupBucket}"
+    substitutions["GuidedBackupBucket"] = {"Fn::If": ["BackupsEnabled", bucket, ""]}
 
 
 def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN):
@@ -610,6 +716,14 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "ami_owners": "${AmiOwners}", "applies_per_hour": "${MaxAppliesPerHour}", "vpc_cidr": "${RuntimeVpcCidr}",
         "mutations_per_minute": "${MaxAwsMutationsPerMinute}",
     }
+    substitutions = {
+        "Installation": installation,
+        "RuntimePublicZoneId": {"Fn::If": ["ManagedDns", ref("ManagedRuntimeZone"), ref("PublicZoneId")]},
+        "RuntimeVirtualization": {"Fn::FindInMap": ["RuntimeTypes", ref("RuntimeInstanceType"), "Virtualization"]},
+        "AmiOwners": {"Fn::Join": [",", ref("AllowedAmiOwners")]},
+    }
+    if pins.get("sandbox_backups") is True:
+        attach_backups(result, config, substitutions)
     script = LOADER.replace("@CONFIG@", json.dumps(config)).replace("@URL@", bundle_url)
     script = script.replace("@SHA@", bundle_sha).replace("@SIZE@", str(bundle_size))
     launch = resources["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
@@ -624,12 +738,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     launch["TagSpecifications"] = [{"ResourceType": kind, "Tags": tags}
                                    for kind in ("volume", "network-interface")]
     launch["BlockDeviceMappings"][0]["Ebs"]["VolumeSize"] = 16
-    launch["UserData"] = {"Fn::Base64": {"Fn::Sub": [script, {
-        "Installation": installation,
-        "RuntimePublicZoneId": {"Fn::If": ["ManagedDns", ref("ManagedRuntimeZone"), ref("PublicZoneId")]},
-        "RuntimeVirtualization": {"Fn::FindInMap": ["RuntimeTypes", ref("RuntimeInstanceType"), "Virtualization"]},
-        "AmiOwners": {"Fn::Join": [",", ref("AllowedAmiOwners")]},
-    }]}}
+    launch["UserData"] = {"Fn::Base64": {"Fn::Sub": [script, substitutions]}}
     resources["Controller"]["DependsOn"] += ["ControllerAssume", "StateBucketPolicy", "RuntimeBoundary", "TeardownApproval", "ControllerAuditStream"]
     result["Outputs"].update({
         "ControllerBootstrapRevision": {"Value": REVISION}, "StateBucket": {"Value": ref("StateBucket")},
@@ -653,7 +762,9 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         result["Parameters"]["RuntimeZones"]["AllowedPattern"] = "us-east-2[a-z]"
         del result["Parameters"]["PublicZoneId"]
         result["Parameters"]["RuntimeInstanceType"]["AllowedValues"] = ["c8i.2xlarge"]
-        del result["Rules"]["Endpoint"], result["Conditions"], resources["ManagedRuntimeZone"]
+        del result["Rules"]["Endpoint"], result["Conditions"]["ManagedDns"], resources["ManagedRuntimeZone"]
+        if not result["Conditions"]:
+            del result["Conditions"]
         del result["Outputs"]["ManagedRuntimeZoneId"]
         status_policy[:] = [statement for statement in status_policy if statement["Action"] != "route53:GetHostedZone"]
         substitutions = launch["UserData"]["Fn::Base64"]["Fn::Sub"][1]
@@ -764,7 +875,12 @@ def main():
     else:
         module = with_public_readiness(module)
     policies = role_policies(runtime_policies, pins)
-    pins["aws_transport"] = transport_operations(policies)
+    backups = pins.get("sandbox_backups") is True
+    if backups:
+        subprocess.run(["git", "-C", str(args.runtime_tree), "cat-file", "-e",
+                        runtime["commit"] + ":docs/state-backup.md"], check=True)
+        module = with_guided_backup(module)
+    pins["aws_transport"] = transport_operations(policies, backups)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate)
     manifest = template(runtime_policies, pins, args.bundle_url, sha256(payload).hexdigest(), len(payload), args.test_origin)

@@ -165,6 +165,12 @@ def read_request(path, config):
 
 
 def deployment_for(revision, config):
+    from guided_backup import review_backup
+
+    backup = review_backup(config.get("sandbox_backup"))
+    if (revision.get("sandbox_backups") != backup
+            and (backup is not None or revision.get("sandbox_backups") is not False)):
+        raise ValueError("reviewed backup storage differs from the locally pinned deployment")
     host, endpoint, network = (revision[key] for key in ("host", "endpoint", "network"))
     local = config["deployment"]
     aws = revision["aws"]
@@ -300,7 +306,8 @@ class Gate:
             # Even a failed write or log sink must leave deployment and recovery running.
             return
 
-    def emit(self, frame, phase, manifest=None, *, reason=None, reconcile_manifest=None, inventory_verified=False):
+    def emit(self, frame, phase, manifest=None, *, reason=None, reconcile_manifest=None, inventory_verified=False,
+             backup_check=None):
         if phase == "empty" and not inventory_verified:
             raise ValueError("A fleet can report empty only after live inventory verification.")
         prior = self.current
@@ -311,6 +318,8 @@ class Gate:
             progress["manifest"] = manifest
         if reason is not None:
             progress["reason"] = reason
+        if phase == "verified" and backup_check in {"passed", "failed"}:
+            progress["backup_check"] = backup_check
         if reconcile_manifest is not None:
             progress["reconcile_id"] = frame["command"]["check_id"]
             progress["manifest_sha256"] = digest(reconcile_manifest)
@@ -870,7 +879,10 @@ class Gate:
                 if self.config.get("bundled_module"):
                     self.check_iam()
                 self.hook("preflight", raw)
-            write(tfvars, json.loads(self.runtime(env, "compile-manifest", raw)))
+            compiled = json.loads(self.runtime(env, "compile-manifest", raw))
+            if backup := self.config.get("sandbox_backup"):
+                compiled["guided_backup"] = backup
+            write(tfvars, compiled)
             backend = operation / "backend.hcl"
             backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner") +
                                ("\nuse_path_style = true\n" if self.config.get("aws_transport") else ""))
@@ -1091,8 +1103,8 @@ class Gate:
                 self.onboarding_time(frame, "apply_finished")
                 handoff = self.capture_handoff(env, operation, tfvars)
                 self.emit(frame, "verifying")
-                self.hook("enroll-and-verify", handoff)
-                self.emit(frame, "verified")
+                verification = self.hook("enroll-and-verify", handoff)
+                self.emit(frame, "verified", backup_check=(verification or {}).get("backup_check"))
             return True
         except Exception:
             if action == "teardown" and not host_gone:
@@ -1382,8 +1394,8 @@ class Gate:
             raise ValueError("dispatch receipt did not match the prepared apply")
         handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
         self.emit(frame, "verifying", reconcile_manifest=exact)
-        self.hook("verify-enrollment", handoff)
-        self.emit(frame, "verified")
+        verification = self.hook("verify-enrollment", handoff)
+        self.emit(frame, "verified", backup_check=(verification or {}).get("backup_check"))
 
     def busy_for_prepare(self, prior, frame=None):
         if not prior or prior["phase"] not in ACTIVE:

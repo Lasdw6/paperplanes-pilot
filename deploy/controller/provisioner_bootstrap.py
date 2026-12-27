@@ -64,7 +64,7 @@ def install_controller_files(bundle):
     private_directory(LIB, 0o755)
     for name in ("aws_guard.py", "aws_transport.py", "bootstrap.py", "cleanup_inventory.py", "fleet_gate.py", "fleet_diagnostics.py",
                  "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py",
-                 "ssm_transport.py", "managed_dns.py"):
+                 "ssm_transport.py", "managed_dns.py", "guided_backup.py"):
         atomic_write(LIB / name, (bundle / name).read_bytes(), 0o755 if name == "fleet_host.py" else 0o644)
     for name in ("pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot-controller-imds.service"):
         atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
@@ -185,6 +185,12 @@ def configure_installation(config, bundle, pins, aws_home):
     managed_dns = config["endpoint_mode"] == "managed"
     if managed_dns:
         deployment["endpoint"]["managed_public_zone"] = True
+    backup = None
+    if config.get("sandbox_backups") == "on":
+        if pins.get("sandbox_backups") is not True:
+            raise ValueError("the pinned bundle does not support sandbox backups")
+        from guided_backup import backup_settings
+        backup = backup_settings(config["sandbox_backup_bucket"], config["console_account"], region)
     document = {
         **({"release_signing_keys": pins["release_signing_keys"]} if "release_signing_keys" in pins else {}),
         "account_id": config["console_account"], "pilot_id": config["attempt"], "stack_arn": config["stack_arn"],
@@ -192,6 +198,7 @@ def configure_installation(config, bundle, pins, aws_home):
         "module_commit": pins["module_commit"], "bundled_module": True, "python": "/usr/bin/python3.12",
         "sandbox_internet": slots <= SANDBOX_INTERNET_MAX_SLOTS and pins.get("sandbox_internet") is True,
         "sandbox_internet_toggle": slots <= SANDBOX_INTERNET_MAX_SLOTS and pins.get("sandbox_internet_toggle") is True,
+        **({"sandbox_backup": backup} if backup else {}),
         "teardown_parameter": config["teardown_parameter"],
         "deployment": deployment, "authority": authority, "aws_home": str(aws_home), "passkeys": str(passkeys),
         "host_helper": str(LIB / "fleet_host.py"),

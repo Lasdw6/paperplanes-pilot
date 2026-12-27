@@ -494,8 +494,19 @@ class Host:
         result = self.internet_probe(instance_id, key, probe) if managed_egress else self.probe(instance_id, key, probe)
         if not progress.get('smoke'):
             self.mark_verify_step(operation_dir, 'smoke')
+        verification = {}
+        if self.gate.get('sandbox_backup'):
+            status = 'failed'
+            try:
+                check = self.remote(instance_id, 'backup-probe', key, {'operation_id': handoff['operation_id']}, timeout=105)
+                if check.get('backup_check') == 'passed':
+                    status = 'passed'
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+            verification['backup_check'] = status
         if not verify_only:
-            return {'handoff_seconds': round(time.monotonic() - started, 3), 'first_sandbox_seconds': result['seconds']}
+            verification.update(handoff_seconds=round(time.monotonic() - started, 3), first_sandbox_seconds=result['seconds'])
+        return verification or None
 
     def probe(self, instance_id, key, probe, action='probe'):
         if probe['endpoint_mode'] == 'public' and (probe.get('managed_guest_egress') or probe['guest_egress'] == 'internet'):
@@ -704,7 +715,9 @@ def main():
         host.complete_teardown(read(Path(path)), revoke=action == 'teardown-complete')
     else:
         raise ValueError('unknown host operation')
-    print(json.dumps({'verified': True, **({'timings': timings} if timings else {})}))
+    backup_check = timings.pop('backup_check', None) if timings else None
+    print(json.dumps({'verified': True, **({'timings': timings} if timings else {}),
+                      **({'backup_check': backup_check} if backup_check else {})}))
 
 
 if __name__ == '__main__':

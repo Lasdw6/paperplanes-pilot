@@ -259,6 +259,30 @@ existing signed human approval and nonce journal.
 
 ## Optional S3 state backup
 
+New guided AWS setups offer **Back up sandbox files**. With backups on, the
+manager creates a separate S3 bucket or reuses the bucket already verified for
+that Paperplanes account in the same AWS account and region. The server's
+instance role can list the account prefix and read and write within it. Guest
+sandboxes do not receive the instance credentials. Server removal leaves the
+bucket and its policy in place, including when you remove the last manager.
+AWS charges for the storage and requests. When you no longer need any backup in
+that bucket, turn off backups on all servers that use it, save anything you
+want to keep, and empty and delete the bucket in the AWS S3 console.
+
+Backups are attempted about every five minutes. Restore recovers files from the
+last completed backup. Running programs are not restored. Guided setup uses
+temporary sandboxes to verify backup and restore. A failure appears on the
+Servers page while a healthy server can still run sandboxes.
+
+The seven-day setting is the retention target for runtime garbage collection.
+Guided setup does not schedule collection with runtime releases that can remove
+a live sandbox's last snapshot. The bucket has no age-based expiration because
+snapshots share chunks. Stored backups can accumulate until a compatible
+collector is available or you explicitly remove the bucket. Keep collection
+credentials separate from every runtime instance role.
+
+### Opt in an existing server
+
 On each hosted runtime that should export or restore state, run the following
 command with the storage details approved for this host.
 

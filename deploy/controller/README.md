@@ -64,6 +64,20 @@ stack history. This stack stores its bootstrap state on the controller disk.
 Fleet provisioning, its approval gate, and its Terraform state backend are
 additional onboarding work.
 
+### Publish a guided bundle with sandbox backups
+
+Set `sandbox_backups` to `true` in the reviewed release pins for a compatible
+bundle. The CloudFormation template defaults `SandboxBackups` to `off`. Enable
+the offer in Console only for the exact immutable template URL after validating
+its runtime AMI, Pilot, manager, and Terraform archive together. Choose another
+immutable template version if any pin changes.
+
+CloudFormation owns the retained bucket and TLS policy. Those resources can
+outlive the manager stack and the Terraform runtime state. Terraform owns the
+gateway endpoint in the runtime VPC and the runtime role's scoped inline policy,
+which are removed with the server. The [backup setup and removal guide](../../docs/hosted-enrollment.md#optional-s3-state-backup)
+describes retention and storage charges.
+
 ```sh
 python -B -m unittest discover -s deploy/controller
 cfn-lint -r us-east-1 us-east-2 -t deploy/controller/controller.json

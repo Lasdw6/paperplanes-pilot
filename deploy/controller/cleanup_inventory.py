@@ -46,6 +46,7 @@ EC2_TAGGED_IDENTITIES = {
     "subnet": "aws_subnet",
     "volume": "aws_ebs_volume",
     "vpc": "aws_vpc",
+    "vpc-endpoint": "aws_vpc_endpoint",
 }
 DIRECT_LOOKUPS = {
     "aws_acm_certificate": ("acm", "describe-certificate", "DescribeCertificate", "ResourceNotFoundException", "--certificate-arn"),
@@ -69,6 +70,7 @@ STATE_FIELDS = {
 ADDITIONAL_KINDS = {
     "aws_instance", "aws_route_table_association", "aws_spot_instance_request",
     "aws_route53_record", "aws_cloudwatch_log_group", "aws_cloudwatch_log_stream", "aws_lb_target_group_attachment",
+    "aws_vpc_endpoint",
 }
 
 
@@ -158,6 +160,11 @@ def resource_exists(call, kind, *identity):
         reply = call("ec2", "describe-route-tables", "--filters", f"Name=association.route-table-association-id,Values={identifier}")
         return any(association["RouteTableAssociationId"] == identifier
                    for row in reply["RouteTables"] for association in row["Associations"])
+    if kind == "aws_vpc_endpoint":
+        reply = lookup(call, "ec2", "describe-vpc-endpoints", "DescribeVpcEndpoints", "InvalidVpcEndpointId.NotFound",
+                       "--vpc-endpoint-ids", identifier)
+        return reply is not None and any(row["VpcEndpointId"] == identifier and row["State"] != "deleted"
+                                         for row in reply["VpcEndpoints"])
     if kind == "aws_route53_record":
         _, fqdn, record_type, *set_id = identity
         reply = lookup(call, "route53", "list-resource-record-sets", "ListResourceRecordSets", "NoSuchHostedZone",

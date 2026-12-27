@@ -1385,6 +1385,27 @@ class ProvisionerTests(unittest.TestCase):
                         .isdisjoint(iam["Plan"] | iam["Apply"] | iam["Host"] | iam["Bootstrap"]))
         self.assertNotIn("ec2:RunInstances", iam["Teardown"])
 
+    def test_guided_backups_are_optional_retained_and_namespace_scoped(self):
+        stack = template(policy_fixture, PINS | {"sandbox_backups": True}, "https://release.example/v2.tar.gz", "a" * 64, 12345)
+        self.assertEqual(stack["Parameters"]["SandboxBackups"]["Default"], "off")
+        resources = stack["Resources"]
+        bucket, policy = (resources[name] for name in ("SandboxBackupBucket", "SandboxBackupBucketPolicy"))
+        for resource in (bucket, policy):
+            self.assertEqual(resource["Condition"], "CreateSandboxBackupBucket")
+            self.assertEqual(resource["DeletionPolicy"], "RetainExceptOnCreate")
+        self.assertNotIn("LifecycleConfiguration", bucket["Properties"])
+        self.assertTrue(all(bucket["Properties"]["PublicAccessBlockConfiguration"].values()))
+        self.assertIn("BucketEncryption", bucket["Properties"])
+        self.assertIn("aws:SecureTransport", json.dumps(policy["Properties"]))
+        self.assertIn("ExistingSandboxBackupBucket", json.dumps(stack["Outputs"]["SandboxBackupBucket"]))
+        boundary = resources["RuntimeBoundary"]["Properties"]["PolicyDocument"]["Statement"]
+        grants = [json.dumps(statement) for statement in boundary if statement.get("Fn::If", [None])[0] == "BackupsEnabled"]
+        self.assertEqual(len(grants), 2)
+        for grant in grants:
+            self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/*", grant)
+            self.assertIn("s3:ResourceAccount", grant)
+            self.assertNotIn("Delete", grant)
+
     def test_rendered_stack_uses_a_pinned_bundle_and_scoped_customer_roles(self):
         document = template(policy_fixture, PINS, "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
         group = document["Resources"]["ControllerSecurityGroup"]["Properties"]

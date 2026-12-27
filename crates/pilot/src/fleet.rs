@@ -88,6 +88,15 @@ struct Progress {
     manifest_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<RecoveryReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_check: Option<BackupCheck>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BackupCheck {
+    Passed,
+    Failed,
 }
 
 #[derive(Deserialize)]
