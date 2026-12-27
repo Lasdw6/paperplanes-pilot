@@ -4,6 +4,7 @@ import re
 RETENTION_DAYS = 7
 PREFIX = "paperplanes"
 BUCKET_NAME = r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"
+CREATE_BUCKET = "create-backup-bucket"
 ACCOUNT_ID = r"[A-Za-z0-9_-]{1,128}"
 
 

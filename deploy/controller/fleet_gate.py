@@ -664,6 +664,13 @@ class Gate:
             print(encoded({"operation_id": self.current["operation_id"], **timings}), flush=True)
         return result
 
+    def verify_host(self, frame, handoff, action):
+        result = self.hook(action, handoff)
+        if self.config.get("sandbox_backup"):
+            self.emit(frame, "verified", backup_check=result.get("backup_check"))
+        else:
+            self.emit(frame, "verified")
+
     def controller_instance_gone(self, receipt):
         if not receipt.exists():
             return False
@@ -1103,8 +1110,7 @@ class Gate:
                 self.onboarding_time(frame, "apply_finished")
                 handoff = self.capture_handoff(env, operation, tfvars)
                 self.emit(frame, "verifying")
-                verification = self.hook("enroll-and-verify", handoff)
-                self.emit(frame, "verified", backup_check=(verification or {}).get("backup_check"))
+                self.verify_host(frame, handoff, "enroll-and-verify")
             return True
         except Exception:
             if action == "teardown" and not host_gone:
@@ -1394,8 +1400,7 @@ class Gate:
             raise ValueError("dispatch receipt did not match the prepared apply")
         handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
         self.emit(frame, "verifying", reconcile_manifest=exact)
-        verification = self.hook("verify-enrollment", handoff)
-        self.emit(frame, "verified", backup_check=(verification or {}).get("backup_check"))
+        self.verify_host(frame, handoff, "verify-enrollment")
 
     def busy_for_prepare(self, prior, frame=None):
         if not prior or prior["phase"] not in ACTIVE:

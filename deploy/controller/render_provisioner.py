@@ -18,7 +18,7 @@ from zipfile import ZipFile
 from aws_guard import supported_instance
 from bootstrap import request
 from cleanup_inventory import CONTROLLER_STACK_TAG
-from guided_backup import BUCKET_NAME, PREFIX, RETENTION_DAYS
+from guided_backup import BUCKET_NAME, CREATE_BUCKET, PREFIX, RETENTION_DAYS
 from provisioner_artifact import ARCHIVE, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
 
@@ -536,12 +536,12 @@ def attach_backups(result, config, substitutions):
     parameters, conditions, resources, outputs = (result[name] for name in ("Parameters", "Conditions", "Resources", "Outputs"))
     parameters.update(
         SandboxBackups={"Type": "String", "Default": "off", "AllowedValues": ["on", "off"]},
-        ExistingSandboxBackupBucket={"Type": "String", "Default": "", "AllowedPattern": f"(?:{BUCKET_NAME})?"},
+        ExistingSandboxBackupBucket={"Type": "String", "Default": CREATE_BUCKET, "AllowedPattern": BUCKET_NAME},
     )
     conditions.update(
         BackupsEnabled={"Fn::Equals": [ref("SandboxBackups"), "on"]},
         CreateSandboxBackupBucket={"Fn::And": [{"Condition": "BackupsEnabled"},
-                                               {"Fn::Equals": [ref("ExistingSandboxBackupBucket"), ""]}]},
+                                               {"Fn::Equals": [ref("ExistingSandboxBackupBucket"), CREATE_BUCKET]}]},
     )
     bucket = {"Fn::If": ["CreateSandboxBackupBucket", ref("SandboxBackupBucket"), ref("ExistingSandboxBackupBucket")]}
     security = resources["StateBucket"]["Properties"]
