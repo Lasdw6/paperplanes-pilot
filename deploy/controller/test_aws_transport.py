@@ -42,6 +42,61 @@ class GuardedTransportTests(unittest.TestCase):
         self.transport.guard.audit = Mock()
         self.transport.guard.deliver = Mock()
 
+    def test_pinned_gateway_and_inline_policy_provider_calls(self):
+        from render_provisioner import role_policies, template, transport_operations
+        from test_provisioner import PINS, policy_fixture
+
+        def fixture(deployment):
+            policies = policy_fixture(deployment)
+            policies['provisioner']['Statement'].append({'Effect': 'Allow', 'Resource': '*', 'Action': [
+                'ec2:DescribeTags', 'iam:GetRolePolicy', 'iam:PutRolePolicy', 'iam:DeleteRolePolicy',
+            ]})
+            return policies
+
+        if pinned := os.environ.get('PPR_TEST_RUNTIME_POLICY'):
+            from runpy import run_path
+            fixture = run_path(pinned)['policies']
+        pins = {**PINS, 'sandbox_backups': True, 'deployment': {**PINS['deployment'], 'contract_version': 1}}
+        resources = template(fixture, pins, 'https://release.example/v2.tar.gz', 'a' * 64, 12345)['Resources']
+        self.transport.config['sandbox_backup'] = {'bucket': 'fixture-backups'}
+        self.transport.deployment['name'] = 'test'
+        self.transport.config['aws_transport'] = transport_operations(role_policies(fixture, pins), True)
+        # Provider 6.33.0 reads gateways during create, refresh, update and delete.
+        # Gateway endpoints have no ENIs or private-service acceptance handshake.
+        reads = {'ec2:DescribeVpcEndpoints', 'ec2:DescribePrefixLists', 'ec2:DescribeTags', 'iam:GetRolePolicy'}
+        provider_calls = {
+            'Plan': reads,
+            'Apply': reads | {'ec2:CreateVpcEndpoint', 'ec2:ModifyVpcEndpoint', 'ec2:CreateTags', 'ec2:DeleteTags', 'iam:PutRolePolicy'},
+            'Teardown': reads | {'ec2:DeleteVpcEndpoints', 'iam:DeleteRolePolicy'},
+        }
+        arguments = {
+            'CreateVpcEndpoint': {'VpcEndpointType': 'Gateway', 'ServiceName': 'com.amazonaws.us-east-2.s3'},
+            'ModifyVpcEndpoint': {'VpcEndpointId': 'vpce-12345678901234567', 'AddRouteTableId.1': 'rtb-12345678901234567'},
+        }
+        gateway = ElementTree.fromstring('''<item><vpcEndpointId>vpce-12345678901234567</vpcEndpointId>
+            <vpcEndpointType>Gateway</vpcEndpointType><serviceName>com.amazonaws.us-east-2.s3</serviceName></item>''')
+        self.transport.ec2_inventory = Mock(return_value=gateway)
+        for role, expected in provider_calls.items():
+            with self.subTest(role=role):
+                iam = {action for name, resource in resources.items()
+                       if name.startswith(role) and resource['Type'] == 'AWS::IAM::ManagedPolicy'
+                       for statement in resource['Properties']['PolicyDocument']['Statement']
+                       for action in ([statement['Action']] if isinstance(statement['Action'], str) else statement['Action'])}
+                self.assertFalse(expected - iam, expected - iam)
+                self.transport.phase = role.lower()
+                for request in expected:
+                    service, action = request.split(':')
+                    params = {'RoleName': 'test-runtime', 'PolicyName': 'paperplanes-sandbox-backups'} if service == 'iam' else arguments.get(action, {})
+                    self.transport.authorize(service, action, params, {}, b'')
+        self.transport.phase = 'apply'
+        with self.assertRaises(GuardDenied):
+            self.transport.authorize('ec2', 'ModifyVpcEndpoint', {
+                'VpcEndpointId': 'vpce-12345678901234567', 'ResetPolicy': 'true',
+            }, {}, b'')
+        gateway.find('serviceName').text = 'com.amazonaws.us-east-2.dynamodb'
+        with self.assertRaises(GuardDenied):
+            self.transport.authorize('ec2', 'ModifyVpcEndpoint', arguments['ModifyVpcEndpoint'], {}, b'')
+
     def test_deadline_bounds_credential_and_audit_lock_contention(self):
         guard = self.transport.guard
         with guard.track("s3:GetObject", mutation=False) as event:

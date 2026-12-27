@@ -25,6 +25,7 @@ SERVER_ENV = Path('/etc/paperplanes/server.env')
 PILOT_CONFIG = Path('/etc/pilot/pilot.toml')
 HOSTED_CONFIG = Path('/etc/paperplanes/hosted.json')
 LIFECYCLE = Path('/etc/pilot/hosted-lifecycle.token')
+HOSTED_MANAGEMENT = 'http://127.0.0.1:8081/hosted/v1/'
 PILOT_BINARY = Path('/usr/local/bin/pilot')
 HOST_OPS = '/usr/local/sbin/paperplanes-host-ops'
 PILOT_VERSION = '0.1.0-alpha.11'
@@ -188,12 +189,12 @@ def enroll(document):
     write(ROOT / 'installed', document['operation_id'])
 
 
-def runtime(method, path, purpose='admin', payload=None, **headers):
+def runtime(method, path, purpose='admin', payload=None, *, timeout=90, **headers):
     token = (RUNTIME / purpose).read_text().strip()
     request = Request('http://127.0.0.1:8080/v0/' + path, method=method,
                       data=json.dumps(payload).encode() if payload is not None else None,
                       headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json', **headers})
-    with build_opener(NoRedirects(), ProxyHandler({})).open(request, timeout=90) as response:
+    with build_opener(NoRedirects(), ProxyHandler({})).open(request, timeout=timeout) as response:
         return json.load(response) if response.status != 204 else None
 
 
@@ -494,6 +495,36 @@ def smoke(document):
     return {'verified': True, 'seconds': outcome['seconds']}
 
 
+def backup_probe():
+    steps = build_opener(NoRedirects(), ProxyHandler({}))
+
+    def management(method, route, timeout=5):
+        token = LIFECYCLE.read_text().strip()
+        request = Request(HOSTED_MANAGEMENT + route, method=method, headers={'Authorization': 'Bearer ' + token})
+        with steps.open(request, timeout=timeout) as response:
+            return json.loads(response.read(8192))
+
+    try:
+        features = management('GET', 'features')
+    except (OSError, ValueError):
+        # Older runtimes return 404. No self-test ran if discovery failed.
+        return {'backup_check': 'not_checked'}
+    capabilities = features.get('capabilities') if isinstance(features, dict) else None
+    if not isinstance(capabilities, list) or 'backup_self_test' not in capabilities:
+        return {'backup_check': 'not_checked'}
+    try:
+        result = management('POST', 'backup-self-test', timeout=95)
+    except (OSError, ValueError):
+        return {'backup_check': 'failed'}
+    if isinstance(result, dict):
+        if result.get('status') == 'passed':
+            return {'backup_check': 'passed'}
+        reason = result.get('reason')
+        if result.get('status') == 'failed' and reason in (
+                'not_configured', 'busy', 'storage_unreachable', 'access_denied', 'local_io', 'restore_mismatch', 'timeout'):
+            return {'backup_check': 'failed', 'backup_reason': reason}
+    return {'backup_check': 'failed'}
+
 INTERNET_CONTROL = '/usr/local/sbin/paperplanes-sandbox-internet'
 INTERNET_LOCK = Path('/run/paperplanes-internet-operation.lock')
 INTERNET_VOLATILE = Path('/run/paperplanes-internet-operation.json')
@@ -663,6 +694,9 @@ def main():
         return
     elif action == 'probe':
         print(json.dumps(smoke(document)))
+        return
+    elif action == 'backup-probe':
+        print(json.dumps(backup_probe()))
         return
     elif action == 'verify':
         check_endpoint(document)

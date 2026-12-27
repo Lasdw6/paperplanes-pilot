@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import os
 import socket
 import ssl
 import subprocess
@@ -15,6 +16,19 @@ from contextlib import redirect_stdout
 import fleet_host_remote
 
 class FleetHostRemoteTests(unittest.TestCase):
+    @unittest.skipUnless(os.environ.get('PPR_TEST_BACKUP_MANAGEMENT_URL'), 'requires the pinned runtime management listener')
+    def test_backup_probe_uses_the_real_hosted_management_listener(self):
+        expected = os.environ.get('PPR_TEST_BACKUP_EXPECTED', 'not_checked')
+        with tempfile.TemporaryDirectory() as scratch:
+            lifecycle = Path(scratch) / 'lifecycle'
+            lifecycle.write_text(os.environ['PPR_TEST_BACKUP_MANAGEMENT_TOKEN'])
+            with patch.multiple(fleet_host_remote, LIFECYCLE=lifecycle,
+                                HOSTED_MANAGEMENT=os.environ['PPR_TEST_BACKUP_MANAGEMENT_URL']):
+                result = fleet_host_remote.backup_probe()
+                reason = os.environ.get('PPR_TEST_BACKUP_EXPECTED_REASON', 'not_configured')
+                self.assertEqual(result, {'backup_check': expected, **({'backup_reason': reason} if expected == 'failed' else {})})
+
+
     def test_guided_enrollment_enables_upgrades_before_install_receipt(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

@@ -683,6 +683,9 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
                              "with the same output path. Keep the .pending journal.") from error
     resources = stack_resources(call, stack_arn)
     allowed_retained = {"ControllerAuditLog": "AWS::Logs::LogGroup", "ControllerAuditStream": "AWS::Logs::LogStream"}
+    backup_bucket = outputs.get("SandboxBackupBucket")
+    if backup_bucket and outputs.get("SandboxBackups") == "on" and tracked.get("SandboxBackupBucket") == ["AWS::S3::Bucket", backup_bucket]:
+        allowed_retained.update(SandboxBackupBucket="AWS::S3::Bucket", SandboxBackupBucketPolicy="AWS::S3::BucketPolicy")
     retained = [row for row in resources if row["ResourceStatus"] == "DELETE_SKIPPED"
                 and allowed_retained.get(row["LogicalResourceId"]) == row["ResourceType"]]
     if resource_ids(resources) != tracked or any(
@@ -696,7 +699,9 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
              "verified_at": datetime.now(timezone.utc).isoformat(), "remaining_resources": 0,
              **({"verified_runtime_identities": sorted(identities)} if abandoned_fleet else {}),
              **({"owner_confirmed_unrelated_vpcs": sorted(unrelated_vpcs)} if unrelated_vpcs else {}),
-             "retained_audit_resources": [row.get("PhysicalResourceId") for row in retained],
+             "retained_audit_resources": [row.get("PhysicalResourceId") for row in retained
+                                          if row["LogicalResourceId"].startswith("ControllerAudit")],
+             **({"retained_sandbox_backup_bucket": backup_bucket} if backup_bucket else {}),
              "stack_resources": [{"type": row["ResourceType"], "id": row.get("PhysicalResourceId"),
                                   "status": row["ResourceStatus"]} for row in resources]}
     if output.exists():

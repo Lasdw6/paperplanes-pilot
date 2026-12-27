@@ -259,6 +259,31 @@ existing signed human approval and nonce journal.
 
 ## Optional S3 state backup
 
+New guided AWS setups offer **Back up sandbox files**. With backups on, the
+manager creates a separate S3 bucket or reuses the bucket already verified for
+that Paperplanes account in the same AWS account and region. The server's
+instance role can list the account prefix and read and write within it. Guest
+sandboxes do not receive the instance credentials. Server removal leaves the
+bucket and its policy in place, including when you remove the last manager.
+AWS charges for the storage and requests. When you no longer need any backup in
+that bucket, turn off backups on all servers that use it, save anything you
+want to keep, and empty and delete the bucket in the AWS S3 console.
+
+Backups are attempted about every five minutes. Restore recovers files from the
+last completed backup. Running programs are not restored. Guided setup asks
+the hosted runtime to verify backup and restore in the enrolled account's
+namespace. Runtimes without the self-test report **Not checked**. Owners can
+check again from the server page while the server continues serving.
+
+The seven-day setting is the retention target for runtime garbage collection.
+Guided setup does not schedule collection with runtime releases that can remove
+a live sandbox's last snapshot. The bucket has no age-based expiration because
+snapshots share chunks. Stored backups can accumulate until a compatible
+collector is available or you explicitly remove the bucket. Keep collection
+credentials separate from every runtime instance role.
+
+### Opt in an existing server
+
 On each hosted runtime that should export or restore state, run the following
 command with the storage details approved for this host.
 
@@ -269,11 +294,13 @@ sudo systemctl restart paperplanes-node.service
 
 Use a maintenance window for the node restart. Pilot writes the settings for
 the runtime node and sets its namespace from the locally enrolled account.
-Grant the node's instance role access to that account's bucket prefix. The
-node uses the AWS credential chain. The Pilot command and Console take no
-bucket credentials.
+Use the same bucket as your other servers in this account and region. Grant
+the node's instance role access to that account's bucket prefix. If the role
+has an IAM permissions boundary, grant the same access there. The node uses
+the AWS credential chain. The Pilot command and Console take no bucket
+credentials.
 
-Exports run every 300 seconds and on stop and supported pauses by default.
+Exports are attempted every 300 seconds and on stop and supported pauses by default.
 Use `--interval-seconds`, `--retention-days`, `--skip-stop`, or
 `--skip-pause` to change the policy. Retention defaults to seven days and is
 applied by the runtime's backup garbage-collection command. For S3-compatible

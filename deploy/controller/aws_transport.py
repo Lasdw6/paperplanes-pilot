@@ -415,7 +415,7 @@ class GuardedTransport:
                 else:
                     fields = {"instanceId", "imageId", "vpcId", "subnetId", "groupId", "internetGatewayId", "natGatewayId",
                               "routeTableId", "allocationId", "volumeId", "networkInterfaceId", "keyPairId", "securityGroupRuleId",
-                              "launchTemplateId"}
+                              "launchTemplateId", "vpcEndpointId"}
                     returned = {item.text for item in root.iter()
                                 if item.tag.split("}")[-1] in fields and item.text and EC2_RESOURCE.fullmatch(item.text)}
                     event["resource_ids"] = sorted(set(resources) | returned)[:100]
@@ -486,6 +486,20 @@ class GuardedTransport:
             raise GuardDenied("network", "EC2 must create the stack-reviewed VPC CIDR.")
         elif service == "ec2" and operation == "RunInstances":
             return self.authorize_launch(parameters)
+        elif service == "ec2" and operation == "CreateVpcEndpoint":
+            if (not self.config.get("sandbox_backup") or parameters.get("VpcEndpointType") != "Gateway"
+                    or parameters.get("ServiceName") != f"com.amazonaws.{self.deployment['region']}.s3"):
+                raise GuardDenied("network", "The deployment permits only the reviewed regional S3 gateway endpoint.")
+        elif service == "ec2" and operation == "ModifyVpcEndpoint":
+            identifier = parameters.get("VpcEndpointId", "")
+            if (not self.config.get("sandbox_backup") or not re.fullmatch(r"vpce-[0-9a-f]{8,17}", identifier)
+                    or any(key != "VpcEndpointId" and not re.fullmatch(r"(?:Add|Remove)RouteTableId\.[1-9][0-9]*", key)
+                           for key in parameters)):
+                raise GuardDenied("network", "The deployment permits only route table changes to its S3 gateway endpoint.")
+            endpoint = self.ec2_inventory("DescribeVpcEndpoints", "VpcEndpointId.1", identifier, "vpcEndpointSet/item")
+            if (endpoint.findtext("vpcEndpointId") != identifier or endpoint.findtext("vpcEndpointType") != "Gateway"
+                    or endpoint.findtext("serviceName") != f"com.amazonaws.{self.deployment['region']}.s3"):
+                raise GuardDenied("network", "The selected endpoint is not the installation's regional S3 gateway.")
         elif service == "ec2" and operation == "ModifyInstanceAttribute":
             raise GuardDenied("operation", "The controller cannot change instance attributes after launch.")
         elif service == "ssm" and operation in {"StartSession", "SendCommand"}:

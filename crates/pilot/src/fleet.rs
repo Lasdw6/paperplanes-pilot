@@ -45,6 +45,8 @@ enum Command {
         check_id: Uuid,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         durable_result: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        backup_recheck: bool,
     },
 }
 
@@ -88,6 +90,30 @@ struct Progress {
     manifest_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reason: Option<RecoveryReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_check: Option<BackupCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_reason: Option<BackupReason>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BackupCheck {
+    Passed,
+    Failed,
+    NotChecked,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BackupReason {
+    NotConfigured,
+    Busy,
+    StorageUnreachable,
+    AccessDenied,
+    LocalIo,
+    RestoreMismatch,
+    Timeout,
 }
 
 #[derive(Deserialize)]
@@ -314,15 +340,19 @@ fn read_progress(path: &Path) -> Option<Progress> {
     let valid_reconcile = match (&progress.reconcile_id, &progress.manifest_sha256) {
         (None, None) => !matches!(progress.phase, Phase::ExecutionNotStarted),
         (Some(_), Some(hash)) => {
-            matches!(
+            (matches!(
                 progress.phase,
                 Phase::Verifying | Phase::ExecutionNotStarted
-            ) && digest(hash)
+            ) || matches!(progress.phase, Phase::Verified) && progress.backup_check.is_some())
+                && digest(hash)
         }
         _ => false,
     };
     if progress.sequence == 0
         || !valid_reconcile
+        || (progress.backup_check.is_some() && !matches!(progress.phase, Phase::Verified))
+        || (progress.backup_reason.is_some()
+            && !matches!(progress.backup_check, Some(BackupCheck::Failed)))
         || !digest(&progress.revision_sha256)
         || (progress.reason.is_some()
             && (!matches!(progress.phase, Phase::RecoveryRequired)
@@ -754,6 +784,30 @@ mod tests {
         event["operation_id"] = json!(Uuid::new_v4());
         fs::write(snapshot, event.to_string()).unwrap();
         assert_eq!(progress_in(state.path(), false).len(), 1);
+    }
+
+    #[test]
+    fn accepts_a_verified_backup_check_receipt_only_with_a_backup_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        let check = Uuid::new_v4();
+        let mut result = json!({
+            "operation_id": Uuid::new_v4(), "revision_sha256": "a".repeat(64), "sequence": 3,
+            "phase": "verified", "reconcile_id": check, "check_id": check, "manifest_sha256": "b".repeat(64),
+            "backup_check": "not_checked"
+        });
+        fs::write(&path, result.to_string()).unwrap();
+        assert!(read_progress(&path).is_some());
+        result.as_object_mut().unwrap().remove("backup_check");
+        fs::write(&path, result.to_string()).unwrap();
+        assert!(read_progress(&path).is_none());
+        result["backup_check"] = json!("failed");
+        result["backup_reason"] = json!("access_denied");
+        fs::write(&path, result.to_string()).unwrap();
+        assert!(read_progress(&path).is_some());
+        result["backup_reason"] = json!("unexpected arbitrary text");
+        fs::write(&path, result.to_string()).unwrap();
+        assert!(read_progress(&path).is_none());
     }
 
     #[test]
