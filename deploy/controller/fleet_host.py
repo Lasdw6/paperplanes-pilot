@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """Receipt-bound installation, smoke test, and drain for a managed runtime host."""
-from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
+from http.client import IncompleteRead
 import json
 import os
 from pathlib import Path
+import random
 import re
 import shlex
 import ssl
@@ -14,6 +17,7 @@ import subprocess
 import sys
 import syslog
 import tempfile
+from threading import Thread
 import time
 import uuid
 from urllib.error import HTTPError, URLError
@@ -28,6 +32,8 @@ from fleet_host_remote import check_endpoint
 HOST_CONFIG = Path('/etc/pilot/fleet-host.json')
 REMOTE = Path(__file__).with_name('fleet_host_remote.py')
 INSTANCE_ID = re.compile(r'i-[a-f0-9]{8,17}\Z')
+CONSOLE_RETRY_SECONDS = 300
+CONSOLE_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
 
 class VcpuQuotaExceeded(ValueError):
@@ -38,6 +44,21 @@ class VcpuQuotaExceeded(ValueError):
 class NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
+
+
+def retry_after(value):
+    if not value:
+        return 0
+    try:
+        value = value.strip()
+        if re.fullmatch(r'[0-9]+', value):
+            return float(value)
+        when = parsedate_to_datetime(value)
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0, when.timestamp() - time.time())
+    except (ValueError, OverflowError):
+        return 0
 
 
 def protected(path, limit=131_072, *, secret=False):
@@ -185,21 +206,101 @@ class Host:
             return raw, {key: protected(tls[key], secret=key == 'key') for key in ('certificate', 'key', 'trust_ca')}
         return raw, None
 
-    def api(self, action, context, **fields):
+    def api(self, action, context, *, timeout, **fields):
+        deadline = time.monotonic() + timeout
         url = urlsplit(self.config['gateway_url'])
         if url.scheme != 'https' or not url.hostname or url.username or url.path not in {'', '/'} or url.query or url.fragment:
             raise ValueError('expected an independently pinned gateway origin')
-        ca = self.config.get('gateway_ca')
-        tls = ssl.create_default_context(cafile=ca)
-        tls.minimum_version = ssl.TLSVersion.TLSv1_3
-        tls.load_cert_chain(self.config['controller_cert'], self.config['controller_key'])
-        opener = build_opener(NoRedirects(), ProxyHandler({}), HTTPSHandler(context=tls))
         body = {key: context[key] for key in ('operation_id', 'manifest_sha256', 'instance_id')}
         request = Request(url.geturl().rstrip('/') + '/v0/fleet/host', method='POST',
                           data=json.dumps(dict(body, action=action, **fields)).encode(),
                           headers={'Content-Type': 'application/json'})
-        with opener.open(request, timeout=8) as response:
-            return json.loads(response.read(16_385))
+        result = Future()
+
+        def exchange():
+            try:
+                tls = ssl.create_default_context(cafile=self.config.get('gateway_ca'))
+                tls.minimum_version = ssl.TLSVersion.TLSv1_3
+                tls.load_cert_chain(self.config['controller_cert'], self.config['controller_key'])
+                opener = build_opener(NoRedirects(), ProxyHandler({}), HTTPSHandler(context=tls))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('Console request deadline exceeded')
+                with opener.open(request, timeout=min(8, remaining)) as response:
+                    result.set_result(json.loads(response.read(16_385)))
+            except HTTPError as error:
+                error.close()
+                result.set_exception(error)
+            except Exception as error:
+                result.set_exception(error)
+
+        # The socket timeout only limits inactivity. Bound DNS and the entire
+        # response as well, so a stalled request cannot consume the retry window.
+        Thread(target=exchange, daemon=True).start()
+        response = result.result(timeout=max(0, deadline - time.monotonic()))
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Console request deadline exceeded')
+        return response
+
+    def console_request(self, action, context, *, deadline=None, conflict_seconds=160, wait_for_verified=False, **fields):
+        if deadline is None:
+            deadline = time.monotonic() + CONSOLE_RETRY_SECONDS
+        conflict_deadline = None
+        backoff = 2
+        failure = TimeoutError('Console could not be reached')
+        retry_cause = None
+        outcome = 'giving_up'
+        try:
+            while (now := time.monotonic()) < deadline:
+                if conflict_deadline is not None and now >= conflict_deadline:
+                    break
+                minimum_wait = 0
+                try:
+                    # Replay the same operation binding and proofs after a lost response.
+                    response = self.api(action, context, timeout=min(10, deadline - now), **fields)
+                except HTTPError as error:
+                    if error.code == 409 and conflict_seconds:
+                        if conflict_deadline is None:
+                            conflict_deadline = time.monotonic() + conflict_seconds
+                        failure = error
+                    elif error.code in CONSOLE_RETRYABLE_STATUS:
+                        conflict_deadline = None
+                        failure = TimeoutError('Console could not be reached')
+                    else:
+                        raise
+                    cause = f'HTTP {error.code}'
+                    if error.headers:
+                        minimum_wait = min(60, retry_after(error.headers.get('Retry-After')))
+                except (URLError, ConnectionError, TimeoutError, IncompleteRead, ssl.SSLEOFError, json.JSONDecodeError) as error:
+                    reason = error.reason if isinstance(error, URLError) else error
+                    if isinstance(reason, ssl.SSLError) and not isinstance(reason, ssl.SSLEOFError):
+                        raise
+                    conflict_deadline = None
+                    failure = TimeoutError('Console could not be reached')
+                    cause = type(error).__name__
+                else:
+                    failure = TimeoutError('host did not reach the required state')
+                    if time.monotonic() >= deadline:
+                        break
+                    if not wait_for_verified or response['verified'] is not False:
+                        outcome = 'recovered'
+                        return response
+                    conflict_deadline = None
+                    cause = 'not verified'
+
+                retry_deadline = min(deadline, conflict_deadline) if conflict_deadline is not None else deadline
+                remaining = retry_deadline - time.monotonic()
+                if remaining > 0:
+                    retry_cause = retry_cause or cause
+                    time.sleep(min(remaining, max(minimum_wait, backoff * random.uniform(0.8, 1.2))))
+                backoff = min(10, backoff * 2)
+            raise failure
+        finally:
+            if retry_cause is not None:
+                syslog.openlog('paperplanes-fleet-host')
+                syslog.syslog(syslog.LOG_INFO, json.dumps({
+                    'event': 'console_retry', 'action': action, 'cause': retry_cause, 'outcome': outcome,
+                }))
 
     def ssm(self, instance_id, operation, seconds=120):
         parameters = json.dumps({'Operation': [operation]})
@@ -245,17 +346,24 @@ class Host:
                           context['instance_id'], context['operation_id'], str(revision), challenge])
 
     def confirm_activation(self, context, host_key):
-        def issue(**fields):
-            return self.api('activation', context, **fields)
-        slot = self.retry(issue)
-        if slot.get('verified'):
-            return
-        challenge = slot.get('challenge')
-        if not challenge:
-            raise ValueError('activation challenge missing')
-        signed = self.remote(context['instance_id'], 'activation-sign', host_key,
-                             {'message': self.activation_message(context, challenge)})
-        self.retry(lambda: issue(activation_signature=signed['signature']))
+        deadline = time.monotonic() + CONSOLE_RETRY_SECONDS
+        for attempt in range(2):
+            slot = self.console_request('activation', context, deadline=deadline,
+                                        conflict_seconds=0 if attempt else 160)
+            if slot.get('verified'):
+                return
+            challenge = slot.get('challenge')
+            if not challenge:
+                raise ValueError('activation challenge missing')
+            signed = self.remote(context['instance_id'], 'activation-sign', host_key,
+                                 {'message': self.activation_message(context, challenge)})
+            try:
+                self.console_request('activation', context, deadline=deadline, conflict_seconds=0,
+                                     activation_signature=signed['signature'])
+                return
+            except HTTPError as error:
+                if error.code != 409 or attempt:
+                    raise
 
     def retry(self, request, seconds=160):
         deadline = time.monotonic() + seconds
@@ -276,7 +384,7 @@ class Host:
     def wait_for_launch_evidence(self, context):
         deadline = time.monotonic() + 780
         while time.monotonic() < deadline:
-            result = self.retry(lambda: self.api('record-deployment', context), seconds=30)
+            result = self.console_request('record-deployment', context, deadline=deadline, conflict_seconds=30)
             if result.get('recorded'):
                 return
             evidence = result.get('launch_evidence') or {}
@@ -284,7 +392,8 @@ class Host:
             if status != 'waiting_for_launch_evidence':
                 raise ValueError(f'AWS launch evidence: {status}')
             next_check = datetime.fromisoformat(evidence['next_check_at']).timestamp()
-            time.sleep(max(2, min(60, next_check - time.time())))
+            pause = max(2, min(60, next_check - time.time()))
+            time.sleep(max(0, min(pause, deadline - time.monotonic())))
         raise TimeoutError('AWS launch evidence wait expired')
 
     def verify_progress(self, operation_dir):
@@ -348,16 +457,17 @@ class Host:
             write(bootstrap_path, bootstrap_material)
         key = bootstrap_material['host_key']
         if not enrollment_path.exists():
-            status = self.retry(lambda: self.api('enrollment-status', context))
+            status = self.console_request('enrollment-status', context)
             enrollment = status.get('enrollment')
             if enrollment is None:
-                nonce = self.retry(lambda: self.api('enrollment-nonce', context)['nonce'])
+                nonce = self.console_request('enrollment-nonce', context)['nonce']
                 binding = {'account_id': self.gate['account_id'], 'attempt_id': self.gate['pilot_id'],
                            'operation_id': context['operation_id'], 'manifest_sha256': context['manifest_sha256'], 'nonce': nonce}
                 attestation = self.retry(lambda: self.remote(instance_id, 'enrollment-attestation', key, binding))
-                enrollment = self.retry(lambda: self.api('enroll', context, authority_key=attestation['authority_public_key'],
-                                                         csr_pem=bootstrap_material['csr'], enrollment_nonce=nonce,
-                                                         host_enrollment_attestation=attestation, enrollment_sha256=digest(trust)))
+                enrollment = self.console_request(
+                    'enroll', context, authority_key=attestation['authority_public_key'],
+                    csr_pem=bootstrap_material['csr'], enrollment_nonce=nonce,
+                    host_enrollment_attestation=attestation, enrollment_sha256=digest(trust))
             write(enrollment_path, enrollment)
         if not progress.get('enrollment'):
             write(self.cache, {field: context[field] for field in ('operation_id', 'manifest_sha256', 'instance_id')} | {'host_key': key})
@@ -378,7 +488,7 @@ class Host:
         if not progress.get('activation'):
             self.confirm_activation(context, key)
             self.mark_verify_step(operation_dir, 'activation')
-        self.retry(lambda: self.api('status', context)['verified'])
+        self.console_request('status', context, wait_for_verified=True)
         # Check the endpoint on every resume. Only the host-side canary
         # result may be reused, and the host checks its plan and age.
         result = self.internet_probe(instance_id, key, probe) if managed_egress else self.probe(instance_id, key, probe)
@@ -517,7 +627,7 @@ requests_per_minute = 60
         document = {**receipt, 'operation_id': operation.name}
         context = self.matching_enrollment(instance_id)
         if context:
-            if not self.api('drain', context)['verified']:
+            if not self.console_request('drain', context, conflict_seconds=0)['verified']:
                 raise ValueError('console still holds protected or retained sandboxes')
             key = context['host_key']
         else:
@@ -555,7 +665,8 @@ requests_per_minute = 60
 
     def complete_teardown(self, document, revoke):
         action = 'revoke' if revoke else 'revoked'
-        if not self.retry(lambda: self.api(action, document)['verified']):
+        result = self.console_request(action, document, deadline=time.monotonic() + 160, wait_for_verified=True)
+        if not result['verified']:
             raise ValueError('managed host certificate is still active')
         if revoke:
             self.cache.unlink(missing_ok=True)

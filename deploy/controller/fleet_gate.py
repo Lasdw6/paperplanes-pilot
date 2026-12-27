@@ -595,7 +595,7 @@ class Gate:
     def release_teardown_fence(self, operation):
         fence = operation / "teardown-fence.json"
         if fence.exists() and read(fence).get("destroy_started") is not True:
-            run(self.config["host_helper"], "teardown-fence-release", str(fence), timeout=120)
+            run(*self.host_helper_command("teardown-fence-release", fence), timeout=120)
 
     def runtime_with_fence_renew(self, operation, *args, host_gone=False, **kwargs):
         if host_gone:
@@ -606,7 +606,7 @@ class Gate:
         def renew():
             while not stop.wait(45):
                 try:
-                    run(self.config["host_helper"], "teardown-fence-renew", str(fence), timeout=120)
+                    run(*self.host_helper_command("teardown-fence-renew", fence), timeout=120)
                 except subprocess.SubprocessError:
                     pass
 
@@ -618,15 +618,19 @@ class Gate:
             stop.set()
             worker.join(timeout=5)
 
+    def host_helper_command(self, action, path):
+        command = [self.config["host_helper"], action, str(path)]
+        if self.config.get("bundled_module"):
+            command.insert(0, self.config["python"])
+        return command
+
     def hook(self, action, path):
         """The independently installed helper owns private host access and protection checks."""
         environment = None
         if self.config.get("aws_guard"):
             caller = path.parent.name if action == "internet-close" else self.aws_caller()
             environment = {**os.environ, "PPR_FLEET_CALLER": caller}
-        command = [self.config["host_helper"], action, str(path)]
-        if self.config.get("bundled_module"):
-            command.insert(0, self.config["python"])
+        command = self.host_helper_command(action, path)
         timeout = {"internet-apply": 600, "internet-close": 10}.get(action, 900)
         if action in {"enroll-and-verify", "verify-enrollment"}:
             timeout = 3600 if self.config["deployment"]["virtualization"] == "metal" else 1800

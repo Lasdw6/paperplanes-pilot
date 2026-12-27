@@ -344,6 +344,26 @@ class GateTests(unittest.TestCase):
             run.assert_called_once_with("/usr/bin/python3.12", "/controller/fleet_host.py", "preflight",
                                         str(manifest), timeout=900)
 
+    def test_bundled_teardown_fence_release_and_renew_use_configured_python(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            fence = operation / "teardown-fence.json"
+            write(fence, {"destroy_started": False})
+            gate = Gate.__new__(Gate)
+            gate.config = {"bundled_module": True, "python": "/usr/bin/python3.12",
+                           "host_helper": "/controller/fleet_host.py"}
+            gate.runtime = Mock(return_value="destroyed")
+            with (patch("fleet_gate.threading", Thread=Thread) as threads,
+                  patch("fleet_gate.run") as run):
+                threads.Event.return_value.wait.side_effect = [False, True]
+                gate.release_teardown_fence(operation)
+                self.assertEqual(gate.runtime_with_fence_renew(operation, {}, "destroy"), "destroyed")
+            self.assertEqual(run.call_args_list, [
+                call("/usr/bin/python3.12", "/controller/fleet_host.py", "teardown-fence-release", str(fence), timeout=120),
+                call("/usr/bin/python3.12", "/controller/fleet_host.py", "teardown-fence-renew", str(fence), timeout=120),
+            ])
+            gate.runtime.assert_called_once_with({}, "destroy")
+
     def test_replacement_before_enrollment_uses_its_own_ssh_key_through_teardown(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
@@ -351,7 +371,6 @@ class GateTests(unittest.TestCase):
             host.cache = root / 'host-enrollment.json'
             host.account, host.region, host.name = '123456789012', 'us-east-2', 'fleet'
             host.api = Mock(return_value={'verified': True})
-            host.retry = lambda thunk: thunk()
             host.instance = Mock()
             host.ssm = Mock(return_value='ssh-ed25519 replacement-key comment')
             old, replacement = 'i-0123456789abcdef0', 'i-0123456789abcdef1'
@@ -377,8 +396,8 @@ class GateTests(unittest.TestCase):
             ])
             host.complete_teardown({'instance_id': replacement}, revoke=True)
             self.assertFalse(host.cache.exists())
-            self.assertEqual(host.api.call_args_list, [call('revoke', {'instance_id': old}),
-                                                       call('revoke', {'instance_id': replacement})])
+            self.assertEqual(host.api.call_args_list, [call('revoke', {'instance_id': old}, timeout=10),
+                                                       call('revoke', {'instance_id': replacement}, timeout=10)])
 
     def test_inconclusive_durable_reconcile_stays_in_inbox_without_emitting_a_result(self):
         with tempfile.TemporaryDirectory() as scratch:
