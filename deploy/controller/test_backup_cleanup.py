@@ -1,14 +1,16 @@
 import hashlib
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from aws_guard import GuardDenied
-from backup_cleanup import BINARY, EMPTY, METADATA_LIMIT, PREVIEW_LIMIT, RUN_SECONDS, cleanup_scope, record_backlog, run_cleanup
-from fleet_gate import write
+from backup_cleanup import (BINARY, CACHE_DIRECTORY, EMPTY, METADATA_LIMIT, PREVIEW_LIMIT, RUN_SECONDS,
+                            cleanup_scope, command as run_command, main as cleanup_main, record_backlog, run_cleanup)
+from fleet_gate import STATE, write
 from guided_backup import CLEANUP_RUNTIME_COMMIT
 from render_provisioner import download_cleanup_binary
 
@@ -25,7 +27,7 @@ class BackupCleanupTests(unittest.TestCase):
         self.versioning = Mock(return_value=False)
         self.preview = {
             "version": 1, "bucket": self.settings["bucket"], "prefix": "paperplanes/hosted/test-account/v1/",
-            "policy": {"retention_days": 7, "tiered_retention": False},
+            "policy": {"retention_days": 7, "tiered_retention": True},
             "observed_at_ms": 0, "objects": [{"private": "never included in the customer events"}],
             "totals": {"bytes": 999, "snapshots": 1, "chunks": 4, "self_test_objects": 2},
             "safety_stop": None,
@@ -47,19 +49,21 @@ class BackupCleanupTests(unittest.TestCase):
             nonlocal now
             called.append(args)
             self.assertEqual(env["PP_BACKUP_BUCKET"], self.settings["bucket"])
+            self.assertEqual(env["PP_BACKUP_RETENTION_DAYS"], "7")
+            self.assertEqual(env["PP_BACKUP_TIERED_RETENTION"], "1")
             self.assertNotIn("AWS_ACCESS_KEY_ID", env)
             self.assertIn(self.settings["role"], Path(env["AWS_CONFIG_FILE"]).read_text())
             if "--apply" not in args:
-                self.assertEqual(timeout, 1800)
-                self.assertEqual(args, [str(BINARY), "backup-gc", "--retain-days", "7"])
+                self.assertEqual(timeout, 1775)
+                self.assertEqual(args, [str(BINARY), "backup-gc", "--retain-days", "7", "--tiered-retention"])
                 now += 15
                 self.write_preview(output)
             else:
-                self.assertEqual(timeout, 1785)
+                self.assertEqual(timeout, 1760)
                 self.assertEqual(events, [self.preview["totals"]])
                 apply = [str(BINARY), "backup-gc", "--apply", "--host-id", "manager-fixture"]
                 self.assertEqual(args[:len(apply)], apply)
-                self.assertEqual(args[-4:], ["--lock-seconds", "60", "--max-run-seconds", "1785"])
+                self.assertEqual(args[-4:], ["--lock-seconds", "60", "--max-run-seconds", "1700"])
                 saved = Path(args[args.index("--preview") + 1])
                 self.assertEqual(json.loads(saved.read_text()), self.preview)
                 self.assertNotIn("--retain-days", args)
@@ -83,6 +87,10 @@ class BackupCleanupTests(unittest.TestCase):
             ({"safety_stop": "more_than_half_of_bytes"}, "safety_stop", "more_than_half_of_bytes"),
             ({"safety_stop": "retention_policy_changed"}, "safety_stop", "retention_policy_changed"),
             ({"bucket": "different-fixture"}, "invalid_preview", "invalid_preview"),
+            ({"prefix": "paperplanes/hosted/different-fixture/v1/"}, "invalid_preview", "invalid_preview"),
+            ({"version": 2}, "invalid_preview", "invalid_preview"),
+            ({"policy": {"retention_days": 6, "tiered_retention": True}}, "invalid_preview", "invalid_preview"),
+            ({"policy": {"retention_days": 7, "tiered_retention": False}}, "invalid_preview", "invalid_preview"),
             ({"safety_stop": "new_runtime_reason"}, "unconfirmed", "unrecognized_result"),
         ]:
             with self.subTest(updates=updates):
@@ -126,7 +134,7 @@ class BackupCleanupTests(unittest.TestCase):
 
         def command(args, _env, output, timeout):
             nonlocal now
-            self.assertEqual(timeout, RUN_SECONDS + 1 - now)
+            self.assertEqual(timeout, RUN_SECONDS + 1 - now - 25)
             self.assertNotIn("--override-preview-digest", args)
             now += 2
             if "--apply" not in args:
@@ -234,6 +242,7 @@ class BackupCleanupTests(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX directory permissions")
     def test_rejects_a_shared_cache_directory(self):
+        self.assertEqual(CACHE_DIRECTORY, STATE / "private" / "backup-cleanup-cache")
         self.cache.mkdir()
         self.cache.chmod(0o755)
         command = Mock()
@@ -319,6 +328,91 @@ class BackupCleanupTests(unittest.TestCase):
 
         result = run_cleanup(self.settings, Mock(), command=newer_runtime, versioning=self.versioning)
         self.assertEqual((result["status"], result["reason"]), ("unconfirmed", "unrecognized_result"))
+        self.assertIsNone(result["deleted"])
+
+    def test_apply_timeout_and_crash_leave_deletion_count_unknown(self):
+        for failure in ("timeout", "crash", "missing result"):
+            with self.subTest(failure=failure):
+                def runtime(args, _env, output, timeout):
+                    if "--apply" not in args:
+                        self.write_preview(output)
+                        return 0
+                    if failure == "timeout":
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    if failure == "crash":
+                        output.write_text("{", encoding="ascii")
+                        return -9
+                    return 1
+
+                result = run_cleanup(self.settings, Mock(), command=runtime, versioning=self.versioning)
+                self.assertEqual((result["status"], result["reason"]), ("unconfirmed", "unconfirmed_delete"))
+                self.assertIsNone(result["deleted"])
+
+    def test_apply_reports_confirmed_deletions_on_graceful_cancel(self):
+        def runtime(args, _env, output, _timeout):
+            if "--apply" not in args:
+                self.write_preview(output)
+                return 0
+            self.write_result(output, "cancelled", "interrupted", self.preview["totals"])
+            return 6
+
+        result = run_cleanup(self.settings, Mock(), command=runtime, versioning=self.versioning)
+        self.assertEqual((result["status"], result["reason"]), ("cancelled", "interrupted"))
+        self.assertEqual(result["deleted"], self.preview["totals"])
+
+    def test_command_gives_runtime_time_to_release_the_lock_before_killing(self):
+        binary = [str(BINARY), "backup-gc"]
+        timeout = subprocess.TimeoutExpired(binary, 60)
+        with patch("backup_cleanup.subprocess.Popen") as spawn:
+            process = spawn.return_value
+            process.wait.side_effect = [timeout, 6]
+            self.assertEqual(run_command(binary, {}, self.cache.parent / "graceful.json", 60), 6)
+            process.terminate.assert_called_once_with()
+            process.wait.assert_called_with(timeout=25)
+            process.kill.assert_not_called()
+            process.reset_mock()
+            process.wait.side_effect = [timeout, subprocess.TimeoutExpired(binary, 25), -9]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run_command(binary, {}, self.cache.parent / "killed.json", 60)
+            process.terminate.assert_called_once_with()
+            process.kill.assert_called_once_with()
+
+    def test_local_safety_stop_blocks_future_days_even_without_console_state(self):
+        stop_path = self.cache.parent / "cleanup-stop.json"
+        context = {"operation_id": "operation", "manifest_sha256": "a" * 64, "instance_id": "i-fixture"}
+        report = {"status": "safety_stop", "reason": "more_than_half_of_bytes", "deleted": EMPTY}
+        gate = {"backup_cleanup": self.settings}
+        with patch("backup_cleanup.STOP_PATH", stop_path), patch("backup_cleanup.protected",
+                side_effect=lambda path: json.dumps(gate if "fleet-gate" in path else {})), \
+                patch("backup_cleanup.cleanup_scope", return_value=context), patch("backup_cleanup.run_cleanup", return_value=report) as cleanup, \
+                patch("backup_cleanup.record_backlog", return_value=0), patch("backup_cleanup.AwsGuard"), \
+                patch("backup_cleanup.Host") as host:
+            host.return_value.console_request.side_effect = lambda action, *_args, **kwargs: {"lease_id": kwargs["lease_id"]}
+            cleanup_main()
+            self.assertEqual(json.loads(stop_path.read_text()), {"account": self.settings["account"],
+                              "bucket": self.settings["bucket"], "reason": "more_than_half_of_bytes"})
+            self.assertEqual(host.return_value.console_request.call_args_list[-1].kwargs["result"], report)
+            host.reset_mock()
+            cleanup.reset_mock()
+            with patch("backup_cleanup.time.monotonic", return_value=3 * 86400):
+                cleanup_main()
+            host.assert_not_called()
+            cleanup.assert_not_called()
+
+    def test_refuses_a_console_lease_for_another_manager(self):
+        context = {"operation_id": "operation", "manifest_sha256": "a" * 64, "instance_id": "i-fixture"}
+        gate = {"backup_cleanup": self.settings}
+        result = {"status": "complete", "reason": None, "deleted": EMPTY}
+        with patch("backup_cleanup.STOP_PATH", self.cache.parent / "no-cleanup-stop.json"), \
+                patch("backup_cleanup.protected", side_effect=lambda path: json.dumps(gate if "fleet-gate" in path else {})), \
+                patch("backup_cleanup.cleanup_scope", return_value=context), \
+                patch("backup_cleanup.run_cleanup", return_value=result) as cleanup, \
+                patch("backup_cleanup.record_backlog", return_value=0), patch("backup_cleanup.AwsGuard"), \
+                patch("backup_cleanup.Host") as host:
+            host.return_value.console_request.return_value = {"lease_id": "another-lease"}
+            cleanup_main()
+            host.return_value.console_request.assert_called_once()
+            cleanup.assert_not_called()
 
     def test_never_applies_without_customer_audit(self):
         def preview(args, _env, output, _timeout):
@@ -336,7 +430,7 @@ class BackupCleanupTests(unittest.TestCase):
         def preview(args, _env, output, _timeout):
             nonlocal now
             self.assertNotIn("--apply", args)
-            now += 1800
+            now += RUN_SECONDS - 80
             self.write_preview(output)
             return 0
 
@@ -362,12 +456,22 @@ class BackupCleanupTests(unittest.TestCase):
             write(operation / "prepared.json", exact)
             write(operation / "dispatch.json", digest)
             write(operation / "verify-progress.json", {"smoke": True})
-            write(operation / "handoff.json", {**scope, "operation_id": operation.name, "manifest_sha256": digest,
-                                              "pilot_host_id": gate["host_id"], "host": {"instance_id": "i-fixture"}})
+            handoff = {**scope, "operation_id": operation.name, "manifest_sha256": digest,
+                       "pilot_host_id": gate["host_id"], "host": {"instance_id": "i-fixture"}}
+            write(operation / "handoff.json", handoff)
             write(base / "progress.json", {"operation_id": operation.name, "phase": "verified"})
             self.assertEqual(cleanup_scope(gate, base)["manifest_sha256"], digest)
             write(operation / "dispatch.json", "incorrect")
             self.assertIsNone(cleanup_scope(gate, base))
+            write(operation / "dispatch.json", digest)
+            for key in ("account_id", "region", "pilot_host_id", "operation_id", "manifest_sha256"):
+                with self.subTest(wrong=key):
+                    write(operation / "handoff.json", handoff | {key: "wrong"})
+                    self.assertIsNone(cleanup_scope(gate, base))
+            write(operation / "handoff.json", handoff)
+            write(operation / "verify-progress.json", {"smoke": False})
+            self.assertIsNone(cleanup_scope(gate, base))
+            write(operation / "verify-progress.json", {"smoke": True})
             write(base / "progress.json", {"operation_id": operation.name, "phase": "destroying"})
             self.assertIsNone(cleanup_scope(gate, base))
 

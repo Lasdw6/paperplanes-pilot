@@ -19,9 +19,12 @@ from guided_backup import PREFIX, RETENTION_DAYS
 BINARY = Path("/usr/local/lib/pilot/paperplanes-backup-cleanup")
 CACHE_DIRECTORY = STATE / "private" / "backup-cleanup-cache"
 BACKLOG_PATH = STATE / "private" / "backup-cleanup-backlog.json"
+STOP_PATH = STATE / "private" / "backup-cleanup-stop.json"
 BACKLOG_ALERT_DAYS = 3
 RUN_SECONDS = 1800
 LOCK_SECONDS = 60
+RUNTIME_HEADROOM_SECONDS = 85
+TERMINATION_GRACE_SECONDS = 25
 PREVIEW_LIMIT = 128 * 1024 * 1024
 METADATA_LIMIT = 256 * 1024
 TOTALS = ("snapshots", "chunks", "self_test_objects", "bytes")
@@ -68,7 +71,7 @@ def command(args, env, output, timeout):
         except subprocess.TimeoutExpired:
             process.terminate()
             try:
-                return process.wait(timeout=5)
+                return process.wait(timeout=TERMINATION_GRACE_SECONDS)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
@@ -133,8 +136,8 @@ def cleanup_round(settings, env, scratch, preview_audit, command, versioning, de
                 return {**event, "status": "storage_error", "reason": "versioned_bucket"}
             if deadline - clock() < 1:
                 return {**event, "status": "time_limit", "reason": "deadline_reached"}
-            preview_args = [*args, "--retain-days", str(RETENTION_DAYS)]
-            code = command(preview_args, env, preview_path, max(0, deadline - clock()))
+            preview_args = [*args, "--retain-days", str(RETENTION_DAYS), "--tiered-retention"]
+            code = command(preview_args, env, preview_path, max(0, deadline - clock() - TERMINATION_GRACE_SECONDS))
             if code != 0:
                 failure = cleanup_result(preview_path, code)
                 return {**event, "status": failure["status"], "reason": failure["reason"],
@@ -144,7 +147,7 @@ def cleanup_round(settings, env, scratch, preview_audit, command, versioning, de
                 return {**event, "status": "invalid_preview", "reason": "preview_too_large"}
             if (preview.get("version") != 1 or preview.get("bucket") != settings["bucket"]
                     or preview.get("prefix") != f"{PREFIX}/hosted/{settings['account']}/v1/"
-                    or preview.get("policy") != {"retention_days": RETENTION_DAYS, "tiered_retention": False}):
+                    or preview.get("policy") != {"retention_days": RETENTION_DAYS, "tiered_retention": True}):
                 raise ValueError("cleanup preview differs from the approved backup settings")
             event["preview"] = totals(preview["totals"])
             event["more_remaining"] = more_remaining(preview)
@@ -154,29 +157,30 @@ def cleanup_round(settings, env, scratch, preview_audit, command, versioning, de
                     return {**event, "status": "unconfirmed", "reason": "unrecognized_result"}
                 return {**event, "status": "safety_stop", "reason": safety}
             preview_audit(event["preview"])
-            remaining = math.floor(deadline - clock())
+            remaining = math.floor(deadline - clock()) - RUNTIME_HEADROOM_SECONDS
             if remaining < 1:
                 return {**event, "status": "time_limit", "reason": "deadline_reached"}
             result_path = paths / "result.json"
             applying = True
             code = command([*args, "--apply", "--host-id", settings["manager"], "--preview", str(preview_path),
                             "--lock-seconds", str(LOCK_SECONDS), "--max-run-seconds", str(remaining)],
-                           env, result_path, deadline - clock())
-            return {**event, **cleanup_result(result_path, code)}
+                           env, result_path, deadline - clock() - TERMINATION_GRACE_SECONDS)
+            result = cleanup_result(result_path, code)
+            return {**event, "deleted": None, **result}
         except subprocess.TimeoutExpired:
             if applying:
-                return {**event, "status": "unconfirmed", "reason": "unconfirmed_delete"}
+                return {**event, "status": "unconfirmed", "reason": "unconfirmed_delete", "deleted": None}
             return {**event, "status": "time_limit", "reason": "deadline_reached"}
-        except subprocess.CalledProcessError:
+        except (OSError, subprocess.CalledProcessError):
+            if applying:
+                return {**event, "status": "unconfirmed", "reason": "unconfirmed_delete", "deleted": None}
             return event
         except GuardDenied:
             raise
         except (KeyError, ValueError, TypeError, AttributeError):
             if applying:
-                return {**event, "status": "unconfirmed", "reason": "unconfirmed_delete"}
+                return {**event, "status": "unconfirmed", "reason": "unconfirmed_delete", "deleted": None}
             return {**event, "status": "invalid_preview", "reason": "invalid_preview"}
-        except OSError:
-            return event
 
 
 def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_versioning, clock=time.monotonic):
@@ -193,6 +197,7 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
             "AWS_REGION": settings["region"], "AWS_DEFAULT_REGION": settings["region"], "AWS_RETRY_MODE": "standard",
             "PP_BACKUP_BUCKET": settings["bucket"], "PP_BACKUP_REGION": settings["region"],
             "PP_BACKUP_HOSTED_ACCOUNT": settings["account"], "PP_BACKUP_PREFIX": PREFIX, "PP_BACKUP_SSE": "aes256",
+            "PP_BACKUP_RETENTION_DAYS": str(RETENTION_DAYS), "PP_BACKUP_TIERED_RETENTION": "1",
             "PP_BACKUP_DATA_DIR": str(CACHE_DIRECTORY),
         }
         try:
@@ -212,6 +217,8 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
                     raise
                 return {**last_completed, "status": "storage_error", "reason": "audit_unavailable", "deleted": deleted}
             progress = result["deleted"]
+            if progress is None:
+                return {**result, "more_remaining": last_completed is not None or result["more_remaining"]}
             for key in TOTALS:
                 deleted[key] += progress[key]
             if result["status"] != "complete":
@@ -271,6 +278,12 @@ def main():
     if not settings:
         return
     try:
+        STOP_PATH.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        return
+    try:
         context = cleanup_scope(gate)
     except FileNotFoundError:
         return
@@ -294,6 +307,8 @@ def main():
         result = {"status": "storage_error", "reason": "audit_unavailable",
                   "preview": EMPTY, "deleted": EMPTY, "remaining": EMPTY, "skipped": EMPTY}
     try:
+        if result["status"] == "safety_stop":
+            write(STOP_PATH, {"bucket": settings["bucket"], "account": settings["account"], "reason": result["reason"]})
         try:
             days = record_backlog(BACKLOG_PATH, settings, result)
         except (OSError, TypeError, ValueError, KeyError, AttributeError):

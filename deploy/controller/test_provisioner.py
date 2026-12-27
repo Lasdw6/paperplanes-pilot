@@ -22,7 +22,7 @@ import tempfile
 from threading import Event, Thread, Timer
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs
 from urllib.error import HTTPError
 from uuid import uuid4
@@ -354,6 +354,26 @@ class ProvisionerTests(unittest.TestCase):
                             provisioner_bootstrap.configure_installation(config | {
                                 "host_trust": base64.b64encode(changed).decode(), "host_trust_sha256": digest(changed),
                             }, root, release, root)
+                    if slots == 7:
+                        library = root / "cleanup-library"
+                        library.mkdir()
+                        binary = root / "paperplanes-backup-cleanup"
+                        reviewed = b"reviewed cleanup binary fixture"
+                        cleanup_config = config | {"aws_account": "123456789012", "sandbox_backups": "on",
+                                                   "sandbox_backup_bucket": "backup-fixture",
+                                                   "backup_cleanup_role": "arn:aws:iam::123456789012:role/backup-cleanup"}
+                        cleanup_release = release | {"sandbox_backups": True, "backup_cleanup_binary_sha256": digest(reviewed)}
+                        with patch.object(provisioner_bootstrap, "LIB", library):
+                            binary.write_bytes(b"different binary")
+                            with self.assertRaisesRegex(ValueError, "differs from its release pin"):
+                                provisioner_bootstrap.configure_installation(cleanup_config, root, cleanup_release, root)
+                            self.assertFalse((root / "backup-cleanup-enabled").exists())
+                            self.assertFalse((library / binary.name).exists())
+                            binary.write_bytes(reviewed)
+                            cleanup_document, _, _ = provisioner_bootstrap.configure_installation(cleanup_config, root, cleanup_release, root)
+                        self.assertEqual((library / binary.name).read_bytes(), reviewed)
+                        self.assertTrue((root / "backup-cleanup-enabled").is_file())
+                        self.assertEqual(cleanup_document["backup_cleanup"]["bucket"], "backup-fixture")
 
                     revision = {
                         "aws": {"aws_account_id": local["account_id"], "stack_arn": config["stack_arn"]},
@@ -1307,10 +1327,29 @@ class ProvisionerTests(unittest.TestCase):
             with patch.multiple(provisioner_bootstrap, LIB=library, UNITS=units, atomic_write=copy), \
                     patch.object(provisioner_bootstrap.os, "chown"):
                 provisioner_bootstrap.install_controller_files(bundle)
+            cleanup_service = (units / "pilot-backup-cleanup.service").read_text().splitlines()
+            self.assertIn("ReadWritePaths=/var/lib/paperplanes-fleet-ops/private", cleanup_service)
+            self.assertIn("TimeoutStopSec=45s", cleanup_service)
 
             subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
                             "import fleet_diagnostics, aws_transport, ssm_transport", str(library)],
                            cwd=root, check=True, timeout=10)
+
+    def test_enables_cleanup_timer_only_when_the_verified_binary_is_enabled(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            config = root / "config.json"
+            config.write_text("{}", encoding="utf-8")
+            (root / "fleet-enabled").touch()
+            unit = call("systemctl", "enable", "--now", "pilot-backup-cleanup.timer")
+            with patch.object(provisioner_bootstrap, "CONF", root), patch.object(provisioner_bootstrap, "run") as run, \
+                    patch.object(provisioner_bootstrap.pwd, "getpwnam"), patch.object(sys, "argv", ["bootstrap", str(config)]):
+                provisioner_bootstrap.main()
+                self.assertNotIn(unit, run.call_args_list)
+                run.reset_mock()
+                (root / "backup-cleanup-enabled").touch()
+                provisioner_bootstrap.main()
+                self.assertIn(unit, run.call_args_list)
 
     def test_public_spot_teardown_iam_and_broker_cover_the_provider_destroy_path(self):
         from render_provisioner import transport_operations
