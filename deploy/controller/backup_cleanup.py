@@ -182,7 +182,7 @@ def cleanup_round(settings, env, scratch, preview_audit, command, versioning, de
 def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_versioning, clock=time.monotonic):
     deadline = clock() + RUN_SECONDS
     deleted = EMPTY.copy()
-    pending = False
+    last_completed = None
     with tempfile.TemporaryDirectory(prefix="pilot-backup-cleanup-") as tmp:
         scratch = Path(tmp)
         profile = scratch / "aws-config"
@@ -205,15 +205,20 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
             return {"status": "storage_error", "reason": "storage_unavailable", "preview": EMPTY, "deleted": EMPTY,
                     "remaining": EMPTY, "skipped": EMPTY, "more_remaining": False}
         while True:
-            result = cleanup_round(settings, env, scratch, preview_audit, command, versioning, deadline, clock)
+            try:
+                result = cleanup_round(settings, env, scratch, preview_audit, command, versioning, deadline, clock)
+            except GuardDenied:
+                if last_completed is None:
+                    raise
+                return {**last_completed, "status": "storage_error", "reason": "audit_unavailable", "deleted": deleted}
             progress = result["deleted"]
             for key in TOTALS:
                 deleted[key] += progress[key]
             if result["status"] != "complete":
-                return {**result, "deleted": deleted, "more_remaining": pending or result["more_remaining"]}
-            pending = result["more_remaining"]
-            if not pending or not any(progress.values()) or deadline - clock() < 1:
+                return {**result, "deleted": deleted, "more_remaining": last_completed is not None or result["more_remaining"]}
+            if not result["more_remaining"] or not any(progress.values()) or deadline - clock() < 1:
                 return {**result, "deleted": deleted}
+            last_completed = result
 
 
 def record_backlog(path, settings, result, *, wall_clock=time.time):

@@ -216,6 +216,22 @@ class BackupCleanupTests(unittest.TestCase):
         self.assertEqual(result["deleted"], self.preview["totals"])
         self.assertTrue(result["more_remaining"])
 
+    def test_audit_failure_in_a_later_round_preserves_confirmed_deletions(self):
+        def command(args, _env, output, _timeout):
+            if "--apply" not in args:
+                self.write_preview(output, more_remaining=True)
+            else:
+                self.write_result(output, "complete", None, self.preview["totals"], more_remaining=True)
+            return 0
+
+        runtime = Mock(side_effect=command)
+        audit = Mock(side_effect=[None, GuardDenied("audit_unavailable", "fixture")])
+        result = run_cleanup(self.settings, audit, command=runtime, versioning=self.versioning)
+        self.assertEqual(runtime.call_count, 3)
+        self.assertEqual((result["status"], result["reason"]), ("storage_error", "audit_unavailable"))
+        self.assertEqual(result["deleted"], self.preview["totals"])
+        self.assertTrue(result["more_remaining"])
+
     @unittest.skipUnless(os.name == "posix", "requires POSIX directory permissions")
     def test_rejects_a_shared_cache_directory(self):
         self.cache.mkdir()
