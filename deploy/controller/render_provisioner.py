@@ -732,10 +732,10 @@ def main():
         parser.error("the runtime release requires a full commit pin")
     profile = subprocess.check_output(["git", "-C", str(args.runtime_tree), "show", runtime["commit"] + ":profiles/agent.json"])
     pins["sandbox_internet"] = supports_sandbox_internet(module, args.runtime_tree, runtime["commit"])
-    with tarfile.open(fileobj=io.BytesIO(module)) as bundle:
+    with tarfile.open(fileobj=io.BytesIO(module)) as archive:
         control_path = "deploy/terraform/aws/host/sandbox-internet.sh"
-        pins["sandbox_internet_toggle"] = (pins["sandbox_internet"] and control_path in bundle.getnames()
-            and b"# Paperplanes managed guest access: kernel trial lease v1" in bundle.extractfile(control_path).read().splitlines())
+        pins["sandbox_internet_toggle"] = (pins["sandbox_internet"] and control_path in archive.getnames()
+            and b"# Paperplanes managed guest access: kernel trial lease v1" in archive.extractfile(control_path).read().splitlines())
     if pins.pop("scale_with_hardware", False):
         if pins["starter_profile"]["profile_id"] != "agent" or resources != {
             "slots": 1, "cpu_millis": 1000, "memory_bytes": 1024 ** 3, "disk_bytes": 4 * 1024 ** 3,
