@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from aws_guard import GuardDenied
-from backup_cleanup import BINARY, EMPTY, METADATA_LIMIT, PREVIEW_LIMIT, cleanup_scope, run_cleanup
+from backup_cleanup import BINARY, EMPTY, METADATA_LIMIT, PREVIEW_LIMIT, RUN_SECONDS, cleanup_scope, record_backlog, run_cleanup
 from fleet_gate import write
 from guided_backup import CLEANUP_RUNTIME_COMMIT
 from render_provisioner import download_cleanup_binary
@@ -34,9 +34,9 @@ class BackupCleanupTests(unittest.TestCase):
     def write_preview(self, output, **updates):
         output.write_text(json.dumps(self.preview | updates, separators=(",", ":")), encoding="ascii")
 
-    def write_result(self, output, status, reason, deleted=EMPTY):
+    def write_result(self, output, status, reason, deleted=EMPTY, **fields):
         output.write_text(json.dumps({"status": status, "reason": reason, "deleted": deleted,
-                                      "remaining": EMPTY, "skipped": EMPTY}), encoding="ascii")
+                                      "remaining": EMPTY, "skipped": EMPTY, **fields}), encoding="ascii")
 
     def test_uses_exact_preview_and_shared_time_budget(self):
         called = []
@@ -118,6 +118,103 @@ class BackupCleanupTests(unittest.TestCase):
                 self.assertEqual(result["status"], "complete")
                 self.assertEqual(result["deleted"], self.preview["totals"])
         self.assertEqual(audit.call_count, 30)
+
+    def test_daily_cleanup_can_check_thirty_one_distinct_rounds(self):
+        applied = []
+        previews = []
+        now = 1
+
+        def command(args, _env, output, timeout):
+            nonlocal now
+            self.assertEqual(timeout, RUN_SECONDS + 1 - now)
+            self.assertNotIn("--override-preview-digest", args)
+            now += 2
+            if "--apply" not in args:
+                self.write_preview(output, observed_at_ms=now, more_remaining=len(applied) < 30)
+                previews.append(output)
+            else:
+                saved = Path(args[args.index("--preview") + 1])
+                self.assertEqual(saved, previews[-1])
+                applied.append(json.loads(saved.read_text())["observed_at_ms"])
+                self.write_result(output, "complete", None, self.preview["totals"], more_remaining=len(applied) < 31)
+            return 0
+
+        audit = Mock()
+        result = run_cleanup(self.settings, audit, command=command, versioning=self.versioning, clock=lambda: now)
+        self.assertEqual(len(set(applied)), 31)
+        self.assertEqual(len(set(previews)), 31)
+        self.assertEqual(self.versioning.call_count, 31)
+        self.assertEqual(audit.call_count, 31)
+        self.assertEqual(result["status"], "complete")
+        self.assertFalse(result["more_remaining"])
+        self.assertEqual(result["deleted"]["bytes"], 31 * 999)
+
+    def test_daily_cleanup_reports_backlog_at_deadline_or_without_progress(self):
+        for deleted, duration in [(EMPTY, 0), (self.preview["totals"], RUN_SECONDS)]:
+            with self.subTest(deleted=deleted, duration=duration):
+                now = 10
+                calls = []
+
+                def command(args, _env, output, _timeout):
+                    nonlocal now
+                    calls.append(args)
+                    if "--apply" not in args:
+                        self.write_preview(output, more_remaining=True)
+                    else:
+                        now += duration
+                        self.write_result(output, "complete", None, deleted, more_remaining=True)
+                    return 0
+
+                result = run_cleanup(self.settings, Mock(), command=command, versioning=self.versioning, clock=lambda: now)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(result["status"], "complete")
+                self.assertTrue(result["more_remaining"])
+
+    def test_a_later_safety_stop_prevents_another_apply(self):
+        calls = []
+
+        def command(args, _env, output, _timeout):
+            calls.append(args)
+            if len(calls) == 1:
+                self.write_preview(output, more_remaining=True)
+            elif len(calls) == 2:
+                self.write_result(output, "complete", None, self.preview["totals"], more_remaining=True)
+            else:
+                self.assertNotIn("--apply", args)
+                self.write_preview(output, safety_stop="last_live_snapshot", more_remaining=True)
+            return 0
+
+        result = run_cleanup(self.settings, Mock(), command=command, versioning=self.versioning)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual((result["status"], result["reason"]), ("safety_stop", "last_live_snapshot"))
+        self.assertEqual(result["deleted"], self.preview["totals"])
+        self.assertTrue(result["more_remaining"])
+
+    def test_backlog_counts_days_once_and_resets_after_a_completed_scan(self):
+        path = self.cache.parent / "backlog.json"
+        pending = {"status": "complete", "more_remaining": True}
+        day = 21_000
+        for offset, expected in [(0, 1), (0, 1), (1, 2), (2, 3), (4, 1)]:
+            self.assertEqual(record_backlog(path, self.settings, pending, wall_clock=lambda: (day + offset) * 86_400), expected)
+        empty = {"status": "complete", "more_remaining": False}
+        self.assertEqual(record_backlog(path, self.settings, empty, wall_clock=lambda: (day + 4) * 86_400), 0)
+        self.assertEqual(record_backlog(path, self.settings, pending, wall_clock=lambda: (day + 5) * 86_400), 1)
+
+    def test_a_later_versioning_check_blocks_cleanup_and_preserves_known_backlog(self):
+        def command(args, _env, output, _timeout):
+            if "--apply" not in args:
+                self.write_preview(output, more_remaining=True)
+            else:
+                self.write_result(output, "complete", None, self.preview["totals"], more_remaining=True)
+            return 0
+
+        runtime = Mock(side_effect=command)
+        self.versioning.side_effect = [False, True]
+        result = run_cleanup(self.settings, Mock(), command=runtime, versioning=self.versioning)
+        self.assertEqual(runtime.call_count, 2)
+        self.assertEqual((result["status"], result["reason"]), ("storage_error", "versioned_bucket"))
+        self.assertEqual(result["deleted"], self.preview["totals"])
+        self.assertTrue(result["more_remaining"])
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX directory permissions")
     def test_rejects_a_shared_cache_directory(self):

@@ -583,17 +583,24 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False):
             {"Fn::If": ["BackupsEnabled", ref(logical), ref("AWS::NoValue")]})
     if cleanup_enabled:
         scope = object_arn["Fn::Sub"][0][:-1]
-        coordination_arn = {"Fn::Sub": [scope + "coordination.json", {"BackupBucket": bucket}]}
-        delete_arns = [{"Fn::Sub": [scope + key + "/*", {"BackupBucket": bucket}]}
-                       for key in ("manifests", "chunks", "self-test")]
+        journal_key = "maintenance/cleanup-chunks-v1.json"
+        control_keys = ["coordination.json", "maintenance/cleanup-started", "maintenance/cleanup-policy.json", journal_key]
+
+        def cleanup_objects(*keys):
+            return [{"Fn::Sub": [scope + key, {"BackupBucket": bucket}]} for key in keys]
+
+        self_test_keys = [f"self-test/?*/{name}" for name in ("manifest.json", "chunk", "lease")]
         resources["BackupCleanupRole"] = dict(resource(
             "IAM::Role", AssumeRolePolicyDocument=policy([allow_trust(getatt("ControllerRole", "Arn"))]),
             Policies=[{"PolicyName": "BackupCleanup", "PolicyDocument": policy([
                 allow("s3:ListBucket", bucket_arn, account | {"StringLike": {"s3:prefix": sub(namespace)}}),
                 allow("s3:GetBucketVersioning", bucket_arn, account),
-                allow("s3:GetObject", object_arn, account),
-                allow("s3:DeleteObject", delete_arns, account),
-                allow("s3:PutObject", coordination_arn, account),
+                allow("s3:GetObject", cleanup_objects("manifests/*", *control_keys), account),
+                allow("s3:DeleteObject", cleanup_objects("manifests/*", "chunks/*", *self_test_keys, journal_key), account),
+                allow("s3:PutObject", cleanup_objects(*control_keys), account),
+                # An ARN wildcard also matches slashes. Keep self-tests one level below the host directory.
+                allow("s3:DeleteObject", cleanup_objects("self-test/*/*/*"), account) | {"Effect": "Deny"},
+                allow(["s3:GetObject", "s3:GetObjectVersion"], cleanup_objects("chunks/*"), account) | {"Effect": "Deny"},
             ])}]), Condition="BackupsEnabled")
         resources["ControllerAssume"]["Properties"]["PolicyDocument"]["Statement"].append(
             {"Fn::If": ["BackupsEnabled", allow("sts:AssumeRole", getatt("BackupCleanupRole", "Arn")), ref("AWS::NoValue")]})

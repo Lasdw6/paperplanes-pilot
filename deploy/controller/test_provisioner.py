@@ -1402,17 +1402,25 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual(props["AssumeRolePolicyDocument"]["Statement"][0]["Principal"],
                          {"AWS": {"Fn::GetAtt": ["ControllerRole", "Arn"]}})
         statements = props["Policies"][0]["PolicyDocument"]["Statement"]
-        actions = {action for entry in statements for action in
+        actions = {action for entry in statements if entry["Effect"] == "Allow" for action in
                    (entry["Action"] if isinstance(entry["Action"], list) else [entry["Action"]])}
         self.assertEqual(actions, {"s3:ListBucket", "s3:GetBucketVersioning", "s3:GetObject", "s3:DeleteObject", "s3:PutObject"})
         for statement in statements:
             self.assertEqual(statement["Condition"]["StringEquals"]["s3:ResourceAccount"], {"Ref": "AWS::AccountId"})
-        self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/*", json.dumps(statements[2]["Resource"]))
-        self.assertEqual([arn["Fn::Sub"][0] for arn in statements[3]["Resource"]], [
-            "arn:${AWS::Partition}:s3:::${BackupBucket}/paperplanes/hosted/${ConsoleAccountId}/v1/" + prefix + "/*"
-            for prefix in ("manifests", "chunks", "self-test")
+        scope = "arn:${AWS::Partition}:s3:::${BackupBucket}/paperplanes/hosted/${ConsoleAccountId}/v1/"
+        get_keys, delete_keys, put_keys, denied_deletes, denied_reads = [
+            [arn["Fn::Sub"][0].removeprefix(scope) for arn in statement["Resource"]] for statement in statements[2:]
+        ]
+        self.assertEqual(put_keys, [
+            "coordination.json", "maintenance/cleanup-started", "maintenance/cleanup-policy.json", "maintenance/cleanup-chunks-v1.json",
         ])
-        self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/coordination.json", json.dumps(statements[4]["Resource"]))
+        self.assertEqual(get_keys, ["manifests/*", *put_keys])
+        self.assertEqual(delete_keys, ["manifests/*", "chunks/*", "self-test/?*/manifest.json", "self-test/?*/chunk",
+                                       "self-test/?*/lease", "maintenance/cleanup-chunks-v1.json"])
+        self.assertEqual(denied_deletes, ["self-test/*/*/*"])
+        self.assertEqual(denied_reads, ["chunks/*"])
+        self.assertEqual(statements[5]["Effect"], "Deny")
+        self.assertEqual(statements[6]["Effect"], "Deny")
         self.assertNotIn("s3:DeleteObject", json.dumps(enabled["Resources"]["RuntimeBoundary"]))
         self.assertNotIn("BackupCleanupRole", json.dumps(enabled["Resources"]["ApplyRole"]))
 

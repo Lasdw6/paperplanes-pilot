@@ -12,12 +12,14 @@ import tempfile
 import time
 
 from aws_guard import AwsGuard, GuardDenied
-from fleet_gate import STATE, internet_apply_source, read
+from fleet_gate import STATE, internet_apply_source, read, write
 from fleet_host import Host, protected
 from guided_backup import PREFIX, RETENTION_DAYS
 
 BINARY = Path("/usr/local/lib/pilot/paperplanes-backup-cleanup")
 CACHE_DIRECTORY = STATE / "private" / "backup-cleanup-cache"
+BACKLOG_PATH = STATE / "private" / "backup-cleanup-backlog.json"
+BACKLOG_ALERT_DAYS = 3
 RUN_SECONDS = 1800
 LOCK_SECONDS = 60
 PREVIEW_LIMIT = 128 * 1024 * 1024
@@ -49,6 +51,13 @@ def totals(data):
     ):
         raise ValueError("invalid cleanup totals")
     return data
+
+
+def more_remaining(document):
+    more = document.get("more_remaining", False)
+    if type(more) is not bool:
+        raise ValueError("invalid cleanup backlog flag")
+    return more
 
 
 def command(args, env, output, timeout):
@@ -95,7 +104,7 @@ def cleanup_result(path, code):
         raise ValueError("invalid cleanup reason")
     if reason not in REASONS[status]:
         return {"status": "unconfirmed", "reason": "unrecognized_result"}
-    return {"status": status, "reason": reason,
+    return {"status": status, "reason": reason, "more_remaining": more_remaining(result),
             **{key: totals(result[key]) for key in ("deleted", "remaining", "skipped")}}
 
 
@@ -107,40 +116,29 @@ def bucket_versioning(settings, env, timeout):
     return bool(response)
 
 
-def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_versioning, clock=time.monotonic):
-    deadline = clock() + RUN_SECONDS
+def cleanup_round(settings, env, scratch, preview_audit, command, versioning, deadline, clock):
     event = {
         "status": "storage_error", "reason": "storage_unavailable",
-        "preview": EMPTY, "deleted": EMPTY, "remaining": EMPTY, "skipped": EMPTY,
+        "preview": EMPTY, "deleted": EMPTY, "remaining": EMPTY, "skipped": EMPTY, "more_remaining": False,
     }
-    with tempfile.TemporaryDirectory(prefix="pilot-backup-cleanup-") as tmp:
-        scratch = Path(tmp)
-        profile = scratch / "aws-config"
-        profile.write_text("[default]\nrole_arn = " + settings["role"] + "\ncredential_source = Ec2InstanceMetadata\n",
-                           encoding="ascii")
-        env = {
-            "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": tmp, "AWS_CONFIG_FILE": str(profile),
-            "AWS_REGION": settings["region"], "AWS_DEFAULT_REGION": settings["region"], "AWS_RETRY_MODE": "standard",
-            "PP_BACKUP_BUCKET": settings["bucket"], "PP_BACKUP_REGION": settings["region"],
-            "PP_BACKUP_HOSTED_ACCOUNT": settings["account"], "PP_BACKUP_PREFIX": PREFIX, "PP_BACKUP_SSE": "aes256",
-            "PP_BACKUP_DATA_DIR": str(CACHE_DIRECTORY),
-        }
+    with tempfile.TemporaryDirectory(dir=scratch) as directory:
+        paths = Path(directory)
         args = [str(BINARY), "backup-gc"]
-        preview_path = scratch / "preview.json"
+        preview_path = paths / "preview.json"
         applying = False
         try:
-            CACHE_DIRECTORY.mkdir(mode=0o700, exist_ok=True)
-            metadata = CACHE_DIRECTORY.lstat()
-            if not stat.S_ISDIR(metadata.st_mode) or (os.name == "posix" and (
-                    metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077)):
-                raise OSError("backup cleanup cache must be a private directory")
+            if deadline - clock() < 1:
+                return {**event, "status": "time_limit", "reason": "deadline_reached"}
             if versioning(settings, env, min(30, max(0, deadline - clock()))):
                 return {**event, "status": "storage_error", "reason": "versioned_bucket"}
+            if deadline - clock() < 1:
+                return {**event, "status": "time_limit", "reason": "deadline_reached"}
             preview_args = [*args, "--retain-days", str(RETENTION_DAYS)]
             code = command(preview_args, env, preview_path, max(0, deadline - clock()))
             if code != 0:
                 failure = cleanup_result(preview_path, code)
-                return {**event, "status": failure["status"], "reason": failure["reason"]}
+                return {**event, "status": failure["status"], "reason": failure["reason"],
+                        "more_remaining": failure.get("more_remaining", False)}
             preview = preview_metadata(preview_path)
             if preview is None:
                 return {**event, "status": "invalid_preview", "reason": "preview_too_large"}
@@ -149,6 +147,7 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
                     or preview.get("policy") != {"retention_days": RETENTION_DAYS, "tiered_retention": False}):
                 raise ValueError("cleanup preview differs from the approved backup settings")
             event["preview"] = totals(preview["totals"])
+            event["more_remaining"] = more_remaining(preview)
             safety = preview["safety_stop"]
             if safety is not None:
                 if safety not in SAFETY_REASONS:
@@ -158,7 +157,7 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
             remaining = math.floor(deadline - clock())
             if remaining < 1:
                 return {**event, "status": "time_limit", "reason": "deadline_reached"}
-            result_path = scratch / "result.json"
+            result_path = paths / "result.json"
             applying = True
             code = command([*args, "--apply", "--host-id", settings["manager"], "--preview", str(preview_path),
                             "--lock-seconds", str(LOCK_SECONDS), "--max-run-seconds", str(remaining)],
@@ -178,6 +177,63 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
             return {**event, "status": "invalid_preview", "reason": "invalid_preview"}
         except OSError:
             return event
+
+
+def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_versioning, clock=time.monotonic):
+    deadline = clock() + RUN_SECONDS
+    deleted = EMPTY.copy()
+    pending = False
+    with tempfile.TemporaryDirectory(prefix="pilot-backup-cleanup-") as tmp:
+        scratch = Path(tmp)
+        profile = scratch / "aws-config"
+        profile.write_text("[default]\nrole_arn = " + settings["role"] + "\ncredential_source = Ec2InstanceMetadata\n",
+                           encoding="ascii")
+        env = {
+            "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": tmp, "AWS_CONFIG_FILE": str(profile),
+            "AWS_REGION": settings["region"], "AWS_DEFAULT_REGION": settings["region"], "AWS_RETRY_MODE": "standard",
+            "PP_BACKUP_BUCKET": settings["bucket"], "PP_BACKUP_REGION": settings["region"],
+            "PP_BACKUP_HOSTED_ACCOUNT": settings["account"], "PP_BACKUP_PREFIX": PREFIX, "PP_BACKUP_SSE": "aes256",
+            "PP_BACKUP_DATA_DIR": str(CACHE_DIRECTORY),
+        }
+        try:
+            CACHE_DIRECTORY.mkdir(mode=0o700, exist_ok=True)
+            metadata = CACHE_DIRECTORY.lstat()
+            if not stat.S_ISDIR(metadata.st_mode) or (os.name == "posix" and (
+                    metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077)):
+                raise OSError("backup cleanup cache must be a private directory")
+        except OSError:
+            return {"status": "storage_error", "reason": "storage_unavailable", "preview": EMPTY, "deleted": EMPTY,
+                    "remaining": EMPTY, "skipped": EMPTY, "more_remaining": False}
+        while True:
+            result = cleanup_round(settings, env, scratch, preview_audit, command, versioning, deadline, clock)
+            progress = result["deleted"]
+            for key in TOTALS:
+                deleted[key] += progress[key]
+            if result["status"] != "complete":
+                return {**result, "deleted": deleted, "more_remaining": pending or result["more_remaining"]}
+            pending = result["more_remaining"]
+            if not pending or not any(progress.values()) or deadline - clock() < 1:
+                return {**result, "deleted": deleted}
+
+
+def record_backlog(path, settings, result, *, wall_clock=time.time):
+    if not result.get("more_remaining") and result["status"] != "complete":
+        return 0
+    scope = [settings["account"], settings["bucket"], settings["region"]]
+    today = int(wall_clock() // 86_400)
+    try:
+        saved = read(path)
+    except FileNotFoundError:
+        saved = {}
+    if not result.get("more_remaining"):
+        if saved:
+            write(path, {})
+        return 0
+    days = 1
+    if saved.get("scope") == scope and saved.get("day") in (today, today - 1):
+        days = saved["days"] + (saved["day"] != today)
+    write(path, {"scope": scope, "day": today, "days": days})
+    return days
 
 
 def cleanup_scope(gate, base=STATE):
@@ -233,6 +289,14 @@ def main():
         result = {"status": "storage_error", "reason": "audit_unavailable",
                   "preview": EMPTY, "deleted": EMPTY, "remaining": EMPTY, "skipped": EMPTY}
     try:
+        try:
+            days = record_backlog(BACKLOG_PATH, settings, result)
+        except (OSError, TypeError, ValueError, KeyError, AttributeError):
+            days = 0
+        if days:
+            result["backlog_days"] = days
+            if days >= BACKLOG_ALERT_DAYS:
+                note("backup_cleanup_backlog", {"days": days})
         note("backup_cleanup_finished", result)
     finally:
         host.console_request("backup-cleanup-report", context, conflict_seconds=0,
