@@ -25,7 +25,9 @@ STATUSES = {
     0: {"complete"}, 1: {"storage_error", "unconfirmed"}, 2: {"invalid_preview"},
     3: {"safety_stop"}, 4: {"blocked"}, 5: {"time_limit"}, 6: {"cancelled"},
 }
-SAFETY_REASONS = {"last_live_snapshot", "more_than_half_of_snapshots", "more_than_half_of_bytes"}
+SAFETY_REASONS = {
+    "last_live_snapshot", "more_than_half_of_snapshots", "more_than_half_of_bytes", "retention_policy_changed",
+}
 REASONS = {
     "complete": {None},
     "safety_stop": SAFETY_REASONS,
@@ -120,13 +122,14 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
             "PP_BACKUP_BUCKET": settings["bucket"], "PP_BACKUP_REGION": settings["region"],
             "PP_BACKUP_HOSTED_ACCOUNT": settings["account"], "PP_BACKUP_PREFIX": PREFIX, "PP_BACKUP_SSE": "aes256",
         }
-        args = [str(BINARY), "backup-gc", "--retain-days", str(RETENTION_DAYS)]
+        args = [str(BINARY), "backup-gc"]
         preview_path = scratch / "preview.json"
         applying = False
         try:
             if versioning(settings, env, min(30, max(0, deadline - clock()))):
                 return {**event, "status": "storage_error", "reason": "versioned_bucket"}
-            code = command(args, env, preview_path, max(0, deadline - clock()))
+            preview_args = [*args, "--retain-days", str(RETENTION_DAYS)]
+            code = command(preview_args, env, preview_path, max(0, deadline - clock()))
             if code != 0:
                 failure = cleanup_result(preview_path, code)
                 return {**event, "status": failure["status"], "reason": failure["reason"]}

@@ -47,22 +47,28 @@ class BackupCleanupTests(unittest.TestCase):
             self.assertIn(self.settings["role"], Path(env["AWS_CONFIG_FILE"]).read_text())
             if "--apply" not in args:
                 self.assertEqual(timeout, 1800)
+                self.assertEqual(args, [str(BINARY), "backup-gc", "--retain-days", "7"])
                 now += 15
                 self.write_preview(output)
             else:
                 self.assertEqual(timeout, 1785)
                 self.assertEqual(events, [self.preview["totals"]])
-                apply = [str(BINARY), "backup-gc", "--retain-days", "7", "--apply", "--host-id", "manager-fixture"]
+                apply = [str(BINARY), "backup-gc", "--apply", "--host-id", "manager-fixture"]
                 self.assertEqual(args[:len(apply)], apply)
                 self.assertEqual(args[-4:], ["--lock-seconds", "60", "--max-run-seconds", "1785"])
                 saved = Path(args[args.index("--preview") + 1])
                 self.assertEqual(json.loads(saved.read_text()), self.preview)
+                self.assertNotIn("--retain-days", args)
+                self.assertNotIn("--tiered-retention", args)
                 output.write_text(json.dumps({"status": "complete", "reason": None, "deleted": self.preview["totals"],
-                                              "remaining": EMPTY, "skipped": EMPTY}))
+                                              "remaining": {"bytes": 80, "snapshots": 1, "chunks": 0, "self_test_objects": 0},
+                                              "skipped": EMPTY}))
             return 0
 
         result = run_cleanup(self.settings, events.append, command=command, versioning=self.versioning, clock=lambda: now)
         self.assertEqual(len(called), 2)
+        self.assertEqual(result["status"], "complete")
+        self.assertEqual(result["remaining"]["bytes"], 80)
         self.assertEqual(result["deleted"]["bytes"], 999)
         self.assertEqual(result["deleted"]["self_test_objects"], 2)
         self.assertNotIn("never included", json.dumps(result))
@@ -71,6 +77,7 @@ class BackupCleanupTests(unittest.TestCase):
         for updates, status, reason in [
             ({"safety_stop": "last_live_snapshot"}, "safety_stop", "last_live_snapshot"),
             ({"safety_stop": "more_than_half_of_bytes"}, "safety_stop", "more_than_half_of_bytes"),
+            ({"safety_stop": "retention_policy_changed"}, "safety_stop", "retention_policy_changed"),
             ({"bucket": "different-fixture"}, "invalid_preview", "invalid_preview"),
             ({"safety_stop": "new_runtime_reason"}, "unconfirmed", "unrecognized_result"),
         ]:
@@ -143,6 +150,7 @@ class BackupCleanupTests(unittest.TestCase):
             (2, "invalid_preview", "preview_too_large", ("invalid_preview", "preview_too_large")),
             (2, "invalid_preview", "preview_digest_mismatch", ("invalid_preview", "preview_digest_mismatch")),
             (2, "invalid_preview", "new_runtime_reason", ("unconfirmed", "unrecognized_result")),
+            (3, "safety_stop", "retention_policy_changed", ("safety_stop", "retention_policy_changed")),
         ]:
             with self.subTest(reason=reason):
                 def failed(args, _env, output, _timeout):
@@ -154,6 +162,21 @@ class BackupCleanupTests(unittest.TestCase):
                 result = run_cleanup(self.settings, audit, command=failed, versioning=self.versioning)
                 self.assertEqual((result["status"], result["reason"]), expected)
                 audit.assert_not_called()
+
+    def test_apply_retention_change_is_reported_without_an_override(self):
+        def changed(args, _env, output, _timeout):
+            self.assertNotIn("--override-preview-digest", args)
+            if "--apply" not in args:
+                self.write_preview(output)
+                return 0
+            self.write_result(output, "safety_stop", "retention_policy_changed")
+            return 3
+
+        audit = Mock()
+        result = run_cleanup(self.settings, audit, command=changed, versioning=self.versioning)
+        self.assertEqual((result["status"], result["reason"]), ("safety_stop", "retention_policy_changed"))
+        self.assertEqual(result["deleted"], EMPTY)
+        audit.assert_called_once_with(self.preview["totals"])
 
     def test_unknown_reason_on_success_exit_is_unconfirmed(self):
         def newer_runtime(args, _env, output, _timeout):
