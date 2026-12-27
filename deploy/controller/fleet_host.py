@@ -247,6 +247,7 @@ class Host:
                 break
             minimum_wait = 0
             try:
+                # Replay the same operation binding and proofs after a lost response.
                 response = self.api(action, context, timeout=min(10, deadline - now), **fields)
             except HTTPError as error:
                 if error.code == 409 and conflict_seconds:

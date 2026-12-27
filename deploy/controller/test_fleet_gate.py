@@ -351,7 +351,6 @@ class GateTests(unittest.TestCase):
             host.cache = root / 'host-enrollment.json'
             host.account, host.region, host.name = '123456789012', 'us-east-2', 'fleet'
             host.api = Mock(return_value={'verified': True})
-            host.retry = lambda thunk: thunk()
             host.instance = Mock()
             host.ssm = Mock(return_value='ssh-ed25519 replacement-key comment')
             old, replacement = 'i-0123456789abcdef0', 'i-0123456789abcdef1'
@@ -377,8 +376,8 @@ class GateTests(unittest.TestCase):
             ])
             host.complete_teardown({'instance_id': replacement}, revoke=True)
             self.assertFalse(host.cache.exists())
-            self.assertEqual(host.api.call_args_list, [call('revoke', {'instance_id': old}),
-                                                       call('revoke', {'instance_id': replacement})])
+            self.assertEqual(host.api.call_args_list, [call('revoke', {'instance_id': old}, timeout=10),
+                                                       call('revoke', {'instance_id': replacement}, timeout=10)])
 
     def test_inconclusive_durable_reconcile_stays_in_inbox_without_emitting_a_result(self):
         with tempfile.TemporaryDirectory() as scratch:
