@@ -937,6 +937,10 @@ def main():
         module = with_guided_backup(module)
     cleanup_binary = None
     if pins.pop("backup_cleanup", False) is True:
+        tag_commit = subprocess.check_output(["git", "-C", str(args.runtime_tree), "rev-parse", "--verify",
+                                              f"refs/tags/{runtime['tag']}^{{commit}}"], text=True).strip()
+        if tag_commit != runtime["commit"]:
+            parser.error("the cleanup release tag must resolve to the reviewed runtime commit")
         cleanup_binary, pins["backup_cleanup_binary_sha256"] = download_cleanup_binary(pins)
     elif "backup_cleanup_binary_sha256" in pins:
         parser.error("the cleanup binary checksum must come from the verified runtime release")
