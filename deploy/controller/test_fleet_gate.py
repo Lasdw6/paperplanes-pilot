@@ -923,6 +923,15 @@ class GateTests(unittest.TestCase):
         }
         self.assertEqual(deployment_for(revision, config), {"deployment": local})
 
+        storage = {"bucket": "sandbox-backup-fixture", "account": "account-fixture", "region": local["region"]}
+        with self.assertRaisesRegex(ValueError, "reviewed backup storage"):
+            deployment_for(revision, config | {"sandbox_backup": storage})
+        reviewed = revision | {"sandbox_backups": {"bucket": storage["bucket"], "retention_days": 7}}
+        self.assertEqual(deployment_for(reviewed, config | {"sandbox_backup": storage}), {"deployment": local})
+        with self.assertRaisesRegex(ValueError, "reviewed backup storage"):
+            deployment_for(reviewed, config)
+        self.assertEqual(deployment_for(revision | {"sandbox_backups": False}, config), {"deployment": local})
+
         revision["network"]["egress"] = "nat-with-sandbox-internet"
         with self.assertRaisesRegex(ValueError, "requires a controller with compatible runtime"):
             deployment_for(revision, config)

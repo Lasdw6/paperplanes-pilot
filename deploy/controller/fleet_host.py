@@ -499,7 +499,7 @@ class Host:
             status = 'failed'
             try:
                 check = self.remote(instance_id, 'backup-probe', key, {'operation_id': handoff['operation_id']}, timeout=105)
-                if check.get('backup_check') == 'passed':
+                if isinstance(check, dict) and check.get('backup_check') == 'passed':
                     status = 'passed'
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass

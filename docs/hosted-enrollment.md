@@ -293,11 +293,13 @@ sudo systemctl restart paperplanes-node.service
 
 Use a maintenance window for the node restart. Pilot writes the settings for
 the runtime node and sets its namespace from the locally enrolled account.
-Grant the node's instance role access to that account's bucket prefix. The
-node uses the AWS credential chain. The Pilot command and Console take no
-bucket credentials.
+Use the same bucket as your other servers in this account and region. Grant
+the node's instance role access to that account's bucket prefix. If the role
+has an IAM permissions boundary, grant the same access there. The node uses
+the AWS credential chain. The Pilot command and Console take no bucket
+credentials.
 
-Exports run every 300 seconds and on stop and supported pauses by default.
+Exports are attempted every 300 seconds and on stop and supported pauses by default.
 Use `--interval-seconds`, `--retention-days`, `--skip-stop`, or
 `--skip-pause` to change the policy. Retention defaults to seven days and is
 applied by the runtime's backup garbage-collection command. For S3-compatible

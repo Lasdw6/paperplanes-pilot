@@ -533,8 +533,8 @@ def backup_probe(document):
         source = state['source']
         if 'snapshot' not in state:
             marker = api('POST', f'sandboxes/{source}/exec', purpose='operate', payload={
-                'argv': ['python3', '-c', 'from pathlib import Path; import sys; '
-                         '(Path.home()/".ppr-backup-probe").write_text(sys.argv[1])', token],
+                'argv': ['python3', '-c', 'from pathlib import Path; import os, sys; '
+                         '(Path.home()/".ppr-backup-probe").write_text(sys.argv[1]); os.sync()', token],
                 'timeout_ms': 8000,
             })
             if marker.get('exit_code') != 0:
