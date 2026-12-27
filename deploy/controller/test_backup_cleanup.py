@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from aws_guard import GuardDenied
-from backup_cleanup import BINARY, EMPTY, cleanup_scope, run_cleanup
+from backup_cleanup import BINARY, EMPTY, METADATA_LIMIT, PREVIEW_LIMIT, cleanup_scope, run_cleanup
 from fleet_gate import write
 from guided_backup import CLEANUP_RUNTIME_COMMIT
 from render_provisioner import download_cleanup_binary
@@ -22,9 +22,17 @@ class BackupCleanupTests(unittest.TestCase):
         self.preview = {
             "version": 1, "bucket": self.settings["bucket"], "prefix": "paperplanes/hosted/test-account/v1/",
             "policy": {"retention_days": 7, "tiered_retention": False},
-            "safety_stop": None, "totals": {"bytes": 999, "snapshots": 1, "chunks": 4, "self_test_objects": 2},
-            "objects": [{"private": "never included in the customer events"}],
+            "observed_at_ms": 0, "objects": [{"private": "never included in the customer events"}],
+            "totals": {"bytes": 999, "snapshots": 1, "chunks": 4, "self_test_objects": 2},
+            "safety_stop": None,
         }
+
+    def write_preview(self, output, **updates):
+        output.write_text(json.dumps(self.preview | updates, separators=(",", ":")), encoding="ascii")
+
+    def write_result(self, output, status, reason, deleted=EMPTY):
+        output.write_text(json.dumps({"status": status, "reason": reason, "deleted": deleted,
+                                      "remaining": EMPTY, "skipped": EMPTY}), encoding="ascii")
 
     def test_uses_exact_preview_and_shared_time_budget(self):
         called = []
@@ -40,7 +48,7 @@ class BackupCleanupTests(unittest.TestCase):
             if "--apply" not in args:
                 self.assertEqual(timeout, 1800)
                 now += 15
-                output.write_text(json.dumps(self.preview))
+                self.write_preview(output)
             else:
                 self.assertEqual(timeout, 1785)
                 self.assertEqual(events, [self.preview["totals"]])
@@ -64,22 +72,104 @@ class BackupCleanupTests(unittest.TestCase):
             ({"safety_stop": "last_live_snapshot"}, "safety_stop", "last_live_snapshot"),
             ({"safety_stop": "more_than_half_of_bytes"}, "safety_stop", "more_than_half_of_bytes"),
             ({"bucket": "different-fixture"}, "invalid_preview", "invalid_preview"),
+            ({"safety_stop": "new_runtime_reason"}, "unconfirmed", "unrecognized_result"),
         ]:
             with self.subTest(updates=updates):
                 def preview(args, _env, output, _timeout):
                     self.assertNotIn("--apply", args)
-                    output.write_text(json.dumps(self.preview | updates))
+                    self.write_preview(output, **updates)
                     return 0
 
                 audit = Mock()
                 result = run_cleanup(self.settings, audit, command=preview, versioning=self.versioning)
                 self.assertEqual((result["status"], result["reason"]), (status, reason))
+                self.assertEqual(result["deleted"], EMPTY)
                 audit.assert_not_called()
+
+    def test_daily_cleanup_passes_every_safe_preview_in_a_month(self):
+        audit = Mock()
+        for day in range(30):
+            with self.subTest(day=day):
+                def daily(args, _env, output, _timeout):
+                    self.assertNotIn("--override-preview-digest", args)
+                    if "--apply" not in args:
+                        self.write_preview(output, observed_at_ms=86_400_000 * day)
+                    else:
+                        self.write_result(output, "complete", None, self.preview["totals"])
+                    return 0
+
+                result = run_cleanup(self.settings, audit, command=daily, versioning=self.versioning)
+                self.assertEqual(result["status"], "complete")
+                self.assertEqual(result["deleted"], self.preview["totals"])
+        self.assertEqual(audit.call_count, 30)
+
+    def test_metadata_reader_does_not_decode_the_large_objects_array(self):
+        self.preview["objects"] *= 2 * METADATA_LIMIT // len(json.dumps(self.preview["objects"]))
+        original_decode = json.loads
+        def decode(data):
+            self.assertLess(len(data), METADATA_LIMIT)
+            return original_decode(data)
+
+        def command(args, _env, output, _timeout):
+            if "--apply" not in args:
+                self.write_preview(output)
+                self.assertGreater(output.stat().st_size, METADATA_LIMIT)
+            else:
+                preview = Path(args[args.index("--preview") + 1])
+                self.assertGreater(preview.stat().st_size, METADATA_LIMIT)
+                self.write_result(output, "complete", None)
+            return 0
+
+        with patch("backup_cleanup.json.loads", side_effect=decode):
+            result = run_cleanup(self.settings, Mock(), command=command, versioning=self.versioning)
+        self.assertEqual(result["status"], "complete")
+
+    def test_oversized_preview_stops_before_parsing_or_applying(self):
+        def oversized(args, _env, output, _timeout):
+            self.assertNotIn("--apply", args)
+            with output.open("wb") as file:
+                file.truncate(PREVIEW_LIMIT + 1)
+            return 0
+
+        audit = Mock()
+        result = run_cleanup(self.settings, audit, command=oversized, versioning=self.versioning)
+        self.assertEqual((result["status"], result["reason"]), ("invalid_preview", "preview_too_large"))
+        self.assertEqual(result["deleted"], EMPTY)
+        audit.assert_not_called()
+
+    def test_reads_structured_failed_preview_and_fails_closed_on_future_reason(self):
+        for code, status, reason, expected in [
+            (1, "storage_error", "storage_unavailable", ("storage_error", "storage_unavailable")),
+            (2, "invalid_preview", "preview_too_large", ("invalid_preview", "preview_too_large")),
+            (2, "invalid_preview", "preview_digest_mismatch", ("invalid_preview", "preview_digest_mismatch")),
+            (2, "invalid_preview", "new_runtime_reason", ("unconfirmed", "unrecognized_result")),
+        ]:
+            with self.subTest(reason=reason):
+                def failed(args, _env, output, _timeout):
+                    self.assertNotIn("--apply", args)
+                    self.write_result(output, status, reason)
+                    return code
+
+                audit = Mock()
+                result = run_cleanup(self.settings, audit, command=failed, versioning=self.versioning)
+                self.assertEqual((result["status"], result["reason"]), expected)
+                audit.assert_not_called()
+
+    def test_unknown_reason_on_success_exit_is_unconfirmed(self):
+        def newer_runtime(args, _env, output, _timeout):
+            if "--apply" not in args:
+                self.write_preview(output)
+            else:
+                self.write_result(output, "complete", "new_runtime_reason")
+            return 0
+
+        result = run_cleanup(self.settings, Mock(), command=newer_runtime, versioning=self.versioning)
+        self.assertEqual((result["status"], result["reason"]), ("unconfirmed", "unrecognized_result"))
 
     def test_never_applies_without_customer_audit(self):
         def preview(args, _env, output, _timeout):
             self.assertNotIn("--apply", args)
-            output.write_text(json.dumps(self.preview))
+            self.write_preview(output)
             return 0
 
         audit = Mock(side_effect=GuardDenied("audit_unavailable", "fixture"))
@@ -93,7 +183,7 @@ class BackupCleanupTests(unittest.TestCase):
             nonlocal now
             self.assertNotIn("--apply", args)
             now += 1800
-            output.write_text(json.dumps(self.preview))
+            self.write_preview(output)
             return 0
 
         result = run_cleanup(self.settings, Mock(), command=preview, versioning=self.versioning, clock=lambda: now)

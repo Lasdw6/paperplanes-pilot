@@ -18,16 +18,23 @@ from guided_backup import PREFIX, RETENTION_DAYS
 BINARY = Path("/usr/local/lib/pilot/paperplanes-backup-cleanup")
 RUN_SECONDS = 1800
 LOCK_SECONDS = 60
-PREVIEW_LIMIT = 32 * 1024 * 1024
+PREVIEW_LIMIT = 128 * 1024 * 1024
+METADATA_LIMIT = 256 * 1024
 TOTALS = ("snapshots", "chunks", "self_test_objects", "bytes")
 STATUSES = {
     0: {"complete"}, 1: {"storage_error", "unconfirmed"}, 2: {"invalid_preview"},
     3: {"safety_stop"}, 4: {"blocked"}, 5: {"time_limit"}, 6: {"cancelled"},
 }
 SAFETY_REASONS = {"last_live_snapshot", "more_than_half_of_snapshots", "more_than_half_of_bytes"}
-REASONS = SAFETY_REASONS | {
-    "coordination_busy", "deadline_reached", "interrupted", "invalid_preview", "storage_unavailable",
-    "concurrent_object_change", "unconfirmed_lock", "unconfirmed_delete",
+REASONS = {
+    "complete": {None},
+    "safety_stop": SAFETY_REASONS,
+    "blocked": {"coordination_busy"},
+    "time_limit": {"deadline_reached"},
+    "cancelled": {"interrupted"},
+    "invalid_preview": {"invalid_preview", "preview_too_large", "preview_digest_mismatch"},
+    "storage_error": {"storage_unavailable", "concurrent_object_change"},
+    "unconfirmed": {"unconfirmed_lock", "unconfirmed_delete"},
 }
 EMPTY = dict.fromkeys(TOTALS, 0)
 
@@ -55,12 +62,37 @@ def command(args, env, output, timeout):
             raise
 
 
-def document(path):
+def preview_metadata(path):
+    # The pinned CLI serializes compact JSON in field order. Read the envelope
+    # around the objects array, and let the runtime parse the exact file at apply.
     with path.open("rb") as source:
-        data = source.read(PREVIEW_LIMIT + 1)
-    if len(data) > PREVIEW_LIMIT:
-        raise ValueError("cleanup report exceeds the size limit")
-    return json.loads(data)
+        size = source.seek(0, os.SEEK_END)
+        if size > PREVIEW_LIMIT:
+            return None
+        source.seek(0)
+        head, objects, _ = source.read(METADATA_LIMIT).partition(b',"objects":[')
+        source.seek(max(0, size - METADATA_LIMIT))
+        _, end, tail = source.read(METADATA_LIMIT).rpartition(b'],"totals":')
+    if not objects or not end:
+        raise ValueError("cleanup preview metadata is missing")
+    return json.loads(head + b"}") | json.loads(b'{"totals":' + tail)
+
+
+def cleanup_result(path, code):
+    with path.open("rb") as source:
+        data = source.read(METADATA_LIMIT + 1)
+    if len(data) > METADATA_LIMIT:
+        raise ValueError("cleanup result exceeds the size limit")
+    result = json.loads(data)
+    status, reason = result["status"], result["reason"]
+    if not isinstance(status, str) or status not in STATUSES.get(code, set()):
+        raise ValueError("invalid cleanup status")
+    if reason is not None and not isinstance(reason, str):
+        raise ValueError("invalid cleanup reason")
+    if reason not in REASONS[status]:
+        return {"status": "unconfirmed", "reason": "unrecognized_result"}
+    return {"status": status, "reason": reason,
+            **{key: totals(result[key]) for key in ("deleted", "remaining", "skipped")}}
 
 
 def bucket_versioning(settings, env, timeout):
@@ -94,9 +126,13 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
         try:
             if versioning(settings, env, min(30, max(0, deadline - clock()))):
                 return {**event, "status": "storage_error", "reason": "versioned_bucket"}
-            if command(args, env, preview_path, max(0, deadline - clock())) != 0:
-                return event
-            preview = document(preview_path)
+            code = command(args, env, preview_path, max(0, deadline - clock()))
+            if code != 0:
+                failure = cleanup_result(preview_path, code)
+                return {**event, "status": failure["status"], "reason": failure["reason"]}
+            preview = preview_metadata(preview_path)
+            if preview is None:
+                return {**event, "status": "invalid_preview", "reason": "preview_too_large"}
             if (preview.get("version") != 1 or preview.get("bucket") != settings["bucket"]
                     or preview.get("prefix") != f"{PREFIX}/hosted/{settings['account']}/v1/"
                     or preview.get("policy") != {"retention_days": RETENTION_DAYS, "tiered_retention": False}):
@@ -105,7 +141,7 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
             safety = preview["safety_stop"]
             if safety is not None:
                 if safety not in SAFETY_REASONS:
-                    raise ValueError("unrecognized cleanup safety stop")
+                    return {**event, "status": "unconfirmed", "reason": "unrecognized_result"}
                 return {**event, "status": "safety_stop", "reason": safety}
             preview_audit(event["preview"])
             remaining = math.floor(deadline - clock())
@@ -116,14 +152,7 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
             code = command([*args, "--apply", "--host-id", settings["manager"], "--preview", str(preview_path),
                             "--lock-seconds", str(LOCK_SECONDS), "--max-run-seconds", str(remaining)],
                            env, result_path, deadline - clock())
-            result = document(result_path)
-            status, reason = result["status"], result["reason"]
-            if status not in STATUSES.get(code, set()) or (reason is not None and reason not in REASONS) or (
-                (status == "complete") != (reason is None)
-            ):
-                raise ValueError("invalid cleanup result")
-            return {**event, "status": status, "reason": reason,
-                    **{key: totals(result[key]) for key in ("deleted", "remaining", "skipped")}}
+            return {**event, **cleanup_result(result_path, code)}
         except subprocess.TimeoutExpired:
             if applying:
                 return {**event, "status": "unconfirmed", "reason": "unconfirmed_delete"}
