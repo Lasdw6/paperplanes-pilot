@@ -25,7 +25,8 @@ class FleetHostRemoteTests(unittest.TestCase):
             with patch.multiple(fleet_host_remote, LIFECYCLE=lifecycle,
                                 HOSTED_MANAGEMENT=os.environ['PPR_TEST_BACKUP_MANAGEMENT_URL']):
                 result = fleet_host_remote.backup_probe()
-                self.assertEqual(result, {'backup_check': expected, **({'backup_reason': 'not_configured'} if expected == 'failed' else {})})
+                reason = os.environ.get('PPR_TEST_BACKUP_EXPECTED_REASON', 'not_configured')
+                self.assertEqual(result, {'backup_check': expected, **({'backup_reason': reason} if expected == 'failed' else {})})
 
 
     def test_guided_enrollment_enables_upgrades_before_install_receipt(self):
