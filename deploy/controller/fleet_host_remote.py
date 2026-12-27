@@ -495,15 +495,12 @@ def smoke(document):
     return {'verified': True, 'seconds': outcome['seconds']}
 
 
-def backup_probe(document):
-    operation = str(uuid.UUID(document['operation_id']))
+def backup_probe():
     steps = build_opener(NoRedirects(), ProxyHandler({}))
 
-    def management(method, route, payload=None, timeout=5):
+    def management(method, route, timeout=5):
         token = LIFECYCLE.read_text().strip()
-        request = Request(HOSTED_MANAGEMENT + route, method=method,
-                          data=json.dumps(payload).encode() if payload is not None else None,
-                          headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+        request = Request(HOSTED_MANAGEMENT + route, method=method, headers={'Authorization': 'Bearer ' + token})
         with steps.open(request, timeout=timeout) as response:
             return json.loads(response.read(8192))
 
@@ -516,10 +513,17 @@ def backup_probe(document):
     if not isinstance(capabilities, list) or 'backup_self_test' not in capabilities:
         return {'backup_check': 'not_checked'}
     try:
-        result = management('POST', 'backup-self-test', {'operation_id': operation}, timeout=95)
+        result = management('POST', 'backup-self-test', timeout=95)
     except (OSError, ValueError):
         return {'backup_check': 'failed'}
-    return {'backup_check': 'passed' if isinstance(result, dict) and result.get('state') == 'passed' else 'failed'}
+    if isinstance(result, dict):
+        if result.get('status') == 'passed':
+            return {'backup_check': 'passed'}
+        reason = result.get('reason')
+        if result.get('status') == 'failed' and reason in (
+                'not_configured', 'busy', 'storage_unreachable', 'access_denied', 'local_io', 'restore_mismatch', 'timeout'):
+            return {'backup_check': 'failed', 'backup_reason': reason}
+    return {'backup_check': 'failed'}
 
 INTERNET_CONTROL = '/usr/local/sbin/paperplanes-sandbox-internet'
 INTERNET_LOCK = Path('/run/paperplanes-internet-operation.lock')
@@ -692,7 +696,7 @@ def main():
         print(json.dumps(smoke(document)))
         return
     elif action == 'backup-probe':
-        print(json.dumps(backup_probe(document)))
+        print(json.dumps(backup_probe()))
         return
     elif action == 'verify':
         check_endpoint(document)

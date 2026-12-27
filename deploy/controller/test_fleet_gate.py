@@ -1691,7 +1691,7 @@ class GateTests(unittest.TestCase):
             gate.terraform.reset_mock()
             self.assertTrue(gate.reconcile(frame, operation))
             gate.hook.assert_called_once_with("backup-recheck", operation / "handoff.json")
-            gate.emit.assert_called_once_with(frame, "verified", reconcile_manifest=exact, backup_check="failed")
+            gate.emit.assert_called_once_with(frame, "verified", reconcile_manifest=exact, backup_check="failed", backup_reason=None)
             gate.runtime.assert_not_called()
             gate.terraform.assert_not_called()
 

@@ -496,16 +496,16 @@ class Host:
             self.mark_verify_step(operation_dir, 'smoke')
         verification = {}
         if self.gate.get('sandbox_backup'):
-            verification = self.check_backup(instance_id, key, handoff['operation_id'])
+            verification = self.check_backup(instance_id, key)
         if not verify_only:
             verification.update(handoff_seconds=round(time.monotonic() - started, 3), first_sandbox_seconds=result['seconds'])
         return verification or None
 
-    def check_backup(self, instance_id, key, operation_id):
+    def check_backup(self, instance_id, key):
         try:
-            check = self.remote(instance_id, 'backup-probe', key, {'operation_id': operation_id}, timeout=105)
+            check = self.remote(instance_id, 'backup-probe', key, timeout=105)
             if isinstance(check, dict) and check.get('backup_check') in {'passed', 'failed', 'not_checked'}:
-                return {'backup_check': check['backup_check']}
+                return {field: check[field] for field in ('backup_check', 'backup_reason') if field in check}
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         return {'backup_check': 'not_checked'}
@@ -517,7 +517,7 @@ class Host:
         if (not self.gate.get('sandbox_backup') or not enrollment or enrollment['operation_id'] != handoff['operation_id']
                 or enrollment['manifest_sha256'] != handoff['manifest_sha256'] or handoff['pilot_host_id'] != self.gate['host_id']):
             raise ValueError('backup verification does not match the enrolled server')
-        return self.check_backup(instance, enrollment['host_key'], str(uuid.uuid4()))
+        return self.check_backup(instance, enrollment['host_key'])
 
     def probe(self, instance_id, key, probe, action='probe'):
         if probe['endpoint_mode'] == 'public' and (probe.get('managed_guest_egress') or probe['guest_egress'] == 'internet'):
@@ -729,8 +729,10 @@ def main():
     else:
         raise ValueError('unknown host operation')
     backup_check = timings.pop('backup_check', None) if timings else None
+    backup_reason = timings.pop('backup_reason', None) if timings else None
     print(json.dumps({'verified': True, **({'timings': timings} if timings else {}),
-                      **({'backup_check': backup_check} if backup_check else {})}))
+                      **({'backup_check': backup_check} if backup_check else {}),
+                      **({'backup_reason': backup_reason} if backup_reason else {})}))
 
 
 if __name__ == '__main__':

@@ -307,7 +307,7 @@ class Gate:
             return
 
     def emit(self, frame, phase, manifest=None, *, reason=None, reconcile_manifest=None, inventory_verified=False,
-             backup_check=None):
+             backup_check=None, backup_reason=None):
         if phase == "empty" and not inventory_verified:
             raise ValueError("A fleet can report empty only after live inventory verification.")
         prior = self.current
@@ -320,6 +320,9 @@ class Gate:
             progress["reason"] = reason
         if phase == "verified" and backup_check in {"passed", "failed", "not_checked"}:
             progress["backup_check"] = backup_check
+            if backup_check == "failed" and backup_reason in {"not_configured", "busy", "storage_unreachable", "access_denied",
+                                                                "local_io", "restore_mismatch", "timeout"}:
+                progress["backup_reason"] = backup_reason
         if reconcile_manifest is not None:
             progress["reconcile_id"] = frame["command"]["check_id"]
             progress["manifest_sha256"] = digest(reconcile_manifest)
@@ -667,7 +670,7 @@ class Gate:
     def verify_host(self, frame, handoff, action):
         result = self.hook(action, handoff)
         if self.config.get("sandbox_backup"):
-            self.emit(frame, "verified", backup_check=result.get("backup_check"))
+            self.emit(frame, "verified", backup_check=result.get("backup_check"), backup_reason=result.get("backup_reason"))
         else:
             self.emit(frame, "verified")
 
@@ -1404,12 +1407,15 @@ class Gate:
                     or self.current.get("operation_id") != frame["operation_id"]):
                 return False
             status = "not_checked"
+            reason = None
             try:
                 if read(handoff).get("manifest_sha256") == digest(exact):
-                    status = self.hook("backup-recheck", handoff).get("backup_check", status)
+                    result = self.hook("backup-recheck", handoff)
+                    status = result.get("backup_check", status)
+                    reason = result.get("backup_reason")
             except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
                 pass
-            self.emit(frame, "verified", reconcile_manifest=exact, backup_check=status)
+            self.emit(frame, "verified", reconcile_manifest=exact, backup_check=status, backup_reason=reason)
             return True
         handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
         self.emit(frame, "verifying", reconcile_manifest=exact)

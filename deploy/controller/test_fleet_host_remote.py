@@ -24,8 +24,8 @@ class FleetHostRemoteTests(unittest.TestCase):
             lifecycle.write_text(os.environ['PPR_TEST_BACKUP_MANAGEMENT_TOKEN'])
             with patch.multiple(fleet_host_remote, LIFECYCLE=lifecycle,
                                 HOSTED_MANAGEMENT=os.environ['PPR_TEST_BACKUP_MANAGEMENT_URL']):
-                result = fleet_host_remote.backup_probe({'operation_id': '00000000-0000-4000-8000-000000000001'})
-                self.assertEqual(result, {'backup_check': expected})
+                result = fleet_host_remote.backup_probe()
+                self.assertEqual(result, {'backup_check': expected, **({'backup_reason': 'not_configured'} if expected == 'failed' else {})})
 
 
     def test_guided_enrollment_enables_upgrades_before_install_receipt(self):

@@ -92,6 +92,8 @@ struct Progress {
     reason: Option<RecoveryReason>,
     #[serde(skip_serializing_if = "Option::is_none")]
     backup_check: Option<BackupCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backup_reason: Option<BackupReason>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -100,6 +102,18 @@ enum BackupCheck {
     Passed,
     Failed,
     NotChecked,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum BackupReason {
+    NotConfigured,
+    Busy,
+    StorageUnreachable,
+    AccessDenied,
+    LocalIo,
+    RestoreMismatch,
+    Timeout,
 }
 
 #[derive(Deserialize)]
@@ -337,6 +351,8 @@ fn read_progress(path: &Path) -> Option<Progress> {
     if progress.sequence == 0
         || !valid_reconcile
         || (progress.backup_check.is_some() && !matches!(progress.phase, Phase::Verified))
+        || (progress.backup_reason.is_some()
+            && !matches!(progress.backup_check, Some(BackupCheck::Failed)))
         || !digest(&progress.revision_sha256)
         || (progress.reason.is_some()
             && (!matches!(progress.phase, Phase::RecoveryRequired)
@@ -783,6 +799,13 @@ mod tests {
         fs::write(&path, result.to_string()).unwrap();
         assert!(read_progress(&path).is_some());
         result.as_object_mut().unwrap().remove("backup_check");
+        fs::write(&path, result.to_string()).unwrap();
+        assert!(read_progress(&path).is_none());
+        result["backup_check"] = json!("failed");
+        result["backup_reason"] = json!("access_denied");
+        fs::write(&path, result.to_string()).unwrap();
+        assert!(read_progress(&path).is_some());
+        result["backup_reason"] = json!("unexpected arbitrary text");
         fs::write(&path, result.to_string()).unwrap();
         assert!(read_progress(&path).is_none());
     }
