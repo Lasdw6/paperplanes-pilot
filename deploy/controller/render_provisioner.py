@@ -543,7 +543,7 @@ def transport_operations(policies, backups=False):
     }
 
 
-def attach_backups(result, config, substitutions, cleanup_enabled=False):
+def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup_runtime_tag=None):
     parameters, conditions, resources, outputs = (result[name] for name in ("Parameters", "Conditions", "Resources", "Outputs"))
     parameters.update(
         SandboxBackups={"Type": "String", "Default": "off", "AllowedValues": ["on", "off"]},
@@ -607,6 +607,8 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False):
         config["backup_cleanup_role"] = "${BackupCleanupRoleArn}"
         substitutions["BackupCleanupRoleArn"] = {"Fn::If": ["BackupsEnabled", getatt("BackupCleanupRole", "Arn"), ""]}
         outputs["SandboxBackupCleanupRuntime"] = {"Value": CLEANUP_RUNTIME_COMMIT, "Condition": "BackupsEnabled"}
+        if cleanup_runtime_tag is not None:
+            outputs["SandboxBackupCleanupRuntimeTag"] = {"Value": cleanup_runtime_tag, "Condition": "BackupsEnabled"}
     outputs["SandboxBackups"] = {"Value": ref("SandboxBackups")}
     outputs["SandboxBackupBucket"] = {"Value": bucket, "Condition": "BackupsEnabled"}
     outputs["SandboxBackupRetentionDays"] = {"Value": str(RETENTION_DAYS), "Condition": "BackupsEnabled"}
@@ -762,7 +764,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "AmiOwners": {"Fn::Join": [",", ref("AllowedAmiOwners")]},
     }
     if pins.get("sandbox_backups") is True:
-        attach_backups(result, config, substitutions, cleanup_enabled="backup_cleanup_binary_sha256" in pins)
+        attach_backups(result, config, substitutions, cleanup_enabled="backup_cleanup_binary_sha256" in pins,
+                       cleanup_runtime_tag=pins["deployment"].get("runtime", {}).get("tag"))
     script = LOADER.replace("@CONFIG@", json.dumps(config)).replace("@URL@", bundle_url)
     script = script.replace("@SHA@", bundle_sha).replace("@SIZE@", str(bundle_size))
     launch = resources["ControllerLaunch"]["Properties"]["LaunchTemplateData"]

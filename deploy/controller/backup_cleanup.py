@@ -39,7 +39,7 @@ REASONS = {
     "complete": {None},
     "safety_stop": SAFETY_REASONS,
     "blocked": {"coordination_busy"},
-    "time_limit": {"deadline_reached"},
+    "time_limit": {"deadline_reached", "inventory_scan_timeout"},
     "cancelled": {"interrupted"},
     "invalid_preview": {"invalid_preview", "preview_too_large", "preview_digest_mismatch"},
     "storage_error": {"storage_unavailable", "concurrent_object_change"},

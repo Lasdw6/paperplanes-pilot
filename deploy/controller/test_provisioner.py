@@ -1434,7 +1434,10 @@ class ProvisionerTests(unittest.TestCase):
         artifact = "https://release.example/v2.tar.gz", "a" * 64, 12345
         default = template(*args, *artifact)
         self.assertNotIn("BackupCleanupRole", default["Resources"])
-        enabled = template(args[0], args[1] | {"backup_cleanup_binary_sha256": "b" * 64}, *artifact)
+        deployed = args[1]["deployment"] | {"runtime": {"tag": "v0.1.0-fixture"}}
+        enabled = template(args[0], args[1] | {"backup_cleanup_binary_sha256": "b" * 64, "deployment": deployed}, *artifact)
+        self.assertEqual(enabled["Outputs"]["SandboxBackupCleanupRuntimeTag"],
+                         {"Value": "v0.1.0-fixture", "Condition": "BackupsEnabled"})
         role = enabled["Resources"]["BackupCleanupRole"]
         self.assertEqual(role["Condition"], "BackupsEnabled")
         props = role["Properties"]

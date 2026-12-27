@@ -360,6 +360,18 @@ class BackupCleanupTests(unittest.TestCase):
         self.assertEqual((result["status"], result["reason"]), ("cancelled", "interrupted"))
         self.assertEqual(result["deleted"], self.preview["totals"])
 
+    def test_inventory_timeout_preserves_the_runtime_confirmed_counts(self):
+        def runtime(args, _env, output, _timeout):
+            if "--apply" not in args:
+                self.write_preview(output)
+                return 0
+            self.write_result(output, "time_limit", "inventory_scan_timeout", self.preview["totals"])
+            return 5
+
+        result = run_cleanup(self.settings, Mock(), command=runtime, versioning=self.versioning)
+        self.assertEqual((result["status"], result["reason"]), ("time_limit", "inventory_scan_timeout"))
+        self.assertEqual(result["deleted"], self.preview["totals"])
+
     def test_command_gives_runtime_time_to_release_the_lock_before_killing(self):
         binary = [str(BINARY), "backup-gc"]
         timeout = subprocess.TimeoutExpired(binary, 60)
