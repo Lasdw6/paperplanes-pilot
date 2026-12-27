@@ -105,6 +105,17 @@ class BackupCleanupTests(unittest.TestCase):
                 self.assertEqual(result["deleted"], EMPTY)
                 audit.assert_not_called()
 
+    def test_replacement_manager_previews_without_deleting(self):
+        def preview(args, _env, output, _timeout):
+            self.assertNotIn("--apply", args)
+            self.write_preview(output, more_remaining=True)
+            return 0
+
+        command = Mock(side_effect=preview)
+        result = run_cleanup(self.settings, Mock(), command=command, versioning=self.versioning, preview_only=True)
+        self.assertEqual((result["status"], result["deleted"]), ("preview_ready", EMPTY))
+        command.assert_called_once()
+
     def test_daily_cleanup_passes_every_safe_preview_in_a_month(self):
         audit = Mock()
         for day in range(30):

@@ -119,7 +119,7 @@ def bucket_versioning(settings, env, timeout):
     return bool(response)
 
 
-def cleanup_round(settings, env, scratch, preview_audit, command, versioning, deadline, clock):
+def cleanup_round(settings, env, scratch, preview_audit, command, versioning, deadline, clock, *, preview_only=False):
     event = {
         "status": "storage_error", "reason": "storage_unavailable",
         "preview": EMPTY, "deleted": EMPTY, "remaining": EMPTY, "skipped": EMPTY, "more_remaining": False,
@@ -157,6 +157,8 @@ def cleanup_round(settings, env, scratch, preview_audit, command, versioning, de
                     return {**event, "status": "unconfirmed", "reason": "unrecognized_result"}
                 return {**event, "status": "safety_stop", "reason": safety}
             preview_audit(event["preview"])
+            if preview_only:
+                return {**event, "status": "preview_ready", "reason": None}
             remaining = math.floor(deadline - clock()) - RUNTIME_HEADROOM_SECONDS
             if remaining < 1:
                 return {**event, "status": "time_limit", "reason": "deadline_reached"}
@@ -183,7 +185,8 @@ def cleanup_round(settings, env, scratch, preview_audit, command, versioning, de
             return {**event, "status": "invalid_preview", "reason": "invalid_preview"}
 
 
-def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_versioning, clock=time.monotonic):
+def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_versioning, clock=time.monotonic,
+                preview_only=False):
     deadline = clock() + RUN_SECONDS
     deleted = EMPTY.copy()
     last_completed = None
@@ -211,7 +214,8 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
                     "remaining": EMPTY, "skipped": EMPTY, "more_remaining": False}
         while True:
             try:
-                result = cleanup_round(settings, env, scratch, preview_audit, command, versioning, deadline, clock)
+                result = cleanup_round(settings, env, scratch, preview_audit, command, versioning, deadline, clock,
+                                       preview_only=preview_only)
             except GuardDenied:
                 if last_completed is None:
                     raise
@@ -292,7 +296,7 @@ def main():
     host = Host(gate, json.loads(protected("/etc/pilot/fleet-host.json")))
     lease = str(uuid4())
     claim = host.console_request("backup-cleanup-claim", context, conflict_seconds=0,
-                                 deadline=time.monotonic() + 90, lease_id=lease)
+                                 deadline=time.monotonic() + 90, lease_id=lease, preview_only_supported=True)
     if claim.get("lease_id") != lease:
         return
     audit = AwsGuard(gate, STATE / "private", caller="backup-cleanup")
@@ -302,7 +306,8 @@ def main():
 
     try:
         note("backup_cleanup_started", {"manager": settings["manager"]})
-        result = run_cleanup(settings, lambda preview: note("backup_cleanup_preview", preview))
+        result = run_cleanup(settings, lambda preview: note("backup_cleanup_preview", preview),
+                             preview_only=claim.get("preview_only", False) is not False)
     except (GuardDenied, TimeoutError, OSError):
         result = {"status": "storage_error", "reason": "audit_unavailable",
                   "preview": EMPTY, "deleted": EMPTY, "remaining": EMPTY, "skipped": EMPTY}
