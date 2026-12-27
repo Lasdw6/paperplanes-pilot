@@ -3,7 +3,7 @@ import re
 
 RETENTION_DAYS = 7
 PREFIX = "paperplanes"
-CLEANUP_RUNTIME_COMMIT = "6370a465c2ab5d35224c3b16a968c8904ab3cad0"
+CLEANUP_RUNTIME_COMMIT = "0963d98958b0d242c10329e990780fed538a1a00"
 BUCKET_NAME = r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"
 CREATE_BUCKET = "create-backup-bucket"
 ACCOUNT_ID = r"[A-Za-z0-9_-]{1,128}"

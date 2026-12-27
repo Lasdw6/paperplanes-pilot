@@ -19,7 +19,7 @@ BINARY = Path("/usr/local/lib/pilot/paperplanes-backup-cleanup")
 RUN_SECONDS = 1800
 LOCK_SECONDS = 60
 PREVIEW_LIMIT = 32 * 1024 * 1024
-TOTALS = ("snapshots", "chunks", "bytes")
+TOTALS = ("snapshots", "chunks", "self_test_objects", "bytes")
 STATUSES = {
     0: {"complete"}, 1: {"storage_error", "unconfirmed"}, 2: {"invalid_preview"},
     3: {"safety_stop"}, 4: {"blocked"}, 5: {"time_limit"}, 6: {"cancelled"},

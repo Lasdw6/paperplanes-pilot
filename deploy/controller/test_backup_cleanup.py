@@ -22,7 +22,7 @@ class BackupCleanupTests(unittest.TestCase):
         self.preview = {
             "version": 1, "bucket": self.settings["bucket"], "prefix": "paperplanes/hosted/test-account/v1/",
             "policy": {"retention_days": 7, "tiered_retention": False},
-            "safety_stop": None, "totals": {"bytes": 999, "snapshots": 1, "chunks": 4},
+            "safety_stop": None, "totals": {"bytes": 999, "snapshots": 1, "chunks": 4, "self_test_objects": 2},
             "objects": [{"private": "never included in the customer events"}],
         }
 
@@ -56,6 +56,7 @@ class BackupCleanupTests(unittest.TestCase):
         result = run_cleanup(self.settings, events.append, command=command, versioning=self.versioning, clock=lambda: now)
         self.assertEqual(len(called), 2)
         self.assertEqual(result["deleted"]["bytes"], 999)
+        self.assertEqual(result["deleted"]["self_test_objects"], 2)
         self.assertNotIn("never included", json.dumps(result))
 
     def test_safety_stop_and_wrong_namespace_never_apply(self):
