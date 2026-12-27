@@ -2,6 +2,7 @@
 import ast
 import base64
 from contextlib import nullcontext
+from fnmatch import fnmatchcase
 from functools import partial
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
@@ -1456,13 +1457,19 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual(put_keys, [
             "coordination.json", "maintenance/cleanup-started", "maintenance/cleanup-policy.json", "maintenance/cleanup-chunks-v1.json",
         ])
-        self.assertEqual(get_keys, ["manifests/*", *put_keys])
+        self.assertEqual(set(get_keys), {*delete_keys, *put_keys})
+        list_prefix = statements[0]["Condition"]["StringLike"]["s3:prefix"]["Fn::Sub"]
+        self.assertEqual(list_prefix, "paperplanes/hosted/${ConsoleAccountId}/v1/*")
+        self.assertTrue(all(fnmatchcase("paperplanes/hosted/${ConsoleAccountId}/v1/" + key, list_prefix)
+                            for key in put_keys))
         self.assertEqual(delete_keys, ["manifests/*", "chunks/*", "self-test/?*/manifest.json", "self-test/?*/chunk",
                                        "self-test/?*/lease", "maintenance/cleanup-chunks-v1.json"])
         self.assertEqual(denied_deletes, ["self-test/*/*/*"])
         self.assertEqual(denied_reads, ["chunks/*"])
         self.assertEqual(statements[5]["Effect"], "Deny")
+        self.assertEqual(statements[5]["Action"], ["s3:GetObject", "s3:DeleteObject"])
         self.assertEqual(statements[6]["Effect"], "Deny")
+        self.assertEqual(statements[6]["Action"], "s3:GetObjectVersion")
         self.assertNotIn("s3:DeleteObject", json.dumps(enabled["Resources"]["RuntimeBoundary"]))
         self.assertNotIn("BackupCleanupRole", json.dumps(enabled["Resources"]["ApplyRole"]))
 

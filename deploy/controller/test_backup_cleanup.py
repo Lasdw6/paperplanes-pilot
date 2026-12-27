@@ -410,7 +410,9 @@ class BackupCleanupTests(unittest.TestCase):
                 patch("backup_cleanup.cleanup_scope", return_value=context), patch("backup_cleanup.run_cleanup", return_value=report) as cleanup, \
                 patch("backup_cleanup.record_backlog", return_value=0), patch("backup_cleanup.AwsGuard"), \
                 patch("backup_cleanup.Host") as host:
-            host.return_value.console_request.side_effect = lambda action, *_args, **kwargs: {"lease_id": kwargs["lease_id"]}
+            host.return_value.console_request.side_effect = lambda action, *_args, **kwargs: {
+                "lease_id": kwargs["lease_id"], "preview_only": False,
+            }
             cleanup_main()
             self.assertEqual(json.loads(stop_path.read_text()), {"account": self.settings["account"],
                               "bucket": self.settings["bucket"], "reason": "more_than_half_of_bytes"})
@@ -436,6 +438,30 @@ class BackupCleanupTests(unittest.TestCase):
             cleanup_main()
             host.return_value.console_request.assert_called_once()
             cleanup.assert_not_called()
+
+    def test_only_explicit_apply_permission_can_launch_deletion(self):
+        context = {"operation_id": "operation", "manifest_sha256": "a" * 64, "instance_id": "i-fixture"}
+        gate = {"backup_cleanup": self.settings}
+        result = {"status": "preview_ready", "reason": None, "deleted": EMPTY}
+        fixture = Path(__file__).parent / "fixtures" / "backup_cleanup_lease.json"
+        cases = json.loads(fixture.read_text())
+        with patch("backup_cleanup.STOP_PATH", self.cache.parent / "no-cleanup-stop.json"), \
+                patch("backup_cleanup.protected", side_effect=lambda path: json.dumps(gate if "fleet-gate" in path else {})), \
+                patch("backup_cleanup.cleanup_scope", return_value=context), \
+                patch("backup_cleanup.run_cleanup", return_value=result) as cleanup, \
+                patch("backup_cleanup.record_backlog", return_value=0), patch("backup_cleanup.AwsGuard"), \
+                patch("backup_cleanup.Host") as host:
+            for name, response in cases.items():
+                with self.subTest(name=name):
+                    cleanup.reset_mock()
+                    host.return_value.console_request.side_effect = lambda action, *_args, **fields: {
+                        "lease_id": fields["lease_id"], **response,
+                    }
+                    cleanup_main()
+                    if name == "no_lease":
+                        cleanup.assert_not_called()
+                    else:
+                        self.assertIs(cleanup.call_args.kwargs["preview_only"], name != "apply")
 
     def test_never_applies_without_customer_audit(self):
         def preview(args, _env, output, _timeout):

@@ -307,7 +307,7 @@ def main():
     try:
         note("backup_cleanup_started", {"manager": settings["manager"]})
         result = run_cleanup(settings, lambda preview: note("backup_cleanup_preview", preview),
-                             preview_only=claim.get("preview_only", False) is not False)
+                             preview_only=claim.get("preview_only") is not False)
     except (GuardDenied, TimeoutError, OSError):
         result = {"status": "storage_error", "reason": "audit_unavailable",
                   "preview": EMPTY, "deleted": EMPTY, "remaining": EMPTY, "skipped": EMPTY}

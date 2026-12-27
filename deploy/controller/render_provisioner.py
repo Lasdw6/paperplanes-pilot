@@ -590,17 +590,19 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup
             return [{"Fn::Sub": [scope + key, {"BackupBucket": bucket}]} for key in keys]
 
         self_test_keys = [f"self-test/?*/{name}" for name in ("manifest.json", "chunk", "lease")]
+        delete_keys = ("manifests/*", "chunks/*", *self_test_keys, journal_key)
+        read_keys = dict.fromkeys((*delete_keys, *control_keys))
         resources["BackupCleanupRole"] = dict(resource(
             "IAM::Role", AssumeRolePolicyDocument=policy([allow_trust(getatt("ControllerRole", "Arn"))]),
             Policies=[{"PolicyName": "BackupCleanup", "PolicyDocument": policy([
                 allow("s3:ListBucket", bucket_arn, account | {"StringLike": {"s3:prefix": sub(namespace)}}),
                 allow("s3:GetBucketVersioning", bucket_arn, account),
-                allow("s3:GetObject", cleanup_objects("manifests/*", *control_keys), account),
-                allow("s3:DeleteObject", cleanup_objects("manifests/*", "chunks/*", *self_test_keys, journal_key), account),
+                allow("s3:GetObject", cleanup_objects(*read_keys), account),
+                allow("s3:DeleteObject", cleanup_objects(*delete_keys), account),
                 allow("s3:PutObject", cleanup_objects(*control_keys), account),
                 # An ARN wildcard also matches slashes. Keep self-tests one level below the host directory.
-                allow("s3:DeleteObject", cleanup_objects("self-test/*/*/*"), account) | {"Effect": "Deny"},
-                allow(["s3:GetObject", "s3:GetObjectVersion"], cleanup_objects("chunks/*"), account) | {"Effect": "Deny"},
+                allow(["s3:GetObject", "s3:DeleteObject"], cleanup_objects("self-test/*/*/*"), account) | {"Effect": "Deny"},
+                allow("s3:GetObjectVersion", cleanup_objects("chunks/*"), account) | {"Effect": "Deny"},
             ])}]), Condition="BackupsEnabled")
         resources["ControllerAssume"]["Properties"]["PolicyDocument"]["Statement"].append(
             {"Fn::If": ["BackupsEnabled", allow("sts:AssumeRole", getatt("BackupCleanupRole", "Arn")), ref("AWS::NoValue")]})
