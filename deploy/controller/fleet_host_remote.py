@@ -25,6 +25,7 @@ SERVER_ENV = Path('/etc/paperplanes/server.env')
 PILOT_CONFIG = Path('/etc/pilot/pilot.toml')
 HOSTED_CONFIG = Path('/etc/paperplanes/hosted.json')
 LIFECYCLE = Path('/etc/pilot/hosted-lifecycle.token')
+HOSTED_MANAGEMENT = 'http://127.0.0.1:8081/hosted/v1/'
 PILOT_BINARY = Path('/usr/local/bin/pilot')
 HOST_OPS = '/usr/local/sbin/paperplanes-host-ops'
 PILOT_VERSION = '0.1.0-alpha.11'
@@ -496,93 +497,29 @@ def smoke(document):
 
 def backup_probe(document):
     operation = str(uuid.UUID(document['operation_id']))
-    path = ROOT / f'backup-probe-{operation}.json'
-    state = json.loads(path.read_text()) if path.exists() else {'token': secrets.token_hex(32)}
-    if state.get('result') == 'passed':
-        return {'backup_check': 'passed'}
-    def save():
-        write(path, json.dumps(state))
+    steps = build_opener(NoRedirects(), ProxyHandler({}))
 
-    save()
-    token = state['token']
-    labels = {'ppr.fleet-canary': operation, 'ppr.backup-probe': token}
-    deadline = time.monotonic() + 85
+    def management(method, route, payload=None, timeout=5):
+        token = LIFECYCLE.read_text().strip()
+        request = Request(HOSTED_MANAGEMENT + route, method=method,
+                          data=json.dumps(payload).encode() if payload is not None else None,
+                          headers={'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'})
+        with steps.open(request, timeout=timeout) as response:
+            return json.loads(response.read(8192))
 
-    def api(method, route, *, purpose='admin', payload=None, **headers):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError('backup readiness check expired')
-        return runtime(method, route, purpose, payload, timeout=min(remaining, 60), **headers)
-
-    def owned(sandbox):
-        actual = sandbox.get('labels', {})
-        return 'ppr.ignore' not in actual and all(actual.get(key) == value for key, value in labels.items())
-
-    def restored_sandbox(items):
-        return next((item for item in items if item['id'] != state.get('source') and owned(item)), None)
-
-    result = 'failed'
     try:
-        if 'source' not in state:
-            created = api('POST', 'sandboxes', purpose='operate', payload={'profile_id': 'agent', 'labels': labels},
-                          **{'Idempotency-Key': f'fleet-backup-{operation}'})
-            if not owned(created):
-                raise ValueError('backup check source belongs to another operation')
-            state['source'] = str(uuid.UUID(created['id']))
-            save()
-        source = state['source']
-        if 'snapshot' not in state:
-            marker = api('POST', f'sandboxes/{source}/exec', purpose='operate', payload={
-                'argv': ['python3', '-c', 'from pathlib import Path; import os, sys; '
-                         '(Path.home()/".ppr-backup-probe").write_text(sys.argv[1]); os.sync()', token],
-                'timeout_ms': 8000,
-            })
-            if marker.get('exit_code') != 0:
-                raise ValueError('could not write the backup check file')
-            snapshot = api('POST', f'sandboxes/{source}/snapshots')
-            state['snapshot'] = str(uuid.UUID(snapshot['id']))
-            save()
-        snapshot_path = f'snapshots/{state["snapshot"]}'
-        while True:
-            snapshot = api('GET', snapshot_path)
-            if snapshot.get('status') == 'complete' and snapshot.get('source', {}).get('id') == source:
-                break
-            if snapshot.get('status') != 'pending':
-                raise ValueError('the backup check snapshot did not complete')
-            time.sleep(min(2, max(0, deadline - time.monotonic())))
-        if state.get('restore_requested'):
-            restored = restored_sandbox(api('GET', 'sandboxes')['items'])
-        else:
-            # This endpoint cannot deduplicate a restore. Save the intent before
-            # dispatch so a lost response can only be recovered by finding its label.
-            state['restore_requested'] = True
-            save()
-            try:
-                restored = api('POST', snapshot_path + '/restore')
-            except OSError:
-                restored = restored_sandbox(api('GET', 'sandboxes')['items'])
-        if not restored or not owned(restored) or restored['id'] == source:
-            raise ValueError('could not identify the restored backup check sandbox')
-        restored_id = str(uuid.UUID(restored['id']))
-        check = api('POST', f'sandboxes/{restored_id}/exec', purpose='operate', payload={
-            'argv': ['python3', '-c', 'from pathlib import Path; import sys; '
-                     'sys.stdout.write((Path.home()/".ppr-backup-probe").read_text())'], 'timeout_ms': 8000,
-        })
-        if check.get('exit_code') == 0 and check.get('stdout') == token:
-            result = 'passed'
-    except (OSError, ValueError, KeyError, TypeError):
-        pass
-    finally:
-        try:
-            for sandbox in runtime('GET', 'sandboxes', timeout=4)['items']:
-                if owned(sandbox):
-                    runtime('DELETE', f'sandboxes/{uuid.UUID(sandbox["id"])}', timeout=4)
-        except (OSError, ValueError, KeyError, TypeError):
-            result = 'failed'
-    state['result'] = result
-    save()
-    return {'backup_check': result}
-
+        features = management('GET', 'features')
+    except (OSError, ValueError):
+        # Older runtimes return 404. No self-test ran if discovery failed.
+        return {'backup_check': 'not_checked'}
+    capabilities = features.get('capabilities') if isinstance(features, dict) else None
+    if not isinstance(capabilities, list) or 'backup_self_test' not in capabilities:
+        return {'backup_check': 'not_checked'}
+    try:
+        result = management('POST', 'backup-self-test', {'operation_id': operation}, timeout=95)
+    except (OSError, ValueError):
+        return {'backup_check': 'failed'}
+    return {'backup_check': 'passed' if isinstance(result, dict) and result.get('state') == 'passed' else 'failed'}
 
 INTERNET_CONTROL = '/usr/local/sbin/paperplanes-sandbox-internet'
 INTERNET_LOCK = Path('/run/paperplanes-internet-operation.lock')

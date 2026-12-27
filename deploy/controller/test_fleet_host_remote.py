@@ -1,6 +1,7 @@
 import base64
 import io
 import json
+import os
 import socket
 import ssl
 import subprocess
@@ -15,44 +16,17 @@ from contextlib import redirect_stdout
 import fleet_host_remote
 
 class FleetHostRemoteTests(unittest.TestCase):
-    def test_backup_probe_restores_the_written_file_and_only_removes_its_canaries(self):
-        operation, source, snapshot, restored, protected = [str(fleet_host_remote.uuid.uuid4()) for _ in range(5)]
-        for restore_fails in (False, True):
-            with (self.subTest(restore_fails=restore_fails), tempfile.TemporaryDirectory() as scratch,
-                  patch.object(fleet_host_remote, 'ROOT', Path(scratch)),
-                  patch.object(fleet_host_remote, 'runtime') as runtime):
-                owned = {}
-                deleted = []
+    @unittest.skipUnless(os.environ.get('PPR_TEST_BACKUP_MANAGEMENT_URL'), 'requires the pinned runtime management listener')
+    def test_backup_probe_uses_the_real_hosted_management_listener(self):
+        expected = os.environ.get('PPR_TEST_BACKUP_EXPECTED', 'not_checked')
+        with tempfile.TemporaryDirectory() as scratch:
+            lifecycle = Path(scratch) / 'lifecycle'
+            lifecycle.write_text(os.environ['PPR_TEST_BACKUP_MANAGEMENT_TOKEN'])
+            with patch.multiple(fleet_host_remote, LIFECYCLE=lifecycle,
+                                HOSTED_MANAGEMENT=os.environ['PPR_TEST_BACKUP_MANAGEMENT_URL']):
+                result = fleet_host_remote.backup_probe({'operation_id': '00000000-0000-4000-8000-000000000001'})
+                self.assertEqual(result, {'backup_check': expected})
 
-                def api(method, route, purpose='admin', payload=None, **_):
-                    if (method, route) == ('POST', 'sandboxes'):
-                        owned.update(payload['labels'])
-                        return {'id': source, 'labels': owned}
-                    if (method, route) == ('POST', f'sandboxes/{source}/exec'):
-                        self.assertEqual(payload['argv'][-1], owned['ppr.backup-probe'])
-                        return {'exit_code': 0}
-                    if (method, route) == ('POST', f'sandboxes/{source}/snapshots'):
-                        return {'id': snapshot, 'status': 'pending'}
-                    if (method, route) == ('GET', f'snapshots/{snapshot}'):
-                        return {'id': snapshot, 'status': 'complete', 'source': {'id': source}}
-                    if (method, route) == ('POST', f'snapshots/{snapshot}/restore'):
-                        if restore_fails:
-                            raise TimeoutError('lost restore response')
-                        return {'id': restored, 'labels': owned}
-                    if (method, route) == ('POST', f'sandboxes/{restored}/exec'):
-                        return {'exit_code': 0, 'stdout': owned['ppr.backup-probe']}
-                    if (method, route) == ('GET', 'sandboxes'):
-                        return {'items': [{'id': source, 'labels': owned}, {'id': restored, 'labels': owned},
-                                          {'id': protected, 'labels': {**owned, 'ppr.ignore': ''}}]}
-                    if method == 'DELETE':
-                        deleted.append(route)
-                        return None
-                    self.fail(f'unexpected runtime call {method} {route}')
-
-                runtime.side_effect = api
-                result = fleet_host_remote.backup_probe({'operation_id': operation})
-                self.assertEqual(result, {'backup_check': 'passed'})
-                self.assertCountEqual(deleted, [f'sandboxes/{source}', f'sandboxes/{restored}'])
 
     def test_guided_enrollment_enables_upgrades_before_install_receipt(self):
         with tempfile.TemporaryDirectory() as scratch:

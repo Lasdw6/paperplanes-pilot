@@ -45,6 +45,8 @@ enum Command {
         check_id: Uuid,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         durable_result: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        backup_recheck: bool,
     },
 }
 
@@ -97,6 +99,7 @@ struct Progress {
 enum BackupCheck {
     Passed,
     Failed,
+    NotChecked,
 }
 
 #[derive(Deserialize)]

@@ -318,7 +318,7 @@ class Gate:
             progress["manifest"] = manifest
         if reason is not None:
             progress["reason"] = reason
-        if phase == "verified" and backup_check in {"passed", "failed"}:
+        if phase == "verified" and backup_check in {"passed", "failed", "not_checked"}:
             progress["backup_check"] = backup_check
         if reconcile_manifest is not None:
             progress["reconcile_id"] = frame["command"]["check_id"]
@@ -1398,6 +1398,19 @@ class Gate:
             return True
         if read(dispatch) != digest(exact):
             raise ValueError("dispatch receipt did not match the prepared apply")
+        if frame.get("command", {}).get("backup_recheck") is True:
+            handoff = operation / "handoff.json"
+            if (not self.config.get("sandbox_backup") or not self.current or self.current.get("phase") != "verified"
+                    or self.current.get("operation_id") != frame["operation_id"]):
+                return False
+            status = "not_checked"
+            try:
+                if read(handoff).get("manifest_sha256") == digest(exact):
+                    status = self.hook("backup-recheck", handoff).get("backup_check", status)
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                pass
+            self.emit(frame, "verified", reconcile_manifest=exact, backup_check=status)
+            return True
         handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
         self.emit(frame, "verifying", reconcile_manifest=exact)
         self.verify_host(frame, handoff, "verify-enrollment")
@@ -1470,7 +1483,8 @@ class Gate:
                         return complete
                     self.emit(frame, "recovery_required", reason="verify_empty_inconclusive")
                     return True
-                if prior["phase"] in {"prepared", "applying", "verifying", "quarantined", "recovery_required"} and self.reconcile(frame, operation) is False:
+                retry_backup = durable_result and prior["phase"] == "verified" and command.get("backup_recheck") is True
+                if (retry_backup or prior["phase"] in {"prepared", "applying", "verifying", "quarantined", "recovery_required"}) and self.reconcile(frame, operation) is False:
                     return False
                 if self.current is prior:
                     self.emit(frame, prior["phase"], prior.get("manifest"))

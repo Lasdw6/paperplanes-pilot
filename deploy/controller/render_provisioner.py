@@ -506,14 +506,21 @@ def backup_endpoint_policies(installation):
     service = {"ec2:VpceServiceName": sub("com.amazonaws.${AWS::Region}.s3")}
     ec2 = "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:"
     endpoint = sub(ec2 + "vpc-endpoint/*")
-    read = allow(["ec2:DescribeVpcEndpoints", "ec2:DescribeVpcEndpointServices"], "*", {"StringEquals": region})
+    read = allow(["ec2:DescribeVpcEndpoints", "ec2:DescribeVpcEndpointServices", "ec2:DescribePrefixLists"], "*",
+                 {"StringEquals": region})
     return {
         "Plan": [read],
         "Apply": [read,
                   allow("ec2:CreateVpcEndpoint", [sub(ec2 + "vpc/*"), sub(ec2 + "route-table/*")],
                         {"StringEquals": region | tag}),
                   allow("ec2:CreateVpcEndpoint", endpoint, {"StringEquals": region | request_tag | service}),
-                  allow("ec2:CreateTags", endpoint, {"StringEquals": region | request_tag | {"ec2:CreateAction": "CreateVpcEndpoint"}})],
+                  allow("ec2:CreateTags", endpoint, {"StringEquals": region | request_tag | {"ec2:CreateAction": "CreateVpcEndpoint"}}),
+                  allow("ec2:ModifyVpcEndpoint", [endpoint, sub(ec2 + "route-table/*")], {"StringEquals": region | tag}),
+                  allow("ec2:CreateTags", endpoint, {"StringEquals": region | tag,
+                        "StringEqualsIfExists": request_tag | {"aws:RequestTag/ppr.owner": ref("ConsoleAccountId")}}),
+                  allow("ec2:DeleteTags", endpoint, {"StringEquals": region | tag,
+                        "ForAllValues:StringEquals": {"aws:TagKeys": ["Name", "PaperplanesTestExpiresAt"]},
+                        "Null": {"aws:TagKeys": "false"}})],
         "Teardown": [read, allow("ec2:DeleteVpcEndpoints", endpoint, {"StringEquals": region | tag | service})],
     }
 
@@ -558,6 +565,8 @@ def attach_backups(result, config, substitutions):
     namespace = f"{PREFIX}/hosted/${{ConsoleAccountId}}/v1/*"
     bucket_arn = {"Fn::Sub": ["arn:${AWS::Partition}:s3:::${BackupBucket}", {"BackupBucket": bucket}]}
     object_arn = {"Fn::Sub": ["arn:${AWS::Partition}:s3:::${BackupBucket}/" + namespace, {"BackupBucket": bucket}]}
+    status_policy = resources["StatusRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+    status_policy.append({"Fn::If": ["BackupsEnabled", allow("s3:GetBucketLocation", bucket_arn), ref("AWS::NoValue")]})
     boundary = resources["RuntimeBoundary"]["Properties"]["PolicyDocument"]["Statement"]
     account = {"StringEquals": {"s3:ResourceAccount": ref("AWS::AccountId")}}
     for statement in (allow("s3:ListBucket", bucket_arn, account | {"StringLike": {"s3:prefix": sub(namespace)}}),

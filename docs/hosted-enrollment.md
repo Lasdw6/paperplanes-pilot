@@ -270,9 +270,10 @@ that bucket, turn off backups on all servers that use it, save anything you
 want to keep, and empty and delete the bucket in the AWS S3 console.
 
 Backups are attempted about every five minutes. Restore recovers files from the
-last completed backup. Running programs are not restored. Guided setup uses
-temporary sandboxes to verify backup and restore. A failure appears on the
-Servers page while a healthy server can still run sandboxes.
+last completed backup. Running programs are not restored. Guided setup asks
+the hosted runtime to verify backup and restore in the enrolled account's
+namespace. Runtimes without the self-test report **Not checked**. Owners can
+check again from the server page while the server continues serving.
 
 The seven-day setting is the retention target for runtime garbage collection.
 Guided setup does not schedule collection with runtime releases that can remove

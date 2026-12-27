@@ -490,6 +490,11 @@ class GuardedTransport:
             if (not self.config.get("sandbox_backup") or parameters.get("VpcEndpointType") != "Gateway"
                     or parameters.get("ServiceName") != f"com.amazonaws.{self.deployment['region']}.s3"):
                 raise GuardDenied("network", "The deployment permits only the reviewed regional S3 gateway endpoint.")
+        elif service == "ec2" and operation == "ModifyVpcEndpoint":
+            if (not self.config.get("sandbox_backup") or not re.fullmatch(r"vpce-[0-9a-f]{8,17}", parameters.get("VpcEndpointId", ""))
+                    or any(key != "VpcEndpointId" and not re.fullmatch(r"(?:Add|Remove)RouteTableId\.[1-9][0-9]*", key)
+                           for key in parameters)):
+                raise GuardDenied("network", "The deployment permits only route table changes to its S3 gateway endpoint.")
         elif service == "ec2" and operation == "ModifyInstanceAttribute":
             raise GuardDenied("operation", "The controller cannot change instance attributes after launch.")
         elif service == "ssm" and operation in {"StartSession", "SendCommand"}:

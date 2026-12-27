@@ -1681,6 +1681,20 @@ class GateTests(unittest.TestCase):
             gate.hook.assert_called_once_with("verify-enrollment", operation / "handoff.json")
             gate.emit.assert_has_calls([call({}, "verifying", reconcile_manifest=exact), call({}, "verified")])
 
+            frame = {"operation_id": "fixture-operation", "command": {"backup_recheck": True}}
+            gate.current = {"phase": "verified", "operation_id": frame["operation_id"]}
+            gate.config["sandbox_backup"] = {"bucket": "fixture-backup"}
+            gate.hook.reset_mock(return_value=True)
+            gate.hook.return_value = {"backup_check": "failed"}
+            gate.emit.reset_mock()
+            gate.runtime.reset_mock()
+            gate.terraform.reset_mock()
+            self.assertTrue(gate.reconcile(frame, operation))
+            gate.hook.assert_called_once_with("backup-recheck", operation / "handoff.json")
+            gate.emit.assert_called_once_with(frame, "verified", reconcile_manifest=exact, backup_check="failed")
+            gate.runtime.assert_not_called()
+            gate.terraform.assert_not_called()
+
     def test_dispatched_apply_ignores_recovery_prepare_and_reconciles_original_receipt(self):
         fixture = Path(__file__).resolve().parents[2] / "contracts" / "fleet-operation-requests.ndjson"
         requests = [json.loads(line) for line in fixture.read_text().splitlines()]

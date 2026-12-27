@@ -496,17 +496,28 @@ class Host:
             self.mark_verify_step(operation_dir, 'smoke')
         verification = {}
         if self.gate.get('sandbox_backup'):
-            status = 'failed'
-            try:
-                check = self.remote(instance_id, 'backup-probe', key, {'operation_id': handoff['operation_id']}, timeout=105)
-                if isinstance(check, dict) and check.get('backup_check') == 'passed':
-                    status = 'passed'
-            except (OSError, ValueError, subprocess.SubprocessError):
-                pass
-            verification['backup_check'] = status
+            verification = self.check_backup(instance_id, key, handoff['operation_id'])
         if not verify_only:
             verification.update(handoff_seconds=round(time.monotonic() - started, 3), first_sandbox_seconds=result['seconds'])
         return verification or None
+
+    def check_backup(self, instance_id, key, operation_id):
+        try:
+            check = self.remote(instance_id, 'backup-probe', key, {'operation_id': operation_id}, timeout=105)
+            if isinstance(check, dict) and check.get('backup_check') in {'passed', 'failed', 'not_checked'}:
+                return {'backup_check': check['backup_check']}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return {'backup_check': 'not_checked'}
+
+    def recheck_backup(self, path):
+        handoff = read(Path(path))
+        instance = handoff['host']['instance_id']
+        enrollment = self.matching_enrollment(instance)
+        if (not self.gate.get('sandbox_backup') or not enrollment or enrollment['operation_id'] != handoff['operation_id']
+                or enrollment['manifest_sha256'] != handoff['manifest_sha256'] or handoff['pilot_host_id'] != self.gate['host_id']):
+            raise ValueError('backup verification does not match the enrolled server')
+        return self.check_backup(instance, enrollment['host_key'], handoff['operation_id'])
 
     def probe(self, instance_id, key, probe, action='probe'):
         if probe['endpoint_mode'] == 'public' and (probe.get('managed_guest_egress') or probe['guest_egress'] == 'internet'):
@@ -704,6 +715,8 @@ def main():
         host.preflight(read(Path(path)))
     elif action in {'enroll-and-verify', 'verify-enrollment'}:
         timings = host.enroll(path, verify_only=action == 'verify-enrollment')
+    elif action == 'backup-recheck':
+        timings = host.recheck_backup(path)
     elif action in {'internet-apply', 'internet-close'}:
         print(json.dumps(host.apply_internet(path) if action == 'internet-apply' else host.close_internet(path)))
         return
