@@ -326,15 +326,17 @@ fn read_progress(path: &Path) -> Option<Progress> {
     let valid_reconcile = match (&progress.reconcile_id, &progress.manifest_sha256) {
         (None, None) => !matches!(progress.phase, Phase::ExecutionNotStarted),
         (Some(_), Some(hash)) => {
-            matches!(
+            (matches!(
                 progress.phase,
                 Phase::Verifying | Phase::ExecutionNotStarted
-            ) && digest(hash)
+            ) || matches!(progress.phase, Phase::Verified) && progress.backup_check.is_some())
+                && digest(hash)
         }
         _ => false,
     };
     if progress.sequence == 0
         || !valid_reconcile
+        || (progress.backup_check.is_some() && !matches!(progress.phase, Phase::Verified))
         || !digest(&progress.revision_sha256)
         || (progress.reason.is_some()
             && (!matches!(progress.phase, Phase::RecoveryRequired)
@@ -766,6 +768,23 @@ mod tests {
         event["operation_id"] = json!(Uuid::new_v4());
         fs::write(snapshot, event.to_string()).unwrap();
         assert_eq!(progress_in(state.path(), false).len(), 1);
+    }
+
+    #[test]
+    fn accepts_a_verified_backup_check_receipt_only_with_a_backup_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        let check = Uuid::new_v4();
+        let mut result = json!({
+            "operation_id": Uuid::new_v4(), "revision_sha256": "a".repeat(64), "sequence": 3,
+            "phase": "verified", "reconcile_id": check, "check_id": check, "manifest_sha256": "b".repeat(64),
+            "backup_check": "not_checked"
+        });
+        fs::write(&path, result.to_string()).unwrap();
+        assert!(read_progress(&path).is_some());
+        result.as_object_mut().unwrap().remove("backup_check");
+        fs::write(&path, result.to_string()).unwrap();
+        assert!(read_progress(&path).is_none());
     }
 
     #[test]

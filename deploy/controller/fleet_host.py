@@ -517,7 +517,7 @@ class Host:
         if (not self.gate.get('sandbox_backup') or not enrollment or enrollment['operation_id'] != handoff['operation_id']
                 or enrollment['manifest_sha256'] != handoff['manifest_sha256'] or handoff['pilot_host_id'] != self.gate['host_id']):
             raise ValueError('backup verification does not match the enrolled server')
-        return self.check_backup(instance, enrollment['host_key'], handoff['operation_id'])
+        return self.check_backup(instance, enrollment['host_key'], str(uuid.uuid4()))
 
     def probe(self, instance_id, key, probe, action='probe'):
         if probe['endpoint_mode'] == 'public' and (probe.get('managed_guest_egress') or probe['guest_egress'] == 'internet'):

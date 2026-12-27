@@ -73,6 +73,9 @@ class GuardedTransportTests(unittest.TestCase):
             'CreateVpcEndpoint': {'VpcEndpointType': 'Gateway', 'ServiceName': 'com.amazonaws.us-east-2.s3'},
             'ModifyVpcEndpoint': {'VpcEndpointId': 'vpce-12345678901234567', 'AddRouteTableId.1': 'rtb-12345678901234567'},
         }
+        gateway = ElementTree.fromstring('''<item><vpcEndpointId>vpce-12345678901234567</vpcEndpointId>
+            <vpcEndpointType>Gateway</vpcEndpointType><serviceName>com.amazonaws.us-east-2.s3</serviceName></item>''')
+        self.transport.ec2_inventory = Mock(return_value=gateway)
         for role, expected in provider_calls.items():
             with self.subTest(role=role):
                 iam = {action for name, resource in resources.items()
@@ -90,6 +93,9 @@ class GuardedTransportTests(unittest.TestCase):
             self.transport.authorize('ec2', 'ModifyVpcEndpoint', {
                 'VpcEndpointId': 'vpce-12345678901234567', 'ResetPolicy': 'true',
             }, {}, b'')
+        gateway.find('serviceName').text = 'com.amazonaws.us-east-2.dynamodb'
+        with self.assertRaises(GuardDenied):
+            self.transport.authorize('ec2', 'ModifyVpcEndpoint', arguments['ModifyVpcEndpoint'], {}, b'')
 
     def test_deadline_bounds_credential_and_audit_lock_contention(self):
         guard = self.transport.guard
