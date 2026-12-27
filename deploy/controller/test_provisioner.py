@@ -1570,6 +1570,13 @@ class ProvisionerTests(unittest.TestCase):
             zone_report(host)
 
     @unittest.skipUnless(shutil.which("openssl"), "requires OpenSSL")
+    def test_renderer_entry_point_does_not_shadow_module_functions(self):
+        tree = ast.parse(Path(__file__).with_name("render_provisioner.py").read_text(encoding="utf-8"))
+        functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+        assigned = {node.id for node in ast.walk(functions["main"])
+                    if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store)}
+        self.assertEqual(assigned & set(functions), set())
+
     def test_renderer_accepts_only_distinct_p256_release_public_keys(self):
         import base64
         from render_provisioner import release_signing_keys
