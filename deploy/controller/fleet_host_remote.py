@@ -520,8 +520,10 @@ def backup_probe():
         if result.get('status') == 'passed':
             return {'backup_check': 'passed'}
         reason = result.get('reason')
+        if result.get('status') == 'busy' or result.get('status') == 'failed' and reason == 'busy':
+            return {'backup_check': 'not_checked'}
         if result.get('status') == 'failed' and reason in (
-                'not_configured', 'busy', 'storage_unreachable', 'access_denied', 'local_io', 'restore_mismatch', 'timeout'):
+                'not_configured', 'storage_unreachable', 'access_denied', 'local_io', 'restore_mismatch', 'timeout'):
             return {'backup_check': 'failed', 'backup_reason': reason}
     return {'backup_check': 'failed'}
 

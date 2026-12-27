@@ -9,3 +9,5 @@ The manager obtains a Console lease, previews seven-day retention, audits candid
 Cleanup pauses on a bucket with S3 Versioning enabled or suspended. S3 retains object versions after an ordinary delete in those buckets, so the runtime cannot report reclaimed space. Sandbox backups remain available.
 
 The build reads the pinned runtime release’s SHA256SUMS, checks the checksum of the Linux Paperplanes binary, then includes that binary in the manager bundle. The manager checks the binary again during bootstrap. Update the pin in both repositories when the reviewed runtime commit is published.
+
+The runtime’s S3 gateway endpoint has no separate endpoint policy. The runtime’s IAM policy and permissions boundary limit it to the account’s backup namespace and grant list, read, and write access. The maintenance role handles deletion.

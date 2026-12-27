@@ -264,6 +264,11 @@ class CleanupAws:
                     self.status != "DELETE_COMPLETE"):
                 rows.append({field: self.management_subnet})
             return {collection: rows}
+        if action == "describe-vpc-endpoints":
+            self.checked.add(args[1])
+            if args[1] not in self.live:
+                raise self.missing("InvalidVpcEndpointId.NotFound", "DescribeVpcEndpoints")
+            return {"VpcEndpoints": [{"VpcEndpointId": args[1], "State": "available"}]}
         if action == "describe-certificate":
             self.checked.add(args[1])
             if args[1] not in self.live:
@@ -1424,6 +1429,16 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("BucketEncryption", bucket["Properties"])
         self.assertIn("aws:SecureTransport", json.dumps(policy["Properties"]))
         self.assertIn("ExistingSandboxBackupBucket", json.dumps(stack["Outputs"]["SandboxBackupBucket"]))
+        status_attached = resources["StatusRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+        status_backup, = [grant["Fn::If"][1] for grant in status_attached if grant.get("Fn::If", [None])[0] == "BackupsEnabled"]
+        self.assertEqual(status_backup["Action"], "s3:GetBucketLocation")
+        self.assertEqual(status_backup["Resource"], {"Fn::Sub": [
+            "arn:${AWS::Partition}:s3:::${BackupBucket}", {"BackupBucket": stack["Outputs"]["SandboxBackupBucket"]["Value"]},
+        ]})
+        for role in ("Plan", "Apply", "Teardown"):
+            policy = role + "BackupEndpointPolicy"
+            self.assertIn({"Fn::If": ["BackupsEnabled", {"Ref": policy}, {"Ref": "AWS::NoValue"}]},
+                          resources[role + "Role"]["Properties"]["ManagedPolicyArns"])
         boundary = resources["RuntimeBoundary"]["Properties"]["PolicyDocument"]["Statement"]
         grants = [json.dumps(statement) for statement in boundary if statement.get("Fn::If", [None])[0] == "BackupsEnabled"]
         self.assertEqual(len(grants), 2)
@@ -1431,6 +1446,18 @@ class ProvisionerTests(unittest.TestCase):
             self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/*", grant)
             self.assertIn("s3:ResourceAccount", grant)
             self.assertNotIn("Delete", grant)
+
+    def test_backup_terraform_grants_only_scoped_read_write_and_s3_gateway(self):
+        module = Path(__file__).with_name("guided-backup.tf").read_text()
+        self.assertNotIn('"s3:DeleteObject', module)
+        self.assertNotIn('"s3:*"', module)
+        self.assertIn('Action   = ["s3:GetObject", "s3:PutObject"]', module)
+        self.assertIn('Resource = "${local.backup_arn}/${local.backup_namespace}*"', module)
+        self.assertIn('"s3:prefix" = "${local.backup_namespace}*"', module)
+        self.assertIn('backup_namespace = var.guided_backup == null ? "" : "paperplanes/hosted/${var.guided_backup.account}/v1/"', module)
+        self.assertIn('vpc_endpoint_type = "Gateway"', module)
+        self.assertIn('service_name      = "com.amazonaws.${var.deployment.region}.s3"', module)
+        self.assertNotIn('policy            =', module.split('resource "aws_vpc_endpoint" "guided_backup"')[1])
 
     def test_rendered_stack_uses_a_pinned_bundle_and_scoped_customer_roles(self):
         document = template(policy_fixture, PINS, "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
@@ -2127,6 +2154,31 @@ except KeyboardInterrupt:
             with self.assertRaisesRegex(ValueError, "iam::123456789012:instance-profile/"):
                 self.run_cleanup(fixture, output)
             self.assertFalse(output.exists())
+
+    def test_cleanup_keeps_the_verified_backup_bucket_and_reports_leftover_gateway(self):
+        fixture = CleanupAws()
+        bucket = "fixture-retained-backups"
+        fixture.outputs.update(SandboxBackups="on", SandboxBackupBucket=bucket)
+        fixture.resources.update(SandboxBackupBucket=("AWS::S3::Bucket", bucket),
+                                 SandboxBackupBucketPolicy=("AWS::S3::BucketPolicy", bucket))
+        def keep_backup_resources():
+            fixture.resource_status.update(SandboxBackupBucket="DELETE_SKIPPED", SandboxBackupBucketPolicy="DELETE_SKIPPED")
+        fixture.after["delete-stack"] = keep_backup_resources
+        endpoint = "vpce-0123456789abcdef0"
+        fixture.snapshots[fixture.state_key]["1"] = {"version": 4, "resources": [
+            {"mode": "managed", "type": "aws_vpc_endpoint", "instances": [{"attributes": {"id": endpoint}}]},
+        ]}
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "audit.json"
+            fixture.live.add(endpoint)
+            with self.assertRaisesRegex(ValueError, endpoint):
+                self.run_cleanup(fixture, output)
+            self.assertNotIn("stop-instances", fixture.actions())
+            self.assertFalse(output.exists())
+            fixture.live.remove(endpoint)
+            self.run_cleanup(fixture, output)
+            self.assertEqual(read_file(output)["retained_sandbox_backup_bucket"], bucket)
+            self.assertTrue(all(bucket not in event for event in fixture.events if event[0] == "s3api"))
 
     def test_abandoned_cleanup_checks_recorded_ids_before_and_after_purging_s3(self):
         fixture = CleanupAws()

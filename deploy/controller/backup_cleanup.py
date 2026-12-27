@@ -11,7 +11,7 @@ import tempfile
 import time
 
 from aws_guard import AwsGuard, GuardDenied
-from fleet_gate import STATE, read
+from fleet_gate import STATE, internet_apply_source, read
 from fleet_host import Host, protected
 from guided_backup import PREFIX, RETENTION_DAYS
 
@@ -171,10 +171,14 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
 
 def cleanup_scope(gate, base=STATE):
     progress = read(base / "progress.json")
-    operation = progress["operation_id"]
-    if progress["phase"] != "verified" or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", operation):
+    if progress["phase"] != "verified":
         return None
-    directory = base / "private" / operation
+    private = base / "private"
+    source = internet_apply_source(private, progress)
+    operation = source or progress["operation_id"]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", operation):
+        return None
+    directory = private / operation
     exact = read(directory / "prepared.json")
     manifest = json.loads(exact)
     approval = hashlib.sha256(exact.encode()).hexdigest()

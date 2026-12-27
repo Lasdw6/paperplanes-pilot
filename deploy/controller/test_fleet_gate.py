@@ -1681,19 +1681,63 @@ class GateTests(unittest.TestCase):
             gate.hook.assert_called_once_with("verify-enrollment", operation / "handoff.json")
             gate.emit.assert_has_calls([call({}, "verifying", reconcile_manifest=exact), call({}, "verified")])
 
-            frame = {"operation_id": "fixture-operation", "command": {"backup_recheck": True}}
-            gate.current = {"phase": "verified", "operation_id": frame["operation_id"]}
-            gate.config["sandbox_backup"] = {"bucket": "fixture-backup"}
-            gate.hook.reset_mock(return_value=True)
-            gate.hook.return_value = {"backup_check": "failed"}
-            gate.emit.reset_mock()
-            gate.runtime.reset_mock()
-            gate.terraform.reset_mock()
-            self.assertTrue(gate.reconcile(frame, operation))
+    def test_backup_rechecks_the_saved_apply_after_an_internet_change(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            (base / "inbox").mkdir()
+            operation_id, internet_id, check = (str(uuid.uuid4()) for _ in range(3))
+            revision = "b" * 64
+            config = {"module_commit": "a" * 40, "host_id": "fixture-host", "account_id": "fixture-account",
+                      "pilot_id": str(uuid.uuid4()), "sandbox_backup": {"bucket": "fixture-backup"}}
+            gate = Gate(config, base, verify_paths=False)
+            operation = gate.private / operation_id
+            operation.mkdir(parents=True)
+            exact = encoded({"action": "apply", "operation_id": operation_id, "revision_sha256": revision})
+            write(operation / "prepared.json", exact)
+            write(operation / "dispatch.json", digest(exact))
+            write(operation / "handoff.json", {"manifest_sha256": digest(exact)})
+            gate.emit({"operation_id": operation_id, "revision_sha256": revision}, "verified", backup_check="passed")
+
+            internet = gate.private / internet_id
+            internet.mkdir()
+            write(internet / "prepared.json", encoded({"format": "paperplanes.sandbox-internet.v1", "source_operation": operation_id,
+                                                      "operation_id": internet_id, "revision_sha256": revision}))
+            gate.emit({"operation_id": internet_id, "revision_sha256": revision}, "verified")
+            gate = Gate(config, base, verify_paths=False)
+            saved_internet = gate.current
+            gate.hook = Mock(return_value={"backup_check": "failed", "backup_reason": "storage_unreachable"})
+            gate.terraform = Mock(side_effect=AssertionError("backup check must never invoke Terraform"))
+            request = {"operation_id": operation_id, "revision_sha256": revision,
+                       "command": {"kind": "reconcile", "durable_result": True, "backup_recheck": True, "check_id": check}}
+            self.assertTrue(gate.step(request))
             gate.hook.assert_called_once_with("backup-recheck", operation / "handoff.json")
-            gate.emit.assert_called_once_with(frame, "verified", reconcile_manifest=exact, backup_check="failed", backup_reason=None)
-            gate.runtime.assert_not_called()
-            gate.terraform.assert_not_called()
+            self.assertEqual(gate.current, saved_internet)
+            path = gate.results / f"{check}.json"
+            result = read(path)
+            self.assertEqual(result, {"operation_id": operation_id, "revision_sha256": revision, "sequence": 2,
+                                      "phase": "verified", "check_id": check, "reconcile_id": check,
+                                      "manifest_sha256": digest(exact), "backup_check": "failed",
+                                      "backup_reason": "storage_unreachable"})
+
+            restarted = Gate(config, base, verify_paths=False)
+            restarted.hook = Mock(side_effect=OSError("fixture read failure"))
+            self.assertTrue(restarted.step(request))
+            restarted.hook.assert_not_called()
+            self.assertEqual(read(path), result)
+            follow_up = str(uuid.uuid4())
+            request["command"]["check_id"] = follow_up
+            self.assertTrue(restarted.step(request))
+            self.assertEqual(read(restarted.results / f"{follow_up}.json")["backup_check"], "not_checked")
+            self.assertEqual(read(restarted.results / f"{follow_up}.json")["sequence"], 3)
+            self.assertEqual(restarted.current, saved_internet)
+
+            forged = str(uuid.uuid4())
+            request["command"]["check_id"] = forged
+            write(operation / "handoff.json", {"manifest_sha256": "f" * 64})
+            restarted.hook.reset_mock()
+            self.assertTrue(restarted.step(request))
+            restarted.hook.assert_not_called()
+            self.assertEqual(read(restarted.results / f"{forged}.json")["backup_check"], "not_checked")
 
     def test_dispatched_apply_ignores_recovery_prepare_and_reconciles_original_receipt(self):
         fixture = Path(__file__).resolve().parents[2] / "contracts" / "fleet-operation-requests.ndjson"
@@ -1866,6 +1910,12 @@ class GateTests(unittest.TestCase):
             gate.resume_verifying()
             gate.hook.assert_called_once_with("verify-enrollment", handoff)
             gate.emit.assert_called_once_with(gate.current, "verified")
+
+            gate.config["sandbox_backup"] = {"bucket": "fixture-backup"}
+            gate.hook.return_value = {"backup_check": "failed", "backup_reason": "storage_unreachable"}
+            gate.emit.reset_mock()
+            gate.resume_verifying()
+            gate.emit.assert_called_once_with(gate.current, "verified", backup_check="failed", backup_reason="storage_unreachable")
 
     def test_teardown_reconcile_uses_original_approved_manifest(self):
         with tempfile.TemporaryDirectory() as scratch:

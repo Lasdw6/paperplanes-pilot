@@ -29,6 +29,24 @@ class FleetHostRemoteTests(unittest.TestCase):
                 self.assertEqual(result, {'backup_check': expected, **({'backup_reason': reason} if expected == 'failed' else {})})
 
 
+    def test_backup_probe_reports_old_busy_and_failed_runtimes_without_claiming_success(self):
+        for capabilities, payload, expected in (
+            ([], {"status": "passed"}, {"backup_check": "not_checked"}),
+            (["backup_self_test"], {"status": "busy"}, {"backup_check": "not_checked"}),
+            (["backup_self_test"], {"status": "failed", "reason": "busy"}, {"backup_check": "not_checked"}),
+            (["backup_self_test"], {"status": "failed", "reason": "access_denied"},
+             {"backup_check": "failed", "backup_reason": "access_denied"}),
+        ):
+            with self.subTest(payload=payload, capabilities=capabilities), tempfile.TemporaryDirectory() as scratch:
+                token = Path(scratch) / "lifecycle"
+                token.write_text("fixture-token")
+                with patch.object(fleet_host_remote, "LIFECYCLE", token), patch.object(fleet_host_remote, "build_opener") as factory:
+                    step = factory.return_value
+                    step.open.side_effect = [io.BytesIO(json.dumps({"capabilities": capabilities}).encode()),
+                                             io.BytesIO(json.dumps(payload).encode())]
+                    self.assertEqual(fleet_host_remote.backup_probe(), expected)
+                    self.assertEqual(step.open.call_count, 2 if capabilities else 1)
+
     def test_guided_enrollment_enables_upgrades_before_install_receipt(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
