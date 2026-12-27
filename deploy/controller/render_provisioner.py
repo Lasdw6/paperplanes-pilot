@@ -582,13 +582,17 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False):
         resources[phase + "Role"]["Properties"]["ManagedPolicyArns"].append(
             {"Fn::If": ["BackupsEnabled", ref(logical), ref("AWS::NoValue")]})
     if cleanup_enabled:
-        coordination_arn = {"Fn::Sub": [object_arn["Fn::Sub"][0][:-1] + "coordination.json", {"BackupBucket": bucket}]}
+        scope = object_arn["Fn::Sub"][0][:-1]
+        coordination_arn = {"Fn::Sub": [scope + "coordination.json", {"BackupBucket": bucket}]}
+        delete_arns = [{"Fn::Sub": [scope + key + "/*", {"BackupBucket": bucket}]}
+                       for key in ("manifests", "chunks", "self-test")]
         resources["BackupCleanupRole"] = dict(resource(
             "IAM::Role", AssumeRolePolicyDocument=policy([allow_trust(getatt("ControllerRole", "Arn"))]),
             Policies=[{"PolicyName": "BackupCleanup", "PolicyDocument": policy([
                 allow("s3:ListBucket", bucket_arn, account | {"StringLike": {"s3:prefix": sub(namespace)}}),
                 allow("s3:GetBucketVersioning", bucket_arn, account),
-                allow(["s3:GetObject", "s3:DeleteObject"], object_arn, account),
+                allow("s3:GetObject", object_arn, account),
+                allow("s3:DeleteObject", delete_arns, account),
                 allow("s3:PutObject", coordination_arn, account),
             ])}]), Condition="BackupsEnabled")
         resources["ControllerAssume"]["Properties"]["PolicyDocument"]["Statement"].append(

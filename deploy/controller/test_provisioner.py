@@ -1403,7 +1403,11 @@ class ProvisionerTests(unittest.TestCase):
         for statement in statements:
             self.assertEqual(statement["Condition"]["StringEquals"]["s3:ResourceAccount"], {"Ref": "AWS::AccountId"})
         self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/*", json.dumps(statements[2]["Resource"]))
-        self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/coordination.json", json.dumps(statements[3]["Resource"]))
+        self.assertEqual([arn["Fn::Sub"][0] for arn in statements[3]["Resource"]], [
+            "arn:${AWS::Partition}:s3:::${BackupBucket}/paperplanes/hosted/${ConsoleAccountId}/v1/" + prefix + "/*"
+            for prefix in ("manifests", "chunks", "self-test")
+        ])
+        self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/coordination.json", json.dumps(statements[4]["Resource"]))
         self.assertNotIn("s3:DeleteObject", json.dumps(enabled["Resources"]["RuntimeBoundary"]))
         self.assertNotIn("BackupCleanupRole", json.dumps(enabled["Resources"]["ApplyRole"]))
 
