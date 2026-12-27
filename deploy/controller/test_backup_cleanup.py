@@ -18,6 +18,7 @@ class BackupCleanupTests(unittest.TestCase):
             "bucket": "backup-fixture", "account": "test-account", "region": "us-east-2", "manager": "manager-fixture",
             "role": "arn:aws:iam::123456789012:role/backup-cleanup",
         }
+        self.versioning = Mock(return_value=False)
         self.preview = {
             "version": 1, "bucket": self.settings["bucket"], "prefix": "paperplanes/hosted/test-account/v1/",
             "policy": {"retention_days": 7, "tiered_retention": False},
@@ -52,7 +53,7 @@ class BackupCleanupTests(unittest.TestCase):
                                               "remaining": EMPTY, "skipped": EMPTY}))
             return 0
 
-        result = run_cleanup(self.settings, events.append, command=command, clock=lambda: now)
+        result = run_cleanup(self.settings, events.append, command=command, versioning=self.versioning, clock=lambda: now)
         self.assertEqual(len(called), 2)
         self.assertEqual(result["deleted"]["bytes"], 999)
         self.assertNotIn("never included", json.dumps(result))
@@ -70,7 +71,7 @@ class BackupCleanupTests(unittest.TestCase):
                     return 0
 
                 audit = Mock()
-                result = run_cleanup(self.settings, audit, command=preview)
+                result = run_cleanup(self.settings, audit, command=preview, versioning=self.versioning)
                 self.assertEqual((result["status"], result["reason"]), (status, reason))
                 audit.assert_not_called()
 
@@ -82,7 +83,7 @@ class BackupCleanupTests(unittest.TestCase):
 
         audit = Mock(side_effect=GuardDenied("audit_unavailable", "fixture"))
         with self.assertRaises(GuardDenied):
-            run_cleanup(self.settings, audit, command=preview)
+            run_cleanup(self.settings, audit, command=preview, versioning=self.versioning)
 
     def test_does_not_apply_after_preview_deadline(self):
         now = 12
@@ -94,8 +95,15 @@ class BackupCleanupTests(unittest.TestCase):
             output.write_text(json.dumps(self.preview))
             return 0
 
-        result = run_cleanup(self.settings, Mock(), command=preview, clock=lambda: now)
+        result = run_cleanup(self.settings, Mock(), command=preview, versioning=self.versioning, clock=lambda: now)
         self.assertEqual(result["reason"], "deadline_reached")
+
+    def test_versioned_buckets_keep_objects_and_report_the_reason(self):
+        self.versioning.return_value = True
+        command = Mock()
+        result = run_cleanup(self.settings, Mock(), command=command, versioning=self.versioning)
+        self.assertEqual(result["reason"], "versioned_bucket")
+        command.assert_not_called()
 
     def test_requires_current_verified_dispatched_apply(self):
         with tempfile.TemporaryDirectory() as scratch:

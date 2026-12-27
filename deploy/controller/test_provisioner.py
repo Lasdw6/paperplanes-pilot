@@ -1399,11 +1399,11 @@ class ProvisionerTests(unittest.TestCase):
         statements = props["Policies"][0]["PolicyDocument"]["Statement"]
         actions = {action for entry in statements for action in
                    (entry["Action"] if isinstance(entry["Action"], list) else [entry["Action"]])}
-        self.assertEqual(actions, {"s3:ListBucket", "s3:GetObject", "s3:DeleteObject", "s3:PutObject"})
+        self.assertEqual(actions, {"s3:ListBucket", "s3:GetBucketVersioning", "s3:GetObject", "s3:DeleteObject", "s3:PutObject"})
         for statement in statements:
             self.assertEqual(statement["Condition"]["StringEquals"]["s3:ResourceAccount"], {"Ref": "AWS::AccountId"})
-        self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/*", json.dumps(statements[1]["Resource"]))
-        self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/coordination.json", json.dumps(statements[2]["Resource"]))
+        self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/*", json.dumps(statements[2]["Resource"]))
+        self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/coordination.json", json.dumps(statements[3]["Resource"]))
         self.assertNotIn("s3:DeleteObject", json.dumps(enabled["Resources"]["RuntimeBoundary"]))
         self.assertNotIn("BackupCleanupRole", json.dumps(enabled["Resources"]["ApplyRole"]))
 

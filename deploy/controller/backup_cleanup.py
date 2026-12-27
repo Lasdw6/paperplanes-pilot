@@ -48,7 +48,7 @@ def command(args, env, output, timeout):
         except subprocess.TimeoutExpired:
             process.terminate()
             try:
-                process.wait(timeout=5)
+                return process.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait()
@@ -63,7 +63,15 @@ def document(path):
     return json.loads(data)
 
 
-def run_cleanup(settings, preview_audit, *, command=command, clock=time.monotonic):
+def bucket_versioning(settings, env, timeout):
+    output = subprocess.run(["aws", "s3api", "get-bucket-versioning", "--bucket", settings["bucket"],
+                             "--expected-bucket-owner", settings["aws_account"], "--output", "json"],
+                            env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+    response = json.loads(output.stdout or b"{}")
+    return bool(response)
+
+
+def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_versioning, clock=time.monotonic):
     deadline = clock() + RUN_SECONDS
     event = {
         "status": "storage_error", "reason": "storage_unavailable",
@@ -82,7 +90,10 @@ def run_cleanup(settings, preview_audit, *, command=command, clock=time.monotoni
         }
         args = [str(BINARY), "backup-gc", "--retain-days", str(RETENTION_DAYS)]
         preview_path = scratch / "preview.json"
+        applying = False
         try:
+            if versioning(settings, env, min(30, max(0, deadline - clock()))):
+                return {**event, "status": "storage_error", "reason": "versioned_bucket"}
             if command(args, env, preview_path, max(0, deadline - clock())) != 0:
                 return event
             preview = document(preview_path)
@@ -101,6 +112,7 @@ def run_cleanup(settings, preview_audit, *, command=command, clock=time.monotoni
             if remaining < 1:
                 return {**event, "status": "time_limit", "reason": "deadline_reached"}
             result_path = scratch / "result.json"
+            applying = True
             code = command([*args, "--apply", "--host-id", settings["manager"], "--preview", str(preview_path),
                             "--lock-seconds", str(LOCK_SECONDS), "--max-run-seconds", str(remaining)],
                            env, result_path, deadline - clock())
@@ -113,10 +125,16 @@ def run_cleanup(settings, preview_audit, *, command=command, clock=time.monotoni
             return {**event, "status": status, "reason": reason,
                     **{key: totals(result[key]) for key in ("deleted", "remaining", "skipped")}}
         except subprocess.TimeoutExpired:
+            if applying:
+                return {**event, "status": "unconfirmed", "reason": "unconfirmed_delete"}
             return {**event, "status": "time_limit", "reason": "deadline_reached"}
+        except subprocess.CalledProcessError:
+            return event
         except GuardDenied:
             raise
         except (KeyError, ValueError, TypeError, AttributeError):
+            if applying:
+                return {**event, "status": "unconfirmed", "reason": "unconfirmed_delete"}
             return {**event, "status": "invalid_preview", "reason": "invalid_preview"}
         except OSError:
             return event

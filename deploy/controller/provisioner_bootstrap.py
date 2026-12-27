@@ -198,7 +198,8 @@ def configure_installation(config, bundle, pins, aws_home):
         if digest(data) != pins["backup_cleanup_binary_sha256"]:
             raise ValueError("the bundled cleanup binary differs from its release pin")
         atomic_write(LIB / "paperplanes-backup-cleanup", data, 0o700)
-        cleanup = {**backup, "role": config["backup_cleanup_role"], "manager": config["attempt"]}
+        cleanup = {**backup, "role": config["backup_cleanup_role"], "manager": config["attempt"],
+                   "aws_account": config["aws_account"]}
         backup["cleanup_manager"] = True
     document = {
         **({"backup_cleanup": cleanup} if cleanup else {}),

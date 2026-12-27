@@ -587,6 +587,7 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False):
             "IAM::Role", AssumeRolePolicyDocument=policy([allow_trust(getatt("ControllerRole", "Arn"))]),
             Policies=[{"PolicyName": "BackupCleanup", "PolicyDocument": policy([
                 allow("s3:ListBucket", bucket_arn, account | {"StringLike": {"s3:prefix": sub(namespace)}}),
+                allow("s3:GetBucketVersioning", bucket_arn, account),
                 allow(["s3:GetObject", "s3:DeleteObject"], object_arn, account),
                 allow("s3:PutObject", coordination_arn, account),
             ])}]), Condition="BackupsEnabled")
