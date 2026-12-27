@@ -2166,6 +2166,9 @@
         "gc_blocks_transfers": {
           "type": "boolean"
         },
+        "gc_unconfirmed_write": {
+          "type": "boolean"
+        },
         "oldest_registration": {
           "oneOf": [
             {

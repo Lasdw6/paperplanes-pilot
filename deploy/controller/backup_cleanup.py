@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -16,6 +17,7 @@ from fleet_host import Host, protected
 from guided_backup import PREFIX, RETENTION_DAYS
 
 BINARY = Path("/usr/local/lib/pilot/paperplanes-backup-cleanup")
+CACHE_DIRECTORY = STATE / "private" / "backup-cleanup-cache"
 RUN_SECONDS = 1800
 LOCK_SECONDS = 60
 PREVIEW_LIMIT = 128 * 1024 * 1024
@@ -121,11 +123,17 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
             "AWS_REGION": settings["region"], "AWS_DEFAULT_REGION": settings["region"], "AWS_RETRY_MODE": "standard",
             "PP_BACKUP_BUCKET": settings["bucket"], "PP_BACKUP_REGION": settings["region"],
             "PP_BACKUP_HOSTED_ACCOUNT": settings["account"], "PP_BACKUP_PREFIX": PREFIX, "PP_BACKUP_SSE": "aes256",
+            "PP_BACKUP_DATA_DIR": str(CACHE_DIRECTORY),
         }
         args = [str(BINARY), "backup-gc"]
         preview_path = scratch / "preview.json"
         applying = False
         try:
+            CACHE_DIRECTORY.mkdir(mode=0o700, exist_ok=True)
+            metadata = CACHE_DIRECTORY.lstat()
+            if not stat.S_ISDIR(metadata.st_mode) or (os.name == "posix" and (
+                    metadata.st_uid != os.geteuid() or metadata.st_mode & 0o077)):
+                raise OSError("backup cleanup cache must be a private directory")
             if versioning(settings, env, min(30, max(0, deadline - clock()))):
                 return {**event, "status": "storage_error", "reason": "versioned_bucket"}
             preview_args = [*args, "--retain-days", str(RETENTION_DAYS)]

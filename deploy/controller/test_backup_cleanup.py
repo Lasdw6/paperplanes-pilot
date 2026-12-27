@@ -1,5 +1,6 @@
 import hashlib
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +15,9 @@ from render_provisioner import download_cleanup_binary
 
 class BackupCleanupTests(unittest.TestCase):
     def setUp(self):
+        scratch = self.enterContext(tempfile.TemporaryDirectory())
+        self.cache = Path(scratch) / "persistent-cleanup-cache"
+        self.enterContext(patch("backup_cleanup.CACHE_DIRECTORY", self.cache))
         self.settings = {
             "bucket": "backup-fixture", "account": "test-account", "region": "us-east-2", "manager": "manager-fixture",
             "role": "arn:aws:iam::123456789012:role/backup-cleanup",
@@ -97,9 +101,14 @@ class BackupCleanupTests(unittest.TestCase):
         audit = Mock()
         for day in range(30):
             with self.subTest(day=day):
-                def daily(args, _env, output, _timeout):
+                def daily(args, env, output, _timeout):
                     self.assertNotIn("--override-preview-digest", args)
+                    self.assertEqual(Path(env["PP_BACKUP_DATA_DIR"]), self.cache)
                     if "--apply" not in args:
+                        marker = self.cache / "cache-fixture"
+                        if day == 0:
+                            marker.write_text("persistent", encoding="ascii")
+                        self.assertEqual(marker.read_text(encoding="ascii"), "persistent")
                         self.write_preview(output, observed_at_ms=86_400_000 * day)
                     else:
                         self.write_result(output, "complete", None, self.preview["totals"])
@@ -109,6 +118,15 @@ class BackupCleanupTests(unittest.TestCase):
                 self.assertEqual(result["status"], "complete")
                 self.assertEqual(result["deleted"], self.preview["totals"])
         self.assertEqual(audit.call_count, 30)
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX directory permissions")
+    def test_rejects_a_shared_cache_directory(self):
+        self.cache.mkdir()
+        self.cache.chmod(0o755)
+        command = Mock()
+        result = run_cleanup(self.settings, Mock(), command=command, versioning=self.versioning)
+        self.assertEqual((result["status"], result["reason"]), ("storage_error", "storage_unavailable"))
+        command.assert_not_called()
 
     def test_metadata_reader_does_not_decode_the_large_objects_array(self):
         self.preview["objects"] *= 2 * METADATA_LIMIT // len(json.dumps(self.preview["objects"]))
