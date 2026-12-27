@@ -3,6 +3,7 @@ import re
 
 RETENTION_DAYS = 7
 PREFIX = "paperplanes"
+CLEANUP_RUNTIME_COMMIT = "6370a465c2ab5d35224c3b16a968c8904ab3cad0"
 BUCKET_NAME = r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"
 CREATE_BUCKET = "create-backup-bucket"
 ACCOUNT_ID = r"[A-Za-z0-9_-]{1,128}"
@@ -16,4 +17,7 @@ def backup_settings(bucket, account, region):
 
 
 def review_backup(settings):
-    return {"bucket": settings["bucket"], "retention_days": RETENTION_DAYS} if settings else None
+    if settings:
+        return {"bucket": settings["bucket"], "retention_days": RETENTION_DAYS,
+                **({"cleanup_manager": True} if settings.get("cleanup_manager") else {})}
+    return None

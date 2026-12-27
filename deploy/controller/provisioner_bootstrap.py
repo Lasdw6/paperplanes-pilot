@@ -64,9 +64,10 @@ def install_controller_files(bundle):
     private_directory(LIB, 0o755)
     for name in ("aws_guard.py", "aws_transport.py", "bootstrap.py", "cleanup_inventory.py", "fleet_gate.py", "fleet_diagnostics.py",
                  "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py",
-                 "ssm_transport.py", "managed_dns.py", "guided_backup.py"):
+                 "ssm_transport.py", "managed_dns.py", "guided_backup.py", "backup_cleanup.py"):
         atomic_write(LIB / name, (bundle / name).read_bytes(), 0o755 if name == "fleet_host.py" else 0o644)
-    for name in ("pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot-controller-imds.service"):
+    for name in ("pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot-controller-imds.service",
+                 "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer"):
         atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
 
 
@@ -191,7 +192,16 @@ def configure_installation(config, bundle, pins, aws_home):
             raise ValueError("the pinned bundle does not support sandbox backups")
         from guided_backup import backup_settings
         backup = backup_settings(config["sandbox_backup_bucket"], config["console_account"], region)
+    cleanup = None
+    if backup and config.get("backup_cleanup_role"):
+        data = (bundle / "paperplanes-backup-cleanup").read_bytes()
+        if digest(data) != pins["backup_cleanup_binary_sha256"]:
+            raise ValueError("the bundled cleanup binary differs from its release pin")
+        atomic_write(LIB / "paperplanes-backup-cleanup", data, 0o700)
+        cleanup = {**backup, "role": config["backup_cleanup_role"], "manager": config["attempt"]}
+        backup["cleanup_manager"] = True
     document = {
+        **({"backup_cleanup": cleanup} if cleanup else {}),
         **({"release_signing_keys": pins["release_signing_keys"]} if "release_signing_keys" in pins else {}),
         "account_id": config["console_account"], "pilot_id": config["attempt"], "stack_arn": config["stack_arn"],
         "host_id": name, "profile_ref": pins["profile_ref"], "starter_profile": pins["starter_profile"],
@@ -227,6 +237,8 @@ def configure_installation(config, bundle, pins, aws_home):
         host_config["private_tls"] = {"certificate": str(certificate), "key": str(key), "trust_ca": config["gateway_ca"]}
     write_json(CONF / "fleet-gate.json", document)
     write_json(CONF / "fleet-host.json", host_config)
+    if cleanup:
+        atomic_write(CONF / "backup-cleanup-enabled", b"")
     manifest = aws_home / "installation.json"
     write_json(manifest, {"deployment": deployment})
     return document, host_config, manifest
@@ -292,6 +304,8 @@ def main():
         atomic_write(CONF / "fleet-enabled", b"", 0o644)
     run("systemctl", "daemon-reload")
     run("systemctl", "enable", "--now", "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot.service")
+    if (CONF / "backup-cleanup-enabled").is_file():
+        run("systemctl", "enable", "--now", "pilot-backup-cleanup.timer")
 
 
 if __name__ == "__main__":

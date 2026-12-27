@@ -1385,6 +1385,28 @@ class ProvisionerTests(unittest.TestCase):
                         .isdisjoint(iam["Plan"] | iam["Apply"] | iam["Host"] | iam["Bootstrap"]))
         self.assertNotIn("ec2:RunInstances", iam["Teardown"])
 
+    def test_cleanup_delete_access_is_confined_to_the_manager_maintenance_role(self):
+        args = policy_fixture, PINS | {"sandbox_backups": True}
+        artifact = "https://release.example/v2.tar.gz", "a" * 64, 12345
+        default = template(*args, *artifact)
+        self.assertNotIn("BackupCleanupRole", default["Resources"])
+        enabled = template(args[0], args[1] | {"backup_cleanup_binary_sha256": "b" * 64}, *artifact)
+        role = enabled["Resources"]["BackupCleanupRole"]
+        self.assertEqual(role["Condition"], "BackupsEnabled")
+        props = role["Properties"]
+        self.assertEqual(props["AssumeRolePolicyDocument"]["Statement"][0]["Principal"],
+                         {"AWS": {"Fn::GetAtt": ["ControllerRole", "Arn"]}})
+        statements = props["Policies"][0]["PolicyDocument"]["Statement"]
+        actions = {action for entry in statements for action in
+                   (entry["Action"] if isinstance(entry["Action"], list) else [entry["Action"]])}
+        self.assertEqual(actions, {"s3:ListBucket", "s3:GetObject", "s3:DeleteObject", "s3:PutObject"})
+        for statement in statements:
+            self.assertEqual(statement["Condition"]["StringEquals"]["s3:ResourceAccount"], {"Ref": "AWS::AccountId"})
+        self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/*", json.dumps(statements[1]["Resource"]))
+        self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/coordination.json", json.dumps(statements[2]["Resource"]))
+        self.assertNotIn("s3:DeleteObject", json.dumps(enabled["Resources"]["RuntimeBoundary"]))
+        self.assertNotIn("BackupCleanupRole", json.dumps(enabled["Resources"]["ApplyRole"]))
+
     def test_guided_backups_are_optional_retained_and_namespace_scoped(self):
         stack = template(policy_fixture, PINS | {"sandbox_backups": True}, "https://release.example/v2.tar.gz", "a" * 64, 12345)
         self.assertEqual(stack["Parameters"]["SandboxBackups"]["Default"], "off")
