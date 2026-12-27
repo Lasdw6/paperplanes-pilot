@@ -207,14 +207,10 @@ class Host:
         return raw, None
 
     def api(self, action, context, *, timeout, **fields):
+        deadline = time.monotonic() + timeout
         url = urlsplit(self.config['gateway_url'])
         if url.scheme != 'https' or not url.hostname or url.username or url.path not in {'', '/'} or url.query or url.fragment:
             raise ValueError('expected an independently pinned gateway origin')
-        ca = self.config.get('gateway_ca')
-        tls = ssl.create_default_context(cafile=ca)
-        tls.minimum_version = ssl.TLSVersion.TLSv1_3
-        tls.load_cert_chain(self.config['controller_cert'], self.config['controller_key'])
-        opener = build_opener(NoRedirects(), ProxyHandler({}), HTTPSHandler(context=tls))
         body = {key: context[key] for key in ('operation_id', 'manifest_sha256', 'instance_id')}
         request = Request(url.geturl().rstrip('/') + '/v0/fleet/host', method='POST',
                           data=json.dumps(dict(body, action=action, **fields)).encode(),
@@ -223,7 +219,14 @@ class Host:
 
         def exchange():
             try:
-                with opener.open(request, timeout=min(8, timeout)) as response:
+                tls = ssl.create_default_context(cafile=self.config.get('gateway_ca'))
+                tls.minimum_version = ssl.TLSVersion.TLSv1_3
+                tls.load_cert_chain(self.config['controller_cert'], self.config['controller_key'])
+                opener = build_opener(NoRedirects(), ProxyHandler({}), HTTPSHandler(context=tls))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('Console request deadline exceeded')
+                with opener.open(request, timeout=min(8, remaining)) as response:
                     result.set_result(json.loads(response.read(16_385)))
             except HTTPError as error:
                 error.close()
@@ -234,7 +237,10 @@ class Host:
         # The socket timeout only limits inactivity. Bound DNS and the entire
         # response as well, so a stalled request cannot consume the retry window.
         Thread(target=exchange, daemon=True).start()
-        return result.result(timeout=timeout)
+        response = result.result(timeout=max(0, deadline - time.monotonic()))
+        if time.monotonic() >= deadline:
+            raise TimeoutError('Console request deadline exceeded')
+        return response
 
     def console_request(self, action, context, *, deadline=None, conflict_seconds=160, wait_for_verified=False, **fields):
         if deadline is None:
@@ -242,44 +248,59 @@ class Host:
         conflict_deadline = None
         backoff = 2
         failure = TimeoutError('Console could not be reached')
-        while (now := time.monotonic()) < deadline:
-            if conflict_deadline is not None and now >= conflict_deadline:
-                break
-            minimum_wait = 0
-            try:
-                # Replay the same operation binding and proofs after a lost response.
-                response = self.api(action, context, timeout=min(10, deadline - now), **fields)
-            except HTTPError as error:
-                if error.code == 409 and conflict_seconds:
-                    if conflict_deadline is None:
-                        conflict_deadline = time.monotonic() + conflict_seconds
-                    failure = error
-                elif error.code in CONSOLE_RETRYABLE_STATUS:
+        retry_cause = None
+        outcome = 'giving_up'
+        try:
+            while (now := time.monotonic()) < deadline:
+                if conflict_deadline is not None and now >= conflict_deadline:
+                    break
+                minimum_wait = 0
+                try:
+                    # Replay the same operation binding and proofs after a lost response.
+                    response = self.api(action, context, timeout=min(10, deadline - now), **fields)
+                except HTTPError as error:
+                    if error.code == 409 and conflict_seconds:
+                        if conflict_deadline is None:
+                            conflict_deadline = time.monotonic() + conflict_seconds
+                        failure = error
+                    elif error.code in CONSOLE_RETRYABLE_STATUS:
+                        conflict_deadline = None
+                        failure = TimeoutError('Console could not be reached')
+                    else:
+                        raise
+                    cause = f'HTTP {error.code}'
+                    if error.headers:
+                        minimum_wait = min(60, retry_after(error.headers.get('Retry-After')))
+                except (URLError, ConnectionError, TimeoutError, IncompleteRead, ssl.SSLEOFError, json.JSONDecodeError) as error:
+                    reason = error.reason if isinstance(error, URLError) else error
+                    if isinstance(reason, ssl.SSLError) and not isinstance(reason, ssl.SSLEOFError):
+                        raise
                     conflict_deadline = None
                     failure = TimeoutError('Console could not be reached')
+                    cause = type(error).__name__
                 else:
-                    raise
-                minimum_wait = retry_after(error.headers.get('Retry-After')) if error.headers else 0
-            except (URLError, ConnectionError, TimeoutError, IncompleteRead, ssl.SSLEOFError, json.JSONDecodeError) as error:
-                reason = error.reason if isinstance(error, URLError) else error
-                if isinstance(reason, ssl.SSLError) and not isinstance(reason, ssl.SSLEOFError):
-                    raise
-                conflict_deadline = None
-                failure = TimeoutError('Console could not be reached')
-            else:
-                failure = TimeoutError('host did not reach the required state')
-                if time.monotonic() >= deadline:
-                    break
-                if not wait_for_verified or response['verified'] is not False:
-                    return response
-                conflict_deadline = None
+                    failure = TimeoutError('host did not reach the required state')
+                    if time.monotonic() >= deadline:
+                        break
+                    if not wait_for_verified or response['verified'] is not False:
+                        outcome = 'recovered'
+                        return response
+                    conflict_deadline = None
+                    cause = 'not verified'
 
-            retry_deadline = min(deadline, conflict_deadline) if conflict_deadline is not None else deadline
-            remaining = retry_deadline - time.monotonic()
-            if remaining > 0:
-                time.sleep(min(remaining, max(minimum_wait, backoff * random.uniform(0.8, 1.2))))
-            backoff = min(10, backoff * 2)
-        raise failure
+                retry_deadline = min(deadline, conflict_deadline) if conflict_deadline is not None else deadline
+                remaining = retry_deadline - time.monotonic()
+                if remaining > 0:
+                    retry_cause = retry_cause or cause
+                    time.sleep(min(remaining, max(minimum_wait, backoff * random.uniform(0.8, 1.2))))
+                backoff = min(10, backoff * 2)
+            raise failure
+        finally:
+            if retry_cause is not None:
+                syslog.openlog('paperplanes-fleet-host')
+                syslog.syslog(syslog.LOG_INFO, json.dumps({
+                    'event': 'console_retry', 'action': action, 'cause': retry_cause, 'outcome': outcome,
+                }))
 
     def ssm(self, instance_id, operation, seconds=120):
         parameters = json.dumps({'Operation': [operation]})
@@ -325,15 +346,24 @@ class Host:
                           context['instance_id'], context['operation_id'], str(revision), challenge])
 
     def confirm_activation(self, context, host_key):
-        slot = self.console_request('activation', context)
-        if slot.get('verified'):
-            return
-        challenge = slot.get('challenge')
-        if not challenge:
-            raise ValueError('activation challenge missing')
-        signed = self.remote(context['instance_id'], 'activation-sign', host_key,
-                             {'message': self.activation_message(context, challenge)})
-        self.console_request('activation', context, activation_signature=signed['signature'])
+        deadline = time.monotonic() + CONSOLE_RETRY_SECONDS
+        for attempt in range(2):
+            slot = self.console_request('activation', context, deadline=deadline,
+                                        conflict_seconds=0 if attempt else 160)
+            if slot.get('verified'):
+                return
+            challenge = slot.get('challenge')
+            if not challenge:
+                raise ValueError('activation challenge missing')
+            signed = self.remote(context['instance_id'], 'activation-sign', host_key,
+                                 {'message': self.activation_message(context, challenge)})
+            try:
+                self.console_request('activation', context, deadline=deadline, conflict_seconds=0,
+                                     activation_signature=signed['signature'])
+                return
+            except HTTPError as error:
+                if error.code != 409 or attempt:
+                    raise
 
     def retry(self, request, seconds=160):
         deadline = time.monotonic() + seconds

@@ -464,14 +464,14 @@ class ProvisionerTests(unittest.TestCase):
                 HTTPError(origin, 429, "", {"Retry-After": "7"}, None),
                 HTTPError(origin, 500, "", {}, None),
                 HTTPError(origin, 502, "", {}, None),
-                HTTPError(origin, 503, "", {}, None),
+                HTTPError(origin, 503, "", {"Retry-After": "3600"}, None),
                 HTTPError(origin, 504, "", {}, None),
                 response,
             ]
             with self.assertRaisesRegex(ValueError, "has not confirmed parent delegation clearance"):
                 console_teardown(origin, "fixture", "fixture", "installation")
             self.assertEqual(fetch.call_count, 7)
-            self.assertEqual([args.args[0] for args in pause.call_args_list], [2, 7, 8, 10, 10, 10])
+            self.assertEqual([args.args[0] for args in pause.call_args_list], [2, 7, 8, 10, 60, 10])
             self.assertIn("Retrying", stderr.getvalue())
             for status in (401, 403, 404):
                 fetch.reset_mock()

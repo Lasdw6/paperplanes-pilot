@@ -172,7 +172,7 @@ def read_console_status(open_response):
             message = f"Console teardown status is unavailable (HTTP {error.code})."
             if error.code == 401:
                 message += " Get a fresh AWS cleanup command in Servers and rerun with the same output path."
-            minimum_wait = retry_after(error.headers.get("Retry-After")) if error.headers else 0
+            minimum_wait = min(60, retry_after(error.headers.get("Retry-After"))) if error.headers else 0
             if error.code not in CONSOLE_RETRYABLE_STATUS:
                 raise ValueError(message) from None
         except (FutureTimeout, OSError, HTTPException) as error:

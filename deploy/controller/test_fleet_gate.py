@@ -344,6 +344,26 @@ class GateTests(unittest.TestCase):
             run.assert_called_once_with("/usr/bin/python3.12", "/controller/fleet_host.py", "preflight",
                                         str(manifest), timeout=900)
 
+    def test_bundled_teardown_fence_release_and_renew_use_configured_python(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            operation = Path(scratch)
+            fence = operation / "teardown-fence.json"
+            write(fence, {"destroy_started": False})
+            gate = Gate.__new__(Gate)
+            gate.config = {"bundled_module": True, "python": "/usr/bin/python3.12",
+                           "host_helper": "/controller/fleet_host.py"}
+            gate.runtime = Mock(return_value="destroyed")
+            with (patch("fleet_gate.threading", Thread=Thread) as threads,
+                  patch("fleet_gate.run") as run):
+                threads.Event.return_value.wait.side_effect = [False, True]
+                gate.release_teardown_fence(operation)
+                self.assertEqual(gate.runtime_with_fence_renew(operation, {}, "destroy"), "destroyed")
+            self.assertEqual(run.call_args_list, [
+                call("/usr/bin/python3.12", "/controller/fleet_host.py", "teardown-fence-release", str(fence), timeout=120),
+                call("/usr/bin/python3.12", "/controller/fleet_host.py", "teardown-fence-renew", str(fence), timeout=120),
+            ])
+            gate.runtime.assert_called_once_with({}, "destroy")
+
     def test_replacement_before_enrollment_uses_its_own_ssh_key_through_teardown(self):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)

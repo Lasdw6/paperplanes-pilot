@@ -5,11 +5,11 @@ import json
 import ssl
 import subprocess
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import unittest
 import uuid
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from unittest.mock import Mock, patch
 
 from fleet_gate import Gate, digest, read, write
@@ -152,24 +152,32 @@ class EnrollResumeTests(unittest.TestCase):
                 return 503, {}, {'Retry-After': '35'}
             if clock.seconds < 55:
                 return 503, {}, {'Retry-After': formatdate(clock.time() + 20, usegmt=True)}
+            if clock.seconds == 55:
+                return 503, {}, {'Retry-After': '3600'}
             status = next(transient, 200)
             return status, {'recorded': True}, {}
 
         with tempfile.TemporaryDirectory() as scratch:
             host, handoff = self._host(scratch, {})
-            with self._console(scratch, host, respond) as (clock, requests):
+            with (self._console(scratch, host, respond) as (clock, requests),
+                  patch('fleet_host.syslog.syslog') as log):
                 host.wait_for_launch_evidence(self._context(handoff))
-            self.assertEqual([when for when, _ in requests[:3]], [0, 35, 55])
-            self.assertEqual(len(requests), 7)
-            self.assertGreater(clock.seconds, 55)
+            self.assertEqual([when for when, _ in requests[:4]], [0, 35, 55, 115])
+            self.assertEqual(len(requests), 8)
+            self.assertGreater(clock.seconds, 115)
+            log.assert_called_once()
+            self.assertEqual(json.loads(log.call_args.args[1]),
+                             {'event': 'console_retry', 'action': 'record-deployment',
+                              'cause': 'HTTP 503', 'outcome': 'recovered'})
 
     def test_launch_registration_stops_on_refusal_or_overall_deadline(self):
         for status, elapsed in [(403, 0), (409, 30), (503, 780)]:
             with self.subTest(status=status), tempfile.TemporaryDirectory() as scratch:
                 host, handoff = self._host(scratch, {})
                 payload = {'error': 'No matching approved fleet operation.'} if status == 409 else {}
-                headers = {'Retry-After': '900'} if status == 503 else {}
-                with self._console(scratch, host, lambda *_: (status, payload, headers)) as (clock, requests):
+                headers = {'Retry-After': '3600'} if status == 503 else {}
+                with (self._console(scratch, host, lambda *_: (status, payload, headers)) as (clock, requests),
+                      patch('fleet_host.syslog.syslog') as log):
                     if status == 503:
                         with self.assertRaisesRegex(TimeoutError, 'Console could not be reached'):
                             host.wait_for_launch_evidence(self._context(handoff))
@@ -181,8 +189,129 @@ class EnrollResumeTests(unittest.TestCase):
                 if status == 409:
                     self.assertGreater(len(requests), 1)
                     self.assertLess(requests[-1][0], 30)
-                else:
+                elif status == 503:
+                    self.assertEqual([when for when, _ in requests], list(range(0, 780, 60)))
+                if status == 403:
                     self.assertEqual(len(requests), 1)
+                    log.assert_not_called()
+                else:
+                    log.assert_called_once()
+                    self.assertEqual(json.loads(log.call_args.args[1]),
+                                     {'event': 'console_retry', 'action': 'record-deployment',
+                                      'cause': f'HTTP {status}', 'outcome': 'giving_up'})
+
+    def test_launch_registration_gets_a_new_conflict_budget_after_an_outage(self):
+        statuses = iter([409, 409, 503, 409, 409, 200])
+        with tempfile.TemporaryDirectory() as scratch:
+            host, handoff = self._host(scratch, {})
+            with (self._console(scratch, host, lambda *_: (next(statuses), {'recorded': True},
+                                                          {'Retry-After': '10'})) as (_, requests),
+                  patch('fleet_host.random.uniform', return_value=1)):
+                host.wait_for_launch_evidence(self._context(handoff))
+            self.assertEqual([when for when, _ in requests], [0, 10, 20, 30, 40, 50])
+
+    def test_console_rejects_untrusted_certificates_without_retrying(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            host, handoff = self._host(scratch, {})
+            with self._console(scratch, host, lambda *_: (200, {'recorded': True}, {})) as (clock, requests):
+                host.config['gateway_ca'] = None
+                with self.assertRaises(URLError) as refusal:
+                    host.wait_for_launch_evidence(self._context(handoff))
+                self.assertIsInstance(refusal.exception.reason, ssl.SSLCertVerificationError)
+                self.assertEqual(clock.seconds, 0)
+                self.assertEqual(requests, [])
+
+    def test_console_refuses_redirects_without_retrying(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            host, handoff = self._host(scratch, {})
+            with self._console(scratch, host, lambda *_: (302, {}, {'Location': '/elsewhere'})) as (clock, requests):
+                with self.assertRaises(HTTPError) as refusal:
+                    host.wait_for_launch_evidence(self._context(handoff))
+                self.assertEqual(refusal.exception.code, 302)
+                self.assertEqual(clock.seconds, 0)
+                self.assertEqual(len(requests), 1)
+
+    def test_console_request_deadline_includes_reading_the_body(self):
+        release, finished = Event(), Event()
+
+        def read_body(_limit):
+            release.wait(2)
+            finished.set()
+            return b'{"verified": true}'
+
+        @contextmanager
+        def open_response(*args, **kwargs):
+            yield Mock(read=read_body)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            host, handoff = self._host(scratch, {})
+            with (self._console(scratch, host, lambda *_: (200, {}, {})),
+                  patch('fleet_host.build_opener') as opener):
+                opener.return_value.open.side_effect = open_response
+                try:
+                    with self.assertRaises(TimeoutError):
+                        host.api('status', self._context(handoff), timeout=0.25)
+                    self.assertFalse(finished.is_set())
+                finally:
+                    release.set()
+                self.assertTrue(finished.wait(2))
+
+    def test_drain_fails_immediately_on_conflict(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            host, handoff = self._host(scratch, {})
+            receipt = handoff.parent / 'receipt.json'
+            write(receipt, {'account_id': host.account, 'region': host.region, 'name': host.name,
+                            'instance_id': self._context(handoff)['instance_id']})
+            with self._console(scratch, host, lambda *_: (409, {}, {})) as (clock, requests):
+                with self.assertRaises(HTTPError) as refusal:
+                    host.drain(receipt)
+                self.assertEqual(refusal.exception.code, 409)
+                self.assertEqual(clock.seconds, 0)
+                self.assertEqual([body['action'] for _, body in requests], ['drain'])
+                host.remote.assert_not_called()
+
+    def test_teardown_console_retries_stop_at_160_seconds(self):
+        for revoke, action in ((True, 'revoke'), (False, 'revoked')):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as scratch:
+                host, handoff = self._host(scratch, {})
+                with self._console(scratch, host, lambda *_: (503, {}, {'Retry-After': '3600'})) as (clock, requests):
+                    with self.assertRaisesRegex(TimeoutError, 'Console could not be reached'):
+                        host.complete_teardown(self._context(handoff), revoke=revoke)
+                    self.assertEqual(clock.seconds, 160)
+                    self.assertEqual([(when, body['action']) for when, body in requests],
+                                     [(0, action), (60, action), (120, action)])
+                    self.assertTrue(host.cache.exists())
+
+    def test_activation_refreshes_a_conflicting_signature_once(self):
+        for final_status in (200, 409):
+            with self.subTest(final_status=final_status), tempfile.TemporaryDirectory() as scratch:
+                host, handoff = self._host(scratch, {})
+                del host.confirm_activation
+                context = self._context(handoff)
+                challenges = iter(['old-challenge', 'fresh-challenge'])
+                host.remote.side_effect = [{'signature': 'old-signature'}, {'signature': 'fresh-signature'}]
+
+                def respond(body, _clock):
+                    signature = body.get('activation_signature')
+                    if signature is None:
+                        return 200, {'challenge': next(challenges)}, {}
+                    if signature == 'old-signature':
+                        return 409, {}, {}
+                    return final_status, {'verified': True}, {}
+
+                with self._console(scratch, host, respond) as (clock, requests):
+                    if final_status == 200:
+                        host.confirm_activation(context, 'fixture-key')
+                    else:
+                        with self.assertRaises(HTTPError) as refusal:
+                            host.confirm_activation(context, 'fixture-key')
+                        self.assertEqual(refusal.exception.code, 409)
+                    self.assertEqual(clock.seconds, 0)
+                self.assertEqual([body.get('activation_signature') for _, body in requests],
+                                 [None, 'old-signature', None, 'fresh-signature'])
+                self.assertEqual([call.args[3]['message'] for call in host.remote.call_args_list],
+                                 [host.activation_message(context, challenge)
+                                  for challenge in ('old-challenge', 'fresh-challenge')])
 
     def test_enrollment_replays_committed_requests_after_response_loss(self):
         with tempfile.TemporaryDirectory() as scratch:
