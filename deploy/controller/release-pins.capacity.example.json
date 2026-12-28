@@ -1,18 +1,18 @@
 {
   "pilot_artifact": {
     "version": "v0.1.0-alpha.12",
-    "bytes": "FILL_EXACT_PUBLIC_PILOT_ARCHIVE_BYTE_COUNT",
-    "sha256": "FILL_PUBLIC_PILOT_ARCHIVE_SHA256"
+    "bytes": 7998815,
+    "sha256": "cb8fe28d727b7ac2ba6b1b793308edc3c0b0eb770c0719cbdd09b013c40aa8f0"
   },
   "deployment": {
     "pilot": {
       "tag": "v0.1.0-alpha.12",
-      "archive_sha256": "FILL_SAME_PUBLIC_PILOT_ARCHIVE_SHA256"
+      "archive_sha256": "cb8fe28d727b7ac2ba6b1b793308edc3c0b0eb770c0719cbdd09b013c40aa8f0"
     },
     "runtime": {
       "tag": "v0.1.0-alpha.24",
-      "commit": "FILL_PEELED_RUNTIME_TAG_COMMIT",
-      "checksums_sha256": "FILL_PUBLIC_RUNTIME_SHA256SUMS_FILE_SHA256"
+      "commit": "35a87feb5097699672c8fcf1c16f10b0471fbea8",
+      "checksums_sha256": "4da52a0983d21b8ef87e01d11e3847464a833f081c57c3a8dd67f635dc1026ad"
     }
   }
 }
