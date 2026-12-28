@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import json
 import os
@@ -10,8 +11,8 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from aws_guard import GuardDenied
-from backup_cleanup import EMPTY, finish_review, main, process_review, run_cleanup
-from backup_cleanup_review import ApprovalExpired, PURPOSE, Review, private_directory
+from backup_cleanup import EMPTY, expire_review, finish_review, main, process_review, run_cleanup, save_stop, saved_stop
+from backup_cleanup_review import ApprovalExpired, PURPOSE, Review, private_directory, review_lock
 from fleet_gate import write
 
 
@@ -384,6 +385,131 @@ class CleanupReviewTests(unittest.TestCase):
                 self.assertEqual(cleanup.call_count, attempts)
         self.assertEqual(request.call_args.kwargs["review"]["outcome"], "review_storage_unavailable")
         self.assertTrue(self.stop.is_file())
+
+    def test_console_with_an_unconfirmed_start_leaves_cleanup_paused(self):
+        decision, proof = self.proof()
+        state = self.review.save({**self.state, "phase": "approved", "proof": proof,
+                                  "decision_id": decision["decision_id"], "outcome": "approved"})
+        request = Mock(side_effect=[{"recorded": True, "start_unconfirmed": decision["decision_id"]}, {"recorded": True}])
+        cleanup = Mock()
+        process_review(self.review, state, request, self.note, self.settings, cleanup=cleanup, now=lambda: self.now)
+        cleanup.assert_not_called()
+        saved = self.review.load()
+        self.assertEqual((saved["phase"], saved["outcome"]), ("failed", "unconfirmed_delete"))
+        self.assertEqual(request.call_args.kwargs["review"]["phase"], "failed")
+        self.assertTrue(self.stop.is_file())
+
+    def test_console_expired_saved_approval_returns_to_review_without_launch(self):
+        decision, proof = self.proof()
+        state = self.review.save({**self.state, "phase": "approved", "proof": proof,
+                                  "decision_id": decision["decision_id"], "outcome": "approved"})
+        request = Mock(side_effect=[{"recorded": True, "approval_expired": decision["decision_id"]}, {"recorded": True}])
+        cleanup = Mock()
+        process_review(self.review, state, request, self.note, self.settings, cleanup=cleanup, now=lambda: self.now)
+        cleanup.assert_not_called()
+        saved = self.review.load()
+        self.assertEqual((saved["phase"], saved["outcome"]), ("awaiting_review", "approval_expired"))
+        self.assertNotIn("proof", saved)
+        self.assertEqual(request.call_args.kwargs["review"]["outcome"], "approval_expired")
+        self.assertTrue(self.stop.is_file())
+
+    def test_full_disk_stop_is_written_and_loaded_by_the_review_timer(self):
+        self.review.forget()
+        self.stop.unlink()
+        stopped = {"bucket": self.settings["bucket"], "account": self.settings["account"], "reason": self.reason}
+
+        def full_disk(path, value):
+            if path == self.stop:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            write(path, value)
+
+        with (patch.dict(os.environ, {"RUNTIME_DIRECTORY": str(self.root)}),
+              patch("backup_cleanup.write", side_effect=full_disk)):
+            save_stop(stopped)
+            self.assertFalse(self.stop.exists())
+            self.assertEqual(json.loads((self.root / "stop.json").read_text()), stopped)
+            self.assertEqual(saved_stop(), stopped)
+            self._check_stopped_preview_schedule([0], [1])
+
+    def test_main_backs_off_a_stopped_bucket_without_a_saved_preview(self):
+        self.review.forget()
+        with patch.dict(os.environ, {"RUNTIME_DIRECTORY": str(self.root)}):
+            self._check_stopped_preview_schedule([0, 59, 1, 119, 1], [1, 1, 2, 2, 3])
+
+    def _check_stopped_preview_schedule(self, elapsed, attempts):
+        gate = {"account_id": self.scope["account_id"], "host_id": self.scope["host_id"],
+                "passkeys": "/local/owner-passkeys", "backup_cleanup": self.settings}
+        context = {key: self.scope[key] for key in ("operation_id", "manifest_sha256", "instance_id")}
+
+        def respond(action, _context, **fields):
+            if action == "backup-cleanup-claim":
+                self.assertTrue(fields["recover_review"])
+                return {"lease_id": fields["lease_id"], "preview_only": True}
+            return {"recorded": True}
+
+        with (patch("backup_cleanup.REVIEW_DIRECTORY", self.directory), patch("backup_cleanup.protected", return_value=json.dumps(gate)),
+              patch("backup_cleanup.cleanup_scope", return_value=context), patch("backup_cleanup.AwsGuard"),
+              patch("backup_cleanup.Host") as host, patch("backup_cleanup.time.time", side_effect=lambda: self.now),
+              patch("backup_cleanup.run_cleanup", side_effect=OSError(errno.ENOSPC, "No space left on device")) as cleanup):
+            host.return_value.console_request.side_effect = respond
+            for seconds, count in zip(elapsed, attempts, strict=True):
+                self.now += seconds
+                main(review_only=True)
+                self.assertEqual(cleanup.call_count, count)
+            self.assertTrue(cleanup.call_args.kwargs["preview_only"])
+            self.assertEqual(host.return_value.console_request.call_args.kwargs["result"]["reason"], "review_storage_unavailable")
+
+    def test_expired_starts_remain_rejected_after_subsequent_expiry_and_restart(self):
+        first, first_proof = self.proof()
+        second, second_proof = self.proof()
+        request = Mock(return_value={"recorded": True})
+        expire_review(self.review, self.state, first["decision_id"], request)
+        expire_review(self.review, self.review.load(), second["decision_id"], request)
+
+        restarted = self.manager()
+        state = restarted.load()
+        for proof in (first_proof, second_proof):
+            with self.assertRaises(ValueError):
+                restarted.decision(state, proof, now=lambda: self.now)
+        self.verified.assert_not_called()
+        self.assertTrue(self.stop.exists())
+
+    def test_startup_removes_only_owned_scratch_without_following_links(self):
+        stale = self.root / "pilot-backup-cleanup-01234567"
+        stale.mkdir()
+        outside = self.root / "unrelated"
+        outside.mkdir()
+        (outside / "keep").write_text("still needed")
+        (stale / "link").symlink_to(outside, target_is_directory=True)
+        symlink = self.root / "pilot-backup-cleanup-12345678"
+        symlink.symlink_to(outside, target_is_directory=True)
+        neighboring = self.root / "pilot-backup-cleanup-custom-folder"
+        neighboring.mkdir()
+        stage = self.directory / "tmp01234567"
+        stage.write_bytes(b"unfinished preview copy")
+        linked_stage = self.directory / "tmp12345678"
+        linked_stage.symlink_to(outside / "keep")
+        unrelated = self.directory / "tmp-not-a-stage"
+        unrelated.touch()
+        gate = {"account_id": self.scope["account_id"], "host_id": self.scope["host_id"],
+                "passkeys": "/local/owner-passkeys", "backup_cleanup": self.settings}
+        context = {key: self.scope[key] for key in ("operation_id", "manifest_sha256", "instance_id")}
+        with (patch("backup_cleanup.REVIEW_DIRECTORY", self.directory), patch("backup_cleanup.protected", return_value=json.dumps(gate)),
+              patch("backup_cleanup.cleanup_scope", return_value=context), patch("backup_cleanup.AwsGuard"),
+              patch("backup_cleanup.Host")):
+            with review_lock(self.directory) as locked:
+                self.assertTrue(locked)
+                main()
+                self.assertTrue(stale.is_dir())
+                self.assertTrue(stage.is_file())
+            main()
+        self.assertFalse(stale.exists())
+        self.assertFalse(stage.exists())
+        self.assertTrue(linked_stage.is_symlink())
+        self.assertTrue(unrelated.is_file())
+        self.assertTrue(symlink.is_symlink())
+        self.assertTrue(neighboring.is_dir())
+        self.assertEqual((outside / "keep").read_text(), "still needed")
 
     def test_review_service_runs_for_a_stop_without_a_saved_preview(self):
         unit = (Path(__file__).parent / "pilot-backup-cleanup-review.service").read_text().splitlines()
