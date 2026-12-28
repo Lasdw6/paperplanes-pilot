@@ -178,7 +178,9 @@ binds the account and host to its enrollment. The runtime enforces limits and
 checks the approval against the current passkey pins when a persisted transition
 needs approval. Pilot probes for types on every inventory report and reconnects when
 support changes. It can use its last good catalog for up to 30 seconds after a
-failed read. A runtime without types uses the enrolled profiles.
+failed read. A runtime without types uses the enrolled profiles. Pilot uses those profiles
+until the first successful catalog read and retries an initial server error
+once after a short delay within the report budget.
 
 Call runtime.hosted.type_list with empty params on its own lane to reconcile
 after reconnecting. Pilot reads the local runtime and returns the current record
