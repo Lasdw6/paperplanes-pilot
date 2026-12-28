@@ -6,6 +6,7 @@ pub(crate) mod operations;
 mod schema;
 mod state;
 mod state_authorization;
+mod types;
 
 pub use enrollment::EnrollmentError;
 use enrollment::{Enrollment, verified_claims};
@@ -40,6 +41,7 @@ const AUTHORIZATION_CLOCK_SKEW: u64 = 5;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const CAPABILITIES: &[&str] = &[
+    pilot_link::TYPES_CAPABILITY,
     "hosted.lifecycle.v1",
     "hosted.inventory.v1",
     "hosted.disk-release.v1",
@@ -121,6 +123,7 @@ pub struct Hosted {
     security: AsyncMutex<()>,
     signer_ack: Mutex<Option<SignerAck>>,
     pub(crate) mutation: AsyncMutex<()>,
+    types: types::Types,
 }
 
 impl Hosted {
@@ -248,6 +251,7 @@ impl Hosted {
             security: AsyncMutex::new(()),
             signer_ack: Mutex::new(None),
             mutation: AsyncMutex::new(()),
+            types: types::Types::default(),
         })
     }
 
@@ -266,13 +270,15 @@ impl Hosted {
             host_id: &self.enrollment.host_id,
             runtime_revision: &REVISION,
             revocation_sequence: self.revocation_sequence().unwrap_or(0),
-            capabilities: if operations::signed_releases_enabled() {
-                CAPABILITIES
-            } else if operations::enabled() {
-                &CAPABILITIES[..CAPABILITIES.len() - 1]
-            } else {
-                &CAPABILITIES[..CAPABILITIES.len() - 2]
-            },
+            capabilities: &CAPABILITIES[usize::from(!self.types.supported())
+                ..CAPABILITIES.len()
+                    - if operations::signed_releases_enabled() {
+                        0
+                    } else if operations::enabled() {
+                        1
+                    } else {
+                        2
+                    }],
         }
     }
 
@@ -388,7 +394,8 @@ impl Hosted {
             .format(&time::format_description::well_known::Rfc3339)
             .expect("UTC timestamp");
         let ready = self.data_ready.load(Ordering::Acquire);
-        let healthy = runtime_healthy && ready;
+        let profiles = self.types.profiles(&self.enrollment.profiles);
+        let healthy = runtime_healthy && ready && profiles.is_some();
         let draining = self
             .state
             .lock()
@@ -404,7 +411,7 @@ impl Hosted {
             "observed_at": now,
             "incarnation": self.incarnation,
             "placement": self.enrollment.placement,
-            "profiles": self.enrollment.profiles,
+            "profiles": profiles.unwrap_or_default(),
             "endpoint": { "data_origin": self.enrollment.data_origin, "ready": ready },
             "health": if healthy { "ready" } else { "degraded" },
             "draining": draining,
@@ -598,13 +605,43 @@ impl Hosted {
             "type": request.kind, "session_epoch": request.session_epoch,
             "id": request.id, "op": op.as_str(), "params": params,
         });
+        if matches!(op, HostedOp::TypePut | HostedOp::TypeList) {
+            let budget = Budget::new(&Value::Null, received_ms, received_at, RPC_TIMEOUT);
+            let remaining = budget.remaining()?;
+            let schema = if op == HostedOp::TypePut {
+                "PilotPutRequest"
+            } else {
+                "PilotListRequest"
+            };
+            if request.signer_set_version.is_some() || !valid(schema, &wire) {
+                return Err((ErrorCode::InvalidParams, false));
+            }
+            audit_dispatch(None).map_err(|code| (code, false))?;
+            if op == HostedOp::TypePut {
+                return self.put_type(params, &budget, cancellation).await;
+            }
+            if cancellation.is_cancelled() {
+                return Err((ErrorCode::Cancelled, false));
+            }
+            return self.types.list(&self.runtime, remaining).await;
+        }
         if op == HostedOp::List
             && params["include_disk_released"] == true
             && let Some(params) = wire["params"].as_object_mut()
         {
             params.remove("include_disk_released");
         }
-        if !valid(&format!("{}.request", op.as_str()), &wire) {
+        let switches_revision =
+            op == HostedOp::SnapshotRestore && params["source"].get("profile_revision").is_some();
+        if switches_revision && !self.types.supported() {
+            return Err((ErrorCode::UnsupportedOp, false));
+        }
+        let schema = if switches_revision {
+            "PilotRestoreTypeRevisionRequest".into()
+        } else {
+            format!("{}.request", op.as_str())
+        };
+        if !valid(&schema, &wire) {
             return Err((ErrorCode::InvalidParams, false));
         }
         let mut body = if matches!(op, HostedOp::Delete | HostedOp::RevokeAccess) {
@@ -623,7 +660,11 @@ impl Hosted {
         }
         let is_restore = op == HostedOp::SnapshotRestore;
         if op == HostedOp::Create || is_restore {
-            self.check_profile(if is_restore { &body["create"] } else { &body })?;
+            self.check_profile(
+                if is_restore { &body["create"] } else { &body },
+                is_restore,
+                switches_revision,
+            )?;
             if !self.data_ready.load(Ordering::Acquire) {
                 return Err((ErrorCode::RuntimeUnavailable, false));
             }
@@ -772,10 +813,21 @@ impl Hosted {
             .find(|profile| profile["profile_id"] == id)
     }
 
-    fn check_profile(&self, body: &Value) -> Result<(), (ErrorCode, bool)> {
-        let profile = self
-            .profile(body["profile_id"].as_str().unwrap())
-            .ok_or((ErrorCode::Forbidden, false))?;
+    fn check_profile(
+        &self,
+        body: &Value,
+        restoring: bool,
+        switches_revision: bool,
+    ) -> Result<(), (ErrorCode, bool)> {
+        let id = body["profile_id"].as_str().unwrap();
+        let revision = body["profile_revision"].as_str().unwrap();
+        let profile = if switches_revision {
+            self.types
+                .current_for_restore(&self.enrollment.profiles, id, revision)?
+        } else {
+            self.types
+                .profile(&self.enrollment.profiles, id, revision, restoring)?
+        };
         if profile["profile_revision"] != body["profile_revision"]
             || !body["binding"]["customer_intent"].is_null()
             || body["binding"]["operations"]
@@ -805,6 +857,7 @@ impl Hosted {
 
     fn matches_result(&self, op: HostedOp, request: &Value, result: &Value) -> bool {
         match op {
+            HostedOp::TypePut | HostedOp::TypeList => false,
             HostedOp::Create | HostedOp::CreateStatus => {
                 result["attempt"] == request["attempt"]
                     && (result["state"] != "ready"
@@ -939,6 +992,7 @@ async fn forward(
         HostedOp::RevokeAccess => (Method::POST, "/hosted/v1/revocations", Lifecycle),
         HostedOp::Delete => (Method::POST, "/hosted/v1/sandboxes/delete", CustomerDelete),
         HostedOp::InstallSigners => (Method::PUT, "/hosted/v1/signer-set", TrustAdmin),
+        HostedOp::TypePut | HostedOp::TypeList => return Err((ErrorCode::UnsupportedOp, false)),
     };
     let extended = op == HostedOp::List && body["include_disk_released"] == true;
     let mut legacy_body;
@@ -985,7 +1039,10 @@ async fn forward(
             }
         }
     }
-    if !valid(&format!("{}.response", op.as_str()), &reply) {
+    let disk_size_mismatch = (op == HostedOp::CreateStatus
+        || (op == HostedOp::SnapshotRestore && body["source"].get("profile_revision").is_some()))
+        && valid("RestoreDiskSizeMismatchOutcome", &reply["result"]);
+    if !disk_size_mismatch && !valid(&format!("{}.response", op.as_str()), &reply) {
         return Err((ErrorCode::ResultUnavailable, true));
     }
     Ok(result)

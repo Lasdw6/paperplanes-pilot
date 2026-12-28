@@ -104,7 +104,8 @@ skew and data endpoint readiness. Host identity and enrolled origin come from
 authenticated enrollment. Any data_origin in a snapshot, delta or runtime
 result echoes that enrolled value. Reject a mismatch and exclude the host from
 placement pending operator reconciliation. Reports and RPCs cannot update the
-origin, trust pins or local profile contents. The console consumes this metadata
+origin, trust pins or installed profile files. The type operation adds sandbox types
+within the server limits. The console consumes this metadata
 without probing the advertised origin. Report periodically at an initial 10-second interval and
 exclude reports older than 30 seconds, disconnected hosts, and hosts with
 unsuitable policy, clock, health, capacity or endpoint status from placement.
@@ -167,6 +168,38 @@ history/inventory reconciliation. If history cannot be recovered, publish usage.
 with a bounded sequence and time interval and retain that interval as incomplete.
 Never infer a successful delete or billable duration from an absent event. Data
 access is independent of telemetry and quota messaging.
+
+## Sandbox types
+
+Pilot advertises hosted.types.v1 when the local runtime advertises sandbox_types
+and returns sandbox_types.restore_source_revision=true from its feature endpoint.
+Deliver runtime.hosted.type_put on its own lane with a 30-second budget. Pilot
+binds the account and host to its enrollment. The runtime enforces limits and
+checks the approval against the current passkey pins when a persisted transition
+needs approval. Pilot probes for types on every inventory report and reconnects when
+support changes. It can use its last good catalog for up to 30 seconds after a
+failed read. A runtime without types uses the enrolled profiles.
+
+Call runtime.hosted.type_list with empty params on its own lane to reconcile
+after reconnecting. Pilot reads the local runtime and returns the current record
+for each active or stopped type, sorted by type_id. Each row contains type_id,
+version, revision and active, plus baseline for the enrolled Agent when true.
+The response holds at most 201 rows. The runtime retains up to 200 spec revisions
+and can also have an explicit enrolled Agent baseline record.
+
+The hosted-types.schema.json file describes the operation and the local runtime
+API. The fixtures include canonical spec bytes, revisions and an approval challenge.
+Inventory overlays offered types on enrolled profiles. An unreachable runtime
+makes inventory degraded, and the enrolled profile remains the capacity probe.
+The installed Agent uses its enrolled revision for stop and offer.
+
+A client needs hosted.types.v1 and hosted.backup.v1 to restore a saved disk
+under the current settings of its type, even when the type is stopped. Set
+source.profile_revision in runtime.hosted.snapshot_restore to the saved revision
+and put the current revision in create.profile_revision. The source and target
+need the same type and disk size. The restore uses the current type for resource
+limits and internet access.
+
 
 ## Validate
 

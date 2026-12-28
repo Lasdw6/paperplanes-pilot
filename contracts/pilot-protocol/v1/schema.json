@@ -143,7 +143,8 @@
         "hosted.operations.v2",
         "hosted.operations.signed-releases.v1",
         "hosted.backup.v1",
-        "hosted.capacity.v1"
+        "hosted.capacity.v1",
+        "hosted.types.v1"
       ]
     },
     "Hello": {
