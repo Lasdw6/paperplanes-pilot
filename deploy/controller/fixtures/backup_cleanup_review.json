@@ -1,0 +1,11 @@
+{
+  "applying": {"phase": "applying", "outcome": "applying"},
+  "expired_after_ack": {"phase": "failed", "outcome": "approval_expired"},
+  "fresh_preview": {"phase": "awaiting_review", "reason": "fresh_preview"},
+  "last_live_snapshot": {"phase": "awaiting_review", "reason": "last_live_snapshot", "check_only": true},
+  "capture_failure": {"status": "storage_error", "reason": "review_storage_unavailable", "review_capture_failed": true},
+  "scan_timeout": {"status": "time_limit", "reason": "inventory_scan_timeout"},
+  "ready": {"status": "preview_ready", "reason": null},
+  "stored": {"snapshots": 5, "chunks": 4, "self_test_objects": 0, "bytes": 500},
+  "thresholds": ["more_than_half_of_snapshots", "more_than_half_of_bytes", "retention_policy_changed"]
+}

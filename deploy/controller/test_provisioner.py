@@ -1328,13 +1328,14 @@ class ProvisionerTests(unittest.TestCase):
             with patch.multiple(provisioner_bootstrap, LIB=library, UNITS=units, atomic_write=copy), \
                     patch.object(provisioner_bootstrap.os, "chown"):
                 provisioner_bootstrap.install_controller_files(bundle)
-            cleanup_service = (units / "pilot-backup-cleanup.service").read_text().splitlines()
-            self.assertIn("ReadWritePaths=/var/lib/paperplanes-fleet-ops/private", cleanup_service)
-            self.assertIn("TimeoutStopSec=45s", cleanup_service)
-            self.assertIn("Environment=TMPDIR=/var/lib/paperplanes-fleet-ops/private", cleanup_service)
-            self.assertIn("MemoryMax=384M", cleanup_service)
-            self.assertIn("MemorySwapMax=0", cleanup_service)
-            self.assertIn("OOMPolicy=continue", cleanup_service)
+            for unit in ("pilot-backup-cleanup.service", "pilot-backup-cleanup-review.service"):
+                cleanup_service = (units / unit).read_text().splitlines()
+                self.assertIn("ReadWritePaths=/var/lib/paperplanes-fleet-ops/private", cleanup_service)
+                self.assertIn("TimeoutStopSec=45s", cleanup_service)
+                self.assertIn("Environment=TMPDIR=/var/lib/paperplanes-fleet-ops/private", cleanup_service)
+                self.assertIn("MemoryMax=384M", cleanup_service)
+                self.assertIn("MemorySwapMax=0", cleanup_service)
+                self.assertIn("OOMPolicy=continue", cleanup_service)
             self.assertIn("OOMScoreAdjust=-500", (units / "pilot-fleet-gate.service").read_text().splitlines())
 
             subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
@@ -1347,7 +1348,7 @@ class ProvisionerTests(unittest.TestCase):
             config = root / "config.json"
             config.write_text("{}", encoding="utf-8")
             (root / "fleet-enabled").touch()
-            unit = call("systemctl", "enable", "--now", "pilot-backup-cleanup.timer")
+            unit = call("systemctl", "enable", "--now", "pilot-backup-cleanup.timer", "pilot-backup-cleanup-review.timer")
             with patch.object(provisioner_bootstrap, "CONF", root), patch.object(provisioner_bootstrap, "run") as run, \
                     patch.object(provisioner_bootstrap.pwd, "getpwnam"), patch.object(sys, "argv", ["bootstrap", str(config)]):
                 provisioner_bootstrap.main()
