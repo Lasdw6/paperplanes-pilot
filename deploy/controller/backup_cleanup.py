@@ -6,6 +6,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -19,6 +20,7 @@ from fleet_host import Host, protected
 from guided_backup import PREFIX, RETENTION_DAYS
 
 BINARY = Path("/usr/local/lib/pilot/paperplanes-backup-cleanup")
+SCRATCH_PREFIX = "pilot-backup-cleanup-"
 CACHE_DIRECTORY = STATE / "private" / "backup-cleanup-cache"
 BACKLOG_PATH = STATE / "private" / "backup-cleanup-backlog.json"
 STOP_PATH = STATE / "private" / "backup-cleanup-stop.json"
@@ -224,7 +226,7 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
     def capture_round(path, prefix, counts, reason, *, check_only, stored):
         capture(path, prefix, counts, reason, check_only=check_only or any(deleted.values()), stored=stored)
 
-    with tempfile.TemporaryDirectory(prefix="pilot-backup-cleanup-") as tmp:
+    with tempfile.TemporaryDirectory(prefix=SCRATCH_PREFIX) as tmp:
         scratch = Path(tmp)
         profile = scratch / "aws-config"
         profile.write_text("[default]\nrole_arn = " + settings["role"] + "\ncredential_source = Ec2InstanceMetadata\n",
@@ -393,6 +395,10 @@ def process_review(review, state, request, note, settings, *, cleanup=run_cleanu
     if state["phase"] in {"approved", "failed"} and response.get("approval_expired") == state["decision_id"]:
         publish_review(request, expire_review(review, state, state["decision_id"]))
         return
+    if state["phase"] == "approved" and response.get("start_unconfirmed") == state["decision_id"]:
+        failed = review.save({**state, "phase": "failed", "outcome": "unconfirmed_delete"})
+        publish_review(request, failed)
+        return
     if state["phase"] == "completed":
         if response.get("recorded"):
             finish_review(review, state)
@@ -500,6 +506,23 @@ def process_review(review, state, request, note, settings, *, cleanup=run_cleanu
         finish_review(review, complete)
 
 
+def remove_stale_scratch(root):
+    # The review lock excludes both cleanup units. Restrict removal to their temp directory names.
+    try:
+        directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if (entry.name.startswith(SCRATCH_PREFIX)
+                        and re.fullmatch(r"[a-z0-9_]{8}", entry.name[len(SCRATCH_PREFIX):])
+                        and entry.is_dir(follow_symlinks=False)):
+                    shutil.rmtree(entry.name, dir_fd=directory, ignore_errors=True)
+    finally:
+        os.close(directory)
+
+
 def main(*, review_only=False):
     gate = json.loads(protected("/etc/pilot/fleet-gate.json"))
     settings = gate.get("backup_cleanup")
@@ -520,6 +543,7 @@ def main(*, review_only=False):
     with review_lock(REVIEW_DIRECTORY) as locked:
         if not locked:
             return
+        remove_stale_scratch(REVIEW_DIRECTORY.parent)
         review = Review(REVIEW_DIRECTORY, scope, gate["passkeys"])
         stopped = saved_stop()
         if stopped and (stopped["account"], stopped["bucket"]) != (scope["account_id"], scope["bucket"]):
