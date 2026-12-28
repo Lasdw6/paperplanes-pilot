@@ -151,6 +151,12 @@ pub struct HostedRequest {
 }
 
 impl HostedRequest {
+    pub(crate) fn requires_type_capability(&self) -> bool {
+        self.op == HostedOp::SnapshotRestore
+            && serde_json::from_str::<Value>(self.params.get())
+                .is_ok_and(|params| params["source"].get("profile_revision").is_some())
+    }
+
     pub fn response(&self, outcome: HostedOutcome) -> Value {
         let mut response = json!({
             "type": "hosted.response",

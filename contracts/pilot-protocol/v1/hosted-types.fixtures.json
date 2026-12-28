@@ -340,5 +340,167 @@
         "signature": "qabKqABKBXq35vhng5yaG8GlvGZML9CXQpg30gxXmPrF6xB115ysuDa_Zn0FSA2Gh2pIct7ogogRXoAUwE0QAA"
       }
     }
+  },
+  "restore_under_current": {
+    "saved_type": {
+      "account_id": "test-account",
+      "host_id": "test-host",
+      "type_id": "browser",
+      "version": 4,
+      "revision": "sha256-bbb89befa0175f1a8b74deac5eb242bd90640fa9d5038fa73044d8bcfd663bce",
+      "spec": {
+        "base": "agent",
+        "internet": "open",
+        "lease": {
+          "default_seconds": 3600,
+          "maximum_seconds": 86400
+        },
+        "max_per_server": null,
+        "resources": {
+          "disk_mb": 8192,
+          "memory_mb": 2048,
+          "shm_mb": 256,
+          "vcpu": 2
+        },
+        "schema": "sandbox-type-spec/v1"
+      },
+      "active": true,
+      "retain_only": false,
+      "approval": {
+        "manifest": "{\"account_id\":\"test-account\",\"approved_at_ms\":0,\"format\":\"paperplanes.sandbox-type-internet.v1\",\"internet\":\"open\",\"type_id\":\"browser\",\"version\":4}",
+        "assertion": {
+          "credential_id": "c2FuZGJveC10eXBlLXRlc3Qtb3duZXI",
+          "authenticator_data": "o1L2SpwQNK1zqUq99kJ8nEmTFhI1JSGh2BtyJa-_r6UFAAAAAQ",
+          "client_data_json": "eyJjaGFsbGVuZ2UiOiJ3WGZaTWZVeGk4Szc3ME1vcXJSd1M2elVhbUx0bHBwQmF4Z1dfZHBUcVFNIiwib3JpZ2luIjoiaHR0cHM6Ly9jb25zb2xlLmV4YW1wbGUudGVzdCIsInR5cGUiOiJ3ZWJhdXRobi5nZXQifQ",
+          "signature": "qabKqABKBXq35vhng5yaG8GlvGZML9CXQpg30gxXmPrF6xB115ysuDa_Zn0FSA2Gh2pIct7ogogRXoAUwE0QAA"
+        }
+      }
+    },
+    "current_stopped_type": {
+      "account_id": "test-account",
+      "host_id": "test-host",
+      "type_id": "browser",
+      "version": 5,
+      "revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c",
+      "spec": {
+        "base": "agent",
+        "internet": "blocked",
+        "lease": {
+          "default_seconds": 3600,
+          "maximum_seconds": 86400
+        },
+        "max_per_server": null,
+        "resources": {
+          "disk_mb": 8192,
+          "memory_mb": 2048,
+          "shm_mb": 256,
+          "vcpu": 2
+        },
+        "schema": "sandbox-type-spec/v1"
+      },
+      "active": false,
+      "retain_only": false
+    },
+    "runtime_request": {
+      "source": {
+        "snapshot_id": "00000000-0000-4000-8000-000000000010",
+        "sandbox_id": "00000000-0000-4000-8000-000000000011",
+        "profile_revision": "sha256-bbb89befa0175f1a8b74deac5eb242bd90640fa9d5038fa73044d8bcfd663bce"
+      },
+      "create": {
+        "attempt": {
+          "account_id": "test-account",
+          "host_id": "test-host",
+          "attempt_key": "restore-current-browser",
+          "operation_id": "restore-current-browser"
+        },
+        "budget": {
+          "deadline_ms": 1900000000000,
+          "remaining_ms": 30000
+        },
+        "profile_id": "browser",
+        "profile_revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c",
+        "metadata": {}
+      }
+    },
+    "pilot_request": {
+      "type": "hosted.request",
+      "session_epoch": 1,
+      "id": "restore-current-browser",
+      "op": "runtime.hosted.snapshot_restore",
+      "params": {
+        "source": {
+          "snapshot_id": "00000000-0000-4000-8000-000000000010",
+          "sandbox_id": "00000000-0000-4000-8000-000000000011",
+          "profile_revision": "sha256-bbb89befa0175f1a8b74deac5eb242bd90640fa9d5038fa73044d8bcfd663bce"
+        },
+        "create": {
+          "attempt": {
+            "account_id": "test-account",
+            "host_id": "test-host",
+            "attempt_key": "restore-current-browser",
+            "operation_id": "restore-current-browser"
+          },
+          "budget": {
+            "deadline_ms": 1900000000000,
+            "remaining_ms": 30000
+          },
+          "profile_id": "browser",
+          "profile_revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c",
+          "metadata": {}
+        }
+      }
+    },
+    "disk_mismatch_runtime_result": {
+      "state": "failed",
+      "attempt": {
+        "account_id": "test-account",
+        "host_id": "test-host",
+        "attempt_key": "restore-current-browser",
+        "operation_id": "restore-current-browser"
+      },
+      "reason": "restore_disk_size_mismatch",
+      "released_at": "2026-12-27T20:00:00Z"
+    },
+    "disk_mismatch_pilot_response": {
+      "type": "hosted.response",
+      "session_epoch": 1,
+      "id": "restore-current-browser",
+      "op": "runtime.hosted.snapshot_restore",
+      "status": "ok",
+      "result": {
+        "state": "failed",
+        "attempt": {
+          "account_id": "test-account",
+          "host_id": "test-host",
+          "attempt_key": "restore-current-browser",
+          "operation_id": "restore-current-browser"
+        },
+        "reason": "restore_disk_size_mismatch",
+        "released_at": "2026-12-27T20:00:00Z"
+      }
+    }
+  },
+  "features": {
+    "complete": {
+      "capabilities": [
+        "backup_self_test",
+        "sandbox_types"
+      ],
+      "sandbox_types": {
+        "restore_source_revision": true
+      }
+    },
+    "without_revision_restore": {
+      "capabilities": [
+        "backup_self_test",
+        "sandbox_types"
+      ]
+    },
+    "before_types": {
+      "capabilities": [
+        "backup_self_test"
+      ]
+    }
   }
 }

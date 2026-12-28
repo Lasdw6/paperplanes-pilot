@@ -620,7 +620,17 @@ impl Hosted {
         {
             params.remove("include_disk_released");
         }
-        if !valid(&format!("{}.request", op.as_str()), &wire) {
+        let switches_revision =
+            op == HostedOp::SnapshotRestore && params["source"].get("profile_revision").is_some();
+        if switches_revision && !self.types.supported() {
+            return Err((ErrorCode::UnsupportedOp, false));
+        }
+        let schema = if switches_revision {
+            "PilotRestoreTypeRevisionRequest".into()
+        } else {
+            format!("{}.request", op.as_str())
+        };
+        if !valid(&schema, &wire) {
             return Err((ErrorCode::InvalidParams, false));
         }
         let mut body = if matches!(op, HostedOp::Delete | HostedOp::RevokeAccess) {
@@ -639,7 +649,11 @@ impl Hosted {
         }
         let is_restore = op == HostedOp::SnapshotRestore;
         if op == HostedOp::Create || is_restore {
-            self.check_profile(if is_restore { &body["create"] } else { &body }, is_restore)?;
+            self.check_profile(
+                if is_restore { &body["create"] } else { &body },
+                is_restore,
+                switches_revision,
+            )?;
             if !self.data_ready.load(Ordering::Acquire) {
                 return Err((ErrorCode::RuntimeUnavailable, false));
             }
@@ -788,13 +802,21 @@ impl Hosted {
             .find(|profile| profile["profile_id"] == id)
     }
 
-    fn check_profile(&self, body: &Value, restoring: bool) -> Result<(), (ErrorCode, bool)> {
-        let profile = self.types.profile(
-            &self.enrollment.profiles,
-            body["profile_id"].as_str().unwrap(),
-            body["profile_revision"].as_str().unwrap(),
-            restoring,
-        )?;
+    fn check_profile(
+        &self,
+        body: &Value,
+        restoring: bool,
+        switches_revision: bool,
+    ) -> Result<(), (ErrorCode, bool)> {
+        let id = body["profile_id"].as_str().unwrap();
+        let revision = body["profile_revision"].as_str().unwrap();
+        let profile = if switches_revision {
+            self.types
+                .current_for_restore(&self.enrollment.profiles, id, revision)?
+        } else {
+            self.types
+                .profile(&self.enrollment.profiles, id, revision, restoring)?
+        };
         if profile["profile_revision"] != body["profile_revision"]
             || !body["binding"]["customer_intent"].is_null()
             || body["binding"]["operations"]
@@ -1006,7 +1028,10 @@ async fn forward(
             }
         }
     }
-    if !valid(&format!("{}.response", op.as_str()), &reply) {
+    let disk_size_mismatch = (op == HostedOp::CreateStatus
+        || (op == HostedOp::SnapshotRestore && body["source"].get("profile_revision").is_some()))
+        && valid("RestoreDiskSizeMismatchOutcome", &reply["result"]);
+    if !disk_size_mismatch && !valid(&format!("{}.response", op.as_str()), &reply) {
         return Err((ErrorCode::ResultUnavailable, true));
     }
     Ok(result)

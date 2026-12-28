@@ -752,6 +752,131 @@
           "additionalProperties": false
         }
       ]
+    },
+    "RuntimeRestoreTypeRevision": {
+      "type": "object",
+      "required": [
+        "create",
+        "source"
+      ],
+      "properties": {
+        "create": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Create"
+        },
+        "source": {
+          "type": "object",
+          "required": [
+            "snapshot_id",
+            "sandbox_id",
+            "profile_revision"
+          ],
+          "properties": {
+            "snapshot_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "sandbox_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "profile_revision": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$",
+              "description": "The exact saved revision. Its presence explicitly selects a disk restore under the current create.profile_revision of the same type. Both revisions must belong to the same type and the target must be current. Stopped types may be restored. V1 requires a matching disk size."
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "PilotRestoreTypeRevisionRequest": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "params"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.request"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "op": {
+          "const": "runtime.hosted.snapshot_restore"
+        },
+        "params": {
+          "$ref": "#/$defs/RuntimeRestoreTypeRevision"
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuntimeTypeFeatures": {
+      "description": "Pilot offers hosted.types.v1 only when the runtime confirms both type endpoints and explicit restore under the current revision. A Console session uses the existing hosted.backup.v1 capability for the snapshot restore operation.",
+      "type": "object",
+      "required": [
+        "capabilities",
+        "sandbox_types"
+      ],
+      "properties": {
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "contains": {
+            "const": "sandbox_types"
+          }
+        },
+        "sandbox_types": {
+          "type": "object",
+          "required": [
+            "restore_source_revision"
+          ],
+          "properties": {
+            "restore_source_revision": {
+              "const": true
+            }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "RestoreDiskSizeMismatchOutcome": {
+      "description": "Stable create failure returned by an explicit revision-changing restore. The source backup is unchanged and the restore has allocated no VM, disk or lease.",
+      "type": "object",
+      "required": [
+        "state",
+        "attempt",
+        "reason"
+      ],
+      "properties": {
+        "state": {
+          "const": "failed"
+        },
+        "attempt": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Attempt"
+        },
+        "reason": {
+          "const": "restore_disk_size_mismatch"
+        },
+        "released_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "additionalProperties": false
     }
   }
 }

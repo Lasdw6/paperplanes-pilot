@@ -171,8 +171,9 @@ access is independent of telemetry and quota messaging.
 
 ## Sandbox types
 
-Pilot advertises the hosted.types.v1 capability when the local runtime advertises
-sandbox_types. Deliver runtime.hosted.type_put on the control lane with a 30-second
+Pilot advertises hosted.types.v1 when the local runtime advertises sandbox_types
+and returns sandbox_types.restore_source_revision=true from its feature endpoint.
+Deliver runtime.hosted.type_put on the control lane with a 30-second
 budget. Pilot binds the account and host to its own enrollment and validates the
 owner assertion with the local host-operation passkey pins. The runtime enforces
 limits and checks approval against the persisted internet setting before committing.
@@ -182,6 +183,13 @@ API. The fixtures include canonical spec bytes, revisions and an approval challe
 Inventory overlays offered types on enrolled profiles. An unreachable runtime
 makes inventory degraded, and the enrolled profile remains the capacity probe.
 The installed Agent uses its enrolled revision for stop and offer.
+
+A client needs hosted.types.v1 and hosted.backup.v1 to restore a saved disk
+under the current settings of its type, even when the type is stopped. Set
+source.profile_revision in runtime.hosted.snapshot_restore to the saved revision
+and put the current revision in create.profile_revision. The source and target
+need the same type and disk size. The restore uses the current type for resource
+limits and internet access.
 
 
 ## Validate

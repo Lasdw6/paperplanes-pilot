@@ -1024,7 +1024,10 @@ impl HostedSession {
                     return Err(ConnectionError::Message);
                 }
                 let lane = request.op.lane();
-                let denial = if !self.supports(request.op) {
+                let denial = if !self.supports(request.op)
+                    || (request.requires_type_capability()
+                        && !self.has_capability(TYPES_CAPABILITY))
+                {
                     Some(ErrorCode::UnsupportedOp)
                 } else if self.busy[lane] || (lane >= 2 && (!self.reconciled || self.busy[1])) {
                     Some(ErrorCode::Busy)
