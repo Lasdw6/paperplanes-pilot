@@ -308,6 +308,11 @@ pub trait Handler: Sync {
         cancellation: &Cancellation,
     ) -> Result<Response, HandlerError>;
     fn busy(&self, received: Received) -> Response;
+
+    // The v0 peer acknowledged a message sent after the approved assessment.
+    fn approved_report_delivered(&self) -> Result<(), HandlerError> {
+        Ok(())
+    }
     fn ingress(&self, counts: IngressCounts, closed: bool) -> Result<(), HandlerError>;
 
     async fn prepare_hosted_session(&self) {}
@@ -1108,6 +1113,8 @@ async fn session<'a>(
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut ingress_tick = interval_at(Instant::now() + INGRESS_WINDOW, INGRESS_WINDOW);
     ingress_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut approved_response = None;
+    let mut approval_heartbeat = None;
     let mut next_seq = 0_u32;
     let mut heartbeat = None;
     let health = hosted
@@ -1148,6 +1155,9 @@ async fn session<'a>(
                         }
                     }
                     heartbeat = Some((next_seq, Instant::now()));
+                    if approved_response.is_some() {
+                        approval_heartbeat = Some(next_seq);
+                    }
                     next_seq = next_seq.wrapping_add(1);
                 }
                 tick.reset_after(fleet_heartbeat.interval(Instant::now()));
@@ -1213,6 +1223,17 @@ async fn session<'a>(
                         }
                         match serde_json::from_str(&text).map_err(|_| ConnectionError::Message)? {
                         FromConsole::Request { request } => {
+                            if approved_response.as_ref().is_some_and(|sent_id|
+                                serde_json::from_str::<pilot_proto::Request>(request.get())
+                                    .is_ok_and(|next| next.op == "pilot.host.assess"
+                                        && &next.id != sent_id
+                                        && next.deadline_ms > unix_ms()
+                                        && pilot_proto::Params::parse(pilot_proto::Op::HostAssess, &next.params).is_ok()))
+                            {
+                                handler.approved_report_delivered()?;
+                                approved_response = None;
+                                approval_heartbeat = None;
+                            }
                             let received = Received { request, unix_ms: unix_ms(), instant: StdInstant::now() };
                             if pending.legacy.is_some() {
                                 ingress.counts.busy += 1;
@@ -1225,6 +1246,11 @@ async fn session<'a>(
                         FromConsole::HeartbeatAck { seq } => {
                             if heartbeat.is_some_and(|(pending, _)| pending == seq) {
                                 heartbeat = None;
+                                if approval_heartbeat == Some(seq) {
+                                    handler.approved_report_delivered()?;
+                                    approved_response = None;
+                                    approval_heartbeat = None;
+                                }
                             }
                         }
                         FromConsole::CertRenewalResponse { request_id, cert_chain_pem } => {
@@ -1253,7 +1279,13 @@ async fn session<'a>(
                 pending.legacy = None;
                 let response = response?;
                 ingress.record_response(&response);
+                let approved_id = matches!(response.outcome, pilot_proto::Outcome::ApprovedReport { .. })
+                    .then(|| response.id.clone()).flatten();
                 send(socket, FromPilot::Response { response }).await?;
+                if approved_id.is_some() {
+                    approved_response = approved_id;
+                }
+
             }
             Some((lane, response)) = pending.hosted.next(), if !pending.hosted.is_empty() => {
                 let session = hosted.as_mut().expect("hosted request");

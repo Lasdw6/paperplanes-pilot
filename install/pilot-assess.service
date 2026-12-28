@@ -1,0 +1,34 @@
+
+[Unit]
+Description=Paperplanes read-only Pilot
+Wants=network-online.target
+After=network-online.target pilot-assess-collector.socket
+Requires=pilot-assess-collector.socket
+
+[Service]
+Type=simple
+User=pilot
+Group=pilot
+ExecStart=/usr/local/bin/pilot run --assess-only
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+Environment=TOKIO_WORKER_THREADS=2
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pilot-assess-state
+InaccessiblePaths=-/run/docker.sock -/run/podman/podman.sock -/run/containerd/containerd.sock -/run/dbus/system_bus_socket -/run/systemd/private
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -383,6 +383,7 @@ impl<R: Runtime> Pilot<R> {
                 json!({ "profiles": profiles })
             }
             (Op::PilotInfo, Params::Empty(_)) => json!({ "version": env!("CARGO_PKG_VERSION") }),
+            (Op::HostAssess, _) => return Err(ErrorCode::UnsupportedOp),
             _ => return Err(ErrorCode::Internal),
         };
         Ok(result)

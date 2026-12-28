@@ -1,0 +1,623 @@
+use super::{
+    CLAIM_RESULT_LIMIT, Enrollment, Error, Pending, REPORT_BYTES, Settings, invalid, json_bytes,
+    read_json,
+};
+use pilot_link::{Renewal, TlsError};
+use pilot_proto::Identity;
+use rustls::ClientConfig;
+use std::{
+    fs::{self, File},
+    io::{self, Read, Write},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, chown},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::Arc,
+};
+
+const STAGE: &str = "/var/lib/pilot-assess-install";
+const CONFIG: &str = "/var/lib/pilot-assess";
+const STATE: &str = "/var/lib/pilot-assess-state";
+const BIN: &str = "/usr/local/bin/pilot";
+pub(super) const SOCKET: &str = "/run/pilot-assess-trigger.sock";
+const SERVICE: &str = "pilot-assess.service";
+const COLLECTOR_SOCKET: &str = "pilot-assess-collector.socket";
+const COLLECTOR: &str = "pilot-assess-collector@.service";
+
+const UNITS: [(&str, &str); 3] = [
+    (
+        SERVICE,
+        include_str!("../../../../install/pilot-assess.service"),
+    ),
+    (
+        COLLECTOR_SOCKET,
+        include_str!("../../../../install/pilot-assess-collector.socket"),
+    ),
+    (
+        COLLECTOR,
+        include_str!("../../../../install/pilot-assess-collector@.service"),
+    ),
+];
+
+pub(super) fn root() -> Result<(), Error> {
+    if !rustix::process::geteuid().is_root() {
+        return Err(Error::Message("Run this command with sudo."));
+    }
+    Ok(())
+}
+
+pub(super) fn lock() -> io::Result<File> {
+    let lock = File::open("/etc")?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    Ok(lock)
+}
+
+pub(super) fn config_path(name: &str) -> PathBuf {
+    Path::new(CONFIG).join(name)
+}
+
+pub(super) fn state_path(name: &str) -> PathBuf {
+    Path::new(STATE).join(name)
+}
+
+fn state_record() -> PathBuf {
+    Path::new(STAGE).join("state.json")
+}
+
+pub(super) fn load_pending() -> io::Result<Option<Pending>> {
+    if !safe_dir(Path::new(STAGE), 0, 0, 0o700)? {
+        return Ok(None);
+    }
+    match read_json(state_record(), 2 * REPORT_BYTES + 3 * CLAIM_RESULT_LIMIT) {
+        Ok(pending) => Ok(Some(pending)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn save_pending(pending: &Pending) -> io::Result<()> {
+    directory(Path::new(STAGE), 0, 0, 0o700)?;
+    let bytes = json_bytes(pending)?;
+    let path = Path::new(STAGE).join(".state.new");
+    remove_file(&path)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    fs::rename(&path, state_record())?;
+    File::open(STAGE)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn discard_pending() -> io::Result<()> {
+    remove_file(&state_record())?;
+    remove_file(&Path::new(STAGE).join(".state.new"))?;
+    remove_empty_dir(Path::new(STAGE))
+}
+
+pub(super) fn refuse_normal_install() -> Result<(), Error> {
+    for path in [
+        "/etc/pilot",
+        "/var/lib/pilot",
+        "/run/pilot",
+        "/usr/bin/pilot",
+        "/usr/local/sbin/pilot",
+        "/etc/systemd/system/pilot.service",
+        "/run/systemd/system/pilot.service",
+        "/usr/lib/systemd/system/pilot.service",
+        "/lib/systemd/system/pilot.service",
+    ] {
+        if exists(Path::new(path))? {
+            return Err(Error::Message(
+                "This host already has a normal or hosted Pilot. Its installation was left in place.",
+            ));
+        }
+    }
+    if systemctl_output(&["show", "--value", "--property=LoadState", "pilot.service"])
+        .is_ok_and(|output| matches!(output.trim(), "loaded" | "masked"))
+    {
+        return Err(Error::Message(
+            "This host already has a normal or hosted Pilot. Its installation was left in place.",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_empty() -> Result<(), Error> {
+    let paths = [
+        temporary_path(Path::new(BIN))?,
+        PathBuf::from(BIN),
+        PathBuf::from(CONFIG),
+        PathBuf::from(STATE),
+        PathBuf::from(SOCKET),
+    ]
+    .into_iter()
+    .chain(UNITS.iter().map(|(name, _)| unit(name)));
+    for path in paths {
+        if exists(&path)?
+            || (path.starts_with("/etc/systemd/system") && exists(&temporary_path(&path)?)?)
+        {
+            return Err(Error::Message(
+                "Pilot files or units already exist on this host. The existing installation was left in place.",
+            ));
+        }
+    }
+    if local_account()?.is_some() || local_group()?.is_some() {
+        return Err(Error::Message(
+            "The pilot user or group already exists. The existing account was left in place.",
+        ));
+    }
+    Ok(())
+}
+
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn safe_dir(path: &Path, uid: u32, gid: u32, mode: u32) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata)
+            if metadata.is_dir()
+                && metadata.uid() == uid
+                && metadata.gid() == gid
+                && metadata.mode() & 0o777 == mode =>
+        {
+            Ok(true)
+        }
+        Ok(_) => Err(io::Error::other(
+            "An installation directory has unexpected ownership or permissions.",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn directory(path: &Path, uid: u32, gid: u32, mode: u32) -> io::Result<()> {
+    let existing = match safe_dir(path, uid, gid, mode) {
+        Ok(value) => value,
+        Err(_)
+            if safe_dir(path, 0, 0, mode).unwrap_or(false)
+                && fs::read_dir(path)?.next().is_none() =>
+        {
+            chown(path, Some(uid), Some(gid))?;
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
+    if !existing {
+        fs::DirBuilder::new().mode(mode).create(path)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        chown(path, Some(uid), Some(gid))?;
+        if let Some(parent) = path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+fn unit(name: &str) -> PathBuf {
+    Path::new("/etc/systemd/system").join(name)
+}
+
+fn systemctl_output(args: &[&str]) -> io::Result<String> {
+    let result = Command::new("/usr/bin/systemctl")
+        .args(args)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()?;
+    if !result.status.success() {
+        return Err(io::Error::other(
+            "A systemd command failed. Check the Pilot units in the system journal.",
+        ));
+    }
+    String::from_utf8(result.stdout).map_err(io::Error::other)
+}
+
+fn systemctl(args: &[&str]) -> io::Result<()> {
+    systemctl_output(args).map(|_| ())
+}
+
+fn account_command(path: &str, args: &[&str]) -> io::Result<()> {
+    let output = Command::new(path)
+        .args(args)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .output()?;
+    if !output.status.success() {
+        return Err(io::Error::other(
+            "Could not manage the local Pilot account.",
+        ));
+    }
+    Ok(())
+}
+
+fn local_account() -> io::Result<Option<(u32, u32)>> {
+    let data = crate::assessment::read("/etc/passwd", 1024 * 1024)?;
+    for line in data.lines() {
+        let Some(fields) = line.strip_prefix("pilot:") else {
+            continue;
+        };
+        let mut fields = fields.split(':');
+        let uid = fields
+            .nth(1)
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(invalid)?;
+        let gid = fields
+            .next()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(invalid)?;
+        return Ok(Some((uid, gid)));
+    }
+    Ok(None)
+}
+
+fn local_group() -> io::Result<Option<u32>> {
+    let data = crate::assessment::read("/etc/group", 1024 * 1024)?;
+    for line in data.lines() {
+        let Some(fields) = line.strip_prefix("pilot:") else {
+            continue;
+        };
+        let mut fields = fields.split(':');
+        let gid = fields
+            .nth(1)
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(invalid)?;
+        return Ok(Some(gid));
+    }
+    Ok(None)
+}
+
+fn account() -> io::Result<(u32, u32)> {
+    let account = match local_account()? {
+        Some(account) => account,
+        None => {
+            account_command(
+                "/usr/sbin/useradd",
+                &[
+                    "--system",
+                    "--user-group",
+                    "--no-create-home",
+                    "--no-log-init",
+                    "--home-dir",
+                    "/nonexistent",
+                    "--shell",
+                    "/usr/sbin/nologin",
+                    "pilot",
+                ],
+            )?;
+            local_account()?.ok_or_else(invalid)?
+        }
+    };
+    if account.0 == 0 || local_group()? != Some(account.1) {
+        return Err(io::Error::other("The Pilot user or group is invalid."));
+    }
+    Ok(account)
+}
+
+fn temporary_path(path: &Path) -> io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?;
+    Ok(path.with_file_name(format!(".{name}.pilot-assess-new")))
+}
+
+fn put_file(path: &Path, bytes: &[u8], gid: u32, mode: u32) -> io::Result<()> {
+    let scratch = temporary_path(path)?;
+    remove_file(&scratch)?;
+    if let Ok(metadata) = fs::symlink_metadata(path) {
+        if metadata.is_file()
+            && metadata.uid() == 0
+            && metadata.gid() == gid
+            && metadata.mode() & 0o777 == mode
+            && metadata.len() == bytes.len() as u64
+            && fs::read(path)? == bytes
+        {
+            return Ok(());
+        }
+        return Err(io::Error::other(
+            "An existing file differs from the Pilot installation.",
+        ));
+    }
+    let parent = path.parent().ok_or_else(invalid)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut temp = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&scratch)?;
+    temp.write_all(bytes)?;
+    chown(&scratch, Some(0), Some(gid))?;
+    temp.set_permissions(fs::Permissions::from_mode(mode))?;
+    temp.sync_all()?;
+    fs::hard_link(&scratch, path)?;
+    remove_file(&scratch)?;
+    File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
+pub(super) fn credentials(
+    ca: Option<&Path>,
+    cert: &Path,
+    key: &Path,
+    client_ca: &Path,
+    renewed: &Path,
+    identity: &Identity,
+) -> Result<(Arc<ClientConfig>, Renewal), TlsError> {
+    Renewal::load(ca, cert, key, client_ca, renewed, identity)
+}
+
+pub(super) fn verify_enrollment(
+    pending: &Pending,
+    settings: &Settings,
+    enrollment: &Enrollment,
+) -> Result<(), Error> {
+    // Use unnamed temporary files inherited only by this process. An
+    // interrupted verification leaves no private key or certificate copies.
+    let ca = pending
+        .console_ca
+        .as_ref()
+        .map(|pem| private_pem(pem))
+        .transpose()?;
+    let client_ca = private_pem(&enrollment.client_ca_pem)?;
+    let cert = private_pem(&enrollment.certificate_pem)?;
+    let key = private_pem(&pending.key_pem)?;
+    let (tls, _) = credentials(
+        ca.as_ref().map(|file| file.1.as_path()),
+        &cert.1,
+        &key.1,
+        &client_ca.1,
+        Path::new(STAGE).join("no-renewal").as_path(),
+        &settings.identity,
+    )?;
+    drop(tls);
+    Ok(())
+}
+
+fn private_pem(pem: &str) -> io::Result<(File, PathBuf)> {
+    use std::os::fd::AsRawFd;
+    let mut file = tempfile::tempfile_in(STAGE)?;
+    file.write_all(pem.as_bytes())?;
+    let path = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+    Ok((file, path))
+}
+
+pub(super) fn install(
+    pending: &Pending,
+    settings: &Settings,
+    enrollment: &Enrollment,
+) -> Result<(), Error> {
+    install_files(pending, settings, enrollment, Path::new("/proc/self/exe"))?;
+    systemctl(&["daemon-reload"])?;
+    systemctl(&["enable", "--now", COLLECTOR_SOCKET, SERVICE])?;
+    Ok(())
+}
+
+fn install_files(
+    pending: &Pending,
+    settings: &Settings,
+    enrollment: &Enrollment,
+    binary: &Path,
+) -> Result<(), Error> {
+    let (uid, gid) = account()?;
+    directory(Path::new(CONFIG), 0, gid, 0o750)?;
+    directory(Path::new(STATE), uid, gid, 0o700)?;
+    for (name, bytes) in [
+        ("settings.json", json_bytes(settings)?.as_slice()),
+        ("first.json", pending.first_report.get().as_bytes()),
+        ("client.pem", enrollment.certificate_pem.as_bytes()),
+        ("client-ca.pem", enrollment.client_ca_pem.as_bytes()),
+        ("client.key", pending.key_pem.as_bytes()),
+    ] {
+        put_file(&config_path(name), bytes, gid, 0o640)?;
+    }
+    if let Some(ca) = &pending.console_ca {
+        put_file(&config_path("console-ca.pem"), ca.as_bytes(), gid, 0o640)?;
+    }
+    let output = config_path("collector.json");
+    if !exists(&output)? {
+        put_file(&output, &[], gid, 0o640)?;
+    }
+    let mut executable = Vec::new();
+    File::open(binary)?
+        .take(256 * 1024 * 1024)
+        .read_to_end(&mut executable)?;
+    let existing = fs::metadata(binary)?;
+    if existing.len() != executable.len() as u64 {
+        return Err(io::Error::other("The Pilot binary exceeds the installation limit.").into());
+    }
+    put_file(Path::new(BIN), &executable, 0, 0o755)?;
+    for (name, contents) in UNITS {
+        put_file(&unit(name), contents.as_bytes(), 0, 0o644)?;
+    }
+    Ok(())
+}
+
+pub(super) fn mark_report_delivered() -> io::Result<()> {
+    let path = state_path("delivered");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(path)?;
+    file.sync_all()?;
+    File::open(STATE)?.sync_all()
+}
+
+fn remove_file(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_empty_dir(path: &Path) -> io::Result<()> {
+    match fs::remove_dir(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(super) fn remove() -> io::Result<()> {
+    for name in [SERVICE, COLLECTOR_SOCKET] {
+        if exists(&unit(name))? {
+            systemctl(&["disable", "--now", name])?;
+        }
+    }
+    if exists(&unit(COLLECTOR))? {
+        systemctl(&["stop", "pilot-assess-collector@*.service"])?;
+    }
+    for (name, _) in UNITS {
+        remove_file(&unit(name))?;
+        remove_file(&temporary_path(&unit(name))?)?;
+    }
+    systemctl(&["daemon-reload"])?;
+
+    if exists(Path::new(CONFIG))? {
+        for name in [
+            "settings.json",
+            "collector.json",
+            "first.json",
+            "client.pem",
+            "client-ca.pem",
+            "client.key",
+            "console-ca.pem",
+        ] {
+            remove_file(&config_path(name))?;
+            remove_file(&temporary_path(&config_path(name))?)?;
+        }
+        remove_empty_dir(Path::new(CONFIG))?;
+    }
+    if exists(Path::new(STATE))? {
+        for name in ["delivered", "renewed.pem"] {
+            remove_file(&state_path(name))?;
+        }
+        // Interrupted atomic renewal may leave a tempfile in the private
+        // service directory. Never follow symlinks or remove nested paths.
+        for entry in fs::read_dir(STATE)? {
+            let entry = entry?;
+            if entry.file_name().as_encoded_bytes().starts_with(b".tmp")
+                && entry.file_type()?.is_file()
+            {
+                remove_file(&entry.path())?;
+            }
+        }
+        remove_empty_dir(Path::new(STATE))?;
+    }
+    if let Some((uid, gid)) = local_account()? {
+        if uid == 0 || local_group()? != Some(gid) {
+            return Err(io::Error::other("The Pilot user or group is invalid."));
+        }
+        account_command("/usr/sbin/userdel", &["pilot"])?;
+        if local_group()? == Some(gid) {
+            account_command("/usr/sbin/groupdel", &["pilot"])?;
+        }
+    }
+    remove_file(Path::new(BIN))?;
+    remove_file(&temporary_path(Path::new(BIN))?)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    #[ignore = "installs a real systemd collector and service account on a disposable host"]
+    fn system_install_and_remove() {
+        let binary =
+            std::env::var_os("PILOT_ASSESS_PROOF_BINARY").expect("real built Pilot binary");
+        super::root().unwrap();
+        let lock = super::lock().unwrap();
+        super::refuse_normal_install().unwrap();
+        super::check_empty().unwrap();
+        assert!(super::load_pending().unwrap().is_none());
+        let identity = Identity {
+            account_id: "fixture".into(),
+            pilot_id: "assessor".into(),
+        };
+        let console = url::Url::parse("https://console.example.invalid").unwrap();
+        let gateway = url::Url::parse("wss://gateway.example.invalid").unwrap();
+        let settings = Settings {
+            console: console.clone(),
+            gateway: gateway.clone(),
+            identity: identity.clone(),
+            hide_image_names: true,
+            approved_at: pilot_proto::unix_ms(),
+            report_sha256: String::new(),
+            private_console: false,
+        };
+        let enrollment = Enrollment {
+            schema: "paperplanes.connect-claim-result.v1".into(),
+            pilot_id: identity.pilot_id,
+            account_id: identity.account_id,
+            site: "Test fixture".into(),
+            mode: "assess".into(),
+            certificate_pem: String::new(),
+            client_ca_pem: String::new(),
+            gateway_url: gateway,
+            confirm_phrase: String::new(),
+        };
+        let mut pending = Pending {
+            approved_at: settings.approved_at,
+            code_sha256: String::new(),
+            key_pem: String::new(),
+            console,
+            console_ca: None,
+            first_report: serde_json::value::RawValue::NULL.to_owned(),
+            machine_key: None,
+            hostname: "fixture-host".into(),
+            hide_image_names: true,
+            enrollment: None,
+            install_started: true,
+            installed: false,
+        };
+        super::save_pending(&pending).unwrap();
+        let test = (|| -> Result<(), Error> {
+            super::install_files(&pending, &settings, &enrollment, Path::new(&binary))?;
+            // Simulate a repeated local install phase without a gateway. The
+            // production file installer must reuse the same receipt and user.
+            super::install_files(&pending, &settings, &enrollment, Path::new(&binary))?;
+            pending.installed = true;
+            super::save_pending(&pending)?;
+            super::systemctl(&["daemon-reload"])?;
+            super::systemctl(&["enable", "--now", COLLECTOR_SOCKET])?;
+            let status = Command::new("/usr/sbin/runuser").args([
+                "-u", "pilot", "--", "/usr/bin/python3", "-c",
+                "import socket\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(62)\ns.connect('/run/pilot-assess-trigger.sock')\nassert s.recv(1)==b'\\x01'",
+            ]).status()?;
+            if !status.success() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "The real collector did not answer.",
+                )
+                .into());
+            }
+            let collected: serde_json::Value =
+                super::read_json(super::config_path("collector.json"), REPORT_BYTES)?;
+            assert_eq!(collected["schema"], "paperplanes.host-assessment.v1");
+            let file = fs::metadata(super::config_path("collector.json"))?;
+            let age = file.modified()?.elapsed().map_err(io::Error::other)?;
+            assert!(age < Duration::from_secs(60));
+            Ok(())
+        })();
+        drop(lock);
+        let removed = Command::new(&binary)
+            .args(["disconnect", "--remove"])
+            .status()
+            .unwrap();
+        assert!(removed.success(), "removal command failed");
+        test.unwrap();
+    }
+}

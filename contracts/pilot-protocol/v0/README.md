@@ -49,6 +49,7 @@ A request has an `id`, `op`, `params` object, `deadline_ms` in Unix milliseconds
 | `runtime.sandboxes.files.write` | `{"sandbox_id":"...","path":"/absolute/guest/path","data_base64":"..."}` | `{}` |
 | `runtime.profiles.list` | `{}` | `{"profiles":[{"id":"..."}]}` |
 | `pilot.info` | `{}` | `{"version":"..."}` |
+| `pilot.host.assess` | `{}` | Host assessment report |
 
 A sandbox summary contains `id`, `profile_id`, and `state` (`running` or `paused` in the pinned runtime API). Pilot rejects extra parameter keys. Response status is `ok` with a `result` object, or `error` with a stable `code`. Pilots copy a valid ID into the response and use `null` when the request ID cannot be used.
 
@@ -79,6 +80,10 @@ The deadline and session cancellation gate mutation dispatch. An operation alrea
 | `runtime_unavailable` | Runtime transport failed or returned another unsuccessful status |
 | `result_unavailable` | Runtime response failed validation or exceeded a size limit |
 | `internal` | Local processing failed, for example a journal write failed |
+
+## Assessment-only Pilot
+
+An assessment-only connection advertises and accepts `pilot.info` and `pilot.host.assess`. It returns the [host assessment report](../../host-assessment-v1.schema.json) in the v0 response envelope. The approved first report is replayed until a later assessment request arrives or a heartbeat sent after that report is acknowledged on the same connection. Fresh checks run at most once per minute.
 
 ## Human approvals
 

@@ -1,0 +1,38 @@
+
+[Unit]
+Description=Paperplanes local host assessment
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+ExecStart=/usr/local/bin/pilot assess-collector-internal
+StandardInput=socket
+StandardOutput=inherit
+StandardError=journal
+TimeoutStartSec=60s
+TimeoutStopSec=1s
+MemoryMax=128M
+CPUQuota=25%
+TasksMax=32
+LimitFSIZE=262144
+Environment=TOKIO_WORKER_THREADS=2
+NoNewPrivileges=yes
+# Only needed for the nftables table-list request.
+CapabilityBoundingSet=CAP_NET_ADMIN
+DevicePolicy=closed
+DeviceAllow=/dev/kvm rw
+DeviceAllow=block-* r
+ProtectSystem=strict
+ReadWritePaths=/var/lib/pilot-assess/collector.json
+InaccessiblePaths=-/var/lib/pilot-assess/client.key -/var/lib/pilot-assess/client.pem -/var/lib/pilot-assess/first.json -/var/lib/pilot-assess-state -/etc/pilot
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+IPAddressDeny=any
+LockPersonality=yes
+UMask=0077

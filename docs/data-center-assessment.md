@@ -1,0 +1,22 @@
+
+# Check a data center server
+
+Run `sudo pilot assess` for a local report. Add `--json` for the machine-readable report or `--hide-image-names` to replace image names with stable labels for this server. The local check works offline and does not need a Paperplanes account.
+
+To connect, open **Servers**, choose **Add servers**, then choose **Data center**. Run the command the Console gives you. The command checks the archive against the SHA-256 in the command. Pilot shows the report and asks whether to connect. Compare the six words on the server with the words in the Console. Use `--code-stdin --yes` in automation to pass the code without putting it in the command arguments or shell history.
+
+The Console fills in the values in this command. The temporary download folder is removed when the command exits.
+
+```sh
+( d=$(mktemp -d) && trap 'rm -rf "$d"' EXIT && trap 'exit 130' INT && trap 'exit 143' TERM && trap 'exit 129' HUP && curl -fsSL --proto '=https' '<archive URL>' -o "$d/pilot.tar.gz" && echo '<sha256>  '"$d/pilot.tar.gz" | sha256sum -c --quiet - && tar -xzf "$d/pilot.tar.gz" -C "$d" && sudo "$d/pilot-linux-x86_64/pilot" connect --console '<origin>' --code '<code>' )
+```
+
+Pilot checks the operating system, CPU, KVM, memory, disk layout, network settings and the sandbox software it can identify. A connected check also tests access to the Console, gateway and Pilot release host. Disk speed is not measured. A disk candidate has no recognized signatures or active connections to other block devices. Verify its contents and ownership before a later install. Capacity is an estimate for a dedicated fresh installation and each sandbox type is counted on its own.
+
+The root collector runs for one assessment at a time. The unprivileged service starts it through a local socket dedicated to this collector. It sends counts, sizes, limits, software names and versions, and image names unless you hide them. It reads local runtime metadata through list and version requests. Some replies include commands, labels and mounts. Pilot discards those fields without storing or sending them. It does not query the Kubernetes API or read Kubernetes credentials. It does not read process arguments, environment files, container logs, workloads, or volume contents. Exact IP and MAC addresses and disk serial numbers are not sent.
+
+Pilot only queries Docker or Podman when its service is already running. If the service stops just before a request, systemd may start it again.
+
+Pilot keeps the client key on this server. The connected Pilot can return its own version and run this same check again. It cannot install the Paperplanes runtime or manage sandboxes. Pilot connects out to the Console gateway, so the host needs no inbound connection.
+
+Choose **Disconnect** in the Console and run `sudo pilot disconnect --remove` on the server. The command removes this Pilot's files, units and local service account. Log entries stay in the server's own journal.

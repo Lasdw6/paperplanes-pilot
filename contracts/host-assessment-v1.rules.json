@@ -1,0 +1,144 @@
+{
+  "schema": "paperplanes.host-assessment-rules.v1",
+  "checks": [
+    {
+      "id": "ubuntu_24_04",
+      "area": "system",
+      "required": true,
+      "fixable": true,
+      "fix": "Install Ubuntu 24.04 on this server."
+    },
+    {
+      "id": "x86_64",
+      "area": "system",
+      "required": true,
+      "fixable": false,
+      "fix": "Use an x86-64 server."
+    },
+    {
+      "id": "systemd",
+      "area": "system",
+      "required": true,
+      "fixable": true,
+      "fix": "Boot Ubuntu with systemd as the system manager."
+    },
+    {
+      "id": "cgroup_v2",
+      "area": "system",
+      "required": true,
+      "fixable": true,
+      "fix": "Enable the unified cgroup v2 hierarchy and reboot."
+    },
+    {
+      "id": "cpu_virtualization",
+      "area": "cpu",
+      "required": true,
+      "fixable": false,
+      "fix": "Use a CPU and hypervisor that expose Intel VT-x or AMD-V."
+    },
+    {
+      "id": "kvm_create_vm",
+      "area": "cpu",
+      "required": true,
+      "fixable": true,
+      "fix": "Enable hardware virtualization or nested virtualization, load the KVM driver, and make /dev/kvm available to root."
+    },
+    {
+      "id": "sandbox_disk",
+      "area": "disk",
+      "required": true,
+      "fixable": true,
+      "fix": "Provide a blank direct disk or physical partition for XFS with reflink. Keep existing data, RAID, LVM and encrypted devices in place."
+    },
+    {
+      "id": "transit_range",
+      "area": "network",
+      "required": true,
+      "fixable": true,
+      "fix": "Free 198.18.0.0/15 by changing the conflicting route or interface range."
+    },
+    {
+      "id": "default_route",
+      "area": "network",
+      "required": true,
+      "fixable": true,
+      "fix": "Add a working default route for outbound traffic."
+    },
+    {
+      "id": "dns",
+      "area": "network",
+      "required": true,
+      "fixable": true,
+      "fix": "Configure a DNS resolver that can resolve the Paperplanes endpoints."
+    },
+    {
+      "id": "outbound_console",
+      "area": "network",
+      "required": true,
+      "fixable": true,
+      "fix": "Allow outbound TLS to the Console origin."
+    },
+    {
+      "id": "outbound_releases",
+      "area": "network",
+      "required": true,
+      "fixable": true,
+      "fix": "Allow outbound TLS to the release host."
+    },
+    {
+      "id": "outbound_gateway",
+      "area": "network",
+      "required": false,
+      "fixable": true,
+      "fix": "Allow outbound TLS to the Pilot gateway."
+    },
+    {
+      "id": "clock_synced",
+      "area": "network",
+      "required": true,
+      "fixable": true,
+      "fix": "Enable a time synchronization service and wait for it to synchronize."
+    },
+    {
+      "id": "inventory_complete",
+      "area": "collector",
+      "required": false,
+      "fixable": true,
+      "fix": "Some inventory could not be read. Check the listed sources before planning a migration."
+    },
+    {
+      "id": "disk_speed",
+      "area": "disk",
+      "required": false,
+      "fixable": true,
+      "fix": "Disk speed is not measured."
+    },
+    {
+      "id": "hardware_capacity",
+      "area": "capacity",
+      "required": true,
+      "fixable": true,
+      "fix": "Verify the CPU and memory on each NUMA node. Provide enough CPU, RAM and free disk for at least one agent sandbox."
+    },
+    {
+      "id": "host_in_use",
+      "area": "inventory",
+      "required": false,
+      "fixable": true,
+      "fix": "Other software is present or its inventory could not be read. Review this host before planning an installation."
+    }
+  ],
+  "technical_maxima": {
+    "network_slots": {
+      "count": 4096,
+      "source": "crates/pp-vmm/src/firecracker.rs (MAX_SLOTS)"
+    }
+  },
+  "capacity": {
+    "filesystem_estimate": "1 percent of candidate size plus a 64 MiB internal log",
+    "memory_reserve_mib": 2048,
+    "disk_reserve_mib": 1024,
+    "source_revision": "2bbf10d927fdec63815ffbf3b118b5b1528b9003",
+    "numa": "crates/pp-vmm/src/firecracker/numa.rs"
+  }
+}

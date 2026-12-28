@@ -13,6 +13,10 @@ use std::{
 
 #[cfg(unix)]
 use pilot::admin;
+#[cfg(target_os = "linux")]
+mod assessment;
+#[cfg(target_os = "linux")]
+mod datacenter;
 #[cfg(unix)]
 mod setup;
 
@@ -39,8 +43,35 @@ enum Command {
     /// Configure S3 state backup on this hosted runtime
     #[cfg(target_os = "linux")]
     ConfigureBackup(Box<setup::BackupOptions>),
+    /// Assess this Linux host without a Paperplanes account or network access
+    #[cfg(target_os = "linux")]
+    Assess {
+        #[arg(long)]
+        json: bool,
+        #[arg(long)]
+        hide_image_names: bool,
+    },
+    /// Connect this host in read-only mode
+    #[cfg(target_os = "linux")]
+    Connect(datacenter::Connect),
+    /// Remove the read-only data center Pilot
+    #[cfg(target_os = "linux")]
+    Disconnect {
+        #[arg(long, required = true)]
+        remove: bool,
+    },
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    AssessCollectorInternal,
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    AssessNetworkInternal,
     /// Start the outbound Pilot link
     Run {
+        /// Start the data center link without runtime configuration or tokens
+        #[cfg(target_os = "linux")]
+        #[arg(long, conflicts_with_all = ["config", "admin_socket"])]
+        assess_only: bool,
         #[arg(long, default_value = CONFIG)]
         config: PathBuf,
         #[cfg(unix)]
@@ -170,6 +201,9 @@ enum Error {
     FleetApproval,
     #[error(transparent)]
     Handler(#[from] pilot_link::HandlerError),
+    #[cfg(target_os = "linux")]
+    #[error(transparent)]
+    Datacenter(#[from] datacenter::Error),
 }
 
 fn fleet_passkeys(path: &std::path::Path) -> Result<Vec<pilot_guard::FleetPasskey>, Error> {
@@ -177,12 +211,35 @@ fn fleet_passkeys(path: &std::path::Path) -> Result<Vec<pilot_guard::FleetPasske
     pilot_guard::FleetPasskey::read_pins(file).map_err(|_| Error::FleetApproval)
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .init();
-    match execute(Cli::parse()).await {
+    let cli = Cli::parse();
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    #[cfg(target_os = "linux")]
+    if matches!(
+        cli.command,
+        Command::Assess { .. }
+            | Command::Connect(_)
+            | Command::Disconnect { .. }
+            | Command::AssessCollectorInternal
+            | Command::AssessNetworkInternal
+            | Command::Run {
+                assess_only: true,
+                ..
+            }
+    ) {
+        runtime.worker_threads(2);
+    }
+    let runtime = match runtime.enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("pilot: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(execute(cli)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("pilot: {error}");
@@ -193,6 +250,32 @@ async fn main() -> ExitCode {
 
 async fn execute(cli: Cli) -> Result<(), Error> {
     match cli.command {
+        #[cfg(target_os = "linux")]
+        Command::Assess {
+            json,
+            hide_image_names,
+        } => {
+            let report = tokio::time::timeout(
+                std::time::Duration::from_secs(55),
+                assessment::local(hide_image_names),
+            )
+            .await
+            .map_err(|_| datacenter::Error::Message("Local assessment timed out."))?;
+            if json {
+                let report = assessment::encode(report).map_err(datacenter::Error::from)?;
+                println!("{}", report.get());
+            } else {
+                assessment::print(&report);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        Command::Connect(options) => datacenter::connect(options).await?,
+        #[cfg(target_os = "linux")]
+        Command::Disconnect { remove: _ } => datacenter::disconnect()?,
+        #[cfg(target_os = "linux")]
+        Command::AssessCollectorInternal => datacenter::collector().await?,
+        #[cfg(target_os = "linux")]
+        Command::AssessNetworkInternal => datacenter::network_helper().await?,
         #[cfg(unix)]
         Command::Setup(options) => setup::install(*options)?,
         #[cfg(target_os = "linux")]
@@ -319,7 +402,13 @@ async fn execute(cli: Cli) -> Result<(), Error> {
             }
             println!("configuration is valid");
         }
+        #[cfg(target_os = "linux")]
         Command::Run {
+            assess_only: true, ..
+        } => datacenter::run().await?,
+        Command::Run {
+            #[cfg(target_os = "linux")]
+                assess_only: _,
             config,
             #[cfg(unix)]
             admin_socket,

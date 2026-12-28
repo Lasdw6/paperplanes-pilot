@@ -1,0 +1,243 @@
+{
+  "schema": "paperplanes.host-assessment.v1",
+  "mode": "standalone",
+  "collector_version": "0.1.0-alpha.12",
+  "collected_at_ms": 1798483200000,
+  "duration_ms": 102,
+  "complete": false,
+  "errors": [
+    {
+      "area": "cpu",
+      "code": "permission_denied"
+    }
+  ],
+  "system": {
+    "hostname": "fixture-host",
+    "os_id": "ubuntu",
+    "os_version": "24.04",
+    "kernel": "6.8.0-90-generic",
+    "arch": "x86_64",
+    "systemd": true,
+    "cgroup_v2": true,
+    "virtualized": "vm",
+    "vendor": "Fixture",
+    "product": "Virtual Machine"
+  },
+  "cpu": {
+    "model": "Fixture CPU",
+    "vendor": "GenuineIntel",
+    "sockets": 1,
+    "physical_cores": 8,
+    "logical_cpus": null,
+    "smt": true,
+    "numa_nodes": 1,
+    "virtualization": "vmx",
+    "kvm_device": null,
+    "kvm_create_vm": null
+  },
+  "memory": {
+    "total_mib": 32768,
+    "available_mib": 30400,
+    "swap_mib": 0,
+    "hugepages_reserved_mib": 0
+  },
+  "disks": [
+    {
+      "id": "disk-a",
+      "model": "Fixture system disk",
+      "size_gib": 64,
+      "rotational": false,
+      "transport": "nvme",
+      "role": [
+        "system"
+      ],
+      "partitions": [
+        {
+          "id": "disk-a-part-1",
+          "size_gib": 63,
+          "filesystem": "ext4",
+          "mounted_at_kind": "root",
+          "used_gib": 8,
+          "layers": []
+        }
+      ],
+      "fit": "no",
+      "reason": "system_disk"
+    },
+    {
+      "id": "disk-b",
+      "model": "Fixture direct disk",
+      "size_gib": 128,
+      "rotational": false,
+      "transport": "nvme",
+      "role": [
+        "unused"
+      ],
+      "partitions": [],
+      "fit": "whole_disk",
+      "reason": "blank_direct_device"
+    }
+  ],
+  "network": {
+    "interfaces": [
+      {
+        "name": "eth0",
+        "speed_mbps": 10000,
+        "state": "up",
+        "address_kinds": [
+          "private_v4"
+        ]
+      }
+    ],
+    "default_route": true,
+    "ip_forward": false,
+    "firewall": "nftables",
+    "transit_range_conflict": false,
+    "dns_ok": null,
+    "outbound": [],
+    "clock_synced": true
+  },
+  "existing": [],
+  "images": [],
+  "images_truncated": false,
+  "workloads": [],
+  "workloads_truncated": false,
+  "checks": [
+    {
+      "id": "ubuntu_24_04",
+      "area": "system",
+      "result": "pass",
+      "detail_code": "ok",
+      "values": {}
+    },
+    {
+      "id": "x86_64",
+      "area": "system",
+      "result": "pass",
+      "detail_code": "ok",
+      "values": {}
+    },
+    {
+      "id": "systemd",
+      "area": "system",
+      "result": "pass",
+      "detail_code": "ok",
+      "values": {}
+    },
+    {
+      "id": "cgroup_v2",
+      "area": "system",
+      "result": "pass",
+      "detail_code": "ok",
+      "values": {}
+    },
+    {
+      "id": "cpu_virtualization",
+      "area": "cpu",
+      "result": "pass",
+      "detail_code": "ok",
+      "values": {}
+    },
+    {
+      "id": "kvm_create_vm",
+      "area": "cpu",
+      "result": "unknown",
+      "detail_code": "permission_denied",
+      "values": {}
+    },
+    {
+      "id": "sandbox_disk",
+      "area": "disk",
+      "result": "pass",
+      "detail_code": "ok",
+      "values": {}
+    },
+    {
+      "id": "transit_range",
+      "area": "network",
+      "result": "skipped",
+      "detail_code": "offline",
+      "values": {}
+    },
+    {
+      "id": "default_route",
+      "area": "network",
+      "result": "skipped",
+      "detail_code": "offline",
+      "values": {}
+    },
+    {
+      "id": "dns",
+      "area": "network",
+      "result": "skipped",
+      "detail_code": "offline",
+      "values": {}
+    },
+    {
+      "id": "outbound_console",
+      "area": "network",
+      "result": "skipped",
+      "detail_code": "offline",
+      "values": {}
+    },
+    {
+      "id": "outbound_releases",
+      "area": "network",
+      "result": "skipped",
+      "detail_code": "offline",
+      "values": {}
+    },
+    {
+      "id": "outbound_gateway",
+      "area": "network",
+      "result": "skipped",
+      "detail_code": "offline",
+      "values": {}
+    },
+    {
+      "id": "clock_synced",
+      "area": "network",
+      "result": "skipped",
+      "detail_code": "offline",
+      "values": {}
+    },
+    {
+      "id": "inventory_complete",
+      "area": "collector",
+      "result": "warn",
+      "detail_code": "facts_unavailable",
+      "values": {}
+    },
+    {
+      "id": "disk_speed",
+      "area": "disk",
+      "result": "warn",
+      "detail_code": "not_measured",
+      "values": {}
+    },
+    {
+      "id": "hardware_capacity",
+      "area": "capacity",
+      "result": "unknown",
+      "detail_code": "fact_unavailable",
+      "values": {}
+    },
+    {
+      "id": "host_in_use",
+      "area": "inventory",
+      "result": "pass",
+      "detail_code": "ok",
+      "values": {}
+    }
+  ],
+  "verdict": {
+    "result": "incomplete",
+    "blocking": [],
+    "warnings": [
+      "disk_speed",
+      "inventory_complete"
+    ]
+  },
+  "capacity_reason": "cpu_unknown",
+  "capacity": null
+}
