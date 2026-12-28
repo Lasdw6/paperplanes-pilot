@@ -460,7 +460,7 @@ impl<R: Runtime> Handler for Pilot<R> {
 
     async fn prepare_hosted_session(&self) {
         if let Some(hosted) = &self.hosted {
-            hosted.probe_types().await;
+            hosted.refresh_types().await;
         }
     }
 

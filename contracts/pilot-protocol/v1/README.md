@@ -176,8 +176,9 @@ and returns sandbox_types.restore_source_revision=true from its feature endpoint
 Deliver runtime.hosted.type_put on its own lane with a 30-second budget. Pilot
 binds the account and host to its enrollment. The runtime enforces limits and
 checks the approval against the current passkey pins when a persisted transition
-needs approval. If the features probe fails, Pilot retries on the next inventory
-report and reconnects if support for types changes.
+needs approval. Pilot probes for types on every inventory report and reconnects when
+support changes. It can use its last good catalog for up to 30 seconds after a
+failed read. A runtime without types uses the enrolled profiles.
 
 Call runtime.hosted.type_list with empty params on its own lane to reconcile
 after reconnecting. Pilot reads the local runtime and returns the current record

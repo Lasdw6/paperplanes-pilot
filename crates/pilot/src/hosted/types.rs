@@ -2,13 +2,15 @@ use super::*;
 use std::collections::BTreeMap;
 
 const PATH: &str = "/hosted/v1/types";
-const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+// Inventory normally refreshes every 10 seconds. Keep placement available
+// through a transient catalog failure, while leaving admission to the runtime.
+const CATALOG_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Default)]
 pub(super) struct Types {
     supported: AtomicBool,
-    probe_failed: AtomicBool,
-    catalog: Mutex<Option<Value>>,
+    catalog: Mutex<Option<(Instant, Value)>>,
     refresh: AsyncMutex<()>,
 }
 
@@ -19,7 +21,7 @@ impl Types {
 
     fn cache(&self, catalog: Option<Value>) {
         if let Ok(mut cache) = self.catalog.lock() {
-            *cache = catalog;
+            *cache = catalog.map(|catalog| (Instant::now(), catalog));
         }
     }
 
@@ -27,7 +29,17 @@ impl Types {
         if !self.supported() {
             return Err((ErrorCode::UnsupportedOp, false));
         }
-        let mut catalog = fetch_catalog(runtime, timeout).await?;
+        let deadline = Instant::now() + timeout;
+        let mut catalog = match fetch_catalog(runtime, timeout).await {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                if matches!(error, HostedHttpError::Status(StatusCode::NOT_FOUND)) {
+                    self.refresh_for(runtime, deadline.saturating_duration_since(Instant::now()))
+                        .await;
+                }
+                return Err((ErrorCode::RuntimeUnavailable, false));
+            }
+        };
         let current = catalog["types"].as_array_mut().expect("validated catalog");
         for row in current.iter_mut() {
             row.as_object_mut()
@@ -49,10 +61,10 @@ impl Types {
 
     pub(super) fn profiles(&self, enrolled: &[Value]) -> Option<Vec<Value>> {
         if !self.supported() {
-            return (!self.probe_failed.load(Ordering::Acquire)).then(|| enrolled.to_vec());
+            return Some(enrolled.to_vec());
         }
         let cache = self.catalog.lock().ok()?;
-        let catalog = cache.as_ref()?;
+        let catalog = fresh_catalog(&cache)?;
         let types = catalog["types"].as_array()?;
         if types.is_empty() {
             return Some(enrolled.to_vec());
@@ -82,9 +94,7 @@ impl Types {
             .catalog
             .lock()
             .map_err(|_| (ErrorCode::Internal, false))?;
-        let catalog = cache
-            .as_ref()
-            .ok_or((ErrorCode::RuntimeUnavailable, false))?;
+        let catalog = fresh_catalog(&cache).ok_or((ErrorCode::RuntimeUnavailable, false))?;
         let current = catalog["types"]
             .as_array()
             .unwrap()
@@ -124,9 +134,7 @@ impl Types {
                 .catalog
                 .lock()
                 .map_err(|_| (ErrorCode::Internal, false))?;
-            let catalog = cache
-                .as_ref()
-                .ok_or((ErrorCode::RuntimeUnavailable, false))?;
+            let catalog = fresh_catalog(&cache).ok_or((ErrorCode::RuntimeUnavailable, false))?;
             if let Some(retained) = catalog["versions"]
                 .as_array()
                 .unwrap()
@@ -145,6 +153,11 @@ impl Types {
             .find(|profile| profile["profile_id"] == id && profile["profile_revision"] == revision)
             .ok_or((ErrorCode::Forbidden, false))
     }
+}
+
+fn fresh_catalog(cache: &Option<(Instant, Value)>) -> Option<&Value> {
+    let (cached_at, catalog) = cache.as_ref()?;
+    (cached_at.elapsed() < CATALOG_TTL).then_some(catalog)
 }
 
 fn public_profile(profile: &Value) -> Value {
@@ -170,7 +183,7 @@ fn runtime_supports_types(features: &Value) -> bool {
     valid("RuntimeTypeFeatures", features)
 }
 
-async fn fetch_catalog(runtime: &HostedHttp, timeout: Duration) -> HostedOutcome {
+async fn fetch_catalog(runtime: &HostedHttp, timeout: Duration) -> Result<Value, HostedHttpError> {
     let catalog = runtime
         .send(
             Method::GET,
@@ -179,59 +192,76 @@ async fn fetch_catalog(runtime: &HostedHttp, timeout: Duration) -> HostedOutcome
             &Value::Null,
             timeout,
         )
-        .await
-        .map_err(|_| (ErrorCode::RuntimeUnavailable, false))?;
+        .await?;
     if !valid("RuntimeList", &catalog) {
-        return Err((ErrorCode::RuntimeUnavailable, false));
+        return Err(HostedHttpError::InvalidResponse);
     }
     Ok(catalog)
 }
 
+async fn probe_features(runtime: &HostedHttp, timeout: Duration) -> Option<bool> {
+    match runtime
+        .send(
+            Method::GET,
+            "/hosted/v1/features",
+            HostedCredential::Lifecycle,
+            &Value::Null,
+            timeout,
+        )
+        .await
+    {
+        Ok(features) => Some(runtime_supports_types(&features)),
+        Err(HostedHttpError::Status(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)) => {
+            Some(false)
+        }
+        Err(_) => None,
+    }
+}
+
 impl Types {
-    async fn probe(&self, runtime: &HostedHttp) {
-        let _serial = self.refresh.lock().await;
-        let probe = runtime
-            .send(
-                Method::GET,
-                "/hosted/v1/features",
-                HostedCredential::Lifecycle,
-                &Value::Null,
-                PROBE_TIMEOUT,
-            )
-            .await;
-        let supported = match probe {
-            Ok(features) => Some(runtime_supports_types(&features)),
-            Err(HostedHttpError::Status(
-                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED,
-            )) => Some(false),
-            Err(_) => None,
-        };
-        self.probe_failed
-            .store(supported.is_none(), Ordering::Release);
-        self.supported
-            .store(supported.unwrap_or(false), Ordering::Release);
-        self.cache(if self.supported() {
-            fetch_catalog(runtime, PROBE_TIMEOUT).await.ok()
-        } else {
-            None
-        });
+    async fn refresh(&self, runtime: &HostedHttp) {
+        self.refresh_for(runtime, PROBE_TIMEOUT).await;
     }
 
-    async fn refresh(&self, runtime: &HostedHttp) {
-        if self.probe_failed.load(Ordering::Acquire) {
-            self.probe(runtime).await;
-        } else if self.supported() {
-            let _serial = self.refresh.lock().await;
-            self.cache(fetch_catalog(runtime, PROBE_TIMEOUT).await.ok());
+    async fn refresh_for(&self, runtime: &HostedHttp, timeout: Duration) {
+        if timeout.is_zero() {
+            return;
+        }
+        // A write can take up to 30 seconds. Only the reads share this lock,
+        // and a report skips a read already in flight.
+        let Ok(_serial) = self.refresh.try_lock() else {
+            return;
+        };
+        let deadline = Instant::now() + timeout;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        match probe_features(runtime, remaining()).await {
+            Some(false) => {
+                self.supported.store(false, Ordering::Release);
+                self.cache(None);
+                return;
+            }
+            Some(true) => self.supported.store(true, Ordering::Release),
+            None if !self.supported() => return,
+            None => {}
+        }
+        if remaining().is_zero() {
+            return;
+        }
+        match fetch_catalog(runtime, remaining()).await {
+            Ok(catalog) => self.cache(Some(catalog)),
+            Err(HostedHttpError::Status(StatusCode::NOT_FOUND)) if !remaining().is_zero() => {
+                // The runtime may have rolled back between the two reads.
+                if probe_features(runtime, remaining()).await == Some(false) {
+                    self.supported.store(false, Ordering::Release);
+                    self.cache(None);
+                }
+            }
+            Err(_) => {}
         }
     }
 }
 
 impl Hosted {
-    pub(crate) async fn probe_types(&self) {
-        self.types.probe(&self.runtime).await;
-    }
-
     pub(crate) async fn refresh_types(&self) {
         self.types.refresh(&self.runtime).await;
     }
@@ -242,48 +272,50 @@ impl Hosted {
         budget: &Budget,
         cancellation: &Cancellation,
     ) -> HostedOutcome {
-        if !self.types.supported() {
-            return Err((ErrorCode::UnsupportedOp, false));
-        }
-        let _serial = tokio::time::timeout(budget.remaining()?, self.types.refresh.lock())
-            .await
-            .map_err(|_| (ErrorCode::DeadlineExceeded, false))?;
         if cancellation.is_cancelled() {
             return Err((ErrorCode::Cancelled, false));
         }
-        // The runtime checks proof against its current pins only when the
-        // persisted transition needs approval.
+        // The runtime checks proof against its current pins only when
+        // the persisted transition needs approval.
         body["account_id"] = json!(self.enrollment.account_id);
         body["host_id"] = json!(self.enrollment.host_id);
-        let result = self
-            .runtime
+        self.types.put(&self.runtime, &body, budget).await
+    }
+}
+
+impl Types {
+    async fn put(&self, runtime: &HostedHttp, body: &Value, budget: &Budget) -> HostedOutcome {
+        if !self.supported() {
+            return Err((ErrorCode::UnsupportedOp, false));
+        }
+        let reply = runtime
             .send(
                 Method::PUT,
                 PATH,
                 HostedCredential::Lifecycle,
-                &body,
+                body,
                 budget.remaining()?,
             )
-            .await
-            .map_err(refusal)?;
+            .await;
+        if matches!(reply, Err(HostedHttpError::Status(StatusCode::NOT_FOUND)))
+            && let Ok(remaining) = budget.remaining()
+        {
+            self.refresh_for(runtime, remaining.min(PROBE_TIMEOUT))
+                .await;
+        }
+        let result = reply.map_err(refusal)?;
         if !valid("PutResult", &result)
             || ["type_id", "revision", "version", "active", "baseline"]
                 .into_iter()
                 .any(|key| result.get(key) != body.get(key))
-            || serde_json::to_vec(&result)
-                .is_ok_and(|bytes| self.runtime.contains_credential(&bytes))
+            || serde_json::to_vec(&result).is_ok_and(|bytes| runtime.contains_credential(&bytes))
         {
-            self.types.cache(None);
             return Err((ErrorCode::ResultUnavailable, true));
         }
-        if let Ok(remaining) = budget.remaining() {
-            self.types.cache(
-                fetch_catalog(&self.runtime, remaining.min(PROBE_TIMEOUT))
-                    .await
-                    .ok(),
-            );
-        } else {
-            self.types.cache(None);
+        if let (Ok(remaining), Ok(_serial)) = (budget.remaining(), self.refresh.try_lock())
+            && let Ok(catalog) = fetch_catalog(runtime, remaining.min(PROBE_TIMEOUT)).await
+        {
+            self.cache(Some(catalog));
         }
         Ok(result)
     }
@@ -319,7 +351,7 @@ fn refusal(error: HostedHttpError) -> (ErrorCode, bool) {
 mod tests {
     use super::*;
 
-    fn fixtures() -> Value {
+    pub(super) fn fixtures() -> Value {
         serde_json::from_str(include_str!(
             "../../../../contracts/pilot-protocol/v1/hosted-types.fixtures.json"
         ))
@@ -507,9 +539,9 @@ mod tests {
             let server = tokio::spawn(fake_runtime(listener, replies));
             let types = Types::default();
             let enrolled = [json!({"profile_id":"agent"})];
-            types.probe(&runtime).await;
+            types.refresh(&runtime).await;
             assert!(!types.supported());
-            assert!(types.profiles(&enrolled).is_none());
+            assert_eq!(types.profiles(&enrolled).unwrap(), enrolled);
 
             types.refresh(&runtime).await;
             assert_eq!(types.supported(), supported);
@@ -518,6 +550,112 @@ mod tests {
             assert_eq!(profiles[0], enrolled[0]);
             server.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn refresh_keeps_a_good_catalog_through_failures_and_reprobes_a_404() {
+        let fixture = fixtures();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let runtime =
+            HostedHttp::new(origin, "test-lifecycle", "test-delete", "test-trust").unwrap();
+        let features = "/hosted/v1/features";
+        let legacy = || (features, 200, fixture["features"]["before_types"].clone());
+        let current = || (features, 200, fixture["features"]["complete"].clone());
+        let replies = vec![
+            legacy(),
+            current(),
+            (PATH, 200, fixture["runtime_list"].clone()),
+            (features, 503, Value::Null),
+            (PATH, 503, Value::Null),
+            current(),
+            (PATH, 404, Value::Null),
+            legacy(),
+        ];
+        let server = tokio::spawn(fake_runtime(listener, replies));
+        let types = Types::default();
+        let enrolled = [json!({"profile_id": "agent"})];
+        types.refresh(&runtime).await;
+        assert_eq!(types.profiles(&enrolled).unwrap(), enrolled);
+        types.refresh(&runtime).await;
+        assert!(types.supported());
+        let good = types.profiles(&enrolled).unwrap();
+        assert_eq!(good.len(), 2);
+        types.refresh(&runtime).await;
+        assert_eq!(types.profiles(&enrolled).unwrap(), good);
+        types.catalog.lock().unwrap().as_mut().unwrap().0 -= CATALOG_TTL;
+        assert!(types.profiles(&enrolled).is_none());
+        types.refresh(&runtime).await;
+        assert!(!types.supported());
+        assert_eq!(types.profiles(&enrolled).unwrap(), enrolled);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inventory_refresh_can_finish_while_a_type_put_is_pending() {
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let fixture = fixtures();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let runtime = Arc::new(
+            HostedHttp::new(origin, "test-lifecycle", "test-delete", "test-trust").unwrap(),
+        );
+        let types = Arc::new(Types::default());
+        types.supported.store(true, Ordering::Release);
+        let body = fixture["runtime_put"].clone();
+        let writer = tokio::spawn({
+            let (types, runtime) = (Arc::clone(&types), Arc::clone(&runtime));
+            async move {
+                types
+                    .put(
+                        &runtime,
+                        &body,
+                        &Budget::new(&Value::Null, unix_ms(), Instant::now(), RPC_TIMEOUT),
+                    )
+                    .await
+            }
+        });
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut held = BufReader::new(socket);
+        let mut line = String::new();
+        held.read_line(&mut line).await.unwrap();
+        assert_eq!(line.trim_end(), "PUT /hosted/v1/types HTTP/1.1");
+
+        let features = "/hosted/v1/features";
+        let server = tokio::spawn(fake_runtime(
+            listener,
+            vec![
+                (features, 200, fixture["features"]["complete"].clone()),
+                (PATH, 200, fixture["runtime_list"].clone()),
+            ],
+        ));
+        tokio::time::timeout(Duration::from_secs(2), types.refresh(&runtime))
+            .await
+            .unwrap();
+        let enrolled = [json!({"profile_id": "agent"})];
+        assert_eq!(types.profiles(&enrolled).unwrap().len(), 2);
+        assert!(!writer.is_finished());
+        server.await.unwrap();
+
+        let body = fixture["runtime_internet_check_failed"].to_string();
+        let reply = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        held.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        assert_eq!(
+            writer.await.unwrap(),
+            Err((ErrorCode::TypeInternetCheckFailed, false))
+        );
     }
 
     #[tokio::test]
@@ -647,3 +785,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(all(test, unix))]
+mod live_tests;
