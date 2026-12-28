@@ -431,13 +431,9 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
             block.fstype.as_deref() == Some("crypto_LUKS") || disk_layers.contains("crypt");
         let mut fit = "no";
         let mut available = 0;
-        let active_swap = is_active_swap(block, swaps.as_ref())
-            || block
-                .children
-                .iter()
-                .any(|child| is_active_swap(child, swaps.as_ref()));
-        let clean_parent = !active_swap
-            && direct_parent(block, swaps.as_ref(), Path::new("/sys/class/block"), errors);
+        let active_swap = tree_has_active_swap(block, swaps.as_ref());
+        let clean_parent =
+            direct_parent(block, swaps.as_ref(), Path::new("/sys/class/block"), errors);
         for (index, part) in block
             .children
             .iter()
@@ -618,7 +614,7 @@ fn direct_parent(
         || mounted(block)
         || block.mountpoints.is_none()
         || swaps.is_none()
-        || is_active_swap(block, swaps)
+        || tree_has_active_swap(block, swaps)
     {
         return false;
     }
@@ -683,7 +679,36 @@ fn is_active_swap(block: &Block, devices: Option<&BTreeSet<u64>>) -> bool {
         })
 }
 
+fn tree_has_active_swap(block: &Block, devices: Option<&BTreeSet<u64>>) -> bool {
+    is_active_swap(block, devices)
+        || block
+            .children
+            .iter()
+            .any(|child| tree_has_active_swap(child, devices))
+}
+
 async fn free_device(block: &Block, active_swap: bool, errors: &mut Errors) -> bool {
+    let path = format!("/dev/{}", block.kname);
+    candidate_device(
+        block,
+        active_swap,
+        errors,
+        Path::new("/sys/class/block"),
+        tool(
+            "/usr/sbin/wipefs",
+            &["--no-act", "--noheadings", "--output", "TYPE", "--", &path],
+        ),
+    )
+    .await
+}
+
+async fn candidate_device(
+    block: &Block,
+    active_swap: bool,
+    errors: &mut Errors,
+    sysfs_root: &Path,
+    signatures: impl Future<Output = io::Result<(bool, Vec<u8>)>>,
+) -> bool {
     if active_swap
         || !block.children.is_empty()
         || block.fstype.is_some()
@@ -695,7 +720,7 @@ async fn free_device(block: &Block, active_swap: bool, errors: &mut Errors) -> b
         return false;
     }
 
-    let sysfs = Path::new("/sys/class/block").join(&block.kname);
+    let sysfs = sysfs_root.join(&block.kname);
     let Some(path) = errors.read("disk", sysfs.canonicalize()) else {
         return false;
     };
@@ -705,13 +730,7 @@ async fn free_device(block: &Block, active_swap: bool, errors: &mut Errors) -> b
 
     // wipefs with no erase option lists only recognized on-disk signatures.
     // A missing signature is evidence of a candidate, not proof it has no data.
-    let path = format!("/dev/{}", block.kname);
-    match tool(
-        "/usr/sbin/wipefs",
-        &["--no-act", "--noheadings", "--output", "TYPE", "--", &path],
-    )
-    .await
-    {
+    match signatures.await {
         Ok((true, bytes)) => signatures_absent(&bytes),
         Ok((false, _)) => {
             errors.add("disk", "signature_probe_failed");
@@ -750,6 +769,34 @@ pub(super) async fn network(errors: &mut Errors) -> Value {
         },
     );
     let addresses = command_json(addresses, errors).unwrap_or_default();
+    let (interfaces, addresses_known, address_conflict) = network_interfaces(&addresses, errors);
+
+    let routes4 = command_json(ipv4, errors).and_then(|routes| route_info(&routes));
+    let routes6 = command_json(ipv6, errors);
+    let conflict = if address_conflict || routes4.is_some_and(|(_, conflict)| conflict) {
+        Some(true)
+    } else {
+        (addresses_known && routes4.is_some()).then_some(false)
+    };
+    let default = match (routes4, routes6) {
+        (Some((true, _)), _) => Some(true),
+        (_, Some(ref routes)) if routes.iter().any(default_route) => Some(true),
+        (Some(_), Some(_)) => Some(false),
+        _ => None,
+    };
+
+    json!({
+        "interfaces":interfaces,
+        "default_route":errors.fact("network",default),
+        "ip_forward":errors.fact("network",read("/proc/sys/net/ipv4/ip_forward",32).ok().and_then(|value| match value.trim() {"0"=>Some(false),"1"=>Some(true),_=>None})),
+        "firewall":firewall(nft, errors),
+        "transit_range_conflict":errors.fact("network",conflict),
+        "dns_ok":null,"outbound":[],
+        "clock_synced":clock_synced().or_else(|| { errors.add("network", "clock_status_unavailable"); None }),
+    })
+}
+
+fn network_interfaces(addresses: &[Value], errors: &mut Errors) -> (Vec<Value>, bool, bool) {
     let mut interfaces = Vec::new();
     let mut address_conflict = false;
     let mut addresses_known = !addresses.is_empty();
@@ -838,29 +885,7 @@ pub(super) async fn network(errors: &mut Errors) -> Value {
         );
     }
 
-    let routes4 = command_json(ipv4, errors).and_then(|routes| route_info(&routes));
-    let routes6 = command_json(ipv6, errors);
-    let conflict = if address_conflict || routes4.is_some_and(|(_, conflict)| conflict) {
-        Some(true)
-    } else {
-        (addresses_known && routes4.is_some()).then_some(false)
-    };
-    let default = match (routes4, routes6) {
-        (Some((true, _)), _) => Some(true),
-        (_, Some(ref routes)) if routes.iter().any(default_route) => Some(true),
-        (Some(_), Some(_)) => Some(false),
-        _ => None,
-    };
-
-    json!({
-        "interfaces":interfaces,
-        "default_route":errors.fact("network",default),
-        "ip_forward":errors.fact("network",read("/proc/sys/net/ipv4/ip_forward",32).ok().and_then(|value| match value.trim() {"0"=>Some(false),"1"=>Some(true),_=>None})),
-        "firewall":firewall(nft, errors),
-        "transit_range_conflict":errors.fact("network",conflict),
-        "dns_ok":null,"outbound":[],
-        "clock_synced":clock_synced().or_else(|| { errors.add("network", "clock_status_unavailable"); None }),
-    })
+    (interfaces, addresses_known, address_conflict)
 }
 
 fn command_json(result: io::Result<(bool, Vec<u8>)>, errors: &mut Errors) -> Option<Vec<Value>> {
@@ -879,9 +904,9 @@ fn interface_label(interface: &Value) -> Option<String> {
 }
 
 fn interface_name(name: &str) -> bool {
-    name.len() <= 15
+    !name.is_empty()
+        && name.len() <= 15
         && !matches!(name, "." | "..")
-        && label(name).is_some()
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
@@ -1001,6 +1026,59 @@ mod tests {
     }
 
     #[test]
+    fn mac_named_interfaces_contribute_address_evidence_without_leaking_names() {
+        let addresses = [
+            json!({"ifname":"enxbe3af2b6059f","ifindex":3,"operstate":"DOWN",
+                "addr_info":[{"local":"10.9.9.1","prefixlen":24}]}),
+            json!({"ifname":"wlx005566778899","ifindex":4,"operstate":"DOWN",
+                "addr_info":[{"local":"198.19.12.1","prefixlen":24}]}),
+        ];
+        let (interfaces, known, conflict) = network_interfaces(&addresses, &mut Errors::default());
+        assert!(known);
+        assert!(conflict);
+        assert_eq!(
+            interfaces,
+            [
+                json!({"name":"interface-3","speed_mbps":null,"state":"down","address_kinds":["private_v4"]}),
+                json!({"name":"interface-4","speed_mbps":null,"state":"down","address_kinds":["public_v4"]}),
+            ]
+        );
+
+        let (_, known, conflict) = network_interfaces(&addresses[..1], &mut Errors::default());
+        assert!(known);
+        assert!(!conflict);
+    }
+
+    #[tokio::test]
+    async fn partition_candidate_checks_holders_and_signature_result() {
+        let root = tempfile::tempdir().unwrap();
+        let holders = root.path().join("sda4/holders");
+        fs::create_dir_all(&holders).unwrap();
+        let part: Block = serde_json::from_value(json!({
+            "kname":"sda4","type":"part","ro":false,"size":1073741824,"mountpoints":[null],
+        }))
+        .unwrap();
+        let candidate = |signatures: &'static [u8]| {
+            let part = &part;
+            let root = root.path();
+            async move {
+                candidate_device(
+                    part,
+                    false,
+                    &mut Errors::default(),
+                    root,
+                    std::future::ready(Ok((true, signatures.to_vec()))),
+                )
+                .await
+            }
+        };
+        assert!(candidate(b"\n").await);
+        assert!(!candidate(b"LVM2_member\n").await);
+        fs::write(holders.join("dm-0"), "").unwrap();
+        assert!(!candidate(b"\n").await);
+    }
+
+    #[test]
     fn disk_holders_and_stacked_backing() {
         let temp = tempfile::tempdir().unwrap();
         for field in ["holders", "slaves"] {
@@ -1046,9 +1124,18 @@ mod tests {
             root.path(),
             &mut Errors::default()
         ));
-        let children = &block.children;
-        assert!(!layers(&children[0]).is_empty());
-        assert!(layers(&children[1]).is_empty());
+        assert!(!layers(&block.children[0]).is_empty());
+        assert!(layers(&block.children[1]).is_empty());
+
+        // A clean sibling becomes unsafe when active swap lives on a nested LV.
+        block.children[0].children[0].mountpoints = Some(vec![Some("[SWAP]".into())]);
+        assert!(tree_has_active_swap(&block, Some(&BTreeSet::new())));
+        assert!(!direct_parent(
+            &block,
+            Some(&BTreeSet::new()),
+            root.path(),
+            &mut Errors::default()
+        ));
     }
 
     #[test]
@@ -1087,7 +1174,10 @@ mod tests {
         assert!(!device_name("../../dev/mem"));
         assert!(interface_name("enp1s0.150"));
         assert!(!interface_name(".."));
-        assert!(!interface_name("192.0.2.1"));
+        assert!(interface_name("192.0.2.1"));
+        assert!(!interface_name(""));
+        assert!(!interface_name("../enp1s0"));
+        assert!(!interface_name("eth0\n"));
         let route = |input| serde_json::from_str::<Vec<Value>>(input).unwrap();
         assert_eq!(
             route_info(&route(

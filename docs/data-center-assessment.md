@@ -5,7 +5,7 @@ Run `sudo pilot assess` for a local report. Add `--json` for the machine-readabl
 
 To connect, open **Servers**, choose **Add servers**, then choose **Data center**. Run the command the Console gives you. The command checks the archive against the SHA-256 in the command. Pilot shows the report and asks whether to connect. Compare the six words on the server with the words in the Console. Use `--code-stdin --yes` in automation to pass the code without putting it in the command arguments or shell history.
 
-Other local users may see a code passed on the command line in process listings, and sudo may log it. The code expires and has a limited number of uses. A separate private gateway requires the exact operator-approved URL in `--gateway wss://host/path`.
+Other local users may see a code passed on the command line in process listings, and sudo may log it. The code expires and has a limited number of uses. A separate gateway requires the exact URL in `--gateway wss://host/path`. If Pilot rejects the gateway, verify the URL with your Console owner and retry with the same code and the exact gateway URL.
 
 The Console fills in the values in this command. The temporary download folder is removed when the command exits.
 
@@ -21,4 +21,4 @@ Pilot only queries Docker or Podman when its service is already running. If the 
 
 Pilot keeps the client key on this server. The connected Pilot can return its own version and run this same check again. It cannot install the Paperplanes runtime or manage sandboxes. Pilot connects out to the Console gateway, so the host needs no inbound connection.
 
-Choose **Disconnect** in the Console and run `sudo pilot disconnect --remove` on the server. The command removes this Pilot's files, units and local service account. It reports any replacement Pilot binary or account used by a normal installation that it preserves. Log entries stay in the server's own journal.
+Choose **Disconnect** in the Console and run `sudo pilot disconnect --remove` on the server. The command removes this Pilot's files, units and local service account. It reports any customer systemd override folder, replacement Pilot binary, or account used by a normal installation that it preserves. Log entries stay in the server's own journal.

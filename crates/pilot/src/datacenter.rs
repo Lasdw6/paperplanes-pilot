@@ -287,16 +287,9 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
     let previous = install::load_pending()?;
     let previous_state = previous.as_ref().map(json_bytes).transpose()?;
     let old = pending_for_code(previous, &code_sha256);
-    let (mut pending, _lock) = if let Some(pending) = old {
-        if pending.code_sha256 != code_sha256
-            || pending.console != options.console
-            || pending.console_ca != ca
-            || pending.hide_image_names != options.hide_image_names
-            || pending.gateway_override != options.gateway
-        {
-            return Err(Error::Message(
-                "A connection already exists or is unfinished. Retry with the original code and options, or run sudo pilot disconnect --remove.",
-            ));
+    let (mut pending, _lock) = if let Some(mut pending) = old {
+        if resume_pending(&mut pending, &code_sha256, &options, ca.as_deref())? {
+            install::save_pending(&pending)?;
         }
         if pending.installed {
             show_enrollment(pending.enrollment.as_ref().ok_or_else(invalid)?);
@@ -442,6 +435,33 @@ fn pending_for_code(old: Option<Pending>, code: &str) -> Option<Pending> {
     })
 }
 
+fn resume_pending(
+    pending: &mut Pending,
+    code_sha256: &str,
+    options: &Connect,
+    ca: Option<&str>,
+) -> Result<bool, Error> {
+    let gateway_changed = pending.gateway_override != options.gateway;
+    if pending.code_sha256 != code_sha256
+        || pending.console != options.console
+        || pending.console_ca.as_deref() != ca
+        || pending.hide_image_names != options.hide_image_names
+        || (gateway_changed
+            && (options.gateway.is_none()
+                || pending.enrollment.is_some()
+                || pending.install_started
+                || pending.installed))
+    {
+        return Err(Error::Message(
+            "A connection already exists or is unfinished. Retry with the original code and options, or run sudo pilot disconnect --remove.",
+        ));
+    }
+    if gateway_changed {
+        pending.gateway_override = options.gateway.clone();
+    }
+    Ok(gateway_changed)
+}
+
 fn show_enrollment(enrollment: &Enrollment) {
     println!("Pilot is installed in read-only mode.");
     println!("Confirm these six words in the Console.");
@@ -546,15 +566,19 @@ fn validate_enrollment(pending: &Pending, spki: &[u8], result: &Enrollment) -> R
     if result.schema != "paperplanes.connect-claim-result.v1"
         || result.mode != "assess"
         || !result.identity().valid()
-        || !valid_gateway(
-            &pending.console,
-            &result.gateway_url,
-            pending.gateway_override.as_ref(),
-        )
         || confirm_phrase(spki)? != result.confirm_phrase
     {
         return Err(Error::Message(
-            "The Console returned an invalid enrollment. Check the Console origin, confirmation phrase and gateway before retrying.",
+            "The Console returned an invalid enrollment. Check the Console origin and confirmation phrase before retrying.",
+        ));
+    }
+    if !valid_gateway(
+        &pending.console,
+        &result.gateway_url,
+        pending.gateway_override.as_ref(),
+    ) {
+        return Err(Error::Message(
+            "The Console returned a gateway that this command did not approve. Check the gateway with your Console owner. If it is correct, retry the same code and options with its exact WSS URL in --gateway.",
         ));
     }
     Ok(())
@@ -905,6 +929,12 @@ pub(crate) fn disconnect() -> Result<(), Error> {
     Ok(())
 }
 
+fn collector_rate_limited(report: &Value, now: u64) -> bool {
+    report["started_at_ms"]
+        .as_u64()
+        .is_some_and(|started| started <= now && now - started < 60_000)
+}
+
 pub(crate) async fn collector() -> Result<(), Error> {
     install::root()?;
     // systemd supplies the connected activation socket on stdin and stdout.
@@ -916,7 +946,7 @@ pub(crate) async fn collector() -> Result<(), Error> {
     // Refuse a repeated local trigger within a minute. Check again must
     // never return cached data, even after a service restart.
     if let Ok(previous) = read_json::<Value>(&path, REPORT_BYTES)
-        && is_fresh_report(&previous, unix_ms().saturating_sub(59_999))
+        && collector_rate_limited(&previous, unix_ms())
     {
         io::stdout().write_all(&[0])?;
         return Ok(());
@@ -1009,6 +1039,78 @@ mod tests {
             true,
             br#"{"error":"Connection code was not accepted.","proxy":true}"#
         ));
+    }
+
+    #[test]
+    fn gateway_mismatch_can_retry_with_the_same_key_and_report() {
+        let mut pending = pending();
+        let mut options = Connect {
+            console: pending.console.clone(),
+            console_ca: None,
+            code: None,
+            code_stdin: false,
+            yes: true,
+            hide_image_names: false,
+            gateway: None,
+        };
+        let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let spki = key.subject_public_key_info();
+        pending.key_pem = key.serialize_pem();
+        pending.first_report = RawValue::from_string(r#"{"approved":true}"#.into()).unwrap();
+        let mut result = enrollment();
+        result.gateway_url = Url::parse("wss://gateway.example.invalid/link").unwrap();
+        result.confirm_phrase = confirm_phrase(&spki).unwrap();
+
+        assert!(validate_enrollment(&pending, &spki, &result).is_err());
+        options.gateway = Some(result.gateway_url.clone());
+        assert!(resume_pending(&mut pending, "different", &options, None).is_err());
+        assert!(resume_pending(&mut pending, "same", &options, None).unwrap());
+        assert_eq!(
+            KeyPair::from_pem(&pending.key_pem)
+                .unwrap()
+                .subject_public_key_info(),
+            spki
+        );
+        assert_eq!(pending.first_report.get(), r#"{"approved":true}"#);
+        validate_enrollment(&pending, &spki, &result).unwrap();
+        assert!(!resume_pending(&mut pending, "same", &options, None).unwrap());
+        let approved_gateway = pending.gateway_override.clone();
+        pending.enrollment = Some(result);
+        options.gateway = Some(Url::parse("wss://other.example.invalid/link").unwrap());
+        assert!(resume_pending(&mut pending, "same", &options, None).is_err());
+        assert_eq!(pending.gateway_override, approved_gateway);
+    }
+
+    #[test]
+    fn collector_limit_ignores_reports_from_before_a_clock_rollback() {
+        let report = serde_json::json!({"started_at_ms":100_000});
+        assert!(!collector_rate_limited(&report, 99_999));
+        assert!(collector_rate_limited(&report, 100_000));
+        assert!(collector_rate_limited(&report, 159_999));
+        assert!(!collector_rate_limited(&report, 160_000));
+        assert!(!collector_rate_limited(&serde_json::json!({}), 160_000));
+    }
+
+    #[test]
+    fn assessment_only_link_restricts_gateway_addresses_by_default() {
+        let result = enrollment();
+        let mut handler = AssessHandler {
+            settings: Settings {
+                console: pending().console,
+                gateway: result.gateway_url.clone(),
+                identity: result.identity(),
+                hide_image_names: false,
+                approved_at: 0,
+                report_sha256: String::new(),
+                private_console: false,
+                gateway_override: None,
+            },
+            ca_bytes: None,
+            last: Mutex::new(None),
+        };
+        assert!(handler.restrict_gateway_addresses());
+        handler.settings.gateway_override = Some(result.gateway_url);
+        assert!(!handler.restrict_gateway_addresses());
     }
 
     #[test]

@@ -23,6 +23,10 @@ const STATE: &str = "/var/lib/pilot-assess-state";
 const BIN: &str = "/usr/local/bin/pilot";
 pub(super) const SOCKET: &str = "/run/pilot-assess-trigger.sock";
 const SERVICE: &str = "pilot-assess.service";
+const SERVICE_DROP_INS: [&str; 2] = [
+    "/etc/systemd/system/pilot-assess.service.d",
+    "/run/systemd/system/pilot-assess.service.d",
+];
 const COLLECTOR_SOCKET: &str = "pilot-assess-collector.socket";
 const COLLECTOR: &str = "pilot-assess-collector@.service";
 const WANTS: [(&str, &str); 2] = [
@@ -615,21 +619,12 @@ pub(super) fn remove(binary_sha256: Option<&str>, created_wants_dirs: [bool; 2])
     }
     systemctl(&["daemon-reload"])?;
 
-    if exists(Path::new(CONFIG))? {
-        for name in [
-            "settings.json",
-            "collector.json",
-            "first.json",
-            "client.pem",
-            "client-ca.pem",
-            "client.key",
-            "console-ca.pem",
-        ] {
-            remove_file(&config_path(name))?;
-            remove_file(&temporary_path(&config_path(name))?)?;
+    for path in SERVICE_DROP_INS {
+        if exists(Path::new(path))? {
+            eprintln!("The systemd override folder {path} was kept.");
         }
-        remove_empty_dir(Path::new(CONFIG))?;
     }
+    remove_state(Path::new(CONFIG))?;
     remove_state(Path::new(STATE))?;
     let normal_present = normal_install_at(Path::new("/"))?;
     if let Some((uid, gid)) = local_account()? {
@@ -811,9 +806,11 @@ os.write(1, b"\x02")
             // Remove the unit file while it is still loaded. Removal must
             // stop the active socket by name and delete its enablement link.
             fs::remove_file(unit(COLLECTOR_SOCKET))?;
-            fs::create_dir_all(state_path("unexpected"))?;
-            fs::write(state_path("unexpected/file"), b"unused")?;
-            std::os::unix::fs::symlink("/etc/passwd", state_path("unexpected/link"))?;
+            for directory in [state_path("unexpected"), config_path("unexpected")] {
+                fs::create_dir_all(&directory)?;
+                fs::write(directory.join("file"), b"unused")?;
+                std::os::unix::fs::symlink("/etc/passwd", directory.join("link"))?;
+            }
             let collected: serde_json::Value =
                 super::read_json(super::config_path("collector.json"), REPORT_BYTES)?;
             assert_eq!(collected["schema"], "paperplanes.host-assessment.v1");
@@ -831,12 +828,26 @@ os.write(1, b"\x02")
         ))
         .unwrap();
         remove_file(Path::new("/run/pilot-assess-write-proof.py")).unwrap();
+        let custom_drop_in = Path::new(SERVICE_DROP_INS[0]).join("customer.conf");
+        let custom = "[Service]\nNice=5\n";
+        fs::create_dir(Path::new(SERVICE_DROP_INS[0])).unwrap();
+        fs::write(&custom_drop_in, custom).unwrap();
         drop(lock);
         let removed = Command::new(&binary)
             .args(["disconnect", "--remove"])
-            .status()
+            .output()
             .unwrap();
-        assert!(removed.success(), "removal command failed");
+        assert!(
+            removed.status.success(),
+            "removal command failed: {}",
+            String::from_utf8_lossy(&removed.stderr)
+        );
+        assert!(String::from_utf8_lossy(&removed.stderr).contains(SERVICE_DROP_INS[0]));
+        assert_eq!(fs::read_to_string(&custom_drop_in).unwrap(), custom);
+        assert!(!Path::new(CONFIG).exists());
+        assert!(!Path::new(STATE).exists());
+        remove_file(&custom_drop_in).unwrap();
+        remove_empty_dir(Path::new(SERVICE_DROP_INS[0])).unwrap();
         test.unwrap();
     }
 }
