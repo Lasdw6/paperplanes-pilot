@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.0-alpha.12
+
+- Report configured sandbox types to Console and relay type changes and restores
+  when the runtime supports them. Keep reporting enrolled profiles if the
+  first catalog read fails.
+- Keep guided setup running through short Console outages. Guided setup
+  supports sandbox backups and daily cleanup, with owner approval for stopped
+  cleanup and protection against stale cleanup previews.
+- Pair the guided setup pins with runtime v0.1.0-alpha.24. An existing alpha.23
+  server needs to be drained before its database migrates from schema 9 to 14.
+
 ## v0.1.0-alpha.11
 
 - Turn sandbox internet access on or off on a running server after an owner's
