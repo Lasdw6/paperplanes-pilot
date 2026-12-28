@@ -64,10 +64,11 @@ def install_controller_files(bundle):
     private_directory(LIB, 0o755)
     for name in ("aws_guard.py", "aws_transport.py", "bootstrap.py", "cleanup_inventory.py", "fleet_gate.py", "fleet_diagnostics.py",
                  "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py",
-                 "ssm_transport.py", "managed_dns.py", "guided_backup.py", "backup_cleanup.py"):
+                 "ssm_transport.py", "managed_dns.py", "guided_backup.py", "backup_cleanup.py", "backup_cleanup_review.py"):
         atomic_write(LIB / name, (bundle / name).read_bytes(), 0o755 if name == "fleet_host.py" else 0o644)
     for name in ("pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot-controller-imds.service",
-                 "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer"):
+                 "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer",
+                 "pilot-backup-cleanup-review.service", "pilot-backup-cleanup-review.timer"):
         atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
 
 
@@ -306,7 +307,7 @@ def main():
     run("systemctl", "daemon-reload")
     run("systemctl", "enable", "--now", "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot.service")
     if (CONF / "backup-cleanup-enabled").is_file():
-        run("systemctl", "enable", "--now", "pilot-backup-cleanup.timer")
+        run("systemctl", "enable", "--now", "pilot-backup-cleanup.timer", "pilot-backup-cleanup-review.timer")
 
 
 if __name__ == "__main__":

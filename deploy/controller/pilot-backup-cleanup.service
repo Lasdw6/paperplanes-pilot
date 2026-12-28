@@ -13,6 +13,9 @@ TimeoutStopSec=45s
 UMask=0077
 PrivateTmp=true
 Environment=TMPDIR=/var/lib/paperplanes-fleet-ops/private
+RuntimeDirectory=pilot-backup-cleanup
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 MemoryMax=384M
 MemorySwapMax=0
 OOMPolicy=continue

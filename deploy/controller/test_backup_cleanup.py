@@ -412,12 +412,12 @@ class BackupCleanupTests(unittest.TestCase):
             process.terminate.assert_called_once_with()
             process.kill.assert_called_once_with()
 
-    def test_local_safety_stop_blocks_future_days_even_without_console_state(self):
+    def test_local_safety_stop_refuses_an_apply_lease_even_without_console_state(self):
         stop_path = self.cache.parent / "cleanup-stop.json"
         context = {"operation_id": "operation", "manifest_sha256": "a" * 64, "instance_id": "i-fixture"}
         report = {"status": "safety_stop", "reason": "more_than_half_of_bytes", "deleted": EMPTY}
-        gate = {"backup_cleanup": self.settings}
-        with patch("backup_cleanup.STOP_PATH", stop_path), patch("backup_cleanup.protected",
+        gate = {"backup_cleanup": self.settings, "account_id": self.settings["account"], "host_id": "fixture", "passkeys": "fixture"}
+        with patch("backup_cleanup.STOP_PATH", stop_path), patch("backup_cleanup.REVIEW_DIRECTORY", stop_path.parent / "review"), patch("backup_cleanup.protected",
                 side_effect=lambda path: json.dumps(gate if "fleet-gate" in path else {})), \
                 patch("backup_cleanup.cleanup_scope", return_value=context), patch("backup_cleanup.run_cleanup", return_value=report) as cleanup, \
                 patch("backup_cleanup.record_backlog", return_value=0), patch("backup_cleanup.AwsGuard"), \
@@ -433,14 +433,15 @@ class BackupCleanupTests(unittest.TestCase):
             cleanup.reset_mock()
             with patch("backup_cleanup.time.monotonic", return_value=3 * 86400):
                 cleanup_main()
-            host.assert_not_called()
+            self.assertTrue(host.return_value.console_request.call_args.kwargs["recover_review"])
             cleanup.assert_not_called()
 
     def test_refuses_a_console_lease_for_another_manager(self):
         context = {"operation_id": "operation", "manifest_sha256": "a" * 64, "instance_id": "i-fixture"}
-        gate = {"backup_cleanup": self.settings}
+        gate = {"backup_cleanup": self.settings, "account_id": self.settings["account"], "host_id": "fixture", "passkeys": "fixture"}
         result = {"status": "complete", "reason": None, "deleted": EMPTY}
         with patch("backup_cleanup.STOP_PATH", self.cache.parent / "no-cleanup-stop.json"), \
+                patch("backup_cleanup.REVIEW_DIRECTORY", self.cache.parent / "review"), \
                 patch("backup_cleanup.protected", side_effect=lambda path: json.dumps(gate if "fleet-gate" in path else {})), \
                 patch("backup_cleanup.cleanup_scope", return_value=context), \
                 patch("backup_cleanup.run_cleanup", return_value=result) as cleanup, \
@@ -453,11 +454,12 @@ class BackupCleanupTests(unittest.TestCase):
 
     def test_only_explicit_apply_permission_can_launch_deletion(self):
         context = {"operation_id": "operation", "manifest_sha256": "a" * 64, "instance_id": "i-fixture"}
-        gate = {"backup_cleanup": self.settings}
+        gate = {"backup_cleanup": self.settings, "account_id": self.settings["account"], "host_id": "fixture", "passkeys": "fixture"}
         result = {"status": "preview_ready", "reason": None, "deleted": EMPTY}
         fixture = Path(__file__).parent / "fixtures" / "backup_cleanup_lease.json"
         cases = json.loads(fixture.read_text())
-        with patch("backup_cleanup.STOP_PATH", self.cache.parent / "no-cleanup-stop.json"), \
+        stop = self.cache.parent / "no-cleanup-stop.json"
+        with patch("backup_cleanup.STOP_PATH", stop), patch("backup_cleanup.REVIEW_DIRECTORY", stop.parent / "review"), \
                 patch("backup_cleanup.protected", side_effect=lambda path: json.dumps(gate if "fleet-gate" in path else {})), \
                 patch("backup_cleanup.cleanup_scope", return_value=context), \
                 patch("backup_cleanup.run_cleanup", return_value=result) as cleanup, \
@@ -465,6 +467,7 @@ class BackupCleanupTests(unittest.TestCase):
                 patch("backup_cleanup.Host") as host:
             for name, response in cases.items():
                 with self.subTest(name=name):
+                    stop.unlink(missing_ok=True)
                     cleanup.reset_mock()
                     host.return_value.console_request.side_effect = lambda action, *_args, **fields: {
                         "lease_id": fields["lease_id"], **response,

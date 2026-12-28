@@ -57,7 +57,8 @@ FILES = (
     "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
     "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
-    "backup_cleanup.py", "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer",
+    "backup_cleanup.py", "backup_cleanup_review.py", "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer",
+    "pilot-backup-cleanup-review.service", "pilot-backup-cleanup-review.timer",
 )
 
 LOADER = """#!/bin/bash

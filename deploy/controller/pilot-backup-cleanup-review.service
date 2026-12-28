@@ -1,0 +1,28 @@
+[Unit]
+Description=Check for a decision on paused Paperplanes backup cleanup
+Wants=network-online.target
+After=network-online.target pilot-controller-imds.service
+Requires=pilot-controller-imds.service
+ConditionPathExists=/etc/pilot/backup-cleanup-enabled
+ConditionPathExists=|/var/lib/paperplanes-fleet-ops/private/backup-cleanup-review/state.json
+ConditionPathExists=|/var/lib/paperplanes-fleet-ops/private/backup-cleanup-stop.json
+ConditionPathExists=|/run/pilot-backup-cleanup/stop.json
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3.12 /usr/local/lib/pilot/backup_cleanup.py --review
+TimeoutStartSec=35min
+TimeoutStopSec=45s
+UMask=0077
+PrivateTmp=true
+Environment=TMPDIR=/var/lib/paperplanes-fleet-ops/private
+RuntimeDirectory=pilot-backup-cleanup
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+MemoryMax=384M
+MemorySwapMax=0
+OOMPolicy=continue
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/paperplanes-fleet-ops/private
+NoNewPrivileges=true
