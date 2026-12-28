@@ -2,6 +2,7 @@
 import ast
 import base64
 from contextlib import nullcontext
+from fnmatch import fnmatchcase
 from functools import partial
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
@@ -22,7 +23,7 @@ import tempfile
 from threading import Event, Thread, Timer
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs
 from urllib.error import HTTPError
 from uuid import uuid4
@@ -264,6 +265,11 @@ class CleanupAws:
                     self.status != "DELETE_COMPLETE"):
                 rows.append({field: self.management_subnet})
             return {collection: rows}
+        if action == "describe-vpc-endpoints":
+            self.checked.add(args[1])
+            if args[1] not in self.live:
+                raise self.missing("InvalidVpcEndpointId.NotFound", "DescribeVpcEndpoints")
+            return {"VpcEndpoints": [{"VpcEndpointId": args[1], "State": "available"}]}
         if action == "describe-certificate":
             self.checked.add(args[1])
             if args[1] not in self.live:
@@ -349,6 +355,26 @@ class ProvisionerTests(unittest.TestCase):
                             provisioner_bootstrap.configure_installation(config | {
                                 "host_trust": base64.b64encode(changed).decode(), "host_trust_sha256": digest(changed),
                             }, root, release, root)
+                    if slots == 7:
+                        library = root / "cleanup-library"
+                        library.mkdir()
+                        binary = root / "paperplanes-backup-cleanup"
+                        reviewed = b"reviewed cleanup binary fixture"
+                        cleanup_config = config | {"aws_account": "123456789012", "sandbox_backups": "on",
+                                                   "sandbox_backup_bucket": "backup-fixture",
+                                                   "backup_cleanup_role": "arn:aws:iam::123456789012:role/backup-cleanup"}
+                        cleanup_release = release | {"sandbox_backups": True, "backup_cleanup_binary_sha256": digest(reviewed)}
+                        with patch.object(provisioner_bootstrap, "LIB", library):
+                            binary.write_bytes(b"different binary")
+                            with self.assertRaisesRegex(ValueError, "differs from its release pin"):
+                                provisioner_bootstrap.configure_installation(cleanup_config, root, cleanup_release, root)
+                            self.assertFalse((root / "backup-cleanup-enabled").exists())
+                            self.assertFalse((library / binary.name).exists())
+                            binary.write_bytes(reviewed)
+                            cleanup_document, _, _ = provisioner_bootstrap.configure_installation(cleanup_config, root, cleanup_release, root)
+                        self.assertEqual((library / binary.name).read_bytes(), reviewed)
+                        self.assertTrue((root / "backup-cleanup-enabled").is_file())
+                        self.assertEqual(cleanup_document["backup_cleanup"]["bucket"], "backup-fixture")
 
                     revision = {
                         "aws": {"aws_account_id": local["account_id"], "stack_arn": config["stack_arn"]},
@@ -1302,10 +1328,34 @@ class ProvisionerTests(unittest.TestCase):
             with patch.multiple(provisioner_bootstrap, LIB=library, UNITS=units, atomic_write=copy), \
                     patch.object(provisioner_bootstrap.os, "chown"):
                 provisioner_bootstrap.install_controller_files(bundle)
+            cleanup_service = (units / "pilot-backup-cleanup.service").read_text().splitlines()
+            self.assertIn("ReadWritePaths=/var/lib/paperplanes-fleet-ops/private", cleanup_service)
+            self.assertIn("TimeoutStopSec=45s", cleanup_service)
+            self.assertIn("Environment=TMPDIR=/var/lib/paperplanes-fleet-ops/private", cleanup_service)
+            self.assertIn("MemoryMax=384M", cleanup_service)
+            self.assertIn("MemorySwapMax=0", cleanup_service)
+            self.assertIn("OOMPolicy=continue", cleanup_service)
+            self.assertIn("OOMScoreAdjust=-500", (units / "pilot-fleet-gate.service").read_text().splitlines())
 
             subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
                             "import fleet_diagnostics, aws_transport, ssm_transport", str(library)],
                            cwd=root, check=True, timeout=10)
+
+    def test_enables_cleanup_timer_only_when_the_verified_binary_is_enabled(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            config = root / "config.json"
+            config.write_text("{}", encoding="utf-8")
+            (root / "fleet-enabled").touch()
+            unit = call("systemctl", "enable", "--now", "pilot-backup-cleanup.timer")
+            with patch.object(provisioner_bootstrap, "CONF", root), patch.object(provisioner_bootstrap, "run") as run, \
+                    patch.object(provisioner_bootstrap.pwd, "getpwnam"), patch.object(sys, "argv", ["bootstrap", str(config)]):
+                provisioner_bootstrap.main()
+                self.assertNotIn(unit, run.call_args_list)
+                run.reset_mock()
+                (root / "backup-cleanup-enabled").touch()
+                provisioner_bootstrap.main()
+                self.assertIn(unit, run.call_args_list)
 
     def test_public_spot_teardown_iam_and_broker_cover_the_provider_destroy_path(self):
         from render_provisioner import transport_operations
@@ -1385,6 +1435,49 @@ class ProvisionerTests(unittest.TestCase):
                         .isdisjoint(iam["Plan"] | iam["Apply"] | iam["Host"] | iam["Bootstrap"]))
         self.assertNotIn("ec2:RunInstances", iam["Teardown"])
 
+    def test_cleanup_delete_access_is_confined_to_the_manager_maintenance_role(self):
+        args = policy_fixture, PINS | {"sandbox_backups": True}
+        artifact = "https://release.example/v2.tar.gz", "a" * 64, 12345
+        default = template(*args, *artifact)
+        self.assertNotIn("BackupCleanupRole", default["Resources"])
+        deployed = args[1]["deployment"] | {"runtime": {"tag": "v0.1.0-fixture"}}
+        enabled = template(args[0], args[1] | {"backup_cleanup_binary_sha256": "b" * 64, "deployment": deployed}, *artifact)
+        self.assertEqual(enabled["Outputs"]["SandboxBackupCleanupRuntimeTag"],
+                         {"Value": "v0.1.0-fixture", "Condition": "BackupsEnabled"})
+        role = enabled["Resources"]["BackupCleanupRole"]
+        self.assertEqual(role["Condition"], "BackupsEnabled")
+        props = role["Properties"]
+        self.assertEqual(props["AssumeRolePolicyDocument"]["Statement"][0]["Principal"],
+                         {"AWS": {"Fn::GetAtt": ["ControllerRole", "Arn"]}})
+        statements = props["Policies"][0]["PolicyDocument"]["Statement"]
+        actions = {action for entry in statements if entry["Effect"] == "Allow" for action in
+                   (entry["Action"] if isinstance(entry["Action"], list) else [entry["Action"]])}
+        self.assertEqual(actions, {"s3:ListBucket", "s3:GetBucketVersioning", "s3:GetObject", "s3:DeleteObject", "s3:PutObject"})
+        for statement in statements:
+            self.assertEqual(statement["Condition"]["StringEquals"]["s3:ResourceAccount"], {"Ref": "AWS::AccountId"})
+        scope = "arn:${AWS::Partition}:s3:::${BackupBucket}/paperplanes/hosted/${ConsoleAccountId}/v1/"
+        get_keys, delete_keys, put_keys, denied_deletes, denied_reads = [
+            [arn["Fn::Sub"][0].removeprefix(scope) for arn in statement["Resource"]] for statement in statements[2:]
+        ]
+        self.assertEqual(put_keys, [
+            "coordination.json", "maintenance/cleanup-started", "maintenance/cleanup-policy.json", "maintenance/cleanup-chunks-v1.json",
+        ])
+        self.assertEqual(set(get_keys), {*delete_keys, *put_keys})
+        list_prefix = statements[0]["Condition"]["StringLike"]["s3:prefix"]["Fn::Sub"]
+        self.assertEqual(list_prefix, "paperplanes/hosted/${ConsoleAccountId}/v1/*")
+        self.assertTrue(all(fnmatchcase("paperplanes/hosted/${ConsoleAccountId}/v1/" + key, list_prefix)
+                            for key in put_keys))
+        self.assertEqual(delete_keys, ["manifests/*", "chunks/*", "self-test/?*/manifest.json", "self-test/?*/chunk",
+                                       "self-test/?*/lease", "maintenance/cleanup-chunks-v1.json"])
+        self.assertEqual(denied_deletes, ["self-test/*/*/*"])
+        self.assertEqual(denied_reads, ["chunks/*"])
+        self.assertEqual(statements[5]["Effect"], "Deny")
+        self.assertEqual(statements[5]["Action"], ["s3:GetObject", "s3:DeleteObject"])
+        self.assertEqual(statements[6]["Effect"], "Deny")
+        self.assertEqual(statements[6]["Action"], "s3:GetObjectVersion")
+        self.assertNotIn("s3:DeleteObject", json.dumps(enabled["Resources"]["RuntimeBoundary"]))
+        self.assertNotIn("BackupCleanupRole", json.dumps(enabled["Resources"]["ApplyRole"]))
+
     def test_guided_backups_are_optional_retained_and_namespace_scoped(self):
         stack = template(policy_fixture, PINS | {"sandbox_backups": True}, "https://release.example/v2.tar.gz", "a" * 64, 12345)
         self.assertEqual(stack["Parameters"]["SandboxBackups"]["Default"], "off")
@@ -1398,6 +1491,16 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("BucketEncryption", bucket["Properties"])
         self.assertIn("aws:SecureTransport", json.dumps(policy["Properties"]))
         self.assertIn("ExistingSandboxBackupBucket", json.dumps(stack["Outputs"]["SandboxBackupBucket"]))
+        status_attached = resources["StatusRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
+        status_backup, = [grant["Fn::If"][1] for grant in status_attached if grant.get("Fn::If", [None])[0] == "BackupsEnabled"]
+        self.assertEqual(status_backup["Action"], "s3:GetBucketLocation")
+        self.assertEqual(status_backup["Resource"], {"Fn::Sub": [
+            "arn:${AWS::Partition}:s3:::${BackupBucket}", {"BackupBucket": stack["Outputs"]["SandboxBackupBucket"]["Value"]},
+        ]})
+        for role in ("Plan", "Apply", "Teardown"):
+            policy = role + "BackupEndpointPolicy"
+            self.assertIn({"Fn::If": ["BackupsEnabled", {"Ref": policy}, {"Ref": "AWS::NoValue"}]},
+                          resources[role + "Role"]["Properties"]["ManagedPolicyArns"])
         boundary = resources["RuntimeBoundary"]["Properties"]["PolicyDocument"]["Statement"]
         grants = [json.dumps(statement) for statement in boundary if statement.get("Fn::If", [None])[0] == "BackupsEnabled"]
         self.assertEqual(len(grants), 2)
@@ -1405,6 +1508,18 @@ class ProvisionerTests(unittest.TestCase):
             self.assertIn("paperplanes/hosted/${ConsoleAccountId}/v1/*", grant)
             self.assertIn("s3:ResourceAccount", grant)
             self.assertNotIn("Delete", grant)
+
+    def test_backup_terraform_grants_only_scoped_read_write_and_s3_gateway(self):
+        module = Path(__file__).with_name("guided-backup.tf").read_text()
+        self.assertNotIn('"s3:DeleteObject', module)
+        self.assertNotIn('"s3:*"', module)
+        self.assertIn('Action   = ["s3:GetObject", "s3:PutObject"]', module)
+        self.assertIn('Resource = "${local.backup_arn}/${local.backup_namespace}*"', module)
+        self.assertIn('"s3:prefix" = "${local.backup_namespace}*"', module)
+        self.assertIn('backup_namespace = var.guided_backup == null ? "" : "paperplanes/hosted/${var.guided_backup.account}/v1/"', module)
+        self.assertIn('vpc_endpoint_type = "Gateway"', module)
+        self.assertIn('service_name      = "com.amazonaws.${var.deployment.region}.s3"', module)
+        self.assertNotIn('policy            =', module.split('resource "aws_vpc_endpoint" "guided_backup"')[1])
 
     def test_rendered_stack_uses_a_pinned_bundle_and_scoped_customer_roles(self):
         document = template(policy_fixture, PINS, "https://release.example/pilot-controller-v2.tar.gz", "a" * 64, 12345)
@@ -2101,6 +2216,31 @@ except KeyboardInterrupt:
             with self.assertRaisesRegex(ValueError, "iam::123456789012:instance-profile/"):
                 self.run_cleanup(fixture, output)
             self.assertFalse(output.exists())
+
+    def test_cleanup_keeps_the_verified_backup_bucket_and_reports_leftover_gateway(self):
+        fixture = CleanupAws()
+        bucket = "fixture-retained-backups"
+        fixture.outputs.update(SandboxBackups="on", SandboxBackupBucket=bucket)
+        fixture.resources.update(SandboxBackupBucket=("AWS::S3::Bucket", bucket),
+                                 SandboxBackupBucketPolicy=("AWS::S3::BucketPolicy", bucket))
+        def keep_backup_resources():
+            fixture.resource_status.update(SandboxBackupBucket="DELETE_SKIPPED", SandboxBackupBucketPolicy="DELETE_SKIPPED")
+        fixture.after["delete-stack"] = keep_backup_resources
+        endpoint = "vpce-0123456789abcdef0"
+        fixture.snapshots[fixture.state_key]["1"] = {"version": 4, "resources": [
+            {"mode": "managed", "type": "aws_vpc_endpoint", "instances": [{"attributes": {"id": endpoint}}]},
+        ]}
+        with tempfile.TemporaryDirectory() as scratch:
+            output = Path(scratch) / "audit.json"
+            fixture.live.add(endpoint)
+            with self.assertRaisesRegex(ValueError, endpoint):
+                self.run_cleanup(fixture, output)
+            self.assertNotIn("stop-instances", fixture.actions())
+            self.assertFalse(output.exists())
+            fixture.live.remove(endpoint)
+            self.run_cleanup(fixture, output)
+            self.assertEqual(read_file(output)["retained_sandbox_backup_bucket"], bucket)
+            self.assertTrue(all(bucket not in event for event in fixture.events if event[0] == "s3api"))
 
     def test_abandoned_cleanup_checks_recorded_ids_before_and_after_purging_s3(self):
         fixture = CleanupAws()

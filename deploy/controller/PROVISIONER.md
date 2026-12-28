@@ -29,6 +29,11 @@ can burst during installation and Terraform planning. AWS can charge for
 surplus credits. Set `ControllerCpuCredits` to `standard` in CloudFormation
 to cap usage at earned credits.
 
+Guided setup uses this controller size even when the backup cleanup offer is off.
+The cleanup service caps memory at 384 MiB with swap disabled and puts working
+files on the controller's disk. If the runtime is killed during a preview,
+the controller can report an interruption and keep the bucket safe.
+
 Provide the base64-encoded hosted enrollment document in `HostedTrust` and
 its independently verified SHA-256 in `HostedTrustSha256`. Use your account's
 pinned data-signing and authorizer keys, the installation ID shown in guided

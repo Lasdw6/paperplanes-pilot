@@ -210,6 +210,31 @@ def deployment_for(revision, config):
     return {"deployment": local}
 
 
+def backup_progress_fields(status, reason):
+    if status not in ("passed", "failed", "not_checked"):
+        return {}
+    fields = {"backup_check": status}
+    if status == "failed" and reason in ("not_configured", "busy", "storage_unreachable", "access_denied",
+                                         "local_io", "restore_mismatch", "timeout"):
+        fields["backup_reason"] = reason
+    return fields
+
+
+def internet_apply_source(private, progress):
+    if not progress:
+        return None
+    try:
+        exact = read(private / progress["operation_id"] / "prepared.json")
+        manifest = json.loads(exact)
+        if (manifest.get("format") == "paperplanes.sandbox-internet.v1"
+                and manifest["operation_id"] == progress["operation_id"]
+                and manifest["revision_sha256"] == progress["revision_sha256"]):
+            return str(uuid.UUID(manifest["source_operation"]))
+    except (OSError, KeyError, TypeError, ValueError):
+        pass
+    return None
+
+
 class Gate:
     def __init__(self, config, base=STATE, *, verify_paths=True, caller=None):
         self.config = config
@@ -318,11 +343,8 @@ class Gate:
             progress["manifest"] = manifest
         if reason is not None:
             progress["reason"] = reason
-        if phase == "verified" and backup_check in {"passed", "failed", "not_checked"}:
-            progress["backup_check"] = backup_check
-            if backup_check == "failed" and backup_reason in {"not_configured", "busy", "storage_unreachable", "access_denied",
-                                                                "local_io", "restore_mismatch", "timeout"}:
-                progress["backup_reason"] = backup_reason
+        if phase == "verified":
+            progress.update(backup_progress_fields(backup_check, backup_reason))
         if reconcile_manifest is not None:
             progress["reconcile_id"] = frame["command"]["check_id"]
             progress["manifest_sha256"] = digest(reconcile_manifest)
@@ -340,6 +362,7 @@ class Gate:
         if phase == "preparing" and command.get("action") == "apply":
             # The following progress write syncs the checkpoint's final name too.
             publish_progress_attachment(self.base / "preparing.json", progress, self.group)
+        self.remember_verified_apply(progress)
         self.save_progress(progress)
         if pending and phase == "empty":
             # Preserve per-check proof even when a later check advances progress.
@@ -1389,6 +1412,71 @@ class Gate:
             self.stop_internet_recovery()
         return True
 
+    def remember_verified_apply(self, progress):
+        if not self.config.get("sandbox_backup") or progress["phase"] != "verified":
+            return
+        operation = self.private / progress["operation_id"]
+        if not (operation / "handoff.json").is_file() or not (operation / "dispatch.json").is_file():
+            return
+        checkpoint = operation / "verified-apply.json"
+        if not checkpoint.exists() or read(checkpoint)["sequence"] < progress["sequence"]:
+            write(checkpoint, {key: value for key, value in progress.items() if key != "check_id"})
+
+    def reconcile_backup(self, frame, operation):
+        check = str(uuid.UUID(frame["command"]["check_id"]))
+        pending = self.results / f"{check}.json"
+        if pending.exists() or (operation / f"ack-{check}").exists():
+            return True
+        exact = read(operation / "prepared.json")
+        manifest = json.loads(exact)
+        approval = digest(exact)
+        if (manifest["action"] != "apply" or manifest["operation_id"] != operation.name
+                or manifest["revision_sha256"] != frame["revision_sha256"]
+                or read(operation / "dispatch.json") != approval):
+            raise ValueError("backup check does not match the dispatched apply")
+        checkpoint = operation / "verified-apply.json"
+        current = self.current
+        same_apply = current and current["operation_id"] == operation.name
+        after_internet = operation.name == internet_apply_source(self.private, current)
+        if checkpoint.exists():
+            prior = read(checkpoint)
+        elif same_apply and current["phase"] == "verified":
+            prior = current
+        elif after_internet:
+            # Controllers upgraded after an internet change may still have the
+            # original verification snapshot and acknowledged backup checks.
+            prior = read(self.base / "verifying.json")
+            if prior["phase"] != "verifying" or read(operation / "verify-progress.json").get("smoke") is not True:
+                raise ValueError("missing verified apply checkpoint")
+            prior = {**prior, "phase": "verified",
+                     "sequence": prior["sequence"] + 1 + sum(1 for _ in operation.glob("ack-*"))}
+        else:
+            raise ValueError("missing verified apply checkpoint")
+        if (prior["operation_id"] != operation.name or prior["revision_sha256"] != frame["revision_sha256"]
+                or prior["phase"] != "verified"):
+            raise ValueError("backup check does not match the verified apply")
+        status, reason = "not_checked", None
+        if self.config.get("sandbox_backup") and (same_apply and current["phase"] == "verified" or after_internet):
+            try:
+                handoff = operation / "handoff.json"
+                if read(handoff).get("manifest_sha256") == approval:
+                    result = self.hook("backup-recheck", handoff)
+                    status = result.get("backup_check", status)
+                    reason = result.get("backup_reason")
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+                pass
+        if not backup_progress_fields(status, reason):
+            status, reason = "not_checked", None
+        sequence = max(prior["sequence"], current["sequence"] if same_apply else 0) + 1
+        result = {"operation_id": operation.name, "revision_sha256": frame["revision_sha256"],
+                  "sequence": sequence, "phase": "verified", "check_id": check,
+                  "reconcile_id": check, "manifest_sha256": approval, **backup_progress_fields(status, reason)}
+        write(pending, result, mode=0o640, group=self.group)
+        self.remember_verified_apply(result)
+        if same_apply and current["phase"] == "verified":
+            self.save_progress({key: value for key, value in result.items() if key != "check_id"})
+        return True
+
     def reconcile(self, frame, operation):
         exact = read(operation / "prepared.json")
         manifest = json.loads(exact)
@@ -1401,22 +1489,6 @@ class Gate:
             return True
         if read(dispatch) != digest(exact):
             raise ValueError("dispatch receipt did not match the prepared apply")
-        if frame.get("command", {}).get("backup_recheck") is True:
-            handoff = operation / "handoff.json"
-            if (not self.config.get("sandbox_backup") or not self.current or self.current.get("phase") != "verified"
-                    or self.current.get("operation_id") != frame["operation_id"]):
-                return False
-            status = "not_checked"
-            reason = None
-            try:
-                if read(handoff).get("manifest_sha256") == digest(exact):
-                    result = self.hook("backup-recheck", handoff)
-                    status = result.get("backup_check", status)
-                    reason = result.get("backup_reason")
-            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
-                pass
-            self.emit(frame, "verified", reconcile_manifest=exact, backup_check=status, backup_reason=reason)
-            return True
         handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
         self.emit(frame, "verifying", reconcile_manifest=exact)
         self.verify_host(frame, handoff, "verify-enrollment")
@@ -1446,6 +1518,17 @@ class Gate:
         prior = self.current
         recovery_prepare = kind == "prepare" and command.get("recovery") is True
         durable_result = kind == "reconcile" and command.get("durable_result") is True
+        if durable_result and command.get("backup_recheck") is True:
+            try:
+                return self.reconcile_backup(frame, operation)
+            except OSError as error:
+                if not isinstance(error, FileNotFoundError):
+                    raise
+            except (KeyError, TypeError, ValueError):
+                pass
+            print(encoded({"operation_id": frame["operation_id"], "command": "backup-recheck",
+                           "failure": "saved_apply_unavailable"}), flush=True)
+            return True
         if kind == "prepare":
             if not recovery_prepare and (operation.exists() or self.busy_for_prepare(prior, frame)):
                 return True
@@ -1489,8 +1572,7 @@ class Gate:
                         return complete
                     self.emit(frame, "recovery_required", reason="verify_empty_inconclusive")
                     return True
-                retry_backup = durable_result and prior["phase"] == "verified" and command.get("backup_recheck") is True
-                if (retry_backup or prior["phase"] in {"prepared", "applying", "verifying", "quarantined", "recovery_required"}) and self.reconcile(frame, operation) is False:
+                if prior["phase"] in {"prepared", "applying", "verifying", "quarantined", "recovery_required"} and self.reconcile(frame, operation) is False:
                     return False
                 if self.current is prior:
                     self.emit(frame, prior["phase"], prior.get("manifest"))
@@ -1532,6 +1614,7 @@ class Gate:
         result = read(pending)
         if any(result[key] != frame[key] for key in ("operation_id", "revision_sha256", "sequence", "check_id")):
             raise ValueError("acknowledgment does not match the committed result")
+        self.remember_verified_apply(result)
         write(self.private / operation / f"ack-{check}", True)
         pending.unlink(missing_ok=True)
         pending.with_suffix(".snapshot").unlink(missing_ok=True)
@@ -1585,8 +1668,7 @@ class Gate:
                     if read(operation / "dispatch.json") != digest(exact):
                         raise ValueError("saved handoff did not match the approved apply")
                     write(handoff, {**saved, "manifest_sha256": digest(exact), "revision": json.loads(exact)["revision"]})
-            self.hook("verify-enrollment", handoff)
-            self.emit(self.current, "verified")
+            self.verify_host(self.current, handoff, "verify-enrollment")
         except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
             self.emit(self.current, "recovery_required",
                       reason=error.code if isinstance(error, (HostOperationsSetupError, SandboxInternetCheckError)) else None)

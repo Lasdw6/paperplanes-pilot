@@ -433,6 +433,17 @@ class EnrollResumeTests(unittest.TestCase):
             self.assertNotIn('enroll', remote_actions)
             host.confirm_activation.assert_called_once()
 
+    def test_backup_probe_error_keeps_the_server_verified(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            host, handoff = self._host(scratch, {"recorded": True, "installed": True, "activated": True, "smoke": True})
+            host.gate["sandbox_backup"] = {"bucket": "fixture-backup"}
+            def remote(_instance, action, _key, _payload=None, **_options):
+                if action == "backup-probe":
+                    raise ConnectionError("fixture backup read failed")
+                return {"verified": True, "seconds": 1}
+            host.remote = Mock(side_effect=remote)
+            self.assertEqual(host.enroll(handoff, verify_only=True), {"backup_check": "not_checked"})
+
     def test_resume_at_smoke_only_probes(self):
         with tempfile.TemporaryDirectory() as scratch:
             host, handoff = self._host(scratch, {'enrollment': True, 'install': True, 'activation': True})

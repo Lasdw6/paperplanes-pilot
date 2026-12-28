@@ -504,7 +504,7 @@ class Host:
     def check_backup(self, instance_id, key):
         try:
             check = self.remote(instance_id, 'backup-probe', key, timeout=105)
-            if isinstance(check, dict) and check.get('backup_check') in {'passed', 'failed', 'not_checked'}:
+            if isinstance(check, dict) and check.get('backup_check') in ('passed', 'failed', 'not_checked'):
                 return {field: check[field] for field in ('backup_check', 'backup_reason') if field in check}
         except (OSError, ValueError, subprocess.SubprocessError):
             pass

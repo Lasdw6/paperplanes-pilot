@@ -13,13 +13,14 @@ import sys
 import tarfile
 import tempfile
 from urllib.parse import urlsplit
+from urllib.request import ProxyHandler, build_opener
 from zipfile import ZipFile
 
 from aws_guard import supported_instance
 from bootstrap import request
 from cleanup_inventory import CONTROLLER_STACK_TAG
-from guided_backup import BUCKET_NAME, CREATE_BUCKET, PREFIX, RETENTION_DAYS
-from provisioner_artifact import ARCHIVE, download, pin_from
+from guided_backup import BUCKET_NAME, CLEANUP_RUNTIME_COMMIT, CREATE_BUCKET, PREFIX, RETENTION_DAYS
+from provisioner_artifact import ARCHIVE, ReleaseRedirects, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
 
 REVISION = "pilot-controller-v2"
@@ -56,6 +57,7 @@ FILES = (
     "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
     "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
+    "backup_cleanup.py", "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer",
 )
 
 LOADER = """#!/bin/bash
@@ -292,13 +294,15 @@ def vendor_python(target):
     return files
 
 
-def bundle(output, module_tar, pins, pilot, plugin, gateway_ca=None, runtime_certificate=None):
+def bundle(output, module_tar, pins, pilot, plugin, gateway_ca=None, runtime_certificate=None, cleanup_binary=None):
     files = {name: (HERE / name).read_bytes() for name in FILES}
     files["pilot-fleet-gate.service"] = files["pilot-fleet-gate.service"].replace(
         b"/usr/bin/python3 ", b"/usr/bin/python3.12 ").replace(
             b"[Unit]\n", b"[Unit]\nRequires=pilot-controller-imds.service\nAfter=pilot-controller-imds.service\n", 1)
     files.update({"runtime-module.tar": module_tar, "release.json": json.dumps(pins, sort_keys=True).encode(),
                   ARCHIVE: pilot, "session-manager-plugin.rpm": plugin.read_bytes()})
+    if cleanup_binary is not None:
+        files["paperplanes-backup-cleanup"] = cleanup_binary
     if gateway_ca is not None:
         files["gateway-ca.pem"] = gateway_ca
     if runtime_certificate is not None:
@@ -539,7 +543,7 @@ def transport_operations(policies, backups=False):
     }
 
 
-def attach_backups(result, config, substitutions):
+def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup_runtime_tag=None):
     parameters, conditions, resources, outputs = (result[name] for name in ("Parameters", "Conditions", "Resources", "Outputs"))
     parameters.update(
         SandboxBackups={"Type": "String", "Default": "off", "AllowedValues": ["on", "off"]},
@@ -577,6 +581,36 @@ def attach_backups(result, config, substitutions):
         resources[logical] = dict(resource("IAM::ManagedPolicy", PolicyDocument=policy(statements)), Condition="BackupsEnabled")
         resources[phase + "Role"]["Properties"]["ManagedPolicyArns"].append(
             {"Fn::If": ["BackupsEnabled", ref(logical), ref("AWS::NoValue")]})
+    if cleanup_enabled:
+        scope = object_arn["Fn::Sub"][0][:-1]
+        journal_key = "maintenance/cleanup-chunks-v1.json"
+        control_keys = ["coordination.json", "maintenance/cleanup-started", "maintenance/cleanup-policy.json", journal_key]
+
+        def cleanup_objects(*keys):
+            return [{"Fn::Sub": [scope + key, {"BackupBucket": bucket}]} for key in keys]
+
+        self_test_keys = [f"self-test/?*/{name}" for name in ("manifest.json", "chunk", "lease")]
+        delete_keys = ("manifests/*", "chunks/*", *self_test_keys, journal_key)
+        read_keys = dict.fromkeys((*delete_keys, *control_keys))
+        resources["BackupCleanupRole"] = dict(resource(
+            "IAM::Role", AssumeRolePolicyDocument=policy([allow_trust(getatt("ControllerRole", "Arn"))]),
+            Policies=[{"PolicyName": "BackupCleanup", "PolicyDocument": policy([
+                allow("s3:ListBucket", bucket_arn, account | {"StringLike": {"s3:prefix": sub(namespace)}}),
+                allow("s3:GetBucketVersioning", bucket_arn, account),
+                allow("s3:GetObject", cleanup_objects(*read_keys), account),
+                allow("s3:DeleteObject", cleanup_objects(*delete_keys), account),
+                allow("s3:PutObject", cleanup_objects(*control_keys), account),
+                # An ARN wildcard also matches slashes. Keep self-tests one level below the host directory.
+                allow(["s3:GetObject", "s3:DeleteObject"], cleanup_objects("self-test/*/*/*"), account) | {"Effect": "Deny"},
+                allow("s3:GetObjectVersion", cleanup_objects("chunks/*"), account) | {"Effect": "Deny"},
+            ])}]), Condition="BackupsEnabled")
+        resources["ControllerAssume"]["Properties"]["PolicyDocument"]["Statement"].append(
+            {"Fn::If": ["BackupsEnabled", allow("sts:AssumeRole", getatt("BackupCleanupRole", "Arn")), ref("AWS::NoValue")]})
+        config["backup_cleanup_role"] = "${BackupCleanupRoleArn}"
+        substitutions["BackupCleanupRoleArn"] = {"Fn::If": ["BackupsEnabled", getatt("BackupCleanupRole", "Arn"), ""]}
+        outputs["SandboxBackupCleanupRuntime"] = {"Value": CLEANUP_RUNTIME_COMMIT, "Condition": "BackupsEnabled"}
+        if cleanup_runtime_tag is not None:
+            outputs["SandboxBackupCleanupRuntimeTag"] = {"Value": cleanup_runtime_tag, "Condition": "BackupsEnabled"}
     outputs["SandboxBackups"] = {"Value": ref("SandboxBackups")}
     outputs["SandboxBackupBucket"] = {"Value": bucket, "Condition": "BackupsEnabled"}
     outputs["SandboxBackupRetentionDays"] = {"Value": str(RETENTION_DAYS), "Condition": "BackupsEnabled"}
@@ -732,7 +766,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "AmiOwners": {"Fn::Join": [",", ref("AllowedAmiOwners")]},
     }
     if pins.get("sandbox_backups") is True:
-        attach_backups(result, config, substitutions)
+        attach_backups(result, config, substitutions, cleanup_enabled="backup_cleanup_binary_sha256" in pins,
+                       cleanup_runtime_tag=pins["deployment"].get("runtime", {}).get("tag"))
     script = LOADER.replace("@CONFIG@", json.dumps(config)).replace("@URL@", bundle_url)
     script = script.replace("@SHA@", bundle_sha).replace("@SIZE@", str(bundle_size))
     launch = resources["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
@@ -798,6 +833,33 @@ def release_signing_keys(paths):
             raise ValueError("Expected distinct ECDSA P-256 release public keys in DER SPKI format")
         keys.append(key)
     return [base64.b64encode(key).decode("ascii") for key in keys]
+
+
+def download_cleanup_binary(pins):
+    runtime = pins["deployment"]["runtime"]
+    if not pins.get("sandbox_backups") or runtime["commit"] != CLEANUP_RUNTIME_COMMIT:
+        raise ValueError("the cleanup binary requires the reviewed runtime and guided backups")
+    base = f"https://github.com/Lasdw6/Paperplanes/releases/download/{runtime['tag']}"
+    opener = build_opener(ProxyHandler({}), ReleaseRedirects())
+
+    def asset(name, limit):
+        with opener.open(f"{base}/{name}", timeout=30) as response:
+            payload = response.read(limit + 1)
+        if len(payload) > limit:
+            raise ValueError("the cleanup release asset exceeds its size limit")
+        return payload
+
+    checksums = asset("SHA256SUMS", 16_384)
+    if sha256(checksums).hexdigest() != runtime["checksums_sha256"]:
+        raise ValueError("the cleanup release checksums changed")
+    matches = re.findall(rb"^([a-f0-9]{64})  paperplanes$", checksums, re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError("the release does not pin one Paperplanes binary")
+    data = asset("paperplanes", 100_000_000)
+    digest = matches[0].decode("ascii")
+    if not data.startswith(b"\x7fELF") or sha256(data).hexdigest() != digest:
+        raise ValueError("the cleanup binary differs from the reviewed release")
+    return data, digest
 
 
 def main():
@@ -889,9 +951,18 @@ def main():
         subprocess.run(["git", "-C", str(args.runtime_tree), "cat-file", "-e",
                         runtime["commit"] + ":docs/state-backup.md"], check=True)
         module = with_guided_backup(module)
+    cleanup_binary = None
+    if pins.pop("backup_cleanup", False) is True:
+        tag_commit = subprocess.check_output(["git", "-C", str(args.runtime_tree), "rev-parse", "--verify",
+                                              f"refs/tags/{runtime['tag']}^{{commit}}"], text=True).strip()
+        if tag_commit != runtime["commit"]:
+            parser.error("the cleanup release tag must resolve to the reviewed runtime commit")
+        cleanup_binary, pins["backup_cleanup_binary_sha256"] = download_cleanup_binary(pins)
+    elif "backup_cleanup_binary_sha256" in pins:
+        parser.error("the cleanup binary checksum must come from the verified runtime release")
     pins["aws_transport"] = transport_operations(policies, backups)
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate)
+    payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate, cleanup_binary)
     manifest = template(runtime_policies, pins, args.bundle_url, sha256(payload).hexdigest(), len(payload), args.test_origin)
     output = args.output_dir / "controller.json"
     output.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")

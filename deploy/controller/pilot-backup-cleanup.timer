@@ -1,0 +1,10 @@
+[Unit]
+Description=Schedule daily Paperplanes sandbox backup cleanup
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30min
+
+[Install]
+WantedBy=timers.target

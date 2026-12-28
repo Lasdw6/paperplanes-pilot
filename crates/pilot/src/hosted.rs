@@ -1134,6 +1134,11 @@ mod tests {
             }
         });
         assert!(valid_recovery(&recovery));
+        let mut unconfirmed = recovery.clone();
+        unconfirmed["backup"]["coordination"]["gc_unconfirmed_write"] = json!(true);
+        assert!(valid_recovery(&unconfirmed));
+        unconfirmed["backup"]["coordination"]["gc_unconfirmed_write"] = json!("true");
+        assert!(!valid_recovery(&unconfirmed));
         let mut unexpected = recovery;
         unexpected["backup"]["credentials"] = json!("unexpected");
         assert!(!valid_recovery(&unexpected));

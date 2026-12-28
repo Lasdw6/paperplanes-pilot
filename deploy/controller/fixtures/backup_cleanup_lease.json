@@ -1,0 +1,7 @@
+{
+  "apply": {"preview_only": false},
+  "preview": {"preview_only": true},
+  "legacy": {},
+  "invalid": {"preview_only": "false"},
+  "no_lease": {"lease_id": null, "preview_only": true}
+}

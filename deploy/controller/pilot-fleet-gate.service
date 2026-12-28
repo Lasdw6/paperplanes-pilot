@@ -10,6 +10,7 @@ User=root
 ExecStart=/usr/bin/python3 /usr/local/lib/pilot/fleet_gate.py
 Restart=on-failure
 RestartSec=5s
+OOMScoreAdjust=-500
 UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes

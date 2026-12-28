@@ -90,6 +90,10 @@ class GuardedTransportTests(unittest.TestCase):
                     self.transport.authorize(service, action, params, {}, b'')
         self.transport.phase = 'apply'
         with self.assertRaises(GuardDenied):
+            self.transport.authorize('ec2', 'CreateVpcEndpoint', {
+                **arguments['CreateVpcEndpoint'], 'VpcEndpointType': 'Interface',
+            }, {}, b'')
+        with self.assertRaises(GuardDenied):
             self.transport.authorize('ec2', 'ModifyVpcEndpoint', {
                 'VpcEndpointId': 'vpce-12345678901234567', 'ResetPolicy': 'true',
             }, {}, b'')

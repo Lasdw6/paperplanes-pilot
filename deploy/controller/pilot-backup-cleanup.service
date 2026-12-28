@@ -1,0 +1,22 @@
+[Unit]
+Description=Clean up expired Paperplanes sandbox backups
+Wants=network-online.target
+After=network-online.target pilot-controller-imds.service
+Requires=pilot-controller-imds.service
+ConditionPathExists=/etc/pilot/backup-cleanup-enabled
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3.12 /usr/local/lib/pilot/backup_cleanup.py
+TimeoutStartSec=35min
+TimeoutStopSec=45s
+UMask=0077
+PrivateTmp=true
+Environment=TMPDIR=/var/lib/paperplanes-fleet-ops/private
+MemoryMax=384M
+MemorySwapMax=0
+OOMPolicy=continue
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/paperplanes-fleet-ops/private
+NoNewPrivileges=true
