@@ -368,11 +368,23 @@ def publish_review(request, state):
     return request("backup-cleanup-review", review=review_report(state))
 
 
-def expire_review(review, state, decision_id):
+def settle_expired_start(review, state, response):
+    if (state["phase"] == "awaiting_review" and state.get("outcome") == "approval_expired"
+            and state.get("decision_id") and response.get("expired_start") == state["decision_id"]):
+        return review.save({**state, "phase": "failed"})
+    return state
+
+
+def expire_review(review, state, decision_id, request):
+    expired = set(state.get("expired_decision_ids", ()))
+    if previous := state.get("expired_decision_id"):
+        expired.add(previous)
+    expired.add(decision_id)
     updated = {**state, "phase": "awaiting_review", "expired_decision_id": decision_id,
-               "decision_id": decision_id, "outcome": "approval_expired"}
+               "expired_decision_ids": sorted(expired), "decision_id": decision_id, "outcome": "approval_expired"}
     updated.pop("proof", None)
-    return review.save(updated)
+    saved = review.save(updated)
+    settle_expired_start(review, saved, publish_review(request, saved))
 
 
 def finish_review(review, state):
@@ -392,8 +404,9 @@ def process_review(review, state, request, note, settings, *, cleanup=run_cleanu
     if state["phase"] == "applying":
         state = review.save({**state, "phase": "failed", "outcome": "unconfirmed_delete"})
     response = publish_review(request, state)
+    state = settle_expired_start(review, state, response)
     if state["phase"] in {"approved", "failed"} and response.get("approval_expired") == state["decision_id"]:
-        publish_review(request, expire_review(review, state, state["decision_id"]))
+        expire_review(review, state, state["decision_id"], request)
         return
     if state["phase"] == "approved" and response.get("start_unconfirmed") == state["decision_id"]:
         failed = review.save({**state, "phase": "failed", "outcome": "unconfirmed_delete"})
@@ -415,7 +428,7 @@ def process_review(review, state, request, note, settings, *, cleanup=run_cleanu
             return
         except ApprovalExpired as error:
             if state["phase"] == "awaiting_review":
-                publish_review(request, expire_review(review, state, str(error)))
+                expire_review(review, state, str(error), request)
             return
         except (KeyError, TypeError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
             return
@@ -490,7 +503,7 @@ def process_review(review, state, request, note, settings, *, cleanup=run_cleanu
         return
     except ApprovalExpired as error:
         if not acknowledged:
-            publish_review(request, expire_review(review, state, str(error)))
+            expire_review(review, state, str(error), request)
             return
         result = {"status": "time_limit", "reason": "approval_expired"}
     except GuardDenied:
@@ -506,8 +519,9 @@ def process_review(review, state, request, note, settings, *, cleanup=run_cleanu
         finish_review(review, complete)
 
 
-def remove_stale_scratch(root):
-    # The review lock excludes both cleanup units. Restrict removal to their temp directory names.
+def remove_stale_scratch(root, *, stages=False):
+    # Both cleanup units hold the review lock while creating these temporary paths.
+    prefix = "tmp" if stages else SCRATCH_PREFIX
     try:
         directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except OSError:
@@ -515,9 +529,15 @@ def remove_stale_scratch(root):
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
-                if (entry.name.startswith(SCRATCH_PREFIX)
-                        and re.fullmatch(r"[a-z0-9_]{8}", entry.name[len(SCRATCH_PREFIX):])
-                        and entry.is_dir(follow_symlinks=False)):
+                if not (entry.name.startswith(prefix)
+                        and re.fullmatch(r"[a-z0-9_]{8}", entry.name[len(prefix):])):
+                    continue
+                if stages and entry.is_file(follow_symlinks=False):
+                    try:
+                        os.unlink(entry.name, dir_fd=directory)
+                    except OSError:
+                        pass
+                elif not stages and entry.is_dir(follow_symlinks=False):
                     shutil.rmtree(entry.name, dir_fd=directory, ignore_errors=True)
     finally:
         os.close(directory)
@@ -544,6 +564,7 @@ def main(*, review_only=False):
         if not locked:
             return
         remove_stale_scratch(REVIEW_DIRECTORY.parent)
+        remove_stale_scratch(REVIEW_DIRECTORY, stages=True)
         review = Review(REVIEW_DIRECTORY, scope, gate["passkeys"])
         stopped = saved_stop()
         if stopped and (stopped["account"], stopped["bucket"]) != (scope["account_id"], scope["bucket"]):

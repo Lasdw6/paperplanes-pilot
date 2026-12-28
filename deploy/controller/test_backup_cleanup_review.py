@@ -11,8 +11,8 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from aws_guard import GuardDenied
-from backup_cleanup import EMPTY, finish_review, main, process_review, run_cleanup, save_stop, saved_stop
-from backup_cleanup_review import ApprovalExpired, PURPOSE, Review, private_directory
+from backup_cleanup import EMPTY, expire_review, finish_review, main, process_review, run_cleanup, save_stop, saved_stop
+from backup_cleanup_review import ApprovalExpired, PURPOSE, Review, private_directory, review_lock
 from fleet_gate import write
 
 
@@ -459,6 +459,21 @@ class CleanupReviewTests(unittest.TestCase):
             self.assertTrue(cleanup.call_args.kwargs["preview_only"])
             self.assertEqual(host.return_value.console_request.call_args.kwargs["result"]["reason"], "review_storage_unavailable")
 
+    def test_expired_starts_remain_rejected_after_subsequent_expiry_and_restart(self):
+        first, first_proof = self.proof()
+        second, second_proof = self.proof()
+        request = Mock(return_value={"recorded": True})
+        expire_review(self.review, self.state, first["decision_id"], request)
+        expire_review(self.review, self.review.load(), second["decision_id"], request)
+
+        restarted = self.manager()
+        state = restarted.load()
+        for proof in (first_proof, second_proof):
+            with self.assertRaises(ValueError):
+                restarted.decision(state, proof, now=lambda: self.now)
+        self.verified.assert_not_called()
+        self.assertTrue(self.stop.exists())
+
     def test_startup_removes_only_owned_scratch_without_following_links(self):
         stale = self.root / "pilot-backup-cleanup-01234567"
         stale.mkdir()
@@ -470,14 +485,28 @@ class CleanupReviewTests(unittest.TestCase):
         symlink.symlink_to(outside, target_is_directory=True)
         neighboring = self.root / "pilot-backup-cleanup-custom-folder"
         neighboring.mkdir()
+        stage = self.directory / "tmp01234567"
+        stage.write_bytes(b"unfinished preview copy")
+        linked_stage = self.directory / "tmp12345678"
+        linked_stage.symlink_to(outside / "keep")
+        unrelated = self.directory / "tmp-not-a-stage"
+        unrelated.touch()
         gate = {"account_id": self.scope["account_id"], "host_id": self.scope["host_id"],
                 "passkeys": "/local/owner-passkeys", "backup_cleanup": self.settings}
         context = {key: self.scope[key] for key in ("operation_id", "manifest_sha256", "instance_id")}
         with (patch("backup_cleanup.REVIEW_DIRECTORY", self.directory), patch("backup_cleanup.protected", return_value=json.dumps(gate)),
               patch("backup_cleanup.cleanup_scope", return_value=context), patch("backup_cleanup.AwsGuard"),
               patch("backup_cleanup.Host")):
+            with review_lock(self.directory) as locked:
+                self.assertTrue(locked)
+                main()
+                self.assertTrue(stale.is_dir())
+                self.assertTrue(stage.is_file())
             main()
         self.assertFalse(stale.exists())
+        self.assertFalse(stage.exists())
+        self.assertTrue(linked_stage.is_symlink())
+        self.assertTrue(unrelated.is_file())
         self.assertTrue(symlink.is_symlink())
         self.assertTrue(neighboring.is_dir())
         self.assertEqual((outside / "keep").read_text(), "still needed")

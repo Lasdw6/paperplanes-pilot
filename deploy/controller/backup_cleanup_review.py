@@ -216,7 +216,8 @@ class Review:
         if (document != expected or not allowed_reason or action not in ("approve", "discard") or
                 action == "approve" and (state["reason"] not in APPROVABLE or
                                          state.get("check_only") or state["phase"] == "failed") or
-                decision_id == state.get("expired_decision_id") or type(issued) is not int or type(expires) is not int or
+                decision_id == state.get("expired_decision_id") or decision_id in state.get("expired_decision_ids", ()) or
+                type(issued) is not int or type(expires) is not int or
                 not 0 < expires - issued <= APPROVAL_MS):
             raise ValueError("cleanup approval did not match the stored review")
         verify(PILOT, "verify-fleet-approval", "--trust", self.trust, data=encoded(proof), timeout=5)
