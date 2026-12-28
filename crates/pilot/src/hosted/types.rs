@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 
 const PATH: &str = "/hosted/v1/types";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const FIRST_CATALOG_RETRY: Duration = Duration::from_millis(100);
 // Inventory normally refreshes every 10 seconds. Keep placement available
 // through a transient catalog failure, while leaving admission to the runtime.
 const CATALOG_TTL: Duration = Duration::from_secs(30);
@@ -240,15 +241,28 @@ impl Types {
                 self.cache(None);
                 return;
             }
-            Some(true) => self.supported.store(true, Ordering::Release),
+            Some(true) => {}
             None if !self.supported() => return,
             None => {}
         }
         if remaining().is_zero() {
             return;
         }
-        match fetch_catalog(runtime, remaining()).await {
-            Ok(catalog) => self.cache(Some(catalog)),
+        let mut catalog = fetch_catalog(runtime, remaining()).await;
+        if !self.supported()
+            && matches!(&catalog, Err(HostedHttpError::Status(status)) if status.is_server_error())
+            && remaining() > FIRST_CATALOG_RETRY
+        {
+            tokio::time::sleep(FIRST_CATALOG_RETRY).await;
+            if !remaining().is_zero() {
+                catalog = fetch_catalog(runtime, remaining()).await;
+            }
+        }
+        match catalog {
+            Ok(catalog) => {
+                self.cache(Some(catalog));
+                self.supported.store(true, Ordering::Release);
+            }
             Err(HostedHttpError::Status(StatusCode::NOT_FOUND)) if !remaining().is_zero() => {
                 // The runtime may have rolled back between the two reads.
                 if probe_features(runtime, remaining()).await == Some(false) {
@@ -297,8 +311,11 @@ impl Types {
                 budget.remaining()?,
             )
             .await;
-        if matches!(reply, Err(HostedHttpError::Status(StatusCode::NOT_FOUND)))
-            && let Ok(remaining) = budget.remaining()
+        if matches!(
+            reply,
+            Err(HostedHttpError::Status(StatusCode::NOT_FOUND)
+                | HostedHttpError::TypeRefusal(StatusCode::NOT_FOUND, _))
+        ) && let Ok(remaining) = budget.remaining()
         {
             self.refresh_for(runtime, remaining.min(PROBE_TIMEOUT))
                 .await;
@@ -323,7 +340,7 @@ impl Types {
 
 fn refusal(error: HostedHttpError) -> (ErrorCode, bool) {
     match error {
-        HostedHttpError::TypeRefusal(error) if valid("RuntimeError", &error) => {
+        HostedHttpError::TypeRefusal(_, error) if valid("RuntimeError", &error) => {
             let code = match error["code"].as_str().unwrap() {
                 "not_found" => ErrorCode::NotFound,
                 "type_invalid" => ErrorCode::TypeInvalid,
@@ -427,13 +444,27 @@ mod tests {
         listener: tokio::net::TcpListener,
         replies: Vec<(&'static str, u16, Value)>,
     ) {
+        fake_runtime_requests(
+            listener,
+            replies
+                .into_iter()
+                .map(|(path, status, body)| ("GET", path, status, body))
+                .collect(),
+        )
+        .await;
+    }
+
+    async fn fake_runtime_requests(
+        listener: tokio::net::TcpListener,
+        replies: Vec<(&'static str, &'static str, u16, Value)>,
+    ) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-        for (path, status, body) in replies {
+        for (method, path, status, body) in replies {
             let (socket, _) = listener.accept().await.unwrap();
             let mut socket = BufReader::new(socket);
             let mut line = String::new();
             socket.read_line(&mut line).await.unwrap();
-            assert_eq!(line.trim_end(), format!("GET {path} HTTP/1.1"));
+            assert_eq!(line.trim_end(), format!("{method} {path} HTTP/1.1"));
             let mut authorized = false;
             loop {
                 line.clear();
@@ -656,6 +687,100 @@ mod tests {
             writer.await.unwrap(),
             Err((ErrorCode::TypeInternetCheckFailed, false))
         );
+    }
+
+    #[tokio::test]
+    async fn first_catalog_retries_once_with_enrolled_profiles_until_a_good_read() {
+        let fixture = fixtures();
+        let server = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let runtime = HostedHttp::new(url, "test-lifecycle", "test-delete", "test-trust").unwrap();
+        let features = "/hosted/v1/features";
+        let current = fixture["features"]["complete"].clone();
+        let server = tokio::spawn(fake_runtime(
+            server,
+            vec![
+                (features, 200, current.clone()),
+                (PATH, 503, Value::Null),
+                (PATH, 503, Value::Null),
+                (features, 200, current),
+                (PATH, 503, Value::Null),
+                (PATH, 200, json!({"types": [], "versions": []})),
+            ],
+        ));
+        let types = Types::default();
+        let enrolled = [json!({"profile_id": "agent"})];
+        types.refresh(&runtime).await;
+        assert!(!types.supported());
+        assert_eq!(types.profiles(&enrolled).unwrap(), enrolled);
+        types.refresh(&runtime).await;
+        assert!(types.supported());
+        assert_eq!(types.profiles(&enrolled).unwrap(), enrolled);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_404_from_a_type_write_reprobes_features_before_the_next_report() {
+        assert_reprobe_after_type_404("PUT").await;
+    }
+
+    #[tokio::test]
+    async fn a_404_from_a_type_list_reprobes_features_before_the_next_report() {
+        assert_reprobe_after_type_404("GET").await;
+    }
+
+    async fn assert_reprobe_after_type_404(method: &'static str) {
+        let fixture = fixtures();
+        let server = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let runtime = HostedHttp::new(url, "test-lifecycle", "test-delete", "test-trust").unwrap();
+        let types = Types::default();
+        types.cache(Some(fixture["runtime_list"].clone()));
+        types.supported.store(true, Ordering::Release);
+        let server = tokio::spawn(fake_runtime_requests(
+            server,
+            vec![
+                (
+                    method,
+                    PATH,
+                    404,
+                    json!({"code": "not_found", "message": "not found"}),
+                ),
+                (
+                    "GET",
+                    "/hosted/v1/features",
+                    200,
+                    fixture["features"]["before_types"].clone(),
+                ),
+            ],
+        ));
+        let reply = if method == "PUT" {
+            let budget = Budget::new(&Value::Null, unix_ms(), Instant::now(), RPC_TIMEOUT);
+            types.put(&runtime, &fixture["runtime_put"], &budget).await
+        } else {
+            types.list(&runtime, PROBE_TIMEOUT).await
+        };
+        let expected = if method == "PUT" {
+            ErrorCode::NotFound
+        } else {
+            ErrorCode::RuntimeUnavailable
+        };
+        assert_eq!(reply, Err((expected, false)));
+        assert!(
+            !types.supported(),
+            "{method} did not reconcile after the 404"
+        );
+        let enrolled = [json!({"profile_id": "agent"})];
+        assert_eq!(types.profiles(&enrolled).unwrap(), enrolled);
+        server.await.unwrap();
     }
 
     #[tokio::test]

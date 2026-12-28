@@ -16,7 +16,7 @@ pub enum HostedCredential {
 #[derive(Debug)]
 pub enum HostedHttpError {
     Status(StatusCode),
-    TypeRefusal(Value),
+    TypeRefusal(StatusCode, Value),
     Transport,
     InvalidResponse,
 }
@@ -103,7 +103,7 @@ impl HostedHttp {
                 && (status.is_client_error() || status == StatusCode::SERVICE_UNAVAILABLE)
                 && let Ok(error) = decode(response, 4096).await
             {
-                return Err(HostedHttpError::TypeRefusal(error));
+                return Err(HostedHttpError::TypeRefusal(status, error));
             }
             return Err(HostedHttpError::Status(status));
         }
