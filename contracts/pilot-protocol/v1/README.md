@@ -104,7 +104,8 @@ skew and data endpoint readiness. Host identity and enrolled origin come from
 authenticated enrollment. Any data_origin in a snapshot, delta or runtime
 result echoes that enrolled value. Reject a mismatch and exclude the host from
 placement pending operator reconciliation. Reports and RPCs cannot update the
-origin, trust pins or local profile contents. The console consumes this metadata
+origin, trust pins or installed profile files. The type operation adds sandbox types
+within the server limits. The console consumes this metadata
 without probing the advertised origin. Report periodically at an initial 10-second interval and
 exclude reports older than 30 seconds, disconnected hosts, and hosts with
 unsuitable policy, clock, health, capacity or endpoint status from placement.
@@ -167,6 +168,21 @@ history/inventory reconciliation. If history cannot be recovered, publish usage.
 with a bounded sequence and time interval and retain that interval as incomplete.
 Never infer a successful delete or billable duration from an absent event. Data
 access is independent of telemetry and quota messaging.
+
+## Sandbox types
+
+Pilot advertises the hosted.types.v1 capability when the local runtime advertises
+sandbox_types. Deliver runtime.hosted.type_put on the control lane with a 30-second
+budget. Pilot binds the account and host to its own enrollment and validates the
+owner assertion with the local host-operation passkey pins. The runtime enforces
+limits and checks approval against the persisted internet setting before committing.
+
+The hosted-types.schema.json file describes the operation and the local runtime
+API. The fixtures include canonical spec bytes, revisions and an approval challenge.
+Inventory overlays offered types on enrolled profiles. An unreachable runtime
+makes inventory degraded, and the enrolled profile remains the capacity probe.
+The installed Agent uses its enrolled revision for stop and offer.
+
 
 ## Validate
 

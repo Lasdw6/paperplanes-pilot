@@ -458,6 +458,12 @@ impl<R: Runtime> Handler for Pilot<R> {
             .map_err(|_| HandlerError)
     }
 
+    async fn prepare_hosted_session(&self) {
+        if let Some(hosted) = &self.hosted {
+            hosted.probe_types().await;
+        }
+    }
+
     fn hosted_hello(&self) -> Option<HostedHello<'_>> {
         self.hosted.as_ref().map(Hosted::hello)
     }
@@ -551,7 +557,7 @@ impl<R: Runtime> Handler for Pilot<R> {
         capacity: bool,
     ) -> Result<Value, HandlerError> {
         let hosted = self.hosted.as_ref().ok_or(HandlerError)?;
-        let (_, active, runtime_health, capacity) = tokio::join!(
+        let (_, active, runtime_health, capacity, _) = tokio::join!(
             hosted.prepare_data(),
             self.runtime.list_sandboxes(),
             self.runtime.health(),
@@ -562,6 +568,7 @@ impl<R: Runtime> Handler for Pilot<R> {
                     None
                 }
             },
+            hosted.refresh_types(),
         );
         let active = active.ok().map(|items| {
             items

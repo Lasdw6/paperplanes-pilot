@@ -431,6 +431,26 @@ pub enum ErrorCode {
     RuntimeUnavailable,
     #[error("runtime response cannot be returned")]
     ResultUnavailable,
+    #[error("invalid sandbox type")]
+    TypeInvalid,
+    #[error("sandbox type version is stale")]
+    TypeVersionStale,
+    #[error("sandbox type image is unavailable")]
+    TypeImageMissing,
+    #[error("sandbox type is too large for this host")]
+    TypeTooLarge,
+    #[error("sandbox type exceeds a server limit")]
+    TypeLimitExceeded,
+    #[error("sandbox type sleep is unavailable")]
+    TypeSleepUnavailable,
+    #[error("sandbox type catalog is full")]
+    TypeTooMany,
+    #[error("server internet is off")]
+    TypeInternetDisabled,
+    #[error("sandbox type requires an owner passkey")]
+    TypeApprovalRequired,
+    #[error("sandbox type owner passkey approval is invalid")]
+    TypeApprovalInvalid,
     #[error("local service error")]
     Internal,
 }

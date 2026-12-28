@@ -5,6 +5,7 @@ use serde_json::{Value, json, value::RawValue};
 pub(crate) const SUBPROTOCOL: &str = "paperplanes.pilot.v1";
 pub(crate) const AUTHORITY_CAPABILITY: &str = "hosted.authority_proof.v1";
 pub const BACKUP_CAPABILITY: &str = "hosted.backup.v1";
+pub const TYPES_CAPABILITY: &str = "hosted.types.v1";
 pub const CAPACITY_CAPABILITY: &str = "hosted.capacity.v1";
 pub const HEALTH_CAPABILITY: &str = "hosted.health.v1";
 pub const OPERATIONS_CAPABILITY: &str = "hosted.operations.v2";
@@ -88,6 +89,8 @@ pub enum HostedOp {
     Delete,
     #[serde(rename = "runtime.hosted.install_signers")]
     InstallSigners,
+    #[serde(rename = "runtime.hosted.type_put")]
+    TypePut,
 }
 
 impl HostedOp {
@@ -105,6 +108,7 @@ impl HostedOp {
             Self::RevokeAccess => "runtime.hosted.revoke_access",
             Self::Delete => "runtime.hosted.delete",
             Self::InstallSigners => "runtime.hosted.install_signers",
+            Self::TypePut => "runtime.hosted.type_put",
         }
     }
 
@@ -115,6 +119,7 @@ impl HostedOp {
             Self::RevokeAccess => "hosted.revocation.v1",
             Self::Delete => "hosted.customer_delete.v1",
             Self::InstallSigners => "hosted.signers.v1",
+            Self::TypePut => TYPES_CAPABILITY,
             _ => "hosted.lifecycle.v1",
         }
     }
@@ -127,7 +132,7 @@ impl HostedOp {
             | Self::SnapshotList
             | Self::SnapshotGet => 0,
             Self::SnapshotRestore => 3,
-            Self::RevokeAccess | Self::InstallSigners => 1,
+            Self::RevokeAccess | Self::InstallSigners | Self::TypePut => 1,
             _ => 2,
         }
     }

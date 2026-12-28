@@ -1,0 +1,344 @@
+{
+  "baseline": {
+    "enrolled_revision": "enrolled-agent-r1",
+    "stop": {
+      "type_id": "agent",
+      "revision": "enrolled-agent-r1",
+      "version": 2,
+      "active": false,
+      "retain_only": false,
+      "baseline": true
+    },
+    "offer": {
+      "type_id": "agent",
+      "revision": "enrolled-agent-r1",
+      "version": 3,
+      "active": true,
+      "retain_only": false,
+      "baseline": true
+    },
+    "stop_result": {
+      "type_id": "agent",
+      "version": 2,
+      "revision": "enrolled-agent-r1",
+      "active": false,
+      "baseline": true,
+      "result": "applied"
+    },
+    "mismatched_revision": {
+      "type_id": "agent",
+      "revision": "other-enrollment-r1",
+      "version": 2,
+      "active": false,
+      "retain_only": false,
+      "baseline": true
+    },
+    "opaque_revision_with_spec": {
+      "type_id": "agent",
+      "version": 2,
+      "revision": "enrolled-agent-r1",
+      "active": false,
+      "retain_only": false,
+      "spec": {
+        "base": "agent",
+        "internet": "blocked",
+        "lease": {
+          "default_seconds": 1800,
+          "maximum_seconds": 86400
+        },
+        "max_per_server": null,
+        "resources": {
+          "disk_mb": 4096,
+          "memory_mb": 1024,
+          "shm_mb": 64,
+          "vcpu": 1
+        },
+        "schema": "sandbox-type-spec/v1"
+      }
+    }
+  },
+  "presets": {
+    "agent": {
+      "spec": {
+        "base": "agent",
+        "internet": "blocked",
+        "lease": {
+          "default_seconds": 1800,
+          "maximum_seconds": 86400
+        },
+        "max_per_server": null,
+        "resources": {
+          "disk_mb": 4096,
+          "memory_mb": 1024,
+          "shm_mb": 64,
+          "vcpu": 1
+        },
+        "schema": "sandbox-type-spec/v1"
+      },
+      "canonical": "{\"base\":\"agent\",\"internet\":\"blocked\",\"lease\":{\"default_seconds\":1800,\"maximum_seconds\":86400},\"max_per_server\":null,\"resources\":{\"disk_mb\":4096,\"memory_mb\":1024,\"shm_mb\":64,\"vcpu\":1},\"schema\":\"sandbox-type-spec/v1\"}",
+      "revision": "sha256-6d701c23b66b54a796e02c5302be3b1a68a7e1689df4d57ca38656208308252e"
+    },
+    "browser": {
+      "spec": {
+        "base": "agent",
+        "internet": "blocked",
+        "lease": {
+          "default_seconds": 3600,
+          "maximum_seconds": 86400
+        },
+        "max_per_server": null,
+        "resources": {
+          "disk_mb": 8192,
+          "memory_mb": 2048,
+          "shm_mb": 256,
+          "vcpu": 2
+        },
+        "schema": "sandbox-type-spec/v1"
+      },
+      "canonical": "{\"base\":\"agent\",\"internet\":\"blocked\",\"lease\":{\"default_seconds\":3600,\"maximum_seconds\":86400},\"max_per_server\":null,\"resources\":{\"disk_mb\":8192,\"memory_mb\":2048,\"shm_mb\":256,\"vcpu\":2},\"schema\":\"sandbox-type-spec/v1\"}",
+      "revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c"
+    },
+    "ci": {
+      "spec": {
+        "base": "agent",
+        "internet": "blocked",
+        "lease": {
+          "default_seconds": 3600,
+          "maximum_seconds": 86400
+        },
+        "max_per_server": null,
+        "resources": {
+          "disk_mb": 16384,
+          "memory_mb": 8192,
+          "shm_mb": 128,
+          "vcpu": 4
+        },
+        "schema": "sandbox-type-spec/v1"
+      },
+      "canonical": "{\"base\":\"agent\",\"internet\":\"blocked\",\"lease\":{\"default_seconds\":3600,\"maximum_seconds\":86400},\"max_per_server\":null,\"resources\":{\"disk_mb\":16384,\"memory_mb\":8192,\"shm_mb\":128,\"vcpu\":4},\"schema\":\"sandbox-type-spec/v1\"}",
+      "revision": "sha256-6b33ced6553c86efe6aa5cd2e804f2ffb545487b166583ad1557104e1c4a2d94"
+    },
+    "desktop": {
+      "spec": {
+        "base": "agent",
+        "internet": "blocked",
+        "lease": {
+          "default_seconds": 14400,
+          "maximum_seconds": 86400
+        },
+        "max_per_server": null,
+        "resources": {
+          "disk_mb": 8192,
+          "memory_mb": 4096,
+          "shm_mb": 256,
+          "vcpu": 2
+        },
+        "schema": "sandbox-type-spec/v1"
+      },
+      "canonical": "{\"base\":\"agent\",\"internet\":\"blocked\",\"lease\":{\"default_seconds\":14400,\"maximum_seconds\":86400},\"max_per_server\":null,\"resources\":{\"disk_mb\":8192,\"memory_mb\":4096,\"shm_mb\":256,\"vcpu\":2},\"schema\":\"sandbox-type-spec/v1\"}",
+      "revision": "sha256-d6ac3eed6dd11bc361c4d5160005e0a8957f83b8bd7786d5f64ae312d4bed56b"
+    }
+  },
+  "internet_approval": {
+    "manifest": {
+      "account_id": "test-account",
+      "approved_at_ms": 0,
+      "format": "paperplanes.sandbox-type-internet.v1",
+      "internet": "open",
+      "type_id": "browser",
+      "version": 4
+    },
+    "canonical": "{\"account_id\":\"test-account\",\"approved_at_ms\":0,\"format\":\"paperplanes.sandbox-type-internet.v1\",\"internet\":\"open\",\"type_id\":\"browser\",\"version\":4}",
+    "sha256": "c177d931f5318bc2bbef4328aab4704bacd46a62ed969a416b1816fdda53a903",
+    "challenge": "wXfZMfUxi8K770MoqrRwS6zUamLtlppBaxgW_dpTqQM",
+    "proof": {
+      "manifest": "{\"account_id\":\"test-account\",\"approved_at_ms\":0,\"format\":\"paperplanes.sandbox-type-internet.v1\",\"internet\":\"open\",\"type_id\":\"browser\",\"version\":4}",
+      "assertion": {
+        "credential_id": "c2FuZGJveC10eXBlLXRlc3Qtb3duZXI",
+        "authenticator_data": "o1L2SpwQNK1zqUq99kJ8nEmTFhI1JSGh2BtyJa-_r6UFAAAAAQ",
+        "client_data_json": "eyJjaGFsbGVuZ2UiOiJ3WGZaTWZVeGk4Szc3ME1vcXJSd1M2elVhbUx0bHBwQmF4Z1dfZHBUcVFNIiwib3JpZ2luIjoiaHR0cHM6Ly9jb25zb2xlLmV4YW1wbGUudGVzdCIsInR5cGUiOiJ3ZWJhdXRobi5nZXQifQ",
+        "signature": "qabKqABKBXq35vhng5yaG8GlvGZML9CXQpg30gxXmPrF6xB115ysuDa_Zn0FSA2Gh2pIct7ogogRXoAUwE0QAA"
+      }
+    },
+    "pins": [
+      {
+        "credential_id": "c2FuZGJveC10eXBlLXRlc3Qtb3duZXI",
+        "public_key_cose": "pAEBAycgBiFYINjVTnGGnOxsvUPZ045pXFezZYoRIqSfRZBiNjR-IcRP",
+        "rp_id": "console.example.test",
+        "origins": [
+          "https://console.example.test"
+        ]
+      }
+    ],
+    "wrong_pins": [
+      {
+        "credential_id": "c2FuZGJveC10eXBlLXRlc3Qtb3duZXI",
+        "public_key_cose": "pAEBAycgBiFYIMjPOx6TLcsMzPm7F3viAaD5acF5jkt9s_8qXs14_hcG",
+        "rp_id": "console.example.test",
+        "origins": [
+          "https://console.example.test"
+        ]
+      }
+    ]
+  },
+  "runtime_put": {
+    "account_id": "test-account",
+    "host_id": "test-host",
+    "type_id": "browser",
+    "version": 3,
+    "revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c",
+    "spec": {
+      "base": "agent",
+      "internet": "blocked",
+      "lease": {
+        "default_seconds": 3600,
+        "maximum_seconds": 86400
+      },
+      "max_per_server": null,
+      "resources": {
+        "disk_mb": 8192,
+        "memory_mb": 2048,
+        "shm_mb": 256,
+        "vcpu": 2
+      },
+      "schema": "sandbox-type-spec/v1"
+    },
+    "active": true,
+    "retain_only": false
+  },
+  "runtime_list": {
+    "types": [
+      {
+        "type_id": "browser",
+        "version": 3,
+        "revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c",
+        "active": true,
+        "spec": {
+          "base": "agent",
+          "internet": "blocked",
+          "lease": {
+            "default_seconds": 3600,
+            "maximum_seconds": 86400
+          },
+          "max_per_server": null,
+          "resources": {
+            "disk_mb": 8192,
+            "memory_mb": 2048,
+            "shm_mb": 256,
+            "vcpu": 2
+          },
+          "schema": "sandbox-type-spec/v1"
+        },
+        "internet_closed_version": 3
+      }
+    ],
+    "versions": [
+      {
+        "type_id": "browser",
+        "revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c",
+        "spec": {
+          "base": "agent",
+          "internet": "blocked",
+          "lease": {
+            "default_seconds": 3600,
+            "maximum_seconds": 86400
+          },
+          "max_per_server": null,
+          "resources": {
+            "disk_mb": 8192,
+            "memory_mb": 2048,
+            "shm_mb": 256,
+            "vcpu": 2
+          },
+          "schema": "sandbox-type-spec/v1"
+        }
+      }
+    ]
+  },
+  "pilot_request": {
+    "type": "hosted.request",
+    "session_epoch": 1,
+    "id": "type-put-1",
+    "op": "runtime.hosted.type_put",
+    "params": {
+      "type_id": "browser",
+      "version": 3,
+      "revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c",
+      "spec": {
+        "base": "agent",
+        "internet": "blocked",
+        "lease": {
+          "default_seconds": 3600,
+          "maximum_seconds": 86400
+        },
+        "max_per_server": null,
+        "resources": {
+          "disk_mb": 8192,
+          "memory_mb": 2048,
+          "shm_mb": 256,
+          "vcpu": 2
+        },
+        "schema": "sandbox-type-spec/v1"
+      },
+      "active": true,
+      "retain_only": false
+    }
+  },
+  "pilot_response": {
+    "type": "hosted.response",
+    "session_epoch": 1,
+    "id": "type-put-1",
+    "op": "runtime.hosted.type_put",
+    "status": "ok",
+    "result": {
+      "type_id": "browser",
+      "version": 3,
+      "revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c",
+      "active": true,
+      "result": "applied"
+    }
+  },
+  "pilot_refusal": {
+    "type": "hosted.response",
+    "session_epoch": 1,
+    "id": "type-put-1",
+    "op": "runtime.hosted.type_put",
+    "status": "error",
+    "code": "type_approval_required",
+    "dispatch": "not_dispatched"
+  },
+  "runtime_put_open": {
+    "account_id": "test-account",
+    "host_id": "test-host",
+    "type_id": "browser",
+    "version": 4,
+    "revision": "sha256-bbb89befa0175f1a8b74deac5eb242bd90640fa9d5038fa73044d8bcfd663bce",
+    "spec": {
+      "base": "agent",
+      "internet": "open",
+      "lease": {
+        "default_seconds": 3600,
+        "maximum_seconds": 86400
+      },
+      "max_per_server": null,
+      "resources": {
+        "disk_mb": 8192,
+        "memory_mb": 2048,
+        "shm_mb": 256,
+        "vcpu": 2
+      },
+      "schema": "sandbox-type-spec/v1"
+    },
+    "active": true,
+    "retain_only": false,
+    "approval": {
+      "manifest": "{\"account_id\":\"test-account\",\"approved_at_ms\":0,\"format\":\"paperplanes.sandbox-type-internet.v1\",\"internet\":\"open\",\"type_id\":\"browser\",\"version\":4}",
+      "assertion": {
+        "credential_id": "c2FuZGJveC10eXBlLXRlc3Qtb3duZXI",
+        "authenticator_data": "o1L2SpwQNK1zqUq99kJ8nEmTFhI1JSGh2BtyJa-_r6UFAAAAAQ",
+        "client_data_json": "eyJjaGFsbGVuZ2UiOiJ3WGZaTWZVeGk4Szc3ME1vcXJSd1M2elVhbUx0bHBwQmF4Z1dfZHBUcVFNIiwib3JpZ2luIjoiaHR0cHM6Ly9jb25zb2xlLmV4YW1wbGUudGVzdCIsInR5cGUiOiJ3ZWJhdXRobi5nZXQifQ",
+        "signature": "qabKqABKBXq35vhng5yaG8GlvGZML9CXQpg30gxXmPrF6xB115ysuDa_Zn0FSA2Gh2pIct7ogogRXoAUwE0QAA"
+      }
+    }
+  }
+}

@@ -41,7 +41,7 @@ pub use hosted::{
     BACKUP_CAPABILITY, CAPACITY_CAPABILITY, HEALTH_CAPABILITY, HealthReport,
     HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
     OPERATIONS_CAPABILITY, SIGNED_RELEASES_CAPABILITY, SIGNER_FENCE_CAPABILITY,
-    SIGNER_REPORT_CAPABILITY,
+    SIGNER_REPORT_CAPABILITY, TYPES_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -309,6 +309,8 @@ pub trait Handler: Sync {
     ) -> Result<Response, HandlerError>;
     fn busy(&self, received: Received) -> Response;
     fn ingress(&self, counts: IngressCounts, closed: bool) -> Result<(), HandlerError>;
+
+    async fn prepare_hosted_session(&self) {}
 
     fn hosted_hello(&self) -> Option<HostedHello<'_>> {
         None
@@ -736,6 +738,10 @@ impl Link {
                 return Ok(());
             }
             let attempt_tls = candidate.as_ref().map_or(&tls, |(pair, _)| &pair.tls);
+            tokio::select! {
+                _ = shutdown.changed() => return Ok(()),
+                _ = handler.prepare_hosted_session() => {}
+            }
             let connected = tokio::select! {
                 _ = shutdown.changed() => return Ok(()),
                 result = timeout(CONNECT_TIMEOUT, self.connect(attempt_tls.clone(), handler.hosted_hello(), handler.fleet_operations(), handler.fleet_reconcile_results())) => {
@@ -1236,8 +1242,13 @@ async fn session<'a>(
                 send(socket, FromPilot::Response { response }).await?;
             }
             Some((lane, response)) = pending.hosted.next(), if !pending.hosted.is_empty() => {
-                hosted.as_mut().expect("hosted request").busy[lane] = false;
+                let session = hosted.as_mut().expect("hosted request");
+                session.busy[lane] = false;
+                let type_put = response["op"] == HostedOp::TypePut.as_str() && response["status"] == "ok";
                 send_value(socket, &response).await?;
+                if type_put && session.supports(HostedOp::List) {
+                    report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity));
+                }
             }
             message = async { report.as_mut().expect("pending report").await }, if report.is_some() => {
                 report = None;

@@ -16,6 +16,7 @@ pub enum HostedCredential {
 #[derive(Debug)]
 pub enum HostedHttpError {
     Status(StatusCode),
+    TypeRefusal(Value),
     Transport,
     InvalidResponse,
 }
@@ -75,6 +76,7 @@ impl HostedHttp {
         request: &Value,
         timeout: Duration,
     ) -> Result<Value, HostedHttpError> {
+        let method_is_type_put = method == Method::PUT && path == "/hosted/v1/types";
         let authorization = match credential {
             HostedCredential::Lifecycle => &self.lifecycle,
             HostedCredential::CustomerDelete => &self.customer_delete,
@@ -96,7 +98,14 @@ impl HostedHttp {
             .await
             .map_err(|_| HostedHttpError::Transport)?;
         if !response.status().is_success() {
-            return Err(HostedHttpError::Status(response.status()));
+            let status = response.status();
+            if method_is_type_put
+                && status.is_client_error()
+                && let Ok(error) = decode(response, 4096).await
+            {
+                return Err(HostedHttpError::TypeRefusal(error));
+            }
+            return Err(HostedHttpError::Status(status));
         }
         decode(response, pilot_proto::MAX_MESSAGE_BYTES - 512)
             .await

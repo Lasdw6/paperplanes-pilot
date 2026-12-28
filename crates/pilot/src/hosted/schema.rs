@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use std::{collections::HashMap, sync::LazyLock};
 
 const PILOT: &str = "https://schemas.paperplanes.sh/pilot/v1.json";
+const TYPES: &str = "https://schemas.paperplanes.sh/pilot/v1/hosted-types.schema.json";
 const RUNTIME: &str = "https://schemas.paperplanes.sh/runtime/hosted-v1.json";
 
 static VALIDATORS: LazyLock<HashMap<String, Validator>> = LazyLock::new(|| {
@@ -18,10 +19,22 @@ static VALIDATORS: LazyLock<HashMap<String, Validator>> = LazyLock::new(|| {
         "../../../../contracts/vendor/runtime-hosted-v1.schema.json"
     ))
     .expect("vendored runtime schema");
+    let types: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/pilot-protocol/v1/hosted-types.schema.json"
+    ))
+    .expect("vendored hosted types schema");
+    let type_defs: Vec<_> = types["$defs"]
+        .as_object()
+        .expect("type definitions")
+        .keys()
+        .cloned()
+        .collect();
     let registry = Registry::new()
         .draft(jsonschema::Draft::Draft202012)
         .add(PILOT, pilot)
         .expect("Pilot schema URI")
+        .add(TYPES, types)
+        .expect("Hosted types schema URI")
         .add(RUNTIME, runtime)
         .expect("runtime schema URI")
         .prepare()
@@ -38,6 +51,7 @@ static VALIDATORS: LazyLock<HashMap<String, Validator>> = LazyLock::new(|| {
             ]
             .map(|name| (RUNTIME, name.to_owned())),
         )
+        .chain(type_defs.into_iter().map(|name| (TYPES, name)))
         .map(|(base, name)| {
             let validator = jsonschema::draft202012::options()
                 .offline()
