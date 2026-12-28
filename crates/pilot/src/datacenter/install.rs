@@ -5,15 +5,18 @@ use super::{
 use pilot_link::{Renewal, TlsError};
 use pilot_proto::Identity;
 use rustls::ClientConfig;
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt, chown},
+    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::Arc,
 };
 
+const LOCK: &str = "/run/pilot-assess-install.lock";
+const MAX_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 const STAGE: &str = "/var/lib/pilot-assess-install";
 const CONFIG: &str = "/var/lib/pilot-assess";
 const STATE: &str = "/var/lib/pilot-assess-state";
@@ -22,6 +25,10 @@ pub(super) const SOCKET: &str = "/run/pilot-assess-trigger.sock";
 const SERVICE: &str = "pilot-assess.service";
 const COLLECTOR_SOCKET: &str = "pilot-assess-collector.socket";
 const COLLECTOR: &str = "pilot-assess-collector@.service";
+const WANTS: [(&str, &str); 2] = [
+    ("multi-user.target.wants", SERVICE),
+    ("sockets.target.wants", COLLECTOR_SOCKET),
+];
 
 const UNITS: [(&str, &str); 3] = [
     (
@@ -45,10 +52,50 @@ pub(super) fn root() -> Result<(), Error> {
     Ok(())
 }
 
-pub(super) fn lock() -> io::Result<File> {
-    let lock = File::open("/etc")?;
-    fs2::FileExt::lock_exclusive(&lock)?;
-    Ok(lock)
+pub(super) struct InstallLock {
+    file: File,
+}
+
+impl Drop for InstallLock {
+    fn drop(&mut self) {
+        if lock_is_current(&self.file).unwrap_or(false) {
+            let _ = fs::remove_file(LOCK);
+        }
+    }
+}
+
+fn lock_is_current(file: &File) -> io::Result<bool> {
+    let opened = file.metadata()?;
+    Ok(fs::symlink_metadata(LOCK)
+        .is_ok_and(|current| opened.dev() == current.dev() && opened.ino() == current.ino()))
+}
+
+pub(super) fn lock() -> io::Result<InstallLock> {
+    loop {
+        let file = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(LOCK)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.uid() != 0
+            || metadata.mode() & 0o777 != 0o600
+            || metadata.nlink() > 1
+        {
+            return Err(io::Error::other(
+                "The Pilot installation lock has unexpected ownership or permissions.",
+            ));
+        }
+        fs2::FileExt::lock_exclusive(&file)?;
+        // A waiter may still hold the inode of the lock a previous process
+        // removed. It must acquire the current entry before changing anything.
+        if lock_is_current(&file)? {
+            return Ok(InstallLock { file });
+        }
+    }
 }
 
 pub(super) fn config_path(name: &str) -> PathBuf {
@@ -98,31 +145,37 @@ pub(super) fn discard_pending() -> io::Result<()> {
 }
 
 pub(super) fn refuse_normal_install() -> Result<(), Error> {
-    for path in [
-        "/etc/pilot",
-        "/var/lib/pilot",
-        "/run/pilot",
-        "/usr/bin/pilot",
-        "/usr/local/sbin/pilot",
-        "/etc/systemd/system/pilot.service",
-        "/run/systemd/system/pilot.service",
-        "/usr/lib/systemd/system/pilot.service",
-        "/lib/systemd/system/pilot.service",
-    ] {
-        if exists(Path::new(path))? {
-            return Err(Error::Message(
-                "This host already has a normal or hosted Pilot. Its installation was left in place.",
-            ));
-        }
-    }
-    if systemctl_output(&["show", "--value", "--property=LoadState", "pilot.service"])
-        .is_ok_and(|output| matches!(output.trim(), "loaded" | "masked"))
-    {
+    refuse_normal_install_at(Path::new("/"))
+}
+
+fn refuse_normal_install_at(root: &Path) -> Result<(), Error> {
+    if normal_install_at(root)? {
         return Err(Error::Message(
             "This host already has a normal or hosted Pilot. Its installation was left in place.",
         ));
     }
     Ok(())
+}
+
+fn normal_install_at(root: &Path) -> io::Result<bool> {
+    for path in [
+        "etc/pilot",
+        "var/lib/pilot",
+        "run/pilot",
+        "usr/bin/pilot",
+        "usr/local/sbin/pilot",
+        "etc/systemd/system/pilot.service",
+        "run/systemd/system/pilot.service",
+        "usr/lib/systemd/system/pilot.service",
+        "lib/systemd/system/pilot.service",
+    ] {
+        if exists(&root.join(path))? {
+            return Ok(true);
+        }
+    }
+    Ok(root == Path::new("/")
+        && systemctl_output(&["show", "--value", "--property=LoadState", "pilot.service"])
+            .is_ok_and(|output| matches!(output.trim(), "loaded" | "masked")))
 }
 
 pub(super) fn check_empty() -> Result<(), Error> {
@@ -134,7 +187,12 @@ pub(super) fn check_empty() -> Result<(), Error> {
         PathBuf::from(SOCKET),
     ]
     .into_iter()
-    .chain(UNITS.iter().map(|(name, _)| unit(name)));
+    .chain(UNITS.iter().map(|(name, _)| unit(name)))
+    .chain(
+        WANTS
+            .iter()
+            .map(|(dir, unit_name)| unit(dir).join(unit_name)),
+    );
     for path in paths {
         if exists(&path)?
             || (path.starts_with("/etc/systemd/system") && exists(&temporary_path(&path)?)?)
@@ -328,7 +386,6 @@ fn put_file(path: &Path, bytes: &[u8], gid: u32, mode: u32) -> io::Result<()> {
         ));
     }
     let parent = path.parent().ok_or_else(invalid)?;
-    use std::os::unix::fs::OpenOptionsExt;
     let mut temp = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -352,7 +409,8 @@ pub(super) fn credentials(
     renewed: &Path,
     identity: &Identity,
 ) -> Result<(Arc<ClientConfig>, Renewal), TlsError> {
-    Renewal::load(ca, cert, key, client_ca, renewed, identity)
+    let (tls, renewal) = Renewal::load(ca, cert, key, client_ca, renewed, identity)?;
+    Ok((tls, renewal.with_enrolled_key(key)?))
 }
 
 pub(super) fn verify_enrollment(
@@ -428,11 +486,14 @@ fn install_files(
     }
     let mut executable = Vec::new();
     File::open(binary)?
-        .take(256 * 1024 * 1024)
+        .take(MAX_BINARY_BYTES)
         .read_to_end(&mut executable)?;
     let existing = fs::metadata(binary)?;
     if existing.len() != executable.len() as u64 {
         return Err(io::Error::other("The Pilot binary exceeds the installation limit.").into());
+    }
+    if pending.binary_sha256.as_deref() != Some(hex::encode(Sha256::digest(&executable)).as_str()) {
+        return Err(io::Error::other("Retry with the same Pilot release archive.").into());
     }
     put_file(Path::new(BIN), &executable, 0, 0o755)?;
     for (name, contents) in UNITS {
@@ -468,14 +529,85 @@ fn remove_empty_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-pub(super) fn remove() -> io::Result<()> {
-    for name in [SERVICE, COLLECTOR_SOCKET] {
-        if exists(&unit(name))? {
-            systemctl(&["disable", "--now", name])?;
-        }
+pub(super) fn binary_digest(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hash = Sha256::new();
+    let copied = io::copy(&mut (&mut file).take(MAX_BINARY_BYTES + 1), &mut hash)?;
+    if copied > MAX_BINARY_BYTES || !file.metadata()?.is_file() {
+        return Err(invalid());
     }
-    if exists(&unit(COLLECTOR))? {
-        systemctl(&["stop", "pilot-assess-collector@*.service"])?;
+    Ok(hex::encode(hash.finalize()))
+}
+
+fn remove_installed_binary(path: &Path, expected: Option<&str>) -> io::Result<bool> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_file()
+        || expected.is_none_or(|digest| binary_digest(path).ok().as_deref() != Some(digest))
+    {
+        return Ok(false);
+    }
+    remove_file(path)?;
+    Ok(true)
+}
+
+fn stop_unit(name: &str) -> io::Result<()> {
+    if systemctl(&["stop", name]).is_ok() {
+        return Ok(());
+    }
+    // Stopping an absent unit is harmless. An inactive unit, or one already
+    // forgotten after its file was deleted, leaves no running process.
+    let state = systemctl_output(&["show", "--value", "--property=ActiveState", name])?;
+    if state
+        .lines()
+        .all(|line| matches!(line, "inactive" | "failed"))
+    {
+        Ok(())
+    } else {
+        Err(io::Error::other("Could not stop a Pilot assessment unit."))
+    }
+}
+
+fn remove_state(path: &Path) -> io::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    if !metadata.is_dir() {
+        return remove_file(path);
+    }
+    // The Linux implementation opens directories by descriptor and does
+    // not follow symlinks. The Pilot account cannot mount filesystems.
+    fs::remove_dir_all(path)
+}
+
+pub(super) fn absent_wants_dirs() -> io::Result<[bool; 2]> {
+    Ok([!exists(&unit(WANTS[0].0))?, !exists(&unit(WANTS[1].0))?])
+}
+
+pub(super) fn remove(binary_sha256: Option<&str>, created_wants_dirs: [bool; 2]) -> io::Result<()> {
+    stop_unit(SERVICE)?;
+    stop_unit(COLLECTOR_SOCKET)?;
+    stop_unit("pilot-assess-collector@*.service")?;
+    for ((target, service), created) in WANTS.into_iter().zip(created_wants_dirs) {
+        let directory = unit(target);
+        let link = directory.join(service);
+        if fs::read_link(&link).is_ok_and(|destination| {
+            destination == unit(service) || destination == Path::new("..").join(service)
+        }) {
+            remove_file(&link)?;
+        }
+        if created {
+            match remove_empty_dir(&directory) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+                Err(error) => return Err(error),
+            }
+        }
     }
     for (name, _) in UNITS {
         remove_file(&unit(name))?;
@@ -498,32 +630,32 @@ pub(super) fn remove() -> io::Result<()> {
         }
         remove_empty_dir(Path::new(CONFIG))?;
     }
-    if exists(Path::new(STATE))? {
-        for name in ["delivered", "renewed.pem"] {
-            remove_file(&state_path(name))?;
-        }
-        // Interrupted atomic renewal may leave a tempfile in the private
-        // service directory. Never follow symlinks or remove nested paths.
-        for entry in fs::read_dir(STATE)? {
-            let entry = entry?;
-            if entry.file_name().as_encoded_bytes().starts_with(b".tmp")
-                && entry.file_type()?.is_file()
-            {
-                remove_file(&entry.path())?;
+    remove_state(Path::new(STATE))?;
+    let normal_present = normal_install_at(Path::new("/"))?;
+    if let Some((uid, gid)) = local_account()? {
+        if normal_present {
+            eprintln!(
+                "The pilot user and group were kept because a normal Pilot installation is present."
+            );
+        } else {
+            if uid == 0 || local_group()? != Some(gid) {
+                return Err(io::Error::other("The Pilot user or group is invalid."));
+            }
+            account_command("/usr/sbin/userdel", &["pilot"])?;
+            if local_group()? == Some(gid) {
+                account_command("/usr/sbin/groupdel", &["pilot"])?;
             }
         }
-        remove_empty_dir(Path::new(STATE))?;
     }
-    if let Some((uid, gid)) = local_account()? {
-        if uid == 0 || local_group()? != Some(gid) {
-            return Err(io::Error::other("The Pilot user or group is invalid."));
-        }
-        account_command("/usr/sbin/userdel", &["pilot"])?;
-        if local_group()? == Some(gid) {
-            account_command("/usr/sbin/groupdel", &["pilot"])?;
-        }
+    if normal_present && exists(Path::new(BIN))? {
+        eprintln!(
+            "The file /usr/local/bin/pilot was kept because a normal Pilot installation is present."
+        );
+    } else if !remove_installed_binary(Path::new(BIN), binary_sha256)? {
+        eprintln!(
+            "The file /usr/local/bin/pilot was kept because it does not match the installation receipt."
+        );
     }
-    remove_file(Path::new(BIN))?;
     remove_file(&temporary_path(Path::new(BIN))?)?;
     Ok(())
 }
@@ -532,6 +664,39 @@ pub(super) fn remove() -> io::Result<()> {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn refuses_a_host_with_a_normal_pilot() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("etc/pilot");
+        fs::create_dir_all(&config).unwrap();
+        let sentinel = config.join("pilot.toml");
+        fs::write(&sentinel, "normal Pilot").unwrap();
+        assert!(refuse_normal_install_at(root.path()).is_err());
+        assert_eq!(fs::read_to_string(&sentinel).unwrap(), "normal Pilot");
+    }
+
+    #[test]
+    fn removal_preserves_a_changed_binary_and_never_traverses_state_links() {
+        let root = tempfile::tempdir().unwrap();
+        let binary = root.path().join("pilot");
+        fs::write(&binary, "original").unwrap();
+        let expected = binary_digest(&binary).unwrap();
+        fs::write(&binary, "replacement").unwrap();
+        assert!(!remove_installed_binary(&binary, Some(&expected)).unwrap());
+        assert_eq!(fs::read_to_string(&binary).unwrap(), "replacement");
+        assert!(!remove_installed_binary(&binary, None).unwrap());
+        assert!(remove_installed_binary(&binary, Some(&binary_digest(&binary).unwrap())).unwrap());
+        let outside = root.path().join("outside");
+        fs::write(&outside, "leave it").unwrap();
+        let state = root.path().join("state");
+        fs::create_dir_all(state.join("unexpected")).unwrap();
+        fs::write(state.join("unexpected/extra"), "remove it").unwrap();
+        std::os::unix::fs::symlink(&outside, state.join("unexpected/link")).unwrap();
+        remove_state(&state).unwrap();
+        assert!(!state.exists());
+        assert_eq!(fs::read_to_string(outside).unwrap(), "leave it");
+    }
 
     #[test]
     #[ignore = "installs a real systemd collector and service account on a disposable host"]
@@ -557,6 +722,7 @@ mod tests {
             approved_at: pilot_proto::unix_ms(),
             report_sha256: String::new(),
             private_console: false,
+            gateway_override: Some(gateway.clone()),
         };
         let enrollment = Enrollment {
             schema: "paperplanes.connect-claim-result.v1".into(),
@@ -580,6 +746,9 @@ mod tests {
             hostname: "fixture-host".into(),
             hide_image_names: true,
             enrollment: None,
+            gateway_override: None,
+            binary_sha256: Some(binary_digest(Path::new(&binary)).unwrap()),
+            created_wants_dirs: absent_wants_dirs().unwrap(),
             install_started: true,
             installed: false,
         };
@@ -591,11 +760,46 @@ mod tests {
             super::install_files(&pending, &settings, &enrollment, Path::new(&binary))?;
             pending.installed = true;
             super::save_pending(&pending)?;
+            fs::create_dir_all("/run/systemd/system/pilot-assess-collector@.service.d")?;
+            fs::write(
+                "/run/pilot-assess-write-proof.py",
+                r#"
+import errno
+import os
+import socket
+
+for path in ("/run/pilot-assess-write-proof", "/var/lib/pilot-assess-write-proof"):
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except OSError as error:
+        assert error.errno in (errno.EROFS, errno.EPERM, errno.EACCES)
+    else:
+        os.close(fd)
+        os.unlink(path)
+        raise AssertionError("unexpected write permission: " + path)
+
+try:
+    fd = os.open("/etc/shadow", os.O_RDONLY)
+except OSError as error:
+    assert error.errno in (errno.ENOENT, errno.EACCES, errno.EPERM)
+else:
+    os.close(fd)
+    raise AssertionError("unexpected access to shadow")
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as local:
+    local.connect("/run/systemd/journal/socket")
+os.write(1, b"\x02")
+"#,
+            )?;
+            fs::write(
+                "/run/systemd/system/pilot-assess-collector@.service.d/proof.conf",
+                "[Service]\nExecStartPost=/usr/bin/python3 /run/pilot-assess-write-proof.py\n",
+            )?;
             super::systemctl(&["daemon-reload"])?;
             super::systemctl(&["enable", "--now", COLLECTOR_SOCKET])?;
             let status = Command::new("/usr/sbin/runuser").args([
                 "-u", "pilot", "--", "/usr/bin/python3", "-c",
-                "import socket\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(62)\ns.connect('/run/pilot-assess-trigger.sock')\nassert s.recv(1)==b'\\x01'",
+                "import socket\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(62)\ns.connect('/run/pilot-assess-trigger.sock')\nassert s.recv(1)==b'\\x01'\nassert s.recv(1)==b'\\x02'",
             ]).status()?;
             if !status.success() {
                 return Err(io::Error::new(
@@ -604,6 +808,12 @@ mod tests {
                 )
                 .into());
             }
+            // Remove the unit file while it is still loaded. Removal must
+            // stop the active socket by name and delete its enablement link.
+            fs::remove_file(unit(COLLECTOR_SOCKET))?;
+            fs::create_dir_all(state_path("unexpected"))?;
+            fs::write(state_path("unexpected/file"), b"unused")?;
+            std::os::unix::fs::symlink("/etc/passwd", state_path("unexpected/link"))?;
             let collected: serde_json::Value =
                 super::read_json(super::config_path("collector.json"), REPORT_BYTES)?;
             assert_eq!(collected["schema"], "paperplanes.host-assessment.v1");
@@ -612,6 +822,15 @@ mod tests {
             assert!(age < Duration::from_secs(60));
             Ok(())
         })();
+        remove_file(Path::new(
+            "/run/systemd/system/pilot-assess-collector@.service.d/proof.conf",
+        ))
+        .unwrap();
+        remove_empty_dir(Path::new(
+            "/run/systemd/system/pilot-assess-collector@.service.d",
+        ))
+        .unwrap();
+        remove_file(Path::new("/run/pilot-assess-write-proof.py")).unwrap();
         drop(lock);
         let removed = Command::new(&binary)
             .args(["disconnect", "--remove"])

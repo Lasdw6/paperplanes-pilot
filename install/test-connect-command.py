@@ -21,12 +21,15 @@ def read_command():
     return next(line for line in guide.read_text().splitlines() if line.startswith("( d=$(mktemp -d)"))
 
 
-def command(digest):
+def command(digest, code="archive-wrapper-test-pairing-code", separate=False):
+    line = read_command()
+    if separate:
+        line = line.replace("--code='<code>'", "--code '<code>'")
     return (
-        read_command().replace("<sha256>", digest)
+        line.replace("<sha256>", digest)
         .replace("<archive URL>", "https://example.invalid/pilot.tar.gz")
         .replace("<origin>", "https://console.paperplanes.sh")
-        .replace("<code>", "archive-wrapper-test-pairing-code")
+        .replace("<code>", code)
     )
 
 
@@ -99,7 +102,7 @@ esac
         subprocess.run(["tar", "-czf", archive, "-C", root, package.name], check=True)
         digest = sha256(archive.read_bytes()).hexdigest()
         for shell in ("bash", "dash"):
-            cases = ("decline", "interrupt_consent") if real else (
+            cases = ("decline", "interrupt_consent", "decline_hyphen_equals", "decline_hyphen_separate") if real else (
                 "success", "decline", "bad_checksum", "refuse", "interrupt_download",
             )
             for case in cases:
@@ -109,23 +112,27 @@ esac
                     **os.environ, "PATH": str(tools) + ":" + os.environ["PATH"],
                     "TMPDIR": str(scratch), "ARCHIVE": str(archive), "WRAPPER_CASE": case,
                 }
-                source = command("0" * 64 if case == "bad_checksum" else digest)
+                code = "-archive-wrapper-test-pairing-code" if "hyphen" in case else "archive-wrapper-test-pairing-code"
+                source = command("0" * 64 if case == "bad_checksum" else digest, code, case.endswith("_separate"))
                 if real or case == "interrupt_download":
                     prompt = b"Connect this server?" if real else b"Download started"
                     status, output, replied = terminal_run(
-                        shell, source, env, prompt, b"n\n" if real and case == "decline" else b"\x03",
+                        shell, source, env, prompt, b"n\n" if real and case.startswith("decline") else b"\x03",
                     )
                     assert replied, f"{shell} {case} never reached its prompt"
                 else:
                     result = subprocess.run([shell, "-c", source], env=env, capture_output=True, timeout=10)
                     status, output = result.returncode, result.stdout
-                if case in ("success", "decline"):
+                if case == "success" or case.startswith("decline"):
                     assert status == 0, (shell, case, status)
                 else:
                     assert status != 0, (shell, case, status)
-                if case == "decline":
+                if case.startswith("decline"):
                     assert b"Connection cancelled." in output
                 assert not list(scratch.iterdir()), f"{shell} {case} left an unpack directory"
+                if real:
+                    for path in ("/run/pilot-assess-install.lock", "/var/lib/pilot-assess-install", "/var/lib/pilot-assess"):
+                        assert not Path(path).exists(), f"{shell} {case} left {path}"
                 print(shell, case, "with real Pilot" if real else "shell test", "passed")
 
 

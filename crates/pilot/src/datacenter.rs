@@ -39,8 +39,11 @@ pub(crate) struct Connect {
     /// PEM certificate authority for a private Console.
     #[arg(long)]
     console_ca: Option<PathBuf>,
+    /// Exact WSS gateway URL approved by the operator for a separate gateway.
+    #[arg(long)]
+    gateway: Option<Url>,
     /// Temporary pairing code. Prefer --code-stdin to keep it out of shell history.
-    #[arg(long, conflicts_with = "code_stdin")]
+    #[arg(long, conflicts_with = "code_stdin", allow_hyphen_values = true)]
     code: Option<String>,
     /// Read the pairing code from standard input.
     #[arg(long)]
@@ -86,6 +89,8 @@ struct Settings {
     approved_at: u64,
     report_sha256: String,
     private_console: bool,
+    #[serde(default)]
+    gateway_override: Option<Url>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -101,6 +106,12 @@ struct Pending {
     hostname: String,
     hide_image_names: bool,
     enrollment: Option<Enrollment>,
+    #[serde(default)]
+    gateway_override: Option<Url>,
+    #[serde(default)]
+    binary_sha256: Option<String>,
+    #[serde(default)]
+    created_wants_dirs: [bool; 2],
     install_started: bool,
     installed: bool,
 }
@@ -152,6 +163,18 @@ fn valid_url(url: &Url, scheme: &str) -> bool {
         && url.username().is_empty()
         && url.password().is_none()
         && url.fragment().is_none()
+}
+
+fn valid_gateway(console: &Url, gateway: &Url, configured: Option<&Url>) -> bool {
+    if !valid_url(gateway, "wss") || gateway.query().is_some() {
+        return false;
+    }
+    if let Some(approved) = configured {
+        return gateway == approved;
+    }
+    gateway.domain().is_some_and(|domain| {
+        domain != "localhost" && !domain.ends_with(".localhost") && console.domain() == Some(domain)
+    })
 }
 
 fn terminal(prompt: &str, password: bool) -> io::Result<String> {
@@ -230,9 +253,10 @@ fn wipe_own_code_argument(code: &str) {
 
 pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
     install::root()?;
-    let _lock = install::lock()?;
     install::refuse_normal_install()?;
     let code = code(&mut options)?;
+    let lock = install::lock()?;
+    install::refuse_normal_install()?;
     if !(22..=256).contains(&code.len())
         || !code
             .bytes()
@@ -247,18 +271,28 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
             "Use an HTTPS Console origin without a path or credentials.",
         ));
     }
+    if let Some(gateway) = &options.gateway
+        && !valid_gateway(&options.console, gateway, Some(gateway))
+    {
+        return Err(Error::Message(
+            "Use an exact WSS gateway URL without credentials, a query or a fragment.",
+        ));
+    }
     let ca = options
         .console_ca
         .as_ref()
         .map(|path| assessment::read(path, CA_LIMIT))
         .transpose()?;
     let code_sha256 = hex::encode(Sha256::digest(code.as_bytes()));
-    let old: Option<Pending> = install::load_pending()?;
-    let mut pending = if let Some(pending) = old {
+    let previous = install::load_pending()?;
+    let previous_state = previous.as_ref().map(json_bytes).transpose()?;
+    let old = pending_for_code(previous, &code_sha256);
+    let (mut pending, _lock) = if let Some(pending) = old {
         if pending.code_sha256 != code_sha256
             || pending.console != options.console
             || pending.console_ca != ca
             || pending.hide_image_names != options.hide_image_names
+            || pending.gateway_override != options.gateway
         {
             return Err(Error::Message(
                 "A connection already exists or is unfinished. Retry with the original code and options, or run sudo pilot disconnect --remove.",
@@ -268,9 +302,10 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
             show_enrollment(pending.enrollment.as_ref().ok_or_else(invalid)?);
             return Ok(());
         }
-        pending
+        (pending, lock)
     } else {
         install::check_empty()?;
+        drop(lock);
         if !options.yes
             && fs::OpenOptions::new()
                 .read(true)
@@ -325,11 +360,27 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
             hostname,
             hide_image_names: options.hide_image_names,
             enrollment: None,
+            gateway_override: options.gateway,
+            binary_sha256: None,
+            created_wants_dirs: [false; 2],
             install_started: false,
             installed: false,
         };
+        let lock = install::lock()?;
+        install::refuse_normal_install()?;
+        install::check_empty()?;
+        if install::load_pending()?
+            .as_ref()
+            .map(json_bytes)
+            .transpose()?
+            != previous_state
+        {
+            return Err(Error::Message(
+                "Another connect command changed this host. Run the command again.",
+            ));
+        }
         install::save_pending(&pending)?;
-        pending
+        (pending, lock)
     };
 
     if pending.enrollment.is_none() {
@@ -360,11 +411,18 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
         approved_at: pending.approved_at,
         report_sha256: hex::encode(Sha256::digest(pending.first_report.get().as_bytes())),
         private_console: pending.console_ca.is_some(),
+        gateway_override: pending.gateway_override.clone(),
     };
 
     // Validate the signed identity, key match and renewal trust before systemd
     // can use the enrollment. The verification files stay in root-only staging.
     install::verify_enrollment(&pending, &settings, &enrollment)?;
+    if pending.binary_sha256.is_none() {
+        pending.binary_sha256 = Some(install::binary_digest(Path::new("/proc/self/exe"))?);
+    }
+    if !pending.install_started {
+        pending.created_wants_dirs = install::absent_wants_dirs()?;
+    }
     pending.install_started = true;
     install::save_pending(&pending)?;
     install::install(&pending, &settings, &enrollment)?;
@@ -373,6 +431,15 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
     install::save_pending(&pending)?;
     show_enrollment(&enrollment);
     Ok(())
+}
+
+fn pending_for_code(old: Option<Pending>, code: &str) -> Option<Pending> {
+    old.filter(|pending| {
+        pending.code_sha256 == code
+            || pending.enrollment.is_some()
+            || pending.install_started
+            || pending.installed
+    })
 }
 
 fn show_enrollment(enrollment: &Enrollment) {
@@ -422,9 +489,19 @@ async fn claim(pending: &Pending, code: &str, key: &KeyPair) -> Result<Option<En
         .map_err(|_| {
             Error::Message("The claim was interrupted. Retry with the same code and options.")
         })?;
-    match response.status() {
-        reqwest::StatusCode::FORBIDDEN => return Ok(None),
-        reqwest::StatusCode::CREATED => {}
+    let status = response.status();
+    let json_content = response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
+        });
+    match status {
+        reqwest::StatusCode::FORBIDDEN | reqwest::StatusCode::CREATED => {}
         _ => {
             return Err(Error::Message(
                 "The Console did not confirm the claim. Retry with the same code and options.",
@@ -440,19 +517,47 @@ async fn claim(pending: &Pending, code: &str, key: &KeyPair) -> Result<Option<En
         }
         body.extend_from_slice(&chunk);
     }
+    if status == reqwest::StatusCode::FORBIDDEN {
+        return if recognized_refusal(json_content, &body) {
+            Ok(None)
+        } else {
+            Err(Error::Message(
+                "The claim was blocked before the Console confirmed it. Retry with the same code and options.",
+            ))
+        };
+    }
     let result: Enrollment = serde_json::from_slice(&body).map_err(|_| invalid())?;
+    validate_enrollment(pending, &key.subject_public_key_info(), &result)?;
+    Ok(Some(result))
+}
+
+fn recognized_refusal(json_content: bool, body: &[u8]) -> bool {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Refusal {
+        error: String,
+    }
+    json_content
+        && serde_json::from_slice::<Refusal>(body)
+            .is_ok_and(|body| body.error == "Connection code was not accepted.")
+}
+
+fn validate_enrollment(pending: &Pending, spki: &[u8], result: &Enrollment) -> Result<(), Error> {
     if result.schema != "paperplanes.connect-claim-result.v1"
         || result.mode != "assess"
         || !result.identity().valid()
-        || !valid_url(&result.gateway_url, "wss")
-        || result.gateway_url.query().is_some()
-        || confirm_phrase(&key.subject_public_key_info())? != result.confirm_phrase
+        || !valid_gateway(
+            &pending.console,
+            &result.gateway_url,
+            pending.gateway_override.as_ref(),
+        )
+        || confirm_phrase(spki)? != result.confirm_phrase
     {
         return Err(Error::Message(
-            "The Console returned an invalid enrollment. Check the Console origin and retry with the same code.",
+            "The Console returned an invalid enrollment. Check the Console origin, confirmation phrase and gateway before retrying.",
         ));
     }
-    Ok(Some(result))
+    Ok(())
 }
 
 fn machine_key(machine_id: &str) -> String {
@@ -585,7 +690,11 @@ pub(crate) async fn run() -> Result<(), Error> {
     }
     let settings: Settings = read_json(install::config_path("settings.json"), CLAIM_RESULT_LIMIT)?;
     if !console_url(&settings.console)
-        || !valid_url(&settings.gateway, "wss")
+        || !valid_gateway(
+            &settings.console,
+            &settings.gateway,
+            settings.gateway_override.as_ref(),
+        )
         || !settings.identity.valid()
     {
         return Err(invalid().into());
@@ -665,6 +774,7 @@ fn request(received: Received) -> Result<(Request, Op), Response> {
 #[async_trait::async_trait]
 impl Handler for AssessHandler {
     async fn handle(&self, received: Received, _: &Cancellation) -> Result<Response, HandlerError> {
+        let received_at = received.unix_ms;
         let (request, op) = match request(received) {
             Ok(value) => value,
             Err(response) => return Ok(response),
@@ -673,7 +783,7 @@ impl Handler for AssessHandler {
             Op::PilotInfo => Ok(Outcome::Ok {
                 result: json!({"version":VERSION}),
             }),
-            Op::HostAssess => self.assess(request.deadline_ms).await,
+            Op::HostAssess => self.assess(request.deadline_ms, received_at).await,
             _ => unreachable!("operation was checked against the allowlist"),
         };
         Ok(Response {
@@ -698,13 +808,40 @@ impl Handler for AssessHandler {
         Ok(())
     }
 
+    fn restrict_gateway_addresses(&self) -> bool {
+        self.settings.gateway_override.is_none()
+    }
+
     fn approved_report_delivered(&self) -> Result<(), HandlerError> {
         install::mark_report_delivered().map_err(|_| HandlerError)
     }
 }
 
+fn approved_report(data: String, expected: &str) -> Result<Box<RawValue>, ErrorCode> {
+    if hex::encode(Sha256::digest(data.as_bytes())) != expected {
+        return Err(ErrorCode::ResultUnavailable);
+    }
+    RawValue::from_string(data).map_err(|_| ErrorCode::ResultUnavailable)
+}
+
+fn start_fresh(last: &mut Option<Instant>, now: Instant) -> Result<(), ErrorCode> {
+    if last
+        .is_some_and(|previous| now.saturating_duration_since(previous) < Duration::from_secs(60))
+    {
+        return Err(ErrorCode::RateLimited);
+    }
+    *last = Some(now);
+    Ok(())
+}
+
+fn is_fresh_report(report: &Value, received_at: u64) -> bool {
+    report["started_at_ms"]
+        .as_u64()
+        .is_some_and(|started| started >= received_at)
+}
+
 impl AssessHandler {
-    async fn assess(&self, deadline_ms: u64) -> Result<Outcome, ErrorCode> {
+    async fn assess(&self, deadline_ms: u64, received_at: u64) -> Result<Outcome, ErrorCode> {
         // The same handler is reused across sessions. Reconnect cannot reset
         // the rate limit, and the collector also limits its own local trigger.
         let mut last = self.last.try_lock().map_err(|_| ErrorCode::Busy)?;
@@ -713,26 +850,20 @@ impl AssessHandler {
         {
             let data = assessment::read(install::config_path("first.json"), REPORT_BYTES)
                 .map_err(|_| ErrorCode::ResultUnavailable)?;
-            if hex::encode(Sha256::digest(data.as_bytes())) != self.settings.report_sha256 {
-                return Err(ErrorCode::ResultUnavailable);
-            }
-            let result = RawValue::from_string(data).map_err(|_| ErrorCode::ResultUnavailable)?;
+            let result = approved_report(data, &self.settings.report_sha256)?;
             return Ok(Outcome::ApprovedReport { result });
         }
-        if last.is_some_and(|previous| previous.elapsed() < Duration::from_secs(60)) {
-            return Err(ErrorCode::RateLimited);
-        }
-        *last = Some(Instant::now());
+        start_fresh(&mut last, Instant::now())?;
         let deadline = Duration::from_millis(deadline_ms.saturating_sub(unix_ms()))
             .min(Duration::from_secs(65));
-        let result = timeout(deadline, self.fresh())
+        let result = timeout(deadline, self.fresh(received_at))
             .await
             .map_err(|_| ErrorCode::DeadlineExceeded)?
             .map_err(|_| ErrorCode::ResultUnavailable)?;
         Ok(Outcome::Ok { result })
     }
 
-    async fn fresh(&self) -> Result<Value, Error> {
+    async fn fresh(&self, received_at: u64) -> Result<Value, Error> {
         let mut socket = UnixStream::connect(install::SOCKET).await?;
         let mut complete = [0];
         socket.read_exact(&mut complete).await?;
@@ -740,10 +871,16 @@ impl AssessHandler {
             return Err(invalid().into());
         }
         let mut report: Value = read_json(install::config_path("collector.json"), REPORT_BYTES)?;
+        if !is_fresh_report(&report, received_at) {
+            return Err(invalid().into());
+        }
         assessment::connected(
             &mut report,
             &self.settings.console,
-            Some(&self.settings.gateway),
+            Some((
+                &self.settings.gateway,
+                self.settings.gateway_override.is_none(),
+            )),
             self.ca_bytes.as_deref().map(str::as_bytes),
         )
         .await?;
@@ -755,14 +892,13 @@ impl AssessHandler {
 pub(crate) fn disconnect() -> Result<(), Error> {
     install::root()?;
     let _lock = install::lock()?;
-    install::refuse_normal_install()?;
     let Some(pending) = install::load_pending()? else {
         return Err(Error::Message(
             "No data center Pilot installation was found.",
         ));
     };
     if pending.install_started {
-        install::remove()?;
+        install::remove(pending.binary_sha256.as_deref(), pending.created_wants_dirs)?;
     }
     install::discard_pending()?;
     println!("Read-only Pilot removed.");
@@ -775,26 +911,26 @@ pub(crate) async fn collector() -> Result<(), Error> {
     // Its permissions are the authorization. The collector takes no input.
     let settings: Settings = read_json(install::config_path("settings.json"), CLAIM_RESULT_LIMIT)?;
     let path = install::config_path("collector.json");
-    let mut file = fs::OpenOptions::new().read(true).write(true).open(path)?;
+    let mut file = fs::OpenOptions::new().read(true).write(true).open(&path)?;
     fs2::FileExt::lock_exclusive(&file)?;
-    let metadata = file.metadata()?;
-    let fresh = metadata.len() != 0
-        && metadata
-            .modified()?
-            .elapsed()
-            .is_ok_and(|age| age < Duration::from_secs(60));
-    if !fresh {
-        let report = timeout(
-            Duration::from_secs(55),
-            assessment::local(settings.hide_image_names),
-        )
-        .await
-        .map_err(|_| Error::Message("Local assessment timed out."))?;
-        let report = assessment::encode(report)?;
-        file.set_len(0)?;
-        file.write_all(report.get().as_bytes())?;
-        file.sync_all()?;
+    // Refuse a repeated local trigger within a minute. Check again must
+    // never return cached data, even after a service restart.
+    if let Ok(previous) = read_json::<Value>(&path, REPORT_BYTES)
+        && is_fresh_report(&previous, unix_ms().saturating_sub(59_999))
+    {
+        io::stdout().write_all(&[0])?;
+        return Ok(());
     }
+    let report = timeout(
+        Duration::from_secs(55),
+        assessment::local(settings.hide_image_names),
+    )
+    .await
+    .map_err(|_| Error::Message("Local assessment timed out."))?;
+    let report = assessment::encode(report)?;
+    file.set_len(0)?;
+    file.write_all(report.get().as_bytes())?;
+    file.sync_all()?;
     io::stdout().write_all(&[1])?;
     Ok(())
 }
@@ -802,6 +938,134 @@ pub(crate) async fn collector() -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pending() -> Pending {
+        Pending {
+            approved_at: 0,
+            code_sha256: "same".into(),
+            key_pem: "test key".into(),
+            console: Url::parse("https://console.example.invalid").unwrap(),
+            console_ca: None,
+            first_report: RawValue::NULL.to_owned(),
+            machine_key: None,
+            hostname: "fixture".into(),
+            hide_image_names: false,
+            enrollment: None,
+            gateway_override: None,
+            binary_sha256: None,
+            created_wants_dirs: [false; 2],
+            install_started: false,
+            installed: false,
+        }
+    }
+
+    fn enrollment() -> Enrollment {
+        Enrollment {
+            schema: "paperplanes.connect-claim-result.v1".into(),
+            pilot_id: "fixture".into(),
+            account_id: "example".into(),
+            site: "Test".into(),
+            mode: "assess".into(),
+            certificate_pem: String::new(),
+            client_ca_pem: String::new(),
+            gateway_url: Url::parse("wss://console.example.invalid/link").unwrap(),
+            confirm_phrase: String::new(),
+        }
+    }
+
+    #[test]
+    fn confirm_phrase_must_match_the_presented_key() {
+        let pending = pending();
+        let mut result = enrollment();
+        let key = KeyPair::generate_for(&PKCS_ED25519)
+            .unwrap()
+            .subject_public_key_info();
+        result.confirm_phrase = confirm_phrase(&key).unwrap();
+        assert!(validate_enrollment(&pending, &key, &result).is_ok());
+        result.confirm_phrase.push_str(" word");
+        assert!(validate_enrollment(&pending, &key, &result).is_err());
+    }
+
+    #[test]
+    fn ambiguous_claim_allows_retry_or_explicit_replacement() {
+        assert_eq!(
+            pending_for_code(Some(pending()), "same").unwrap().key_pem,
+            "test key"
+        );
+        assert!(pending_for_code(Some(pending()), "different").is_none());
+        let mut claimed = pending();
+        claimed.enrollment = Some(enrollment());
+        assert!(pending_for_code(Some(claimed), "different").is_some());
+        assert!(recognized_refusal(
+            true,
+            br#"{"error":"Connection code was not accepted."}"#
+        ));
+        assert!(!recognized_refusal(
+            false,
+            br#"{"error":"Connection code was not accepted."}"#
+        ));
+        assert!(!recognized_refusal(true, b"<html>Access denied</html>"));
+        assert!(!recognized_refusal(
+            true,
+            br#"{"error":"Connection code was not accepted.","proxy":true}"#
+        ));
+    }
+
+    #[test]
+    fn approved_report_must_match_hash() {
+        let bytes = r#"{"original":true}"#;
+        let digest = hex::encode(Sha256::digest(bytes));
+        assert_eq!(approved_report(bytes.into(), &digest).unwrap().get(), bytes);
+        assert_eq!(
+            approved_report(r#"{"original":false}"#.into(), &digest).unwrap_err(),
+            ErrorCode::ResultUnavailable
+        );
+    }
+
+    #[test]
+    fn fresh_report_rate_and_start_time() {
+        let mut last = None;
+        let start = Instant::now();
+        assert!(start_fresh(&mut last, start).is_ok());
+        assert_eq!(
+            start_fresh(&mut last, start + Duration::from_secs(59)),
+            Err(ErrorCode::RateLimited)
+        );
+        assert!(start_fresh(&mut last, start + Duration::from_secs(60)).is_ok());
+        let earlier = json!({"started_at_ms":34,"collected_at_ms":45});
+        assert!(!is_fresh_report(&earlier, 35));
+        assert!(is_fresh_report(&earlier, 34));
+        assert!(!is_fresh_report(&json!({"collected_at_ms":55}), 35));
+    }
+
+    #[test]
+    fn gateway_must_match_console_or_exact_override() {
+        let console = Url::parse("https://console.example.invalid").unwrap();
+        let same = Url::parse("wss://console.example.invalid/gateway").unwrap();
+        let other = Url::parse("wss://gateway.example.invalid/gateway").unwrap();
+        let local = Url::parse("wss://[::1]/gateway").unwrap();
+        assert!(valid_gateway(&console, &same, None));
+        assert!(!valid_gateway(&console, &other, None));
+        assert!(!valid_gateway(&console, &local, None));
+        assert!(!valid_gateway(&console, &local, Some(&other)));
+        assert!(valid_gateway(&console, &other, Some(&other)));
+    }
+
+    #[test]
+    fn both_cli_forms_accept_leading_hyphen() {
+        use clap::Parser;
+        for args in [
+            vec!["pilot", "connect", "--code", "-example-code"],
+            vec!["pilot", "connect", "--code=-example-code"],
+        ] {
+            let crate::Command::Connect(options) =
+                crate::Cli::try_parse_from(args).unwrap().command
+            else {
+                panic!("connect");
+            };
+            assert_eq!(options.code.as_deref(), Some("-example-code"));
+        }
+    }
 
     #[test]
     fn shared_pairing_vectors() {

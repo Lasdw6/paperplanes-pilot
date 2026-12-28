@@ -45,11 +45,11 @@ with open(output, "w", encoding="utf-8") as listing:
                 directories.append(entry.path)
             elif stat.S_ISLNK(info.st_mode):
                 fields.append(repr(os.readlink(entry.path)))
-            elif entry.path in accounts:
-                with open(entry.path, "rb") as account:
-                    fields.append(hashlib.file_digest(account, "sha256").hexdigest())
-            else:
-                fields.extend((str(info.st_size), str(info.st_mtime_ns)))
+            elif stat.S_ISREG(info.st_mode):
+                with open(entry.path, "rb") as regular:
+                    fields.append(hashlib.file_digest(regular, "sha256").hexdigest())
+                if entry.path not in accounts:
+                    fields.extend((str(info.st_size), str(info.st_mtime_ns)))
             print("\t".join(fields), file=listing)
 PY
     sort -o "$output" "$output"

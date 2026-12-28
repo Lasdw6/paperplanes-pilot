@@ -16,6 +16,7 @@ MemoryMax=128M
 CPUQuota=25%
 TasksMax=32
 LimitFSIZE=262144
+LimitCORE=0
 Environment=TOKIO_WORKER_THREADS=2
 NoNewPrivileges=yes
 # Only needed for the nftables table-list request.
@@ -24,8 +25,13 @@ DevicePolicy=closed
 DeviceAllow=/dev/kvm rw
 DeviceAllow=block-* r
 ProtectSystem=strict
+ReadOnlyPaths=/run
+ProtectClock=yes
+RestrictSUIDSGID=yes
+SystemCallFilter=~@mount @swap @reboot @module @debug io_uring_setup
+SystemCallErrorNumber=EPERM
 ReadWritePaths=/var/lib/pilot-assess/collector.json
-InaccessiblePaths=-/var/lib/pilot-assess/client.key -/var/lib/pilot-assess/client.pem -/var/lib/pilot-assess/first.json -/var/lib/pilot-assess-state -/etc/pilot
+InaccessiblePaths=-/var/lib/pilot-assess/client.key -/var/lib/pilot-assess/client.pem -/var/lib/pilot-assess/first.json -/var/lib/pilot-assess-state -/etc/pilot -/etc/shadow -/etc/shadow- -/etc/gshadow -/etc/gshadow- -/etc/ssh -/etc/ssl/private
 ProtectHome=yes
 ProtectKernelTunables=yes
 ProtectKernelModules=yes

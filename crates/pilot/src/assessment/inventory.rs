@@ -1,4 +1,4 @@
-use super::{Errors, GIB, MIB, TOOL_BYTES, error_code, label, read, tool};
+use super::{Errors, GIB, MIB, TOOL_BYTES, error_code, label, read, tool, tool_prefix};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -29,6 +29,7 @@ pub(super) struct Inventory {
     pub(super) workloads: Vec<Value>,
     pub(super) images_truncated: bool,
     pub(super) workloads_truncated: bool,
+    pub(super) partial: bool,
 }
 
 #[derive(Default)]
@@ -78,7 +79,12 @@ struct Version {
     api_version: Option<String>,
 }
 
-type RuntimeList = (Option<String>, Vec<Container>, Vec<Image>);
+struct RuntimeList {
+    version: Option<String>,
+    containers: Vec<Container>,
+    images: Vec<Image>,
+    partial: bool,
+}
 
 pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
     let mut result = Inventory::default();
@@ -110,7 +116,12 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
         ("podman", podman),
         ("containerd", containerd),
     ] {
-        let (version, containers, images) = match inventory {
+        let RuntimeList {
+            version,
+            containers,
+            images,
+            partial,
+        } = match inventory {
             Ok(Some(value)) => value,
             Ok(None) => {
                 if seen.contains_key(kind) {
@@ -126,14 +137,18 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
                 continue;
             }
         };
+        if partial {
+            result.partial = true;
+            errors.add(kind, "inventory_partial");
+        }
         let entry = seen.entry(kind).or_default();
         entry.observe("runtime_socket", true);
         if let Some(version) = version {
             entry.version = Some(version);
         }
         let active = containers.iter().filter(|c| running(&c.state)).count() as u64;
-        entry.running = Some(active);
-        entry.stopped = Some(containers.len() as u64 - active);
+        entry.running = (!partial).then_some(active);
+        entry.stopped = (!partial).then_some(containers.len() as u64 - active);
 
         let mut image_counts = BTreeMap::new();
         let mut totals = Some((0_u64, 0_u64));
@@ -179,10 +194,11 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
             }
         }
         let entry = seen.get_mut(kind).expect("seen runtime");
-        entry.usage = totals;
+        entry.usage = (!partial).then_some(totals).flatten();
         entry.size = images
             .iter()
             .try_fold(0_u64, |acc, image| Some(acc.saturating_add(image.size?)))
+            .filter(|_| !partial)
             .map(|bytes| bytes as f64 / GIB as f64);
         for image in &images {
             for name in image
@@ -210,7 +226,7 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
                 result.images.push(json!({
                     "name":name,"runtime":kind,
                     "size_mib":image.size.map(|size| size as f64 / MIB as f64),
-                    "containers": image_counts.get(image.id.as_str()).copied().unwrap_or(0),
+                    "containers": (!partial).then(|| image_counts.get(image.id.as_str()).copied().unwrap_or(0)),
                 }));
             }
         }
@@ -232,6 +248,7 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
         }));
     }
     result.workloads_truncated = sizes.len() > 200;
+    result.partial |= result.images_truncated || result.workloads_truncated;
     result.workloads = sizes.into_iter().take(200).map(|((kind, cpu, memory), count)|
         json!({"kind":kind,"vcpu":cpu.map(|cpu|cpu as f64 / 1000.0),"memory_mib":memory,"count":count})
     ).collect();
@@ -301,11 +318,11 @@ fn image_product(image: &str) -> Option<(&'static str, Option<String>)> {
     Some((kind, tag))
 }
 
-async fn socket_json<T: serde::de::DeserializeOwned>(
+async fn socket_bytes(
     client: &reqwest::Client,
     index: usize,
     api_minor: Option<u16>,
-) -> io::Result<T> {
+) -> io::Result<(Vec<u8>, bool)> {
     let path = HTTP_REQUESTS[index];
     let prefix = api_minor.map_or_else(String::new, |minor| format!("/v1.{minor}"));
     let mut response = client
@@ -317,12 +334,55 @@ async fn socket_json<T: serde::de::DeserializeOwned>(
         .map_err(request_error)?;
     let mut raw = Vec::new();
     while let Some(chunk) = response.chunk().await.map_err(request_error)? {
-        if raw.len().saturating_add(chunk.len()) > TOOL_BYTES {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
+        let remaining = TOOL_BYTES - raw.len();
+        if chunk.len() > remaining {
+            raw.extend_from_slice(&chunk[..remaining]);
+            return Ok((raw, true));
         }
         raw.extend_from_slice(&chunk);
     }
-    serde_json::from_slice(&raw).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+    Ok((raw, false))
+}
+
+fn decode_list<T: serde::de::DeserializeOwned>(
+    raw: &[u8],
+    truncated: bool,
+) -> io::Result<(Vec<T>, bool)> {
+    if !truncated {
+        let mut items: Vec<T> =
+            serde_json::from_slice(raw).map_err(|_| io::ErrorKind::InvalidData)?;
+        let partial = items.len() > 4096;
+        items.truncate(4096);
+        return Ok((items, partial));
+    }
+    let mut rest = raw
+        .trim_ascii_start()
+        .strip_prefix(b"[")
+        .ok_or(io::ErrorKind::InvalidData)?;
+    let mut items = Vec::new();
+    while items.len() < 4096 {
+        let mut entry = serde_json::Deserializer::from_slice(rest).into_iter::<T>();
+        match entry.next() {
+            Some(Ok(item)) => {
+                rest = rest[entry.byte_offset()..].trim_ascii_start();
+                // Require a delimiter before counting the value as complete.
+                if let Some(after) = rest.strip_prefix(b",") {
+                    items.push(item);
+                    rest = after;
+                } else if rest.starts_with(b"]") {
+                    items.push(item);
+                    break;
+                } else if rest.is_empty() {
+                    break;
+                } else {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+            Some(Err(error)) if !error.is_eof() => return Err(io::ErrorKind::InvalidData.into()),
+            _ => break,
+        }
+    }
+    Ok((items, true))
 }
 
 fn request_error(error: reqwest::Error) -> io::Error {
@@ -357,20 +417,29 @@ async fn docker_compatible(socket: &'static str, running: bool) -> io::Result<Op
         .timeout(Duration::from_secs(3))
         .build()
         .map_err(request_error)?;
-    let version = socket_json::<Version>(&client, 0, None).await?;
+    let (raw_version, truncated) = socket_bytes(&client, 0, None).await?;
+    if truncated {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    let version: Version =
+        serde_json::from_slice(&raw_version).map_err(|_| io::ErrorKind::InvalidData)?;
     let minor = if socket == PODMAN {
         40
     } else {
         api_minor(version.api_version.as_deref()).ok_or(io::ErrorKind::InvalidData)?
     };
-    let (containers, images) = tokio::try_join!(
-        socket_json::<Vec<Container>>(&client, 1, Some(minor)),
-        socket_json::<Vec<Image>>(&client, 2, Some(minor)),
+    let ((containers, containers_over), (images, images_over)) = tokio::try_join!(
+        socket_bytes(&client, 1, Some(minor)),
+        socket_bytes(&client, 2, Some(minor)),
     )?;
-    if containers.len() > 4096 {
-        return Err(io::Error::from(io::ErrorKind::InvalidData));
-    }
-    Ok(Some((label(&version.version), containers, images)))
+    let (containers, containers_partial) = decode_list(&containers, containers_over)?;
+    let (images, images_partial) = decode_list(&images, images_over)?;
+    Ok(Some(RuntimeList {
+        version: label(&version.version),
+        containers,
+        images,
+        partial: containers_partial || images_partial,
+    }))
 }
 
 fn api_minor(version: Option<&str>) -> Option<u16> {
@@ -381,24 +450,36 @@ fn api_minor(version: Option<&str>) -> Option<u16> {
     minor.parse::<u16>().ok().filter(|number| *number >= 40)
 }
 
-async fn ctr(index: usize, namespace: Option<&str>) -> io::Result<String> {
+async fn ctr(index: usize, namespace: Option<&str>) -> io::Result<(String, bool)> {
     let mut command = vec!["--address", CONTAINERD];
     if let Some(namespace) = namespace {
         command.extend(["--namespace", namespace]);
     }
     command.extend_from_slice(CTR_REQUESTS[index]);
-    let (ok, out) = tool("/usr/bin/ctr", &command).await?;
+    let (ok, mut out, partial) = tool_prefix("/usr/bin/ctr", &command).await?;
     if !ok {
         return Err(io::Error::from(io::ErrorKind::Other));
     }
-    String::from_utf8(out).map_err(|_| io::Error::from(io::ErrorKind::InvalidData))
+    if partial {
+        let end = out
+            .iter()
+            .rposition(|&byte| byte == b'\n')
+            .map_or(0, |index| index + 1);
+        out.truncate(end);
+    }
+    Ok((
+        String::from_utf8(out).map_err(|_| io::ErrorKind::InvalidData)?,
+        partial,
+    ))
 }
 
 async fn containerd() -> io::Result<Option<RuntimeList>> {
     if !is_socket(CONTAINERD)? {
         return Ok(None);
     }
-    let (version, namespaces) = tokio::try_join!(ctr(0, None), ctr(1, None))?;
+    let ((version, version_partial), (namespaces, namespaces_partial)) =
+        tokio::try_join!(ctr(0, None), ctr(1, None))?;
+    let mut partial = version_partial || namespaces_partial;
     let version = version.split_once("Server:").and_then(|(_, server)| {
         server.lines().find_map(|line| {
             line.trim()
@@ -408,31 +489,56 @@ async fn containerd() -> io::Result<Option<RuntimeList>> {
     });
     let mut listed_containers = Vec::new();
     let mut listed_images = Vec::new();
-    for (index, namespace) in namespaces.lines().enumerate() {
-        if index >= 12 || !pilot_proto::valid_identifier(namespace) {
-            return Err(io::Error::from(io::ErrorKind::InvalidData));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
+    let (namespaces, limited) = limited_namespaces(&namespaces);
+    partial |= limited;
+    for namespace in namespaces {
+        if !pilot_proto::valid_identifier(namespace) {
+            partial = true;
+            continue;
         }
-        let (containers, tasks, images) = tokio::try_join!(
-            ctr(2, Some(namespace)),
-            ctr(3, Some(namespace)),
-            ctr(4, Some(namespace)),
-        )?;
+        let reads = tokio::time::timeout_at(deadline, async {
+            tokio::try_join!(
+                ctr(2, Some(namespace)),
+                ctr(3, Some(namespace)),
+                ctr(4, Some(namespace))
+            )
+        })
+        .await;
+        let Ok(Ok(((containers, a), (tasks, b), (images, c)))) = reads else {
+            partial = true;
+            break;
+        };
+        partial |= a || b || c;
         let tasks = parse_ctr_tasks(&tasks)?;
         for line in containers.lines().skip(1) {
             let mut columns = line.split_ascii_whitespace();
             let id = columns.next().ok_or(io::ErrorKind::InvalidData)?;
             let image = columns.next().ok_or(io::ErrorKind::InvalidData)?;
-            if listed_containers.len() >= 4096 || !pilot_proto::valid_identifier(id) {
-                return Err(io::Error::from(io::ErrorKind::InvalidData));
+            if listed_containers.len() >= 4096 {
+                partial = true;
+                break;
+            }
+            if !pilot_proto::valid_identifier(id) {
+                partial = true;
+                continue;
             }
             listed_containers.push(Container {
                 id: id.to_owned(),
                 image: image.to_owned(),
                 image_id: image.to_owned(),
-                state: tasks.get(id).copied().unwrap_or("STOPPED").to_owned(),
+                state: tasks
+                    .get(id)
+                    .copied()
+                    .unwrap_or(if b { "UNKNOWN" } else { "STOPPED" })
+                    .to_owned(),
             });
         }
-        for name in images.lines().take(501) {
+        for name in images.lines() {
+            if listed_images.len() >= 501 {
+                partial = true;
+                break;
+            }
             listed_images.push(Image {
                 id: name.to_owned(),
                 repo_tags: Some(vec![name.to_owned()]),
@@ -440,7 +546,18 @@ async fn containerd() -> io::Result<Option<RuntimeList>> {
             });
         }
     }
-    Ok(Some((version, listed_containers, listed_images)))
+    Ok(Some(RuntimeList {
+        version,
+        containers: listed_containers,
+        images: listed_images,
+        partial,
+    }))
+}
+
+fn limited_namespaces(raw: &str) -> (Vec<&str>, bool) {
+    let mut lines = raw.lines();
+    let namespaces = (&mut lines).take(12).collect();
+    (namespaces, lines.next().is_some())
 }
 
 fn parse_ctr_tasks(text: &str) -> io::Result<BTreeMap<&str, &str>> {
@@ -693,6 +810,23 @@ fn parse_limits(cpu: &str, memory: &str) -> Option<(u64, u64)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeps_a_bounded_partial_inventory() {
+        let prefix = br#"[{"Id":"first","RepoTags":["example/image:tag"],"Size":32}, {"Id":"half"#;
+        let (items, partial) = decode_list::<Image>(prefix, true).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "first");
+        assert!(partial);
+        assert!(decode_list::<Image>(prefix, false).is_err());
+        let namespaces = (0..15)
+            .map(|index| format!("ns{index}\n"))
+            .collect::<String>();
+        let (first, partial) = limited_namespaces(&namespaces);
+        assert_eq!(first.len(), 12);
+        assert_eq!(first[11], "ns11");
+        assert!(partial);
+    }
 
     #[test]
     fn request_lists_are_read_only() {

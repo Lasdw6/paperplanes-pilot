@@ -39,7 +39,8 @@
     "total_mib": 32768,
     "available_mib": 30400,
     "swap_mib": 0,
-    "hugepages_reserved_mib": 0
+    "hugepages_reserved_mib": 0,
+    "usable_mib": 32768
   },
   "disks": [
     {
@@ -81,7 +82,7 @@
   "network": {
     "interfaces": [
       {
-        "name": "eth0",
+        "name": "interface-2",
         "speed_mbps": 10000,
         "state": "up",
         "address_kinds": [
@@ -142,7 +143,7 @@
       "id": "kvm_create_vm",
       "area": "cpu",
       "result": "unknown",
-      "detail_code": "permission_denied",
+      "detail_code": "fact_unavailable",
       "values": {}
     },
     {
@@ -234,10 +235,12 @@
     "result": "incomplete",
     "blocking": [],
     "warnings": [
-      "disk_speed",
-      "inventory_complete"
+      "inventory_complete",
+      "disk_speed"
     ]
   },
   "capacity_reason": "cpu_unknown",
-  "capacity": null
+  "capacity": null,
+  "started_at_ms": 1798483199898,
+  "inventory_partial": false
 }

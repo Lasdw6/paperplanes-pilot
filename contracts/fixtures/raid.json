@@ -34,7 +34,8 @@
     "total_mib": 32768,
     "available_mib": 30400,
     "swap_mib": 0,
-    "hugepages_reserved_mib": 0
+    "hugepages_reserved_mib": 0,
+    "usable_mib": 32768
   },
   "disks": [
     {
@@ -87,7 +88,7 @@
   "network": {
     "interfaces": [
       {
-        "name": "eth0",
+        "name": "interface-2",
         "speed_mbps": 10000,
         "state": "up",
         "address_kinds": [
@@ -171,7 +172,7 @@
       "id": "sandbox_disk",
       "area": "disk",
       "result": "block",
-      "detail_code": "no_suitable_disk",
+      "detail_code": "requirement_not_met",
       "values": {}
     },
     {
@@ -240,8 +241,8 @@
     {
       "id": "hardware_capacity",
       "area": "capacity",
-      "result": "pass",
-      "detail_code": "ok",
+      "result": "unknown",
+      "detail_code": "fact_unavailable",
       "values": {}
     },
     {
@@ -262,5 +263,7 @@
     ]
   },
   "capacity_reason": "no_suitable_disk",
-  "capacity": null
+  "capacity": null,
+  "started_at_ms": 1798483199898,
+  "inventory_partial": false
 }

@@ -27,14 +27,15 @@
       "area": "system",
       "required": true,
       "fixable": true,
-      "fix": "Enable the unified cgroup v2 hierarchy and reboot."
+      "fix": "Use cgroup v2 with the CPU, memory and I/O controllers, and cpuset on a multi-node NUMA host."
     },
     {
       "id": "cpu_virtualization",
       "area": "cpu",
       "required": true,
-      "fixable": false,
-      "fix": "Use a CPU and hypervisor that expose Intel VT-x or AMD-V."
+      "fixable": true,
+      "fix": "Enable Intel VT-x or AMD-V in BIOS or UEFI. If it is already enabled, the CPU may lack this feature.",
+      "fix_vm": "Enable nested virtualization in the hypervisor or use a bare metal server."
     },
     {
       "id": "kvm_create_vm",
@@ -139,6 +140,8 @@
     "memory_reserve_mib": 2048,
     "disk_reserve_mib": 1024,
     "source_revision": "2bbf10d927fdec63815ffbf3b118b5b1528b9003",
-    "numa": "crates/pp-vmm/src/firecracker/numa.rs"
+    "numa": "crates/pp-vmm/src/firecracker/numa.rs",
+    "huge_pages": "Exclude the host and per-node huge-page pools.",
+    "disk_charge": "Budget for fully written files and their runtime admission charge."
   }
 }

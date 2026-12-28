@@ -103,10 +103,30 @@ pub(super) fn label(value: &str) -> Option<String> {
                 let parts: Vec<_> = part.split('-').collect();
                 parts.len() == 6 && parts.iter().all(|p| p.len() == 2)
             });
-    (!private).then(|| value.to_owned())
+    let embedded_mac = value
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|part| {
+            part.get(..3).is_some_and(|prefix| {
+                prefix.eq_ignore_ascii_case("enx") || prefix.eq_ignore_ascii_case("wlx")
+            }) && part
+                .get(3..15)
+                .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        });
+    (!(private || embedded_mac)).then(|| value.to_owned())
 }
 
 pub(super) async fn tool(path: &str, args: &[&str]) -> io::Result<(bool, Vec<u8>)> {
+    let (ok, output, partial) = tool_prefix(path, args).await?;
+    if partial {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "tool output exceeds limit",
+        ));
+    }
+    Ok((ok, output))
+}
+
+pub(super) async fn tool_prefix(path: &str, args: &[&str]) -> io::Result<(bool, Vec<u8>, bool)> {
     let mut child = tokio::process::Command::new(path)
         .args(args)
         .env_clear()
@@ -124,12 +144,10 @@ pub(super) async fn tool(path: &str, args: &[&str]) -> io::Result<(bool, Vec<u8>
             .read_to_end(&mut bytes)
             .await?;
         if bytes.len() > TOOL_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "tool output exceeds limit",
-            ));
+            bytes.truncate(TOOL_BYTES);
+            return Ok((true, bytes, true));
         }
-        Ok((child.wait().await?.success(), bytes))
+        Ok((child.wait().await?.success(), bytes, false))
     })
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
@@ -145,6 +163,7 @@ pub(crate) fn hostname() -> Option<String> {
 
 pub(crate) async fn local(hide: bool) -> Value {
     let started = Instant::now();
+    let started_at_ms = pilot_proto::unix_ms();
     let mut errors = Errors::default();
     let system = host::system(&mut errors).await;
     let cpu = host::cpu(&mut errors);
@@ -170,9 +189,12 @@ pub(crate) async fn local(hide: bool) -> Value {
             inventory::Inventory::default()
         }
     };
+    if inventory.partial {
+        errors.add("inventory", "inventory_partial");
+    }
     let (capacity, reason) = match (
         cpu["logical_cpus"].as_u64(),
-        memory["total_mib"].as_u64(),
+        memory["usable_mib"].as_u64(),
         disk_mib,
     ) {
         (None, _, _) => (Value::Null, Some("cpu_unknown")),
@@ -199,13 +221,15 @@ pub(crate) async fn local(hide: bool) -> Value {
         "mode": "standalone",
         "collector_version": env!("CARGO_PKG_VERSION"),
         "collected_at_ms": pilot_proto::unix_ms(),
+        "started_at_ms": started_at_ms,
         "duration_ms": started.elapsed().as_millis() as u64,
-        "complete": errors.0.is_empty(),
+        "complete": errors.0.is_empty() && !inventory.partial,
         "errors": errors.0.into_iter().map(|(area, code)| json!({"area":area,"code":code})).collect::<Vec<_>>(),
         "system": system, "cpu": cpu, "memory": memory, "disks": disks, "network": network,
         "existing": inventory.existing, "images": inventory.images,
         "workloads": inventory.workloads, "images_truncated": inventory.images_truncated,
         "workloads_truncated": inventory.workloads_truncated,
+        "inventory_partial": inventory.partial,
         "checks": [], "verdict": {}, "capacity": capacity, "capacity_reason": reason,
     });
     judge(&mut report, Mode::Standalone);
@@ -215,19 +239,10 @@ pub(crate) async fn local(hide: bool) -> Value {
 pub(crate) async fn connected(
     report: &mut Value,
     console: &url::Url,
-    gateway: Option<&url::Url>,
+    gateway: Option<(&url::Url, bool)>,
     ca: Option<&[u8]>,
 ) -> io::Result<()> {
-    let mut builder = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .timeout(Duration::from_secs(4));
-    if let Some(ca) = ca {
-        let roots = reqwest::Certificate::from_pem_bundle(ca).map_err(io::Error::other)?;
-        for root in roots {
-            builder = builder.add_root_certificate(root);
-        }
-    }
+    let builder = probe_client(ca)?;
     let client = builder.build().map_err(io::Error::other)?;
     let mut console_probe = console.clone();
     console_probe.set_path("/");
@@ -236,11 +251,31 @@ pub(crate) async fn connected(
         outbound(&client, "console", console_probe),
         outbound(&client, "releases", release),
         async {
-            let mut url = gateway?.clone();
+            let (gateway, restricted) = gateway?;
+            let mut url = gateway.clone();
             url.set_scheme("https").ok()?;
-            // Do not open a second WebSocket or submit client credentials.
             url.set_path("/");
             url.set_query(None);
+            if restricted {
+                let host = url.domain()?;
+                let addresses = tokio::time::timeout(
+                    Duration::from_secs(3),
+                    pilot_link::public_gateway_addresses(gateway),
+                )
+                .await;
+                let Ok(Ok(addresses)) = addresses else {
+                    return Some((
+                        None,
+                        json!({"target":"gateway","ok":false,"code":"address_unavailable"}),
+                    ));
+                };
+                let result = probe_client(ca)
+                    .ok()?
+                    .resolve_to_addrs(host, &addresses)
+                    .build()
+                    .ok()?;
+                return Some(outbound_http(&result, "gateway", url, Some(true)).await);
+            }
             Some(outbound(&client, "gateway", url).await)
         }
     );
@@ -257,6 +292,12 @@ pub(crate) async fn connected(
         }
         outbound.push(test);
     }
+    if let Some(synced) = host::clock_synced() {
+        report["network"]["clock_synced"] = json!(synced);
+        let errors = report["errors"].as_array_mut().expect("error list");
+        errors.retain(|error| error["code"] != "clock_status_unavailable");
+        report["complete"] = json!(errors.is_empty());
+    }
     report["network"]["dns_ok"] = json!(dns_ok);
     report["network"]["outbound"] = json!(outbound);
     if dns_ok.is_none() {
@@ -264,6 +305,20 @@ pub(crate) async fn connected(
     }
     judge(report, Mode::Connected);
     Ok(())
+}
+
+fn probe_client(ca: Option<&[u8]>) -> io::Result<reqwest::ClientBuilder> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(Duration::from_secs(4));
+    if let Some(ca) = ca {
+        let roots = reqwest::Certificate::from_pem_bundle(ca).map_err(io::Error::other)?;
+        for root in roots {
+            builder = builder.add_root_certificate(root);
+        }
+    }
+    Ok(builder)
 }
 
 async fn outbound(
@@ -286,6 +341,15 @@ async fn outbound(
     } else {
         None
     };
+    outbound_http(client, target, url, dns).await
+}
+
+async fn outbound_http(
+    client: &reqwest::Client,
+    target: &'static str,
+    url: url::Url,
+    dns: Option<bool>,
+) -> (Option<bool>, Value) {
     let (ok, code) = match dns {
         Some(true) => match client.head(url).send().await {
             Ok(_) => (true, "ok"),
@@ -322,6 +386,20 @@ pub(crate) fn encode(mut report: Value) -> io::Result<Box<RawValue>> {
             {
                 items.truncate(items.len() / 2);
                 report[flag] = json!(true);
+                report["inventory_partial"] = json!(true);
+                if !report["errors"].as_array().is_some_and(|errors| {
+                    errors
+                        .iter()
+                        .any(|e| e["code"] == "inventory_partial" && e["area"] == "inventory")
+                }) {
+                    record_error(&mut report, "inventory", "inventory_partial");
+                }
+                let mode = if report["mode"] == "connected" {
+                    Mode::Connected
+                } else {
+                    Mode::Standalone
+                };
+                judge(&mut report, mode);
                 break;
             }
         }
@@ -393,8 +471,7 @@ fn judge(report: &mut Value, mode: Mode) {
         let os = &report["system"];
         let cpu = &report["cpu"];
         let net = &report["network"];
-        let mut required = rule.required;
-        let mut fixable = rule.fixable;
+        let required = rule.required;
         let test = match rule.id.as_str() {
             "ubuntu_24_04" => os["os_id"]
                 .as_str()
@@ -403,13 +480,9 @@ fn judge(report: &mut Value, mode: Mode) {
             "x86_64" => os["arch"].as_str().map(|arch| arch == "x86_64"),
             "systemd" => os["systemd"].as_bool(),
             "cgroup_v2" => os["cgroup_v2"].as_bool(),
-            "cpu_virtualization" => {
-                // A hypervisor can expose the feature after the VM is reconfigured.
-                fixable |= os["virtualized"] == "vm" || os["virtualized"] == "unknown";
-                cpu["virtualization"]
-                    .as_str()
-                    .map(|feature| feature != "none")
-            }
+            "cpu_virtualization" => cpu["virtualization"]
+                .as_str()
+                .map(|feature| feature != "none"),
             "kvm_create_vm" => match cpu["kvm_create_vm"].as_str() {
                 Some("ok") => Some(true),
                 Some("missing" | "failed") => Some(false),
@@ -433,13 +506,9 @@ fn judge(report: &mut Value, mode: Mode) {
                 let result = net["outbound"]
                     .as_array()
                     .and_then(|tests| tests.iter().find(|test| test["target"] == target));
-                if target == "gateway" && result.is_none() && matches!(mode, Mode::Connected) {
-                    required = false;
-                }
                 result.and_then(|result| result["ok"].as_bool())
             }
             "hardware_capacity" => match report["capacity_reason"].as_str() {
-                Some("no_suitable_disk") => Some(true),
                 Some(_) => None,
                 None => report["capacity"]["agent"]["fits"]
                     .as_u64()
@@ -473,7 +542,7 @@ fn judge(report: &mut Value, mode: Mode) {
         match result {
             "block" => {
                 blocking.push(rule.id.clone());
-                unsupported |= !fixable;
+                unsupported |= !rule.fixable;
             }
             "unknown" | "skipped" if required => incomplete = true,
             "warn" => warnings.push(rule.id.clone()),
@@ -487,7 +556,7 @@ fn judge(report: &mut Value, mode: Mode) {
         "not_supported"
     } else if !blocking.is_empty() {
         "needs_changes"
-    } else if incomplete {
+    } else if incomplete || report["capacity"].is_null() || matches!(mode, Mode::Standalone) {
         "incomplete"
     } else {
         "ready"
@@ -585,6 +654,12 @@ pub(crate) fn print(report: &Value) {
         count(&memory["available_mib"]),
         count(&memory["swap_mib"])
     );
+    if let Some(reserved) = memory["hugepages_reserved_mib"]
+        .as_u64()
+        .filter(|reserved| *reserved > 0)
+    {
+        println!("Capacity excludes {reserved} MiB set aside for huge pages.");
+    }
     for disk in report["disks"].as_array().expect("disk inventory") {
         let size = disk["size_gib"].as_f64().map_or_else(
             || String::from("unknown size"),
@@ -625,6 +700,11 @@ pub(crate) fn print(report: &Value) {
     for rule in rules() {
         let check = checks.iter().find(|check| check["id"] == rule.id);
         match check.and_then(|check| check["result"].as_str()) {
+            Some("block") if rule.id == "cpu_virtualization" && system["virtualized"] == "vm" => {
+                println!(
+                    "Enable nested virtualization in the hypervisor or use a bare metal server."
+                )
+            }
             Some("block") => println!("{}: {}", rule.id, rule.fix),
             Some("unknown") => println!("{}: Could not check. {}", rule.id, rule.fix),
             Some("warn") if rule.id != "disk_speed" => println!("{}: {}", rule.id, rule.fix),
@@ -659,7 +739,8 @@ mod tests {
                 .unwrap();
         for case in fixtures["cases"].as_array().unwrap() {
             let cpu = case["logical_cpus"].as_u64().unwrap();
-            let memory = case["memory_mib"].as_u64().unwrap();
+            let memory = case["memory_mib"].as_u64().unwrap()
+                - case["hugepages_reserved_mib"].as_u64().unwrap();
             let nodes: Vec<(u64, u64)> = serde_json::from_value(case["numa"].clone()).unwrap();
             assert_eq!(
                 capacity(cpu, memory, case["disk_mib"].as_u64().unwrap(), &nodes),
@@ -726,8 +807,32 @@ mod tests {
                 include_str!("../../../contracts/fixtures/unknown-field.json"),
                 false,
             ),
+            (
+                "no-kvm-bare-metal",
+                include_str!("../../../contracts/fixtures/no-kvm-bare-metal.json"),
+                true,
+            ),
+            (
+                "not-supported",
+                include_str!("../../../contracts/fixtures/not-supported.json"),
+                true,
+            ),
+            (
+                "partial-inventory",
+                include_str!("../../../contracts/fixtures/partial-inventory.json"),
+                true,
+            ),
         ] {
             let report = serde_json::from_str::<Value>(fixture).unwrap();
+            let mode = if report["mode"] == "connected" {
+                Mode::Connected
+            } else {
+                Mode::Standalone
+            };
+            let mut recomputed = report.clone();
+            judge(&mut recomputed, mode);
+            assert_eq!(recomputed["verdict"], report["verdict"], "{name}");
+            assert_eq!(recomputed["checks"], report["checks"], "{name}");
             assert_eq!(
                 schema.is_valid(&report),
                 valid,
@@ -735,6 +840,21 @@ mod tests {
                 schema.validate(&report)
             );
         }
+    }
+
+    #[test]
+    fn unknown_required_facts_give_incomplete() {
+        let mut report: Value =
+            serde_json::from_str(include_str!("../../../contracts/fixtures/ready.json")).unwrap();
+        report["network"]["dns_ok"] = Value::Null;
+        judge(&mut report, Mode::Connected);
+        assert_eq!(report["verdict"]["result"], "incomplete");
+        assert!(report["verdict"]["blocking"].as_array().unwrap().is_empty());
+        report["network"]["dns_ok"] = json!(true);
+        report["capacity"] = Value::Null;
+        report["capacity_reason"] = json!("cpu_unknown");
+        judge(&mut report, Mode::Connected);
+        assert_eq!(report["verdict"]["result"], "incomplete");
     }
 
     #[test]

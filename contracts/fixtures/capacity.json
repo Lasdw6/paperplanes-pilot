@@ -37,7 +37,8 @@
           8,
           15564
         ]
-      ]
+      ],
+      "hugepages_reserved_mib": 0
     },
     {
       "logical_cpus": 16,
@@ -75,7 +76,8 @@
           16,
           31129
         ]
-      ]
+      ],
+      "hugepages_reserved_mib": 0
     },
     {
       "logical_cpus": 96,
@@ -113,7 +115,8 @@
           96,
           196608
         ]
-      ]
+      ],
+      "hugepages_reserved_mib": 0
     },
     {
       "logical_cpus": 64,
@@ -151,7 +154,8 @@
           64,
           524288
         ]
-      ]
+      ],
+      "hugepages_reserved_mib": 0
     },
     {
       "logical_cpus": 2,
@@ -189,7 +193,8 @@
           2,
           4096
         ]
-      ]
+      ],
+      "hugepages_reserved_mib": 0
     },
     {
       "logical_cpus": 32,
@@ -227,7 +232,8 @@
           32,
           65536
         ]
-      ]
+      ],
+      "hugepages_reserved_mib": 0
     },
     {
       "logical_cpus": 32768,
@@ -265,7 +271,8 @@
           32768,
           134217728
         ]
-      ]
+      ],
+      "hugepages_reserved_mib": 0
     },
     {
       "logical_cpus": 20,
@@ -307,7 +314,47 @@
           "default_cap": null,
           "default_cap_by": null
         }
-      }
+      },
+      "hugepages_reserved_mib": 0
+    },
+    {
+      "logical_cpus": 8,
+      "memory_mib": 23756,
+      "disk_mib": 91136,
+      "result": {
+        "assumes": "dedicated_fresh_install_v1",
+        "agent": {
+          "fits": 7,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "browser": {
+          "fits": 4,
+          "limited_by": "cpu",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "desktop": {
+          "fits": 2,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "ci": {
+          "fits": 2,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        }
+      },
+      "numa": [
+        [
+          8,
+          15564
+        ]
+      ],
+      "hugepages_reserved_mib": 8192
     }
   ]
 }

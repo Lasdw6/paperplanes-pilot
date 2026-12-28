@@ -6,7 +6,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     net::{IpAddr, Ipv4Addr},
-    os::unix::{fs::FileTypeExt, io::AsRawFd},
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        io::AsRawFd,
+    },
     path::Path,
 };
 
@@ -34,7 +37,7 @@ pub(super) async fn system(errors: &mut Errors) -> Value {
         "kernel": errors.fact("system", read("/proc/sys/kernel/osrelease", 4096).ok().and_then(|data| label(data.trim_end()))),
         "arch": std::env::consts::ARCH,
         "systemd": errors.read("system", read("/proc/1/comm", 256)).map(|data| data == "systemd\n"),
-        "cgroup_v2": present("/sys/fs/cgroup/cgroup.controllers", "system", errors),
+        "cgroup_v2": cgroup_v2(errors),
         "virtualized": virtualized,
         "vendor": dmi("sys_vendor", errors),
         "product": dmi("product_name", errors),
@@ -65,12 +68,31 @@ fn dmi(name: &str, errors: &mut Errors) -> Option<String> {
     }
 }
 
-fn present(path: &str, area: &'static str, errors: &mut Errors) -> Option<bool> {
-    match fs::metadata(path) {
-        Ok(_) => Some(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(false),
-        Err(error) => errors.read(area, Err(error)),
+fn cgroup_v2(errors: &mut Errors) -> Option<bool> {
+    let controllers = match read("/sys/fs/cgroup/cgroup.controllers", 4096) {
+        Ok(value) => value,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(false),
+        Err(error) => return errors.read("system", Err(error)),
+    };
+    let nodes = read("/sys/devices/system/node/online", 4096)
+        .ok()
+        .and_then(|raw| cpu_list(&raw));
+    errors.fact("system", required_controllers(&controllers, nodes))
+}
+
+fn required_controllers(controllers: &str, nodes: Option<usize>) -> Option<bool> {
+    let has = |name| {
+        controllers
+            .split_ascii_whitespace()
+            .any(|value| value == name)
+    };
+    if !["cpu", "memory", "io"].into_iter().all(has) {
+        return Some(false);
     }
+    if has("cpuset") {
+        return Some(true);
+    }
+    nodes.map(|count| count <= 1)
 }
 
 pub(super) fn cpu(errors: &mut Errors) -> Value {
@@ -229,12 +251,45 @@ pub(super) fn numa_topology() -> Option<Vec<(u64, u64)>> {
             .filter_map(|line| line.strip_prefix(&prefix))
             .collect::<Vec<_>>()
             .join("\n");
-        let memory = *meminfo_fields(&mem).get("MemTotal")?;
+        let total = *meminfo_fields(&mem).get("MemTotal")?;
+        let memory = usable_memory(total, node_hugepages(&path)?);
         if cpus > 0 && memory > 0 {
             topology.push((cpus as u64, memory));
         }
     }
     (!topology.is_empty()).then_some(topology)
+}
+
+fn node_hugepages(node: &Path) -> Option<u64> {
+    let entries = match fs::read_dir(node.join("hugepages")) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(0),
+        Err(_) => return None,
+    };
+    let mut kib = 0_u64;
+    for entry in entries {
+        let entry = entry.ok()?;
+        let name = entry.file_name();
+        let size: u64 = name
+            .to_str()?
+            .strip_prefix("hugepages-")?
+            .strip_suffix("kB")?
+            .parse()
+            .ok()?;
+        for counter in ["nr_hugepages", "surplus_hugepages"] {
+            let pages: u64 = read(entry.path().join(counter), 128)
+                .ok()?
+                .trim()
+                .parse()
+                .ok()?;
+            kib = kib.checked_add(size.checked_mul(pages)?)?;
+        }
+    }
+    Some(kib.div_ceil(1024))
+}
+
+fn usable_memory(total: u64, reserved: u64) -> u64 {
+    total.saturating_sub(reserved)
 }
 
 fn kvm_test() -> (Option<bool>, Option<&'static str>) {
@@ -286,6 +341,7 @@ pub(super) fn memory(errors: &mut Errors) -> Value {
     json!({
         "total_mib": errors.fact("memory", fields.get("MemTotal")),
         "available_mib": errors.fact("memory", fields.get("MemAvailable")),
+        "usable_mib": errors.fact("memory", fields.get("MemTotal").zip(fields.get("Hugetlb")).map(|(total, reserved)| usable_memory(*total, *reserved))),
         "swap_mib": errors.fact("memory", fields.get("SwapTotal")),
         "hugepages_reserved_mib": errors.fact("memory", fields.get("Hugetlb")),
     })
@@ -345,6 +401,7 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
         errors.add("disk", "invalid_block_inventory");
         return (Vec::new(), None);
     };
+    let swaps = errors.read("disk", active_swaps());
     let mut report = Vec::new();
     let mut best = None;
     for block in list.blockdevices.iter().filter(|block| {
@@ -374,8 +431,13 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
             block.fstype.as_deref() == Some("crypto_LUKS") || disk_layers.contains("crypt");
         let mut fit = "no";
         let mut available = 0;
-        let clean_parent =
-            block.kind == "disk" && disk_layers.is_empty() && block.ro == Some(false);
+        let active_swap = is_active_swap(block, swaps.as_ref())
+            || block
+                .children
+                .iter()
+                .any(|child| is_active_swap(child, swaps.as_ref()));
+        let clean_parent = !active_swap
+            && direct_parent(block, swaps.as_ref(), Path::new("/sys/class/block"), errors);
         for (index, part) in block
             .children
             .iter()
@@ -394,6 +456,7 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
             }
             let part_layers = layers(part);
             let fs = part.fstype.as_deref();
+            let part_swap = is_active_swap(part, swaps.as_ref());
             is_system |= system_mount(part);
             used |= fs.is_some() || mounted(part) || !part.children.is_empty();
             raid_member |= fs == Some("linux_raid_member") || part_layers.contains("raid");
@@ -401,14 +464,14 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
             has_crypt |= fs == Some("crypto_LUKS") || part_layers.contains("crypt");
             if clean_parent
                 && part_layers.is_empty()
-                && free_device(part, errors).await
+                && free_device(part, part_swap, errors).await
                 && let Some(size) = part.size
             {
                 fit = "partition";
                 available = available.max(size / MIB);
             }
             let filesystem = fs.map_or_else(|| Some("none".to_owned()), label);
-            let used_gib = if mounted(part) {
+            let used_gib = if mounted(part) && !part_swap {
                 errors.fact("disk", part.fsused.map(to_gib))
             } else {
                 None
@@ -423,7 +486,7 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
             }));
         }
         if clean_parent
-            && free_device(block, errors).await
+            && free_device(block, active_swap, errors).await
             && let Some(size) = block.size
         {
             fit = "whole_disk";
@@ -454,6 +517,7 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
         let reason = match fit {
             "whole_disk" => "blank_direct_device",
             "partition" => "blank_direct_partition",
+            _ if active_swap => "active_swap",
             _ if is_system => "system_disk",
             _ if raid_member || has_lvm || has_crypt => "stacked_device",
             _ if used => "existing_data",
@@ -540,8 +604,88 @@ fn system_mount(block: &Block) -> bool {
     matches!(mount_kind(block), "root" | "boot") || block.children.iter().any(system_mount)
 }
 
-async fn free_device(block: &Block, errors: &mut Errors) -> bool {
-    if !block.children.is_empty()
+// Inspect the physical disk itself and the candidate partition. A sibling
+// partition can hold RAID or LVM without making this partition stacked.
+fn direct_parent(
+    block: &Block,
+    swaps: Option<&BTreeSet<u64>>,
+    sysfs_root: &Path,
+    errors: &mut Errors,
+) -> bool {
+    if block.kind != "disk"
+        || block.ro != Some(false)
+        || block.fstype.is_some()
+        || mounted(block)
+        || block.mountpoints.is_none()
+        || swaps.is_none()
+        || is_active_swap(block, swaps)
+    {
+        return false;
+    }
+    let sysfs = sysfs_root.join(&block.kname);
+    errors
+        .read(
+            "disk",
+            sysfs.canonicalize().and_then(|path| direct_disk(&path)),
+        )
+        .unwrap_or(false)
+}
+
+fn direct_disk(path: &Path) -> io::Result<bool> {
+    Ok(allowed_disk_path(path)
+        && directory_empty(&path.join("slaves"))?
+        && !path.join("dm").try_exists()?
+        && !path.join("loop").try_exists()?
+        && directory_empty(&path.join("holders"))?)
+}
+
+fn allowed_disk_path(path: &Path) -> bool {
+    let virtual_root = Path::new("/sys/devices/virtual");
+    !path.starts_with(virtual_root) || path.starts_with(virtual_root.join("nvme-subsystem"))
+}
+
+fn directory_empty(path: &Path) -> io::Result<bool> {
+    Ok(fs::read_dir(path)?.next().transpose()?.is_none())
+}
+
+fn active_swaps() -> io::Result<BTreeSet<u64>> {
+    let raw = read("/proc/swaps", 64 * 1024)?;
+    let mut devices = BTreeSet::new();
+    for line in raw.lines().skip(1) {
+        let mut fields = line.split_ascii_whitespace();
+        let path = fields.next().ok_or(io::ErrorKind::InvalidData)?;
+        if fields.next() == Some("partition") {
+            match fs::metadata(path) {
+                Ok(device) => {
+                    devices.insert(device.rdev());
+                }
+                // A device hidden by the current mount namespace is also
+                // visible as [SWAP] to lsblk when it has a block node here.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(devices)
+}
+
+fn is_active_swap(block: &Block, devices: Option<&BTreeSet<u64>>) -> bool {
+    block
+        .mountpoints
+        .iter()
+        .flatten()
+        .flatten()
+        .any(|mount| mount == "[SWAP]")
+        || devices.is_some_and(|devices| {
+            !devices.is_empty()
+                && fs::metadata(Path::new("/dev").join(&block.kname))
+                    .is_ok_and(|file| devices.contains(&file.rdev()))
+        })
+}
+
+async fn free_device(block: &Block, active_swap: bool, errors: &mut Errors) -> bool {
+    if active_swap
+        || !block.children.is_empty()
         || block.fstype.is_some()
         || mounted(block)
         || block.mountpoints.is_none()
@@ -555,10 +699,7 @@ async fn free_device(block: &Block, errors: &mut Errors) -> bool {
     let Some(path) = errors.read("disk", sysfs.canonicalize()) else {
         return false;
     };
-    let Some(mut holders) = errors.read("disk", fs::read_dir(path.join("holders"))) else {
-        return false;
-    };
-    if path.starts_with("/sys/devices/virtual") || holders.next().is_some() {
+    if errors.read("disk", directory_empty(&path.join("holders"))) != Some(true) {
         return false;
     }
 
@@ -571,7 +712,7 @@ async fn free_device(block: &Block, errors: &mut Errors) -> bool {
     )
     .await
     {
-        Ok((true, bytes)) => bytes.is_empty(),
+        Ok((true, bytes)) => signatures_absent(&bytes),
         Ok((false, _)) => {
             errors.add("disk", "signature_probe_failed");
             false
@@ -581,6 +722,10 @@ async fn free_device(block: &Block, errors: &mut Errors) -> bool {
             false
         }
     }
+}
+
+fn signatures_absent(bytes: &[u8]) -> bool {
+    bytes.iter().all(u8::is_ascii_whitespace)
 }
 
 use super::error_code;
@@ -622,11 +767,24 @@ pub(super) async fn network(errors: &mut Errors) -> Value {
             addresses_known = false;
             continue;
         };
+        let Some(display_name) = interface_label(interface) else {
+            errors.add("network", "invalid_interface_index");
+            addresses_known = false;
+            continue;
+        };
         let state = interface["operstate"]
             .as_str()
-            .and_then(label)
-            .map(|s| s.to_ascii_lowercase());
-        let speed = if state.as_deref() == Some("up") {
+            .and_then(|state| match state {
+                "UP" => Some("up"),
+                "DOWN" => Some("down"),
+                "DORMANT" => Some("dormant"),
+                "LOWERLAYERDOWN" => Some("lowerlayerdown"),
+                "NOTPRESENT" => Some("notpresent"),
+                "TESTING" => Some("testing"),
+                "UNKNOWN" => Some("unknown"),
+                _ => None,
+            });
+        let speed = if state == Some("up") {
             read(Path::new("/sys/class/net").join(name).join("speed"), 128)
                 .ok()
                 .and_then(|speed| speed.trim().parse::<u64>().ok())
@@ -669,14 +827,15 @@ pub(super) async fn network(errors: &mut Errors) -> Value {
             addresses_known = false;
         }
         // An inactive or virtual link need not expose a negotiated speed.
-        if speed.is_none() && state.as_deref() == Some("up") {
+        if speed.is_none() && state == Some("up") {
             errors.add("network", "link_speed_unavailable");
         }
         if state.is_none() {
             errors.add("network", "link_state_unavailable");
         }
-        interfaces
-            .push(json!({"name":name,"speed_mbps":speed,"state":state,"address_kinds":kinds}));
+        interfaces.push(
+            json!({"name":display_name,"speed_mbps":speed,"state":state,"address_kinds":kinds}),
+        );
     }
 
     let routes4 = command_json(ipv4, errors).and_then(|routes| route_info(&routes));
@@ -700,7 +859,7 @@ pub(super) async fn network(errors: &mut Errors) -> Value {
         "firewall":firewall(nft, errors),
         "transit_range_conflict":errors.fact("network",conflict),
         "dns_ok":null,"outbound":[],
-        "clock_synced":errors.fact("network",clock_synced()),
+        "clock_synced":clock_synced().or_else(|| { errors.add("network", "clock_status_unavailable"); None }),
     })
 }
 
@@ -712,6 +871,11 @@ fn command_json(result: io::Result<(bool, Vec<u8>)>, errors: &mut Errors) -> Opt
             None
         }
     }
+}
+
+fn interface_label(interface: &Value) -> Option<String> {
+    let index = interface["ifindex"].as_u64()?;
+    (index > 0 && u32::try_from(index).is_ok()).then(|| format!("interface-{index}"))
 }
 
 fn interface_name(name: &str) -> bool {
@@ -788,18 +952,104 @@ fn firewall(nft: io::Result<(bool, Vec<u8>)>, errors: &mut Errors) -> Option<&'s
     )
 }
 
-fn clock_synced() -> Option<bool> {
+pub(super) fn clock_synced() -> Option<bool> {
     // The kernel time status call has modes=0, so it cannot change time.
     unsafe {
         let mut status: libc::timex = std::mem::zeroed();
         let result = libc::adjtimex(&mut status);
         (result >= 0).then_some(result != libc::TIME_ERROR && status.status & libc::STA_UNSYNC == 0)
     }
+    .or_else(|| {
+        Path::new("/run/systemd/timesync/synchronized")
+            .is_file()
+            .then_some(true)
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hardware_controller_and_memory_evidence() {
+        assert_eq!(required_controllers("cpu memory io", Some(1)), Some(true));
+        assert_eq!(required_controllers("cpu memory io", Some(2)), Some(false));
+        assert_eq!(required_controllers("cpu memory", Some(1)), Some(false));
+        assert_eq!(
+            required_controllers("cpu cpuset memory io", Some(2)),
+            Some(true)
+        );
+        assert_eq!(required_controllers("cpu memory io", None), None);
+        assert_eq!(usable_memory(16384, 8192), 8192);
+        assert_eq!(usable_memory(10, 20), 0);
+    }
+
+    #[test]
+    fn interface_label_does_not_encode_the_name() {
+        let a = json!({"ifname":"enx001122334455","ifindex":3});
+        let b = json!({"ifname":"wlx005566778899","ifindex":3});
+        assert_eq!(interface_label(&a).as_deref(), Some("interface-3"));
+        assert_eq!(interface_label(&a), interface_label(&b));
+        assert!(interface_label(&json!({"ifname":"eth0","ifindex":0})).is_none());
+        for value in [
+            "enx001122334455",
+            "test-wlx005566778899.example",
+            "example/enx001122334455:tool",
+        ] {
+            assert!(label(value).is_none(), "{value}");
+        }
+    }
+
+    #[test]
+    fn disk_holders_and_stacked_backing() {
+        let temp = tempfile::tempdir().unwrap();
+        for field in ["holders", "slaves"] {
+            fs::create_dir(temp.path().join(field)).unwrap();
+        }
+        assert!(direct_disk(temp.path()).unwrap());
+        let holder = temp.path().join("holders/dm-0");
+        fs::write(&holder, "").unwrap();
+        assert!(!direct_disk(temp.path()).unwrap());
+        fs::remove_file(holder).unwrap();
+        fs::write(temp.path().join("slaves/sda2"), "").unwrap();
+        assert!(!direct_disk(temp.path()).unwrap());
+        assert!(allowed_disk_path(Path::new(
+            "/sys/devices/virtual/nvme-subsystem/nvme-subsys0/nvme0n1"
+        )));
+        assert!(!allowed_disk_path(Path::new(
+            "/sys/devices/virtual/block/dm-0"
+        )));
+    }
+
+    #[test]
+    fn signatures_and_active_swap_block_candidates() {
+        assert!(signatures_absent(b"\n"));
+        assert!(!signatures_absent(b"LVM2_member\n"));
+        assert!(!signatures_absent(b"swap\n"));
+        let active: Block =
+            serde_json::from_value(json!({"kname":"sda2","type":"part","mountpoints":["[SWAP]"]}))
+                .unwrap();
+        assert!(is_active_swap(&active, None));
+        assert_eq!(mount_kind(&active), "data");
+        let list: BlockList = serde_json::from_value(json!({"blockdevices":[{"kname":"sda","type":"disk","children":[
+            {"kname":"sda2","type":"part","fstype":"LVM2_member","children":[{"kname":"dm-0","type":"lvm"}]},
+            {"kname":"sda4","type":"part","mountpoints":[null]}]}]})).unwrap();
+        let mut block = list.blockdevices.into_iter().next().unwrap();
+        block.ro = Some(false);
+        block.mountpoints = Some(vec![None]);
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join("sda/slaves")).unwrap();
+        fs::create_dir_all(root.path().join("sda/holders")).unwrap();
+        assert!(direct_parent(
+            &block,
+            Some(&BTreeSet::new()),
+            root.path(),
+            &mut Errors::default()
+        ));
+        let children = &block.children;
+        assert!(!layers(&children[0]).is_empty());
+        assert!(layers(&children[1]).is_empty());
+    }
 
     #[test]
     fn proc_cpu_and_meminfo() {
