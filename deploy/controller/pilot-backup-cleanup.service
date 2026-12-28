@@ -12,6 +12,10 @@ TimeoutStartSec=35min
 TimeoutStopSec=45s
 UMask=0077
 PrivateTmp=true
+Environment=TMPDIR=/var/lib/paperplanes-fleet-ops/private
+MemoryMax=384M
+MemorySwapMax=0
+OOMPolicy=continue
 ProtectHome=true
 ProtectSystem=strict
 ReadWritePaths=/var/lib/paperplanes-fleet-ops/private

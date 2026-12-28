@@ -1331,6 +1331,11 @@ class ProvisionerTests(unittest.TestCase):
             cleanup_service = (units / "pilot-backup-cleanup.service").read_text().splitlines()
             self.assertIn("ReadWritePaths=/var/lib/paperplanes-fleet-ops/private", cleanup_service)
             self.assertIn("TimeoutStopSec=45s", cleanup_service)
+            self.assertIn("Environment=TMPDIR=/var/lib/paperplanes-fleet-ops/private", cleanup_service)
+            self.assertIn("MemoryMax=384M", cleanup_service)
+            self.assertIn("MemorySwapMax=0", cleanup_service)
+            self.assertIn("OOMPolicy=continue", cleanup_service)
+            self.assertIn("OOMScoreAdjust=-500", (units / "pilot-fleet-gate.service").read_text().splitlines())
 
             subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
                             "import fleet_diagnostics, aws_transport, ssm_transport", str(library)],

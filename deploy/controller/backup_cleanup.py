@@ -138,6 +138,8 @@ def cleanup_round(settings, env, scratch, preview_audit, command, versioning, de
                 return {**event, "status": "time_limit", "reason": "deadline_reached"}
             preview_args = [*args, "--retain-days", str(RETENTION_DAYS), "--tiered-retention"]
             code = command(preview_args, env, preview_path, max(0, deadline - clock() - TERMINATION_GRACE_SECONDS))
+            if code < 0:
+                return {**event, "status": "cancelled", "reason": "interrupted"}
             if code != 0:
                 failure = cleanup_result(preview_path, code)
                 return {**event, "status": failure["status"], "reason": failure["reason"],
@@ -196,7 +198,7 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
         profile.write_text("[default]\nrole_arn = " + settings["role"] + "\ncredential_source = Ec2InstanceMetadata\n",
                            encoding="ascii")
         env = {
-            "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": tmp, "AWS_CONFIG_FILE": str(profile),
+            "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": tmp, "TMPDIR": tmp, "AWS_CONFIG_FILE": str(profile),
             "AWS_REGION": settings["region"], "AWS_DEFAULT_REGION": settings["region"], "AWS_RETRY_MODE": "standard",
             "PP_BACKUP_BUCKET": settings["bucket"], "PP_BACKUP_REGION": settings["region"],
             "PP_BACKUP_HOSTED_ACCOUNT": settings["account"], "PP_BACKUP_PREFIX": PREFIX, "PP_BACKUP_SSE": "aes256",

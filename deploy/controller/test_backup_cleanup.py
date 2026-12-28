@@ -1,6 +1,7 @@
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import tempfile
 import unittest
@@ -80,6 +81,17 @@ class BackupCleanupTests(unittest.TestCase):
         self.assertEqual(result["deleted"]["bytes"], 999)
         self.assertEqual(result["deleted"]["self_test_objects"], 2)
         self.assertNotIn("never included", json.dumps(result))
+
+    def test_preview_killed_by_signal_is_reported_as_interrupted(self):
+        def killed(args, env, output, _timeout):
+            self.assertNotIn("--apply", args)
+            self.assertEqual(Path(env["TMPDIR"]), output.parent.parent)
+            output.touch()
+            return -signal.SIGKILL
+
+        result = run_cleanup(self.settings, Mock(), command=killed, versioning=self.versioning)
+        self.assertEqual((result["status"], result["reason"]), ("cancelled", "interrupted"))
+        self.assertEqual(result["deleted"], EMPTY)
 
     def test_safety_stop_and_wrong_namespace_never_apply(self):
         for updates, status, reason in [
