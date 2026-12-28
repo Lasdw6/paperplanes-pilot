@@ -511,6 +511,7 @@
             "type_sleep_unavailable",
             "type_too_many",
             "type_internet_disabled",
+            "type_internet_check_failed",
             "type_approval_required",
             "type_approval_invalid",
             "policy_denied",
@@ -729,6 +730,7 @@
                 "type_sleep_unavailable",
                 "type_too_many",
                 "type_internet_disabled",
+                "type_internet_check_failed",
                 "type_approval_required",
                 "type_approval_invalid",
                 "invalid_params",
@@ -877,6 +879,204 @@
         }
       },
       "additionalProperties": false
+    },
+    "PilotListRequest": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "params"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.request"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991,
+          "multipleOf": 1
+        },
+        "id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "op": {
+          "const": "runtime.hosted.type_list"
+        },
+        "params": {
+          "type": "object",
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "PilotListResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "session_epoch",
+            "id",
+            "op",
+            "status",
+            "result"
+          ],
+          "properties": {
+            "type": {
+              "const": "hosted.response"
+            },
+            "session_epoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991,
+              "multipleOf": 1
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+            },
+            "op": {
+              "const": "runtime.hosted.type_list"
+            },
+            "status": {
+              "const": "ok"
+            },
+            "result": {
+              "type": "object",
+              "required": [
+                "types"
+              ],
+              "properties": {
+                "types": {
+                  "type": "array",
+                  "items": {
+                    "oneOf": [
+                      {
+                        "type": "object",
+                        "required": [
+                          "type_id",
+                          "version",
+                          "revision",
+                          "active"
+                        ],
+                        "properties": {
+                          "type_id": {
+                            "type": "string",
+                            "pattern": "^[a-z][a-z0-9-]{0,62}$"
+                          },
+                          "version": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 9007199254740991,
+                            "multipleOf": 1
+                          },
+                          "revision": {
+                            "type": "string",
+                            "pattern": "^sha256-[0-9a-f]{64}$"
+                          },
+                          "active": {
+                            "type": "boolean"
+                          }
+                        },
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "type_id",
+                          "version",
+                          "revision",
+                          "active",
+                          "baseline"
+                        ],
+                        "properties": {
+                          "type_id": {
+                            "const": "agent"
+                          },
+                          "version": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 9007199254740991,
+                            "multipleOf": 1
+                          },
+                          "revision": {
+                            "type": "string",
+                            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+                          },
+                          "active": {
+                            "type": "boolean"
+                          },
+                          "baseline": {
+                            "const": true
+                          }
+                        },
+                        "additionalProperties": false
+                      }
+                    ]
+                  },
+                  "maxItems": 201,
+                  "description": "Current type records in type_id order, including stopped types. At most 200 current spec revisions plus the enrolled Agent baseline when it has an explicit current record."
+                }
+              },
+              "additionalProperties": false
+            }
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": [
+            "type",
+            "session_epoch",
+            "id",
+            "op",
+            "status",
+            "code",
+            "dispatch"
+          ],
+          "properties": {
+            "type": {
+              "const": "hosted.response"
+            },
+            "session_epoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991,
+              "multipleOf": 1
+            },
+            "id": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+            },
+            "op": {
+              "const": "runtime.hosted.type_list"
+            },
+            "status": {
+              "const": "error"
+            },
+            "code": {
+              "enum": [
+                "invalid_params",
+                "unsupported_op",
+                "forbidden",
+                "runtime_unavailable",
+                "deadline_exceeded",
+                "busy",
+                "cancelled",
+                "internal"
+              ]
+            },
+            "dispatch": {
+              "const": "not_dispatched"
+            }
+          },
+          "additionalProperties": false
+        }
+      ]
     }
   }
 }

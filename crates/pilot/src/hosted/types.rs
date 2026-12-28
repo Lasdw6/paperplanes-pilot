@@ -1,9 +1,7 @@
 use super::*;
-use pilot_guard::{FleetApproval, FleetPasskey};
-use std::{collections::BTreeMap, fs::File};
+use std::collections::BTreeMap;
 
 const PATH: &str = "/hosted/v1/types";
-const APPROVAL_PINS: &str = "/etc/paperplanes-host-ops/approval-passkeys.json";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Default)]
@@ -23,6 +21,30 @@ impl Types {
         if let Ok(mut cache) = self.catalog.lock() {
             *cache = catalog;
         }
+    }
+
+    pub(super) async fn list(&self, runtime: &HostedHttp, timeout: Duration) -> HostedOutcome {
+        if !self.supported() {
+            return Err((ErrorCode::UnsupportedOp, false));
+        }
+        let mut catalog = fetch_catalog(runtime, timeout).await?;
+        let current = catalog["types"].as_array_mut().expect("validated catalog");
+        for row in current.iter_mut() {
+            row.as_object_mut()
+                .expect("validated current type")
+                .retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "type_id" | "version" | "revision" | "active" | "baseline"
+                    )
+                });
+        }
+        current.sort_unstable_by(|a, b| a["type_id"].as_str().cmp(&b["type_id"].as_str()));
+        let result = json!({"types": current});
+        if serde_json::to_vec(&result).is_ok_and(|bytes| runtime.contains_credential(&bytes)) {
+            return Err((ErrorCode::RuntimeUnavailable, false));
+        }
+        Ok(result)
     }
 
     pub(super) fn profiles(&self, enrolled: &[Value]) -> Option<Vec<Value>> {
@@ -148,10 +170,27 @@ fn runtime_supports_types(features: &Value) -> bool {
     valid("RuntimeTypeFeatures", features)
 }
 
-impl Hosted {
-    pub(crate) async fn probe_types(&self) {
-        let probe = self
-            .runtime
+async fn fetch_catalog(runtime: &HostedHttp, timeout: Duration) -> HostedOutcome {
+    let catalog = runtime
+        .send(
+            Method::GET,
+            PATH,
+            HostedCredential::Lifecycle,
+            &Value::Null,
+            timeout,
+        )
+        .await
+        .map_err(|_| (ErrorCode::RuntimeUnavailable, false))?;
+    if !valid("RuntimeList", &catalog) {
+        return Err((ErrorCode::RuntimeUnavailable, false));
+    }
+    Ok(catalog)
+}
+
+impl Types {
+    async fn probe(&self, runtime: &HostedHttp) {
+        let _serial = self.refresh.lock().await;
+        let probe = runtime
             .send(
                 Method::GET,
                 "/hosted/v1/features",
@@ -167,37 +206,34 @@ impl Hosted {
             )) => Some(false),
             Err(_) => None,
         };
-        self.types
-            .probe_failed
+        self.probe_failed
             .store(supported.is_none(), Ordering::Release);
-        self.types
-            .supported
+        self.supported
             .store(supported.unwrap_or(false), Ordering::Release);
-        self.types.cache(None);
-        self.refresh_types().await;
+        self.cache(if self.supported() {
+            fetch_catalog(runtime, PROBE_TIMEOUT).await.ok()
+        } else {
+            None
+        });
+    }
+
+    async fn refresh(&self, runtime: &HostedHttp) {
+        if self.probe_failed.load(Ordering::Acquire) {
+            self.probe(runtime).await;
+        } else if self.supported() {
+            let _serial = self.refresh.lock().await;
+            self.cache(fetch_catalog(runtime, PROBE_TIMEOUT).await.ok());
+        }
+    }
+}
+
+impl Hosted {
+    pub(crate) async fn probe_types(&self) {
+        self.types.probe(&self.runtime).await;
     }
 
     pub(crate) async fn refresh_types(&self) {
-        if self.types.supported() {
-            let _serial = self.types.refresh.lock().await;
-            self.read_types(PROBE_TIMEOUT).await;
-        }
-    }
-
-    async fn read_types(&self, timeout: Duration) {
-        let catalog = self
-            .runtime
-            .send(
-                Method::GET,
-                PATH,
-                HostedCredential::Lifecycle,
-                &Value::Null,
-                timeout,
-            )
-            .await
-            .ok()
-            .filter(|catalog| valid("RuntimeList", catalog));
-        self.types.cache(catalog);
+        self.types.refresh(&self.runtime).await;
     }
 
     pub(super) async fn put_type(
@@ -215,21 +251,8 @@ impl Hosted {
         if cancellation.is_cancelled() {
             return Err((ErrorCode::Cancelled, false));
         }
-        if let Some(proof) = body.get("approval") {
-            // Runtime decides when proof is required and checks its durable
-            // closed-version watermark in the same mutation as the type.
-            let closed = self.types.catalog.lock().ok().and_then(|catalog| {
-                catalog.as_ref()?["types"].as_array()?.iter()
-                    .find(|current| current["type_id"] == body["type_id"])?["internet_closed_version"].as_u64()
-            }).unwrap_or_default();
-            verify_proof(
-                proof,
-                &body,
-                &self.enrollment.account_id,
-                closed,
-                verify_pinned,
-            )?;
-        }
+        // The runtime checks proof against its current pins only when the
+        // persisted transition needs approval.
         body["account_id"] = json!(self.enrollment.account_id);
         body["host_id"] = json!(self.enrollment.host_id);
         let result = self
@@ -254,41 +277,16 @@ impl Hosted {
             return Err((ErrorCode::ResultUnavailable, true));
         }
         if let Ok(remaining) = budget.remaining() {
-            self.read_types(remaining.min(PROBE_TIMEOUT)).await;
+            self.types.cache(
+                fetch_catalog(&self.runtime, remaining.min(PROBE_TIMEOUT))
+                    .await
+                    .ok(),
+            );
         } else {
             self.types.cache(None);
         }
         Ok(result)
     }
-}
-
-fn verify_pinned(proof: &FleetApproval) -> bool {
-    File::open(APPROVAL_PINS)
-        .and_then(FleetPasskey::read_pins)
-        .is_ok_and(|pins| proof.verifies(&pins))
-}
-
-fn verify_proof(
-    proof: &Value,
-    body: &Value,
-    account: &str,
-    closed: u64,
-    verifies: impl FnOnce(&FleetApproval) -> bool,
-) -> Result<(), (ErrorCode, bool)> {
-    let invalid = (ErrorCode::TypeApprovalInvalid, false);
-    let proof: FleetApproval = serde_json::from_value(proof.clone()).map_err(|_| invalid)?;
-    let manifest = strict_json(proof.manifest.as_bytes()).ok_or(invalid)?;
-    if !valid("InternetApprovalManifest", &manifest)
-        || manifest["account_id"] != account
-        || manifest["type_id"] != body["type_id"]
-        || body["spec"]["internet"] != "open"
-        || manifest["version"].as_u64().unwrap() <= closed
-        || manifest["version"].as_u64() > body["version"].as_u64()
-        || !verifies(&proof)
-    {
-        return Err(invalid);
-    }
-    Ok(())
 }
 
 fn refusal(error: HostedHttpError) -> (ErrorCode, bool) {
@@ -304,6 +302,7 @@ fn refusal(error: HostedHttpError) -> (ErrorCode, bool) {
                 "type_sleep_unavailable" => ErrorCode::TypeSleepUnavailable,
                 "type_too_many" => ErrorCode::TypeTooMany,
                 "type_internet_disabled" => ErrorCode::TypeInternetDisabled,
+                "type_internet_check_failed" => ErrorCode::TypeInternetCheckFailed,
                 "type_approval_required" => ErrorCode::TypeApprovalRequired,
                 "type_approval_invalid" => ErrorCode::TypeApprovalInvalid,
                 "policy_denied" => ErrorCode::Forbidden,
@@ -348,6 +347,17 @@ mod tests {
         assert!(valid("PilotPutRequest", &fixture["pilot_request"]));
         assert!(valid("PilotPutResponse", &fixture["pilot_response"]));
         assert!(valid("PilotPutResponse", &fixture["pilot_refusal"]));
+        assert!(valid(
+            "RuntimeError",
+            &fixture["runtime_internet_check_failed"]
+        ));
+        assert!(valid(
+            "PilotPutResponse",
+            &fixture["pilot_internet_check_failed"]
+        ));
+        assert!(valid("PilotListRequest", &fixture["pilot_list_request"]));
+        assert!(valid("PilotListResponse", &fixture["pilot_list_response"]));
+        assert!(valid("PilotListResponse", &fixture["pilot_list_error"]));
         assert!(valid("PilotPutParams", &fixture["baseline"]["stop"]));
         assert!(valid("PilotPutParams", &fixture["baseline"]["offer"]));
         assert!(valid(
@@ -378,6 +388,135 @@ mod tests {
                 format!("sha256-{:x}", Sha256::digest(canonical.as_bytes())),
                 preset["revision"]
             );
+        }
+    }
+
+    async fn fake_runtime(
+        listener: tokio::net::TcpListener,
+        replies: Vec<(&'static str, u16, Value)>,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        for (path, status, body) in replies {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim_end(), format!("GET {path} HTTP/1.1"));
+            let mut authorized = false;
+            loop {
+                line.clear();
+                socket.read_line(&mut line).await.unwrap();
+                if line.trim_end().is_empty() {
+                    break;
+                }
+                authorized |= line.trim_end() == "authorization: Bearer test-lifecycle";
+            }
+            assert!(authorized);
+            let body = body.to_string();
+            let reply = format!(
+                "HTTP/1.1 {status} Test response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.get_mut().write_all(reply.as_bytes()).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn type_list_reads_a_fresh_full_catalog_and_fits_the_wire_limit() {
+        let fixture = fixtures();
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let runtime =
+            HostedHttp::new(origin, "test-lifecycle", "test-delete", "test-trust").unwrap();
+        let mut current = Vec::new();
+        let mut retained = Vec::new();
+        for index in (0..200).rev() {
+            let mut row = fixture["runtime_list"]["types"][0].clone();
+            row["type_id"] = json!(format!("{}-{index:03}", "z".repeat(59)));
+            row["version"] = json!(MAX_SAFE_JSON_INTEGER);
+            row["active"] = json!(index < 50);
+            row["internet_closed_version"] = json!(MAX_SAFE_JSON_INTEGER);
+            row["warm_slots"] = json!(65535);
+            retained.push(json!({
+                "type_id": row["type_id"], "revision": row["revision"], "spec": row["spec"]
+            }));
+            current.push(row);
+        }
+        current.push(json!({
+            "type_id": "agent", "version": MAX_SAFE_JSON_INTEGER, "revision": "r".repeat(128),
+            "active": false, "baseline": true, "internet_closed_version": 0
+        }));
+        let catalog = json!({"types":current,"versions":retained});
+        let types = Types::default();
+        types.supported.store(true, Ordering::Release);
+        types.cache(Some(json!({"types":[],"versions":[]})));
+        let server = tokio::spawn(fake_runtime(listener, vec![(PATH, 200, catalog)]));
+        let mut request = fixture["pilot_list_request"].clone();
+        request["id"] = json!("x".repeat(128));
+        request["session_epoch"] = json!(MAX_SAFE_JSON_INTEGER);
+        let request: HostedRequest = serde_json::from_value(request).unwrap();
+        let response = request.response(types.list(&runtime, PROBE_TIMEOUT).await);
+        assert!(valid("PilotListResponse", &response), "{response}");
+        let rows = response["result"]["types"].as_array().unwrap();
+        assert_eq!(rows.len(), 201);
+        assert_eq!(rows.iter().filter(|row| row["active"] == true).count(), 50);
+        assert_eq!(rows[0]["baseline"], true);
+        assert!(rows[1..].iter().all(|row| row.get("baseline").is_none()));
+        assert!(
+            rows.windows(2)
+                .all(|pair| pair[0]["type_id"].as_str() < pair[1]["type_id"].as_str())
+        );
+        assert!(serde_json::to_vec(&response).unwrap().len() < pilot_proto::MAX_MESSAGE_BYTES);
+        server.await.unwrap();
+
+        let response = request.response(types.list(&runtime, PROBE_TIMEOUT).await);
+        assert_eq!(response["dispatch"], "not_dispatched");
+        assert_eq!(response["code"], "runtime_unavailable");
+        assert!(valid("PilotListResponse", &response));
+    }
+
+    #[tokio::test]
+    async fn a_report_retries_the_runtime_probe_after_down_start_with_or_without_types() {
+        let fixtures = fixtures();
+        for supported in [false, true] {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let origin = format!("http://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap();
+            let runtime =
+                HostedHttp::new(origin, "test-lifecycle", "test-delete", "test-trust").unwrap();
+            let feature_path = "/hosted/v1/features";
+            let features = if supported {
+                fixtures["features"]["complete"].clone()
+            } else {
+                fixtures["features"]["before_types"].clone()
+            };
+            let mut replies = vec![
+                (feature_path, 503, Value::Null),
+                (feature_path, 200, features),
+            ];
+            if supported {
+                replies.push((PATH, 200, fixtures["runtime_list"].clone()));
+            }
+            let server = tokio::spawn(fake_runtime(listener, replies));
+            let types = Types::default();
+            let enrolled = [json!({"profile_id":"agent"})];
+            types.probe(&runtime).await;
+            assert!(!types.supported());
+            assert!(types.profiles(&enrolled).is_none());
+
+            types.refresh(&runtime).await;
+            assert_eq!(types.supported(), supported);
+            let profiles = types.profiles(&enrolled).unwrap();
+            assert_eq!(profiles.len(), if supported { 2 } else { 1 });
+            assert_eq!(profiles[0], enrolled[0]);
+            server.await.unwrap();
         }
     }
 
@@ -442,54 +581,6 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, refusal);
         server.await.unwrap();
-    }
-
-    #[test]
-    fn owner_assertion_binds_the_type_and_close_version() {
-        let fixture = fixtures();
-        let proof = &fixture["internet_approval"]["proof"];
-        let read_keys = |name| {
-            FleetPasskey::read_pins(
-                serde_json::to_vec(&fixture["internet_approval"][name])
-                    .unwrap()
-                    .as_slice(),
-            )
-            .unwrap()
-        };
-        let pins = read_keys("pins");
-        let wrong_pins = read_keys("wrong_pins");
-        let body = &fixture["runtime_put_open"];
-        let valid_proof = |proof: &FleetApproval| proof.verifies(&pins);
-        let invalid = Err((ErrorCode::TypeApprovalInvalid, false));
-        assert_eq!(
-            verify_proof(proof, body, "test-account", 3, valid_proof),
-            Ok(())
-        );
-        assert_eq!(
-            verify_proof(proof, body, "unrelated-account", 3, valid_proof),
-            invalid
-        );
-        assert_eq!(
-            verify_proof(proof, body, "test-account", 4, valid_proof),
-            invalid
-        );
-        assert_eq!(
-            verify_proof(proof, body, "test-account", 3, |proof| proof
-                .verifies(&wrong_pins)),
-            invalid
-        );
-        let mut body = body.clone();
-        body["version"] = json!(3);
-        assert_eq!(
-            verify_proof(proof, &body, "test-account", 0, valid_proof),
-            invalid
-        );
-        body["version"] = json!(5);
-        body["type_id"] = json!("different-type");
-        assert_eq!(
-            verify_proof(proof, &body, "test-account", 0, valid_proof),
-            invalid
-        );
     }
 
     #[test]

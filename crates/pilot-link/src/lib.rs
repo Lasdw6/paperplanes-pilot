@@ -468,6 +468,8 @@ enum ConnectionError {
     Connect,
     #[error("console protocol negotiation failed")]
     Negotiation,
+    #[error("hosted capabilities changed")]
+    HostedCapabilitiesChanged,
     #[error("console transport closed")]
     Closed,
     #[error("console message invalid")]
@@ -857,6 +859,11 @@ impl Link {
                             backoff = BACKOFF_MIN;
                             continue;
                         }
+                        Err(ConnectionError::HostedCapabilitiesChanged) => {
+                            tracing::info!("reconnecting to advertise updated hosted capabilities");
+                            backoff = BACKOFF_MIN;
+                            continue;
+                        }
                         Err(ConnectionError::Handler(error)) => return Err(error),
                         Err(error) => error,
                     }
@@ -894,7 +901,8 @@ struct HostedSession {
     reconciliation_nonce: String,
     reconciled: bool,
     signed_watermark: bool,
-    busy: [bool; 4],
+    busy: [bool; 6],
+    advertised_types: bool,
 }
 
 impl HostedSession {
@@ -914,7 +922,8 @@ impl HostedSession {
             reconciliation_nonce: nonce,
             reconciled: false,
             signed_watermark: false,
-            busy: [false; 4],
+            busy: [false; 6],
+            advertised_types: hello.capabilities.contains(&TYPES_CAPABILITY),
         })
     }
 
@@ -1029,7 +1038,9 @@ impl HostedSession {
                         && !self.has_capability(TYPES_CAPABILITY))
                 {
                     Some(ErrorCode::UnsupportedOp)
-                } else if self.busy[lane] || (lane >= 2 && (!self.reconciled || self.busy[1])) {
+                } else if self.busy[lane]
+                    || (request.op.requires_reconciliation() && (!self.reconciled || self.busy[1]))
+                {
                     Some(ErrorCode::Busy)
                 } else {
                     None
@@ -1257,6 +1268,11 @@ async fn session<'a>(
                 report = None;
                 let mut snapshot = message?;
                 let session = hosted.as_mut().expect("hosted report");
+                let has_types = handler.hosted_hello()
+                    .is_some_and(|hello| hello.capabilities.contains(&TYPES_CAPABILITY));
+                if has_types != session.advertised_types {
+                    return Err(ConnectionError::HostedCapabilitiesChanged);
+                }
                 if session.has_capability(SIGNER_REPORT_CAPABILITY)
                     && let Some(active) = handler.hosted_signer_set()
                 {
@@ -1311,7 +1327,8 @@ mod tests {
             reconciliation_nonce: "test-session".into(),
             reconciled: false,
             signed_watermark: false,
-            busy: [false; 4],
+            busy: [false; 6],
+            advertised_types: false,
         };
         let mut ack: super::hosted::ReconcileAck = serde_json::from_value(serde_json::json!({
             "type": "host.reconcile.ack", "host_id": "host", "session_epoch": 3,
@@ -1330,6 +1347,144 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn type_operations_have_independent_lanes_and_only_writes_wait_for_reconciliation() {
+        let put = HostedOp::TypePut;
+        let list = HostedOp::TypeList;
+        assert_ne!(put.lane(), list.lane());
+        for op in [
+            HostedOp::Get,
+            HostedOp::List,
+            HostedOp::Create,
+            HostedOp::Delete,
+            HostedOp::SnapshotRestore,
+            HostedOp::RevokeAccess,
+            HostedOp::InstallSigners,
+        ] {
+            assert_ne!(put.lane(), op.lane());
+            assert_ne!(list.lane(), op.lane());
+        }
+        assert!(put.requires_reconciliation());
+        assert!(!list.requires_reconciliation());
+    }
+
+    #[tokio::test]
+    async fn a_report_that_discovers_types_reconnects_to_offer_the_new_capability() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        struct RecoveringRuntime(AtomicBool);
+
+        #[async_trait]
+        impl Handler for RecoveringRuntime {
+            async fn handle(
+                &self,
+                _: Received,
+                _: &Cancellation,
+            ) -> Result<Response, HandlerError> {
+                panic!("unexpected request")
+            }
+
+            fn busy(&self, _: Received) -> Response {
+                panic!("unexpected busy response")
+            }
+
+            fn ingress(&self, _: IngressCounts, _: bool) -> Result<(), HandlerError> {
+                Ok(())
+            }
+
+            fn hosted_hello(&self) -> Option<HostedHello<'_>> {
+                const CAPS: &[&str] = &[
+                    hosted::AUTHORITY_CAPABILITY,
+                    "hosted.inventory.v1",
+                    TYPES_CAPABILITY,
+                ];
+                Some(HostedHello {
+                    host_id: "host",
+                    runtime_revision: "revision",
+                    revocation_sequence: 0,
+                    capabilities: if self.0.load(Ordering::Acquire) {
+                        CAPS
+                    } else {
+                        &CAPS[..2]
+                    },
+                })
+            }
+
+            async fn hosted_report(
+                &self,
+                _: u64,
+                _: u64,
+                _: Option<HealthReport>,
+                _: bool,
+            ) -> Result<Value, HandlerError> {
+                self.0.store(true, Ordering::Release);
+                Ok(json!({"type":"host.inventory.report"}))
+            }
+        }
+
+        let handler = RecoveringRuntime(AtomicBool::new(false));
+        let hello = handler.hosted_hello().unwrap();
+        let ack = serde_json::from_value(json!({
+            "type": "hello_ack", "version": "v1", "session_epoch": 1,
+            "capabilities": ["hosted.inventory.v1"], "create_credit": 1, "usage_event_credit": 32,
+        }))
+        .unwrap();
+        let hosted = HostedSession::negotiated(&hello, ack, "nonce".into()).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (pilot, (_console, _)) = tokio::try_join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        )
+        .unwrap();
+        let mut pilot =
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(pilot), Role::Client, None)
+                .await;
+        let (_shutdown, mut shutdown) = watch::channel(false);
+        let (_disconnect, disconnected) = watch::channel(());
+        let cancellation = Cancellation {
+            disconnected,
+            shutdown: shutdown.clone(),
+        };
+        let (_renew, mut requests) = mpsc::channel(1);
+
+        let result = timeout(
+            Duration::from_secs(3),
+            session(
+                &mut pilot,
+                &handler,
+                &mut PendingRequests::default(),
+                &mut shutdown,
+                &cancellation,
+                &mut Ingress::default(),
+                &mut FleetHeartbeat::default(),
+                &watch::channel(LinkStatus::default()).0,
+                Some(hosted),
+                false,
+                None,
+                SessionRenewal {
+                    session: None,
+                    requests: &mut requests,
+                    forced: &mut None,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            result,
+            Err(ConnectionError::HostedCapabilitiesChanged)
+        ));
+        assert!(
+            handler
+                .hosted_hello()
+                .unwrap()
+                .capabilities
+                .contains(&TYPES_CAPABILITY)
+        );
+    }
 
     #[tokio::test]
     async fn rolled_back_console_gets_legacy_inventory_and_heartbeats() {

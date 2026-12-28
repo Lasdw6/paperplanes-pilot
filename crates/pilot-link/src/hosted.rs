@@ -91,6 +91,8 @@ pub enum HostedOp {
     InstallSigners,
     #[serde(rename = "runtime.hosted.type_put")]
     TypePut,
+    #[serde(rename = "runtime.hosted.type_list")]
+    TypeList,
 }
 
 impl HostedOp {
@@ -109,6 +111,7 @@ impl HostedOp {
             Self::Delete => "runtime.hosted.delete",
             Self::InstallSigners => "runtime.hosted.install_signers",
             Self::TypePut => "runtime.hosted.type_put",
+            Self::TypeList => "runtime.hosted.type_list",
         }
     }
 
@@ -119,9 +122,13 @@ impl HostedOp {
             Self::RevokeAccess => "hosted.revocation.v1",
             Self::Delete => "hosted.customer_delete.v1",
             Self::InstallSigners => "hosted.signers.v1",
-            Self::TypePut => TYPES_CAPABILITY,
+            Self::TypePut | Self::TypeList => TYPES_CAPABILITY,
             _ => "hosted.lifecycle.v1",
         }
+    }
+
+    pub(crate) fn requires_reconciliation(self) -> bool {
+        matches!(self.lane(), 2..=4)
     }
 
     pub(crate) fn lane(self) -> usize {
@@ -132,7 +139,9 @@ impl HostedOp {
             | Self::SnapshotList
             | Self::SnapshotGet => 0,
             Self::SnapshotRestore => 3,
-            Self::RevokeAccess | Self::InstallSigners | Self::TypePut => 1,
+            Self::RevokeAccess | Self::InstallSigners => 1,
+            Self::TypePut => 4,
+            Self::TypeList => 5,
             _ => 2,
         }
     }

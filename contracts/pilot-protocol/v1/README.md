@@ -173,10 +173,18 @@ access is independent of telemetry and quota messaging.
 
 Pilot advertises hosted.types.v1 when the local runtime advertises sandbox_types
 and returns sandbox_types.restore_source_revision=true from its feature endpoint.
-Deliver runtime.hosted.type_put on the control lane with a 30-second
-budget. Pilot binds the account and host to its own enrollment and validates the
-owner assertion with the local host-operation passkey pins. The runtime enforces
-limits and checks approval against the persisted internet setting before committing.
+Deliver runtime.hosted.type_put on its own lane with a 30-second budget. Pilot
+binds the account and host to its enrollment. The runtime enforces limits and
+checks the approval against the current passkey pins when a persisted transition
+needs approval. If the features probe fails, Pilot retries on the next inventory
+report and reconnects if support for types changes.
+
+Call runtime.hosted.type_list with empty params on its own lane to reconcile
+after reconnecting. Pilot reads the local runtime and returns the current record
+for each active or stopped type, sorted by type_id. Each row contains type_id,
+version, revision and active, plus baseline for the enrolled Agent when true.
+The response holds at most 201 rows. The runtime retains up to 200 spec revisions
+and can also have an explicit enrolled Agent baseline record.
 
 The hosted-types.schema.json file describes the operation and the local runtime
 API. The fixtures include canonical spec bytes, revisions and an approval challenge.

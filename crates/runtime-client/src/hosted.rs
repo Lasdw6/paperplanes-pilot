@@ -100,7 +100,7 @@ impl HostedHttp {
         if !response.status().is_success() {
             let status = response.status();
             if method_is_type_put
-                && status.is_client_error()
+                && (status.is_client_error() || status == StatusCode::SERVICE_UNAVAILABLE)
                 && let Ok(error) = decode(response, 4096).await
             {
                 return Err(HostedHttpError::TypeRefusal(error));

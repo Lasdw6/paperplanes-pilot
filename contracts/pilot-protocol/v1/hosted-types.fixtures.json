@@ -502,5 +502,58 @@
         "backup_self_test"
       ]
     }
+  },
+  "pilot_list_request": {
+    "type": "hosted.request",
+    "session_epoch": 1,
+    "id": "type-list-1",
+    "op": "runtime.hosted.type_list",
+    "params": {}
+  },
+  "pilot_list_response": {
+    "type": "hosted.response",
+    "session_epoch": 1,
+    "id": "type-list-1",
+    "op": "runtime.hosted.type_list",
+    "status": "ok",
+    "result": {
+      "types": [
+        {
+          "type_id": "agent",
+          "version": 2,
+          "revision": "enrolled-agent-r1",
+          "active": false,
+          "baseline": true
+        },
+        {
+          "type_id": "browser",
+          "version": 3,
+          "revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c",
+          "active": true
+        }
+      ]
+    }
+  },
+  "pilot_list_error": {
+    "type": "hosted.response",
+    "session_epoch": 1,
+    "id": "type-list-1",
+    "op": "runtime.hosted.type_list",
+    "status": "error",
+    "code": "runtime_unavailable",
+    "dispatch": "not_dispatched"
+  },
+  "runtime_internet_check_failed": {
+    "code": "type_internet_check_failed",
+    "message": "could not check this server's internet switch"
+  },
+  "pilot_internet_check_failed": {
+    "type": "hosted.response",
+    "session_epoch": 1,
+    "id": "type-put-1",
+    "op": "runtime.hosted.type_put",
+    "status": "error",
+    "code": "type_internet_check_failed",
+    "dispatch": "not_dispatched"
   }
 }

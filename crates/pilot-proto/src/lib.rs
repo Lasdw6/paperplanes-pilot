@@ -447,6 +447,8 @@ pub enum ErrorCode {
     TypeTooMany,
     #[error("server internet is off")]
     TypeInternetDisabled,
+    #[error("server internet could not be checked")]
+    TypeInternetCheckFailed,
     #[error("sandbox type requires an owner passkey")]
     TypeApprovalRequired,
     #[error("sandbox type owner passkey approval is invalid")]

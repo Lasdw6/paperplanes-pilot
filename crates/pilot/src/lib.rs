@@ -652,7 +652,8 @@ impl<R: Runtime> Handler for Pilot<R> {
         {
             return request.response(Err((
                 ErrorCode::Internal,
-                outcome.is_ok() || outcome.as_ref().is_err_and(|(_, sent)| *sent),
+                request.op != pilot_link::HostedOp::TypeList
+                    && (outcome.is_ok() || outcome.as_ref().is_err_and(|(_, sent)| *sent)),
             )));
         }
         request.response(outcome)

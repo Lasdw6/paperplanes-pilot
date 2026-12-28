@@ -605,14 +605,25 @@ impl Hosted {
             "type": request.kind, "session_epoch": request.session_epoch,
             "id": request.id, "op": op.as_str(), "params": params,
         });
-        if op == HostedOp::TypePut {
+        if matches!(op, HostedOp::TypePut | HostedOp::TypeList) {
             let budget = Budget::new(&Value::Null, received_ms, received_at, RPC_TIMEOUT);
-            budget.remaining()?;
-            if request.signer_set_version.is_some() || !valid("PilotPutRequest", &wire) {
+            let remaining = budget.remaining()?;
+            let schema = if op == HostedOp::TypePut {
+                "PilotPutRequest"
+            } else {
+                "PilotListRequest"
+            };
+            if request.signer_set_version.is_some() || !valid(schema, &wire) {
                 return Err((ErrorCode::InvalidParams, false));
             }
             audit_dispatch(None).map_err(|code| (code, false))?;
-            return self.put_type(params, &budget, cancellation).await;
+            if op == HostedOp::TypePut {
+                return self.put_type(params, &budget, cancellation).await;
+            }
+            if cancellation.is_cancelled() {
+                return Err((ErrorCode::Cancelled, false));
+            }
+            return self.types.list(&self.runtime, remaining).await;
         }
         if op == HostedOp::List
             && params["include_disk_released"] == true
@@ -846,7 +857,7 @@ impl Hosted {
 
     fn matches_result(&self, op: HostedOp, request: &Value, result: &Value) -> bool {
         match op {
-            HostedOp::TypePut => false,
+            HostedOp::TypePut | HostedOp::TypeList => false,
             HostedOp::Create | HostedOp::CreateStatus => {
                 result["attempt"] == request["attempt"]
                     && (result["state"] != "ready"
@@ -981,7 +992,7 @@ async fn forward(
         HostedOp::RevokeAccess => (Method::POST, "/hosted/v1/revocations", Lifecycle),
         HostedOp::Delete => (Method::POST, "/hosted/v1/sandboxes/delete", CustomerDelete),
         HostedOp::InstallSigners => (Method::PUT, "/hosted/v1/signer-set", TrustAdmin),
-        HostedOp::TypePut => return Err((ErrorCode::UnsupportedOp, false)),
+        HostedOp::TypePut | HostedOp::TypeList => return Err((ErrorCode::UnsupportedOp, false)),
     };
     let extended = op == HostedOp::List && body["include_disk_released"] == true;
     let mut legacy_body;
