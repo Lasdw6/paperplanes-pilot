@@ -1066,6 +1066,31 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual(document["Rules"]["QualifiedRuntimeRegion0"]["Assertions"][0]["Assert"],
                          {"Fn::Contains": [["us-east-2"], {"Ref": "AWS::Region"}]})
         self.assertEqual(document["Mappings"]["RuntimeTypes"]["c8i.xlarge"]["RuntimeMaxSandboxes"], "3")
+
+    def test_capacity_cleanup_waits_for_the_tagged_spot_request_to_close(self):
+        from capacity_acceptance import attest_cleanup
+
+        run = "ppr-capacity-test"
+        request_id = "sir-12345678"
+        spot_status = iter([[{"SpotInstanceRequestId": request_id}], [{"SpotInstanceRequestId": request_id}], [], []])
+
+        def aws(service, operation, *args, **kwargs):
+            if service == "cloudformation" and operation == "describe-stacks":
+                return {"Stacks": [{"StackStatus": "DELETE_COMPLETE"}]}
+            if operation == "describe-spot-instance-requests":
+                self.assertIn(f"Name=tag:ppr.test,Values={run}", args)
+                return {"SpotInstanceRequests": next(spot_status)}
+            if operation.startswith("describe-"):
+                return dict.fromkeys(("Reservations", "Volumes", "NetworkInterfaces", "Vpcs", "Subnets",
+                                      "SecurityGroups", "InternetGateways", "RouteTables", "LaunchTemplates"), [])
+            return {}
+
+        client = Mock(side_effect=aws)
+        with patch("capacity_acceptance.time.sleep") as sleep:
+            inventory = attest_cleanup(client, run, run)
+        self.assertEqual(inventory["SpotInstanceRequests"], 0)
+        self.assertEqual(sleep.call_count, 2)
+        client.assert_any_call("ec2", "cancel-spot-instance-requests", "--spot-instance-request-ids", request_id, change=True)
     def test_vcpu_diagnostics_report_required_and_available_slots(self):
         from fleet_diagnostics import check
 

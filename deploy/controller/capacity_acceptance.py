@@ -167,6 +167,12 @@ def attest_cleanup(aws, run, stack):
     if spot:
         aws("ec2", "cancel-spot-instance-requests", "--spot-instance-request-ids",
             *(request["SpotInstanceRequestId"] for request in spot), change=True)
+        deadline = time.monotonic() + 120
+        while spot and time.monotonic() < deadline:
+            time.sleep(5)
+            spot = aws("ec2", "describe-spot-instance-requests", "--filters", tag, spot_state)["SpotInstanceRequests"]
+        if spot:
+            raise RuntimeError(f"{run} still has {len(spot)} active Spot requests")
     operations = (
         ("describe-instances", "Reservations", ["Name=instance-state-name,Values=pending,running,stopping,stopped"]),
         ("describe-volumes", "Volumes", []), ("describe-network-interfaces", "NetworkInterfaces", []),
@@ -238,6 +244,7 @@ def qualify(args, aws, capacity, cost):
             workload = console_result(aws, instance, started + ALLOCATION_MINS * 60)
             if workload["sandboxes_verified"] != capacity["max_sandboxes"]:
                 raise ValueError("sandbox count fell short of the planned maximum")
+            print(json.dumps({"run": run, **workload}), flush=True)
         finally:
             cleanup = attest_cleanup(aws, run, stack)
             print(json.dumps({"run": run, "cleanup_inventory": cleanup}), flush=True)
