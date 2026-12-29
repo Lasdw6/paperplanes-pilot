@@ -1,0 +1,267 @@
+{
+  "schema": "paperplanes.host-assessment-rules.v1",
+  "checks": [
+    {
+      "id": "ubuntu_24_04",
+      "area": "system",
+      "required": true,
+      "fixable": true,
+      "fix": "Install Ubuntu 24.04 on this server."
+    },
+    {
+      "id": "x86_64",
+      "area": "system",
+      "required": true,
+      "fixable": false,
+      "fix": "Use an x86-64 server."
+    },
+    {
+      "id": "systemd",
+      "area": "system",
+      "required": true,
+      "fixable": true,
+      "fix": "Boot Ubuntu with systemd as the system manager."
+    },
+    {
+      "id": "cgroup_v2",
+      "area": "system",
+      "required": true,
+      "fixable": true,
+      "fix": "Use cgroup v2 with the CPU, memory and I/O controllers, and cpuset on a multi-node NUMA host."
+    },
+    {
+      "id": "cpu_virtualization",
+      "area": "cpu",
+      "required": true,
+      "fixable": true,
+      "fix": "Enable Intel VT-x or AMD-V in BIOS or UEFI. If it is already enabled, the CPU may lack this feature.",
+      "fix_vm": "Enable nested virtualization in the hypervisor or use a bare metal server."
+    },
+    {
+      "id": "kvm_create_vm",
+      "area": "cpu",
+      "required": true,
+      "fixable": true,
+      "fix": "Enable hardware virtualization or nested virtualization, load the KVM driver, and make /dev/kvm available to root."
+    },
+    {
+      "id": "sandbox_disk",
+      "area": "disk",
+      "required": true,
+      "fixable": true,
+      "fix": "Provide a blank direct disk or physical partition for XFS with reflink. Keep existing data, RAID, LVM and encrypted devices in place."
+    },
+    {
+      "id": "transit_range",
+      "area": "network",
+      "required": true,
+      "fixable": true,
+      "fix": "Free 198.18.0.0/15 by changing the conflicting route or interface range."
+    },
+    {
+      "id": "default_route",
+      "area": "network",
+      "required": true,
+      "fixable": true,
+      "fix": "Add a working default route for outbound traffic."
+    },
+    {
+      "id": "dns",
+      "area": "network",
+      "required": true,
+      "fixable": true,
+      "fix": "Configure a DNS resolver that can resolve the Paperplanes endpoints."
+    },
+    {
+      "id": "outbound_console",
+      "area": "network",
+      "required": true,
+      "fixable": true,
+      "fix": "Allow outbound TLS to the Console origin."
+    },
+    {
+      "id": "outbound_releases",
+      "area": "network",
+      "required": true,
+      "fixable": true,
+      "fix": "Allow outbound TLS to the release host."
+    },
+    {
+      "id": "outbound_gateway",
+      "area": "network",
+      "required": false,
+      "fixable": true,
+      "fix": "Allow outbound TLS to the Pilot gateway."
+    },
+    {
+      "id": "clock_synced",
+      "area": "network",
+      "required": true,
+      "fixable": true,
+      "fix": "Enable a time synchronization service and wait for it to synchronize."
+    },
+    {
+      "id": "inventory_complete",
+      "area": "collector",
+      "required": false,
+      "fixable": true,
+      "fix": "Some inventory could not be read. Check the listed sources before planning a migration."
+    },
+    {
+      "id": "disk_speed",
+      "area": "disk",
+      "required": false,
+      "fixable": true,
+      "fix": "Disk speed is not measured."
+    },
+    {
+      "id": "hardware_capacity",
+      "area": "capacity",
+      "required": true,
+      "fixable": true,
+      "fix": "Verify the CPU and memory on each NUMA node. Provide enough CPU, RAM and free disk for at least one agent sandbox."
+    },
+    {
+      "id": "host_in_use",
+      "area": "inventory",
+      "required": false,
+      "fixable": true,
+      "fix": "Other software is present or its inventory could not be read. Review this host before planning an installation."
+    }
+  ],
+  "technical_maxima": {
+    "network_slots": {
+      "count": 4096,
+      "source": "crates/pp-vmm/src/firecracker.rs (MAX_SLOTS)"
+    }
+  },
+  "capacity": {
+    "filesystem_estimate": "1 percent of candidate size plus a 64 MiB internal log",
+    "memory_reserve_mib": 2048,
+    "disk_reserve_mib": 1024,
+    "source_revision": "2bbf10d927fdec63815ffbf3b118b5b1528b9003",
+    "numa": "crates/pp-vmm/src/firecracker/numa.rs",
+    "huge_pages": "Exclude the host and per-node huge-page pools.",
+    "disk_charge": "Budget for fully written files and their runtime admission charge."
+  },
+  "errors": {
+    "containerd": {
+      "container_cgroup_unavailable": "Pilot could not locate an active container's resource control group.",
+      "container_list_truncated": "Pilot reached its collection limit before reading every container.",
+      "container_list_unavailable": "Pilot could not read or parse the container list.",
+      "cpu_limit_unavailable": "Pilot could not read or parse an active container's CPU limit.",
+      "image_list_truncated": "Pilot reached its collection limit before reading every image.",
+      "image_list_unavailable": "Pilot could not read or parse the image list.",
+      "inventory_changed_during_read": "A new active container or task appeared while Pilot was reading the runtime inventory.",
+      "memory_limit_unavailable": "Pilot could not read or parse an active container's memory limit.",
+      "namespace_list_truncated": "Pilot reached its collection limit before reading every containerd namespace.",
+      "namespace_list_unavailable": "Pilot could not read or parse the containerd namespace list.",
+      "namespace_read_timed_out": "Pilot stopped waiting before it could finish listing a containerd namespace.",
+      "runtime_socket_access_denied": "Pilot was denied access to the runtime socket or its read API.",
+      "runtime_socket_unavailable": "Pilot could not find or open the runtime socket.",
+      "runtime_version_unavailable": "Pilot could not read the runtime version or the API version used for listing.",
+      "task_list_truncated": "Pilot reached its collection limit before reading every containerd task.",
+      "task_list_unavailable": "Pilot could not read or parse the containerd task list."
+    },
+    "cpu": {
+      "fact_unavailable": "Pilot could not read an applicable fact in this area.",
+      "invalid_source": "A local source returned data that Pilot could not parse.",
+      "kvm_permission_denied": "The operating system denied the KVM check.",
+      "kvm_probe_unavailable": "Pilot could not verify that KVM can create a virtual machine.",
+      "numa_topology_unavailable": "Pilot could not read how CPU and memory are arranged across NUMA nodes.",
+      "permission_denied": "The operating system denied access to a local source.",
+      "read_failed": "Pilot could not read a local source.",
+      "source_missing": "Pilot could not find a local source it expected.",
+      "timed_out": "Pilot stopped waiting for a local read to finish."
+    },
+    "disk": {
+      "block_inventory_unavailable": "Pilot could not list block devices.",
+      "fact_unavailable": "Pilot could not read an applicable fact in this area.",
+      "invalid_block_inventory": "The block device list contained data Pilot could not parse.",
+      "invalid_device_name": "The block device list contained an invalid device name.",
+      "invalid_source": "A local source returned data that Pilot could not parse.",
+      "inventory_truncated": "Pilot reached its collection limit before reading every disk or partition.",
+      "permission_denied": "The operating system denied access to a local source.",
+      "read_failed": "Pilot could not read a local source.",
+      "signature_probe_failed": "Pilot could not read the filesystem signatures on a candidate device.",
+      "source_missing": "Pilot could not find a local source it expected.",
+      "timed_out": "Pilot stopped waiting for a local read to finish."
+    },
+    "docker": {
+      "container_cgroup_unavailable": "Pilot could not locate an active container's resource control group.",
+      "container_list_truncated": "Pilot reached its collection limit before reading every container.",
+      "container_list_unavailable": "Pilot could not read or parse the container list.",
+      "cpu_limit_unavailable": "Pilot could not read or parse an active container's CPU limit.",
+      "image_list_truncated": "Pilot reached its collection limit before reading every image.",
+      "image_list_unavailable": "Pilot could not read or parse the image list.",
+      "inventory_changed_during_read": "A new active container or task appeared while Pilot was reading the runtime inventory.",
+      "memory_limit_unavailable": "Pilot could not read or parse an active container's memory limit.",
+      "runtime_socket_access_denied": "Pilot was denied access to the runtime socket or its read API.",
+      "runtime_socket_unavailable": "Pilot could not find or open the runtime socket.",
+      "runtime_version_unavailable": "Pilot could not read the runtime version or the API version used for listing.",
+      "service_not_running": "Pilot could not confirm the service was running, so it left the lists unread."
+    },
+    "images": {
+      "image_alias_key_unavailable": "Pilot could not read the machine label needed to hide image names.",
+      "image_report_truncated": "Pilot reached its report limit before including every image."
+    },
+    "inventory": {
+      "cgroup_inventory_truncated": "Pilot reached its collection limit while looking for container resource control groups.",
+      "cgroup_inventory_unavailable": "Pilot could not read part of the container resource control group tree.",
+      "invalid_package_inventory": "The installed package list contained data Pilot could not parse.",
+      "inventory_partial": "Pilot reached its report size limit before including all inventory.",
+      "package_inventory_unavailable": "Pilot could not list the installed packages.",
+      "process_inventory_truncated": "Pilot reached its collection limit before reading every process.",
+      "process_inventory_unavailable": "Pilot could not read part of the process inventory.",
+      "timed_out": "Pilot stopped waiting for a local read to finish.",
+      "workload_report_truncated": "Pilot reached its report limit before including every workload group."
+    },
+    "memory": {
+      "fact_unavailable": "Pilot could not read an applicable fact in this area.",
+      "invalid_source": "A local source returned data that Pilot could not parse.",
+      "permission_denied": "The operating system denied access to a local source.",
+      "read_failed": "Pilot could not read a local source.",
+      "source_missing": "Pilot could not find a local source it expected.",
+      "timed_out": "Pilot stopped waiting for a local read to finish."
+    },
+    "network": {
+      "clock_status_unavailable": "Pilot could not read whether the host clock is synchronized.",
+      "dns_unavailable": "Pilot could not finish checking DNS for the outbound endpoints.",
+      "fact_unavailable": "Pilot could not read an applicable fact in this area.",
+      "invalid_interface_index": "The operating system did not provide a usable index for a network interface.",
+      "invalid_interface_name": "The operating system provided an invalid name for a network interface.",
+      "invalid_source": "A local source returned data that Pilot could not parse.",
+      "inventory_truncated": "Pilot reached its collection limit before reading every network interface.",
+      "link_state_unavailable": "Pilot could not read whether a network link was up.",
+      "network_probe_failed": "Pilot could not read the configured network addresses or routes.",
+      "permission_denied": "The operating system denied access to a local source.",
+      "read_failed": "Pilot could not read a local source.",
+      "source_missing": "Pilot could not find a local source it expected.",
+      "timed_out": "Pilot stopped waiting for a local read to finish."
+    },
+    "podman": {
+      "container_cgroup_unavailable": "Pilot could not locate an active container's resource control group.",
+      "container_list_truncated": "Pilot reached its collection limit before reading every container.",
+      "container_list_unavailable": "Pilot could not read or parse the container list.",
+      "cpu_limit_unavailable": "Pilot could not read or parse an active container's CPU limit.",
+      "image_list_truncated": "Pilot reached its collection limit before reading every image.",
+      "image_list_unavailable": "Pilot could not read or parse the image list.",
+      "inventory_changed_during_read": "A new active container or task appeared while Pilot was reading the runtime inventory.",
+      "memory_limit_unavailable": "Pilot could not read or parse an active container's memory limit.",
+      "runtime_socket_access_denied": "Pilot was denied access to the runtime socket or its read API.",
+      "runtime_socket_unavailable": "Pilot could not find or open the runtime socket.",
+      "runtime_version_unavailable": "Pilot could not read the runtime version or the API version used for listing.",
+      "service_not_running": "Pilot could not confirm the service was running, so it left the lists unread."
+    },
+    "system": {
+      "fact_unavailable": "Pilot could not read an applicable fact in this area.",
+      "invalid_source": "A local source returned data that Pilot could not parse.",
+      "permission_denied": "The operating system denied access to a local source.",
+      "read_failed": "Pilot could not read a local source.",
+      "source_missing": "Pilot could not find a local source it expected.",
+      "timed_out": "Pilot stopped waiting for a local read to finish.",
+      "virtualization_unknown": "Pilot could not identify whether the host is physical or virtual."
+    }
+  },
+  "unknown_error_message": "Pilot could not read part of the server assessment."
+}

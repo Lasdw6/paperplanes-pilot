@@ -79,6 +79,8 @@ pub enum Op {
     ProfilesList,
     #[serde(rename = "pilot.info")]
     PilotInfo,
+    #[serde(rename = "pilot.host.assess")]
+    HostAssess,
     #[serde(rename = "fleet.capabilities.v1")]
     FleetCapabilities,
     #[serde(rename = "fleet.preflight.v1")]
@@ -86,7 +88,7 @@ pub enum Op {
 }
 
 impl Op {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Health,
         Self::SandboxesList,
         Self::SandboxesGet,
@@ -99,6 +101,7 @@ impl Op {
         Self::SandboxesFilesWrite,
         Self::ProfilesList,
         Self::PilotInfo,
+        Self::HostAssess,
         Self::FleetCapabilities,
         Self::FleetPreflight,
     ];
@@ -117,6 +120,7 @@ impl Op {
             Self::SandboxesFilesWrite => "runtime.sandboxes.files.write",
             Self::ProfilesList => "runtime.profiles.list",
             Self::PilotInfo => "pilot.info",
+            Self::HostAssess => "pilot.host.assess",
             Self::FleetCapabilities => "fleet.capabilities.v1",
             Self::FleetPreflight => "fleet.preflight.v1",
         }
@@ -470,8 +474,16 @@ pub struct Request {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum Outcome {
-    Ok { result: Value },
-    Error { code: ErrorCode },
+    Ok {
+        result: Value,
+    },
+    #[serde(rename = "ok", skip_deserializing)]
+    ApprovedReport {
+        result: Box<RawValue>,
+    },
+    Error {
+        code: ErrorCode,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]

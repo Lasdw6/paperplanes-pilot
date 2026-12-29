@@ -1,0 +1,360 @@
+{
+  "schema": "paperplanes.host-capacity-fixture.v1",
+  "cases": [
+    {
+      "logical_cpus": 8,
+      "memory_mib": 15564,
+      "disk_mib": 91136,
+      "result": {
+        "assumes": "dedicated_fresh_install_v1",
+        "agent": {
+          "fits": 7,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "browser": {
+          "fits": 4,
+          "limited_by": "cpu",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "desktop": {
+          "fits": 2,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "ci": {
+          "fits": 2,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        }
+      },
+      "numa": [
+        [
+          8,
+          15564
+        ]
+      ],
+      "hugepages_reserved_mib": 0
+    },
+    {
+      "logical_cpus": 16,
+      "memory_mib": 31129,
+      "disk_mib": 164864,
+      "result": {
+        "assumes": "dedicated_fresh_install_v1",
+        "agent": {
+          "fits": 16,
+          "limited_by": "cpu",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "browser": {
+          "fits": 8,
+          "limited_by": "cpu",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "desktop": {
+          "fits": 4,
+          "limited_by": "disk",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "ci": {
+          "fits": 4,
+          "limited_by": "disk",
+          "default_cap": null,
+          "default_cap_by": null
+        }
+      },
+      "numa": [
+        [
+          16,
+          31129
+        ]
+      ],
+      "hugepages_reserved_mib": 0
+    },
+    {
+      "logical_cpus": 96,
+      "memory_mib": 196608,
+      "disk_mib": 820224,
+      "result": {
+        "assumes": "dedicated_fresh_install_v1",
+        "agent": {
+          "fits": 96,
+          "limited_by": "cpu",
+          "default_cap": 64,
+          "default_cap_by": "server"
+        },
+        "browser": {
+          "fits": 48,
+          "limited_by": "cpu",
+          "default_cap": 8,
+          "default_cap_by": "profile"
+        },
+        "desktop": {
+          "fits": 24,
+          "limited_by": "disk",
+          "default_cap": 4,
+          "default_cap_by": "profile"
+        },
+        "ci": {
+          "fits": 24,
+          "limited_by": "disk",
+          "default_cap": 4,
+          "default_cap_by": "profile"
+        }
+      },
+      "numa": [
+        [
+          96,
+          196608
+        ]
+      ],
+      "hugepages_reserved_mib": 0
+    },
+    {
+      "logical_cpus": 64,
+      "memory_mib": 524288,
+      "disk_mib": 558080,
+      "result": {
+        "assumes": "dedicated_fresh_install_v1",
+        "agent": {
+          "fits": 64,
+          "limited_by": "cpu",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "browser": {
+          "fits": 32,
+          "limited_by": "cpu",
+          "default_cap": 8,
+          "default_cap_by": "profile"
+        },
+        "desktop": {
+          "fits": 16,
+          "limited_by": "disk",
+          "default_cap": 4,
+          "default_cap_by": "profile"
+        },
+        "ci": {
+          "fits": 16,
+          "limited_by": "disk",
+          "default_cap": 4,
+          "default_cap_by": "profile"
+        }
+      },
+      "numa": [
+        [
+          64,
+          524288
+        ]
+      ],
+      "hugepages_reserved_mib": 0
+    },
+    {
+      "logical_cpus": 2,
+      "memory_mib": 4096,
+      "disk_mib": 65536,
+      "result": {
+        "assumes": "dedicated_fresh_install_v1",
+        "agent": {
+          "fits": 1,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "browser": {
+          "fits": 0,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "desktop": {
+          "fits": 0,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "ci": {
+          "fits": 0,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        }
+      },
+      "numa": [
+        [
+          2,
+          4096
+        ]
+      ],
+      "hugepages_reserved_mib": 0
+    },
+    {
+      "logical_cpus": 32,
+      "memory_mib": 65536,
+      "disk_mib": 16384,
+      "result": {
+        "assumes": "dedicated_fresh_install_v1",
+        "agent": {
+          "fits": 1,
+          "limited_by": "disk",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "browser": {
+          "fits": 0,
+          "limited_by": "disk",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "desktop": {
+          "fits": 0,
+          "limited_by": "disk",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "ci": {
+          "fits": 0,
+          "limited_by": "disk",
+          "default_cap": null,
+          "default_cap_by": null
+        }
+      },
+      "numa": [
+        [
+          32,
+          65536
+        ]
+      ],
+      "hugepages_reserved_mib": 0
+    },
+    {
+      "logical_cpus": 32768,
+      "memory_mib": 134217728,
+      "disk_mib": 268435456,
+      "result": {
+        "assumes": "dedicated_fresh_install_v1",
+        "agent": {
+          "fits": 4096,
+          "limited_by": "server",
+          "default_cap": 64,
+          "default_cap_by": "server"
+        },
+        "browser": {
+          "fits": 4096,
+          "limited_by": "server",
+          "default_cap": 8,
+          "default_cap_by": "profile"
+        },
+        "desktop": {
+          "fits": 4096,
+          "limited_by": "server",
+          "default_cap": 4,
+          "default_cap_by": "profile"
+        },
+        "ci": {
+          "fits": 4096,
+          "limited_by": "server",
+          "default_cap": 4,
+          "default_cap_by": "profile"
+        }
+      },
+      "numa": [
+        [
+          32768,
+          134217728
+        ]
+      ],
+      "hugepages_reserved_mib": 0
+    },
+    {
+      "logical_cpus": 20,
+      "memory_mib": 32768,
+      "disk_mib": 524288,
+      "numa": [
+        [
+          2,
+          26624
+        ],
+        [
+          18,
+          6144
+        ]
+      ],
+      "result": {
+        "assumes": "dedicated_fresh_install_v1",
+        "agent": {
+          "fits": 5,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "browser": {
+          "fits": 3,
+          "limited_by": "cpu",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "desktop": {
+          "fits": 2,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "ci": {
+          "fits": 2,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        }
+      },
+      "hugepages_reserved_mib": 0
+    },
+    {
+      "logical_cpus": 8,
+      "memory_mib": 23756,
+      "disk_mib": 91136,
+      "result": {
+        "assumes": "dedicated_fresh_install_v1",
+        "agent": {
+          "fits": 7,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "browser": {
+          "fits": 4,
+          "limited_by": "cpu",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "desktop": {
+          "fits": 2,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        },
+        "ci": {
+          "fits": 2,
+          "limited_by": "memory",
+          "default_cap": null,
+          "default_cap_by": null
+        }
+      },
+      "numa": [
+        [
+          8,
+          15564
+        ]
+      ],
+      "hugepages_reserved_mib": 8192
+    }
+  ]
+}

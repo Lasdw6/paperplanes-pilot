@@ -37,6 +37,7 @@
             "runtime.sandboxes.files.write",
             "runtime.profiles.list",
             "pilot.info",
+            "pilot.host.assess",
             "fleet.capabilities.v1",
             "fleet.preflight.v1"
           ]
@@ -74,6 +75,7 @@
                   "runtime.sandboxes.list",
                   "runtime.profiles.list",
                   "pilot.info",
+                  "pilot.host.assess",
                   "fleet.capabilities.v1"
                 ]
               }

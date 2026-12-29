@@ -29,6 +29,7 @@ pub struct Renewal {
     verifier: Arc<dyn ClientCertVerifier>,
     bundle: PathBuf,
     validity: Validity,
+    enrolled_key: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -87,8 +88,42 @@ impl Renewal {
                 verifier,
                 bundle: bundle.into(),
                 validity,
+                enrolled_key: None,
             },
         ))
+    }
+
+    /// Trust the same gateway roots as the link and renewed link credentials.
+    /// The HTTPS reachability probe does not present the enrollment identity.
+    pub fn server_probe_tls(&self) -> Result<ClientConfig, TlsError> {
+        Ok(super::server_tls(self.server_roots.clone())?.with_no_client_auth())
+    }
+
+    /// Keep the enrolled key for assessment-only certificates. Their
+    /// confirmation phrase is tied to this key across renewals.
+    pub fn with_enrolled_key(mut self, path: &Path) -> Result<Self, TlsError> {
+        let mut pem = String::new();
+        File::open(path)
+            .map_err(|_| TlsError::Key)?
+            .take(MAX_BUNDLE_BYTES as u64 + 1)
+            .read_to_string(&mut pem)
+            .map_err(|_| TlsError::Key)?;
+        if pem.len() > MAX_BUNDLE_BYTES {
+            return Err(TlsError::Key);
+        }
+        let key = KeyPair::from_pem(&pem).map_err(|_| TlsError::Key)?;
+        match File::open(&self.bundle) {
+            Ok(file) => {
+                let (_, promoted) = read_bundle(file)?;
+                if promoted.secret_der() != key.serialize_der() {
+                    return Err(TlsError::Key);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(TlsError::Storage),
+        }
+        self.enrolled_key = Some(pem);
+        Ok(self)
     }
 
     pub(super) fn validity(&self) -> Validity {
@@ -256,7 +291,7 @@ impl<'a> RenewalSession<'a> {
     pub(super) fn request(&mut self) -> Option<FromPilot> {
         self.next_attempt = Instant::now() + RENEWAL_RETRY;
         self.pending = None;
-        let result = make_csr(self.identity);
+        let result = make_csr(self.identity, self.renewal.enrolled_key.as_deref());
         match result {
             Ok((key, csr_pem)) => {
                 let request_id = Uuid::new_v4();
@@ -303,8 +338,15 @@ impl<'a> RenewalSession<'a> {
     }
 }
 
-fn make_csr(identity: &Identity) -> Result<(KeyPair, String), TlsError> {
-    let key = KeyPair::generate().map_err(|_| TlsError::Csr)?;
+fn make_csr(
+    identity: &Identity,
+    enrolled_key: Option<&str>,
+) -> Result<(KeyPair, String), TlsError> {
+    let key = match enrolled_key {
+        Some(pem) => KeyPair::from_pem(pem),
+        None => KeyPair::generate(),
+    }
+    .map_err(|_| TlsError::Csr)?;
     let uri = identity.san_uri().try_into().map_err(|_| TlsError::Csr)?;
     let mut params = CertificateParams::default();
     params.subject_alt_names = vec![SanType::URI(uri)];
@@ -317,6 +359,27 @@ fn make_csr(identity: &Identity) -> Result<(KeyPair, String), TlsError> {
 
 #[cfg(test)]
 mod tests {
+    use rcgen::PublicKeyData;
+
+    #[test]
+    fn assessment_renewal_reuses_the_enrolled_key() {
+        let original = KeyPair::generate_for(&rcgen::PKCS_ED25519).unwrap();
+        let identity = Identity {
+            account_id: "example".into(),
+            pilot_id: "fixture".into(),
+        };
+        let (same, csr) = make_csr(&identity, Some(&original.serialize_pem())).unwrap();
+        let (other, _) = make_csr(&identity, None).unwrap();
+        assert_eq!(
+            same.subject_public_key_info(),
+            original.subject_public_key_info()
+        );
+        assert_ne!(
+            other.subject_public_key_info(),
+            original.subject_public_key_info()
+        );
+        assert!(csr.contains("BEGIN CERTIFICATE REQUEST"));
+    }
     use super::*;
     use rcgen::{BasicConstraints, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa};
 

@@ -1,0 +1,1319 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Paperplanes host assessment v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "mode",
+    "collector_version",
+    "collected_at_ms",
+    "duration_ms",
+    "complete",
+    "errors",
+    "system",
+    "cpu",
+    "memory",
+    "disks",
+    "network",
+    "existing",
+    "images",
+    "images_truncated",
+    "workloads",
+    "workloads_truncated",
+    "checks",
+    "verdict",
+    "capacity",
+    "capacity_reason",
+    "started_at_ms",
+    "inventory_partial"
+  ],
+  "properties": {
+    "schema": {
+      "const": "paperplanes.host-assessment.v1"
+    },
+    "mode": {
+      "enum": [
+        "standalone",
+        "connected"
+      ]
+    },
+    "collector_version": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[ -~]+$"
+    },
+    "collected_at_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "complete": {
+      "type": "boolean"
+    },
+    "errors": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "area",
+          "code"
+        ],
+        "properties": {
+          "area": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$"
+          }
+        }
+      }
+    },
+    "system": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "hostname",
+        "os_id",
+        "os_version",
+        "kernel",
+        "arch",
+        "systemd",
+        "cgroup_v2",
+        "virtualized",
+        "vendor",
+        "product"
+      ],
+      "properties": {
+        "hostname": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[ -~]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "os_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[ -~]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "os_version": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[ -~]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kernel": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[ -~]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "arch": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[ -~]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "systemd": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cgroup_v2": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "virtualized": {
+          "enum": [
+            "none",
+            "vm",
+            "container",
+            "unknown"
+          ]
+        },
+        "vendor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[ -~]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "product": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[ -~]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "cpu": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model",
+        "vendor",
+        "sockets",
+        "physical_cores",
+        "logical_cpus",
+        "smt",
+        "numa_nodes",
+        "virtualization",
+        "kvm_device",
+        "kvm_create_vm"
+      ],
+      "properties": {
+        "model": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[ -~]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "vendor": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 256,
+              "pattern": "^[ -~]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "sockets": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "physical_cores": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "logical_cpus": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "smt": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "numa_nodes": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "virtualization": {
+          "anyOf": [
+            {
+              "enum": [
+                "vmx",
+                "svm",
+                "none"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kvm_device": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "kvm_create_vm": {
+          "anyOf": [
+            {
+              "enum": [
+                "ok",
+                "denied",
+                "missing",
+                "failed"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "memory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "total_mib",
+        "available_mib",
+        "swap_mib",
+        "hugepages_reserved_mib",
+        "usable_mib"
+      ],
+      "properties": {
+        "total_mib": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "available_mib": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "swap_mib": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hugepages_reserved_mib": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "usable_mib": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "disks": {
+      "type": "array",
+      "maxItems": 128,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "model",
+          "size_gib",
+          "rotational",
+          "transport",
+          "role",
+          "partitions",
+          "fit",
+          "reason"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[ -~]+$"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[ -~]+$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "size_gib": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "rotational": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "transport": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[ -~]+$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "role": {
+            "type": "array",
+            "maxItems": 7,
+            "items": {
+              "enum": [
+                "system",
+                "data",
+                "raid_member",
+                "lvm",
+                "encrypted",
+                "unused",
+                "unknown"
+              ]
+            }
+          },
+          "partitions": {
+            "type": "array",
+            "maxItems": 128,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "id",
+                "size_gib",
+                "filesystem",
+                "mounted_at_kind",
+                "used_gib",
+                "layers"
+              ],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[ -~]+$"
+                },
+                "size_gib": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "filesystem": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 256,
+                      "pattern": "^[ -~]+$"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "mounted_at_kind": {
+                  "anyOf": [
+                    {
+                      "enum": [
+                        "root",
+                        "boot",
+                        "data",
+                        "none"
+                      ]
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "used_gib": {
+                  "anyOf": [
+                    {
+                      "type": "number",
+                      "minimum": 0,
+                      "maximum": 9007199254740991
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "layers": {
+                  "type": "array",
+                  "maxItems": 3,
+                  "items": {
+                    "enum": [
+                      "raid",
+                      "lvm",
+                      "crypt"
+                    ]
+                  }
+                }
+              }
+            }
+          },
+          "fit": {
+            "enum": [
+              "whole_disk",
+              "partition",
+              "no"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$"
+          }
+        }
+      }
+    },
+    "network": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "interfaces",
+        "default_route",
+        "ip_forward",
+        "firewall",
+        "transit_range_conflict",
+        "dns_ok",
+        "outbound",
+        "clock_synced"
+      ],
+      "properties": {
+        "interfaces": {
+          "type": "array",
+          "maxItems": 128,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "speed_mbps",
+              "state",
+              "address_kinds"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^interface-[1-9][0-9]{0,9}$"
+              },
+              "speed_mbps": {
+                "description": "Null if the link does not report a speed or the speed could not be read.",
+                "anyOf": [
+                  {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 9007199254740991
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "state": {
+                "anyOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 256,
+                    "pattern": "^[ -~]+$"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "address_kinds": {
+                "type": "array",
+                "maxItems": 3,
+                "items": {
+                  "enum": [
+                    "public_v4",
+                    "private_v4",
+                    "v6"
+                  ]
+                }
+              }
+            }
+          }
+        },
+        "default_route": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ip_forward": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "firewall": {
+          "anyOf": [
+            {
+              "enum": [
+                "nftables",
+                "iptables",
+                "ufw",
+                "firewalld",
+                "none",
+                "mixed"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "transit_range_conflict": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dns_ok": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "outbound": {
+          "type": "array",
+          "maxItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "target",
+              "ok",
+              "code"
+            ],
+            "properties": {
+              "target": {
+                "enum": [
+                  "console",
+                  "releases",
+                  "gateway"
+                ]
+              },
+              "ok": {
+                "anyOf": [
+                  {
+                    "type": "boolean"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "code": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[a-z][a-z0-9_]*$"
+              }
+            }
+          }
+        },
+        "clock_synced": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "existing": {
+      "type": "array",
+      "maxItems": 14,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "version",
+          "confidence",
+          "evidence",
+          "running",
+          "stopped",
+          "vcpus",
+          "memory_mib",
+          "disk_gib"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "e2b",
+              "daytona",
+              "tensorlake",
+              "firecracker",
+              "cloud_hypervisor",
+              "qemu",
+              "gvisor",
+              "kata",
+              "docker",
+              "podman",
+              "containerd",
+              "kubernetes",
+              "nomad",
+              "paperplanes"
+            ]
+          },
+          "version": {
+            "anyOf": [
+              {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "pattern": "^[ -~]+$"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "confidence": {
+            "enum": [
+              "certain",
+              "likely"
+            ]
+          },
+          "evidence": {
+            "type": "array",
+            "maxItems": 9,
+            "items": {
+              "enum": [
+                "unit",
+                "binary",
+                "package",
+                "container_image",
+                "runtime_socket",
+                "cgroup",
+                "process_name",
+                "compose_service",
+                "runtime_registration"
+              ]
+            }
+          },
+          "running": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "stopped": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "vcpus": {
+            "description": "Total finite CPU quota. Null if any applicable quota is unlimited at its container cgroup or the total is unavailable.",
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "memory_mib": {
+            "description": "Total finite memory limit. Null if any applicable limit is unlimited at its container cgroup or the total is unavailable.",
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "disk_gib": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "images": {
+      "type": "array",
+      "maxItems": 500,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name",
+          "runtime",
+          "size_mib",
+          "containers"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[ -~]+$"
+          },
+          "runtime": {
+            "enum": [
+              "docker",
+              "podman",
+              "containerd"
+            ]
+          },
+          "size_mib": {
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "containers": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        }
+      }
+    },
+    "images_truncated": {
+      "type": "boolean"
+    },
+    "workloads": {
+      "type": "array",
+      "maxItems": 200,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "kind",
+          "vcpu",
+          "memory_mib",
+          "count"
+        ],
+        "properties": {
+          "kind": {
+            "enum": [
+              "e2b",
+              "daytona",
+              "tensorlake",
+              "firecracker",
+              "cloud_hypervisor",
+              "qemu",
+              "gvisor",
+              "kata",
+              "docker",
+              "podman",
+              "containerd",
+              "kubernetes",
+              "nomad",
+              "paperplanes"
+            ]
+          },
+          "vcpu": {
+            "description": "Null if the CPU quota is unlimited at the container cgroup or is unavailable.",
+            "anyOf": [
+              {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "memory_mib": {
+            "description": "Null if the memory limit is unlimited at the container cgroup or is unavailable.",
+            "anyOf": [
+              {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 9007199254740991
+          }
+        }
+      }
+    },
+    "workloads_truncated": {
+      "type": "boolean"
+    },
+    "checks": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "area",
+          "result",
+          "detail_code",
+          "values"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "area": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "result": {
+            "enum": [
+              "pass",
+              "warn",
+              "block",
+              "unknown",
+              "skipped"
+            ]
+          },
+          "detail_code": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$"
+          },
+          "values": {
+            "type": "object",
+            "maxProperties": 16,
+            "propertyNames": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "pattern": "^[a-z][a-z0-9_]*$"
+            },
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 256,
+                  "pattern": "^[ -~]+$"
+                },
+                {
+                  "type": "number",
+                  "minimum": 0,
+                  "maximum": 9007199254740991
+                },
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "verdict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "result",
+        "blocking",
+        "warnings"
+      ],
+      "properties": {
+        "result": {
+          "enum": [
+            "ready",
+            "needs_changes",
+            "not_supported",
+            "incomplete"
+          ]
+        },
+        "blocking": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "maxItems": 64,
+          "items": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$"
+          }
+        }
+      }
+    },
+    "capacity": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "assumes",
+            "agent",
+            "browser",
+            "desktop",
+            "ci"
+          ],
+          "properties": {
+            "assumes": {
+              "const": "dedicated_fresh_install_v1"
+            },
+            "agent": {
+              "$ref": "#/$defs/capacityType"
+            },
+            "browser": {
+              "$ref": "#/$defs/capacityType"
+            },
+            "desktop": {
+              "$ref": "#/$defs/capacityType"
+            },
+            "ci": {
+              "$ref": "#/$defs/capacityType"
+            }
+          }
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "capacity_reason": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "started_at_ms": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "inventory_partial": {
+      "type": "boolean"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "capacity": {
+            "type": "null"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "capacity_reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[a-z][a-z0-9_]*$"
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "capacity_reason": {
+            "type": "null"
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "capacityType": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "fits",
+        "limited_by",
+        "default_cap",
+        "default_cap_by"
+      ],
+      "properties": {
+        "fits": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "limited_by": {
+          "enum": [
+            "cpu",
+            "memory",
+            "disk",
+            "server"
+          ]
+        },
+        "default_cap": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "default_cap_by": {
+          "anyOf": [
+            {
+              "enum": [
+                "profile",
+                "server"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

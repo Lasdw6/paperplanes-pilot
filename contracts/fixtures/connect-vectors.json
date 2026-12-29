@@ -1,0 +1,25 @@
+{
+  "word_list_sha256": "2f5eed53a4727b4bf8880d8f3f199efc90e58503646d9ff8eff3a2ed3b24dbda",
+  "confirm": [
+    {
+      "spki_der_hex": "302a300506032b6570032100d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "fingerprint": "06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9",
+      "phrase": "double trip boring family obtain track"
+    },
+    {
+      "spki_der_hex": "302a300506032b65700321003d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "fingerprint": "deb2ded39dc26fce0e6085b6fc34bf6b5941913bbfe2ea614113cff9e004c170",
+      "phrase": "fever dinner fury scale april oven"
+    }
+  ],
+  "machine_key": [
+    {
+      "machine_id": "0123456789abcdef0123456789abcdef",
+      "machine_key": "d94d360a37db2c3d8837803b8dfa88a537b644dcd038e1b4724bca28e7f1fa1d"
+    },
+    {
+      "machine_id": "ffffffffffffffffffffffffffffffff",
+      "machine_key": "adb823db9eca871a9a6db74f9f5586bda5d3a67b160a6fff3b0af679e0209c1a"
+    }
+  ]
+}

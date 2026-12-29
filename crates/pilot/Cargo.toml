@@ -38,6 +38,10 @@ rpassword = "7"
 rustix = { version = "1", features = ["process", "fs"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+rcgen.workspace = true
+
 [dev-dependencies]
 ciborium.workspace = true
 ed25519-dalek.workspace = true

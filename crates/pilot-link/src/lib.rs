@@ -14,7 +14,8 @@ use serde_json::{Value, json, value::RawValue};
 use std::{
     collections::{HashSet, VecDeque},
     fs::File,
-    io::BufReader,
+    io::{self, BufReader},
+    net::{IpAddr, SocketAddr},
     path::Path,
     sync::Arc,
     time::{Duration, Instant as StdInstant},
@@ -25,7 +26,8 @@ use tokio::{
     time::{Instant, MissedTickBehavior, interval_at, timeout},
 };
 use tokio_tungstenite::{
-    Connector, MaybeTlsStream, WebSocketStream, connect_async_tls_with_config,
+    Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
+    connect_async_tls_with_config,
     tungstenite::{
         Message, client::IntoClientRequest, http::header::SEC_WEBSOCKET_PROTOCOL,
         protocol::WebSocketConfig,
@@ -262,18 +264,25 @@ fn read_client_pair(cert_path: &Path, key_path: &Path) -> Result<ClientPair, Tls
     Ok((certs, key))
 }
 
+fn server_tls(
+    roots: RootCertStore,
+) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>, TlsError> {
+    Ok(
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| TlsError::Configuration)?
+            .with_root_certificates(roots),
+    )
+}
+
 fn make_tls(
     roots: RootCertStore,
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<ClientConfig>, TlsError> {
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| TlsError::Configuration)?
-            .with_root_certificates(roots)
-            .with_client_auth_cert(certs, key)
-            .map_err(|_| TlsError::Configuration)?;
+    let config = server_tls(roots)?
+        .with_client_auth_cert(certs, key)
+        .map_err(|_| TlsError::Configuration)?;
     Ok(Arc::new(config))
 }
 
@@ -308,6 +317,15 @@ pub trait Handler: Sync {
         cancellation: &Cancellation,
     ) -> Result<Response, HandlerError>;
     fn busy(&self, received: Received) -> Response;
+
+    // The v0 peer acknowledged a message sent after the approved assessment.
+    fn restrict_gateway_addresses(&self) -> bool {
+        false
+    }
+
+    fn approved_report_delivered(&self) -> Result<(), HandlerError> {
+        Ok(())
+    }
     fn ingress(&self, counts: IngressCounts, closed: bool) -> Result<(), HandlerError>;
 
     async fn prepare_hosted_session(&self) {}
@@ -580,6 +598,45 @@ async fn flush_pong(socket: &mut Socket) -> Result<(), ConnectionError> {
         .map_err(|_| ConnectionError::Closed)
 }
 
+pub async fn public_gateway_addresses(url: &Url) -> io::Result<Vec<SocketAddr>> {
+    let host = url.domain().ok_or(io::ErrorKind::InvalidInput)?;
+    let port = url
+        .port_or_known_default()
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let addresses: Vec<_> = tokio::net::lookup_host((host, port)).await?.collect();
+    if addresses.is_empty()
+        || addresses
+            .iter()
+            .any(|address| !gateway_ip_allowed(address.ip()))
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    Ok(addresses)
+}
+
+fn gateway_ip_allowed(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            !(ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_broadcast()
+                || ip.is_private())
+        }
+        IpAddr::V6(ip) => {
+            if let Some(mapped) = ip.to_ipv4_mapped() {
+                return gateway_ip_allowed(IpAddr::V4(mapped));
+            }
+            !(ip.is_loopback()
+                || ip.is_unicast_link_local()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_unique_local())
+        }
+    }
+}
+
 impl Link {
     async fn connect(
         &self,
@@ -587,6 +644,7 @@ impl Link {
         hosted: Option<HostedHello<'_>>,
         fleet_operations: bool,
         fleet_reconcile_results: bool,
+        restrict_gateway_addresses: bool,
     ) -> Result<(Socket, bool, Option<HostedSession>, bool), ConnectionError> {
         if self.url.scheme() != "wss" {
             return Err(ConnectionError::Connect);
@@ -609,13 +667,27 @@ impl Link {
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MESSAGE_BYTES))
             .max_frame_size(Some(MAX_MESSAGE_BYTES));
-        let (mut socket, response) = connect_async_tls_with_config(
-            request,
-            Some(config),
-            true,
-            Some(Connector::Rustls(tls)),
-        )
-        .await
+        let (mut socket, response) = if restrict_gateway_addresses {
+            let addresses = public_gateway_addresses(&self.url)
+                .await
+                .map_err(|_| ConnectionError::Connect)?;
+            let stream = TcpStream::connect(addresses.as_slice())
+                .await
+                .map_err(|_| ConnectionError::Connect)?;
+            stream
+                .set_nodelay(true)
+                .map_err(|_| ConnectionError::Connect)?;
+            client_async_tls_with_config(
+                request,
+                stream,
+                Some(config),
+                Some(Connector::Rustls(tls)),
+            )
+            .await
+        } else {
+            connect_async_tls_with_config(request, Some(config), true, Some(Connector::Rustls(tls)))
+                .await
+        }
         .map_err(|_| ConnectionError::Connect)?;
         let protocol = response
             .headers()
@@ -746,7 +818,7 @@ impl Link {
             }
             let connected = tokio::select! {
                 _ = shutdown.changed() => return Ok(()),
-                result = timeout(CONNECT_TIMEOUT, self.connect(attempt_tls.clone(), handler.hosted_hello(), handler.fleet_operations(), handler.fleet_reconcile_results())) => {
+                result = timeout(CONNECT_TIMEOUT, self.connect(attempt_tls.clone(), handler.hosted_hello(), handler.fleet_operations(), handler.fleet_reconcile_results(), handler.restrict_gateway_addresses())) => {
                     result.unwrap_or(Err(ConnectionError::Connect))
                 }
             };
@@ -1087,6 +1159,57 @@ impl HostedSession {
     }
 }
 
+#[derive(Default)]
+struct AssessmentDelivery {
+    response: Option<String>,
+    heartbeat: Option<u32>,
+}
+
+impl AssessmentDelivery {
+    fn response_sent(&mut self, id: Option<String>) {
+        if id.is_some() {
+            self.response = id;
+        }
+    }
+
+    fn heartbeat_sent(&mut self, seq: u32) {
+        if self.response.is_some() {
+            self.heartbeat = Some(seq);
+        }
+    }
+
+    fn heartbeat_acknowledged(&mut self, seq: u32) -> bool {
+        if self.heartbeat == Some(seq) {
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn later_assessment(&mut self, request: &RawValue) -> bool {
+        let later = self.response.as_ref().is_some_and(|sent| {
+            serde_json::from_str::<pilot_proto::Request>(request.get()).is_ok_and(|next| {
+                next.op == Op::HostAssess.as_str()
+                    && &next.id != sent
+                    && valid_identifier(&next.id)
+                    && next.deadline_ms > unix_ms()
+                    && next.approval.is_none()
+                    && pilot_proto::Params::parse(Op::HostAssess, &next.params).is_ok()
+            })
+        });
+        if later {
+            self.clear();
+        }
+        later
+    }
+
+    fn clear(&mut self) {
+        self.response = None;
+        self.heartbeat = None;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn session<'a>(
     socket: &mut Socket,
@@ -1108,6 +1231,7 @@ async fn session<'a>(
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut ingress_tick = interval_at(Instant::now() + INGRESS_WINDOW, INGRESS_WINDOW);
     ingress_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut assessment_delivery = AssessmentDelivery::default();
     let mut next_seq = 0_u32;
     let mut heartbeat = None;
     let health = hosted
@@ -1148,6 +1272,7 @@ async fn session<'a>(
                         }
                     }
                     heartbeat = Some((next_seq, Instant::now()));
+                    assessment_delivery.heartbeat_sent(next_seq);
                     next_seq = next_seq.wrapping_add(1);
                 }
                 tick.reset_after(fleet_heartbeat.interval(Instant::now()));
@@ -1213,6 +1338,9 @@ async fn session<'a>(
                         }
                         match serde_json::from_str(&text).map_err(|_| ConnectionError::Message)? {
                         FromConsole::Request { request } => {
+                            if assessment_delivery.later_assessment(&request) {
+                                handler.approved_report_delivered()?;
+                            }
                             let received = Received { request, unix_ms: unix_ms(), instant: StdInstant::now() };
                             if pending.legacy.is_some() {
                                 ingress.counts.busy += 1;
@@ -1225,6 +1353,9 @@ async fn session<'a>(
                         FromConsole::HeartbeatAck { seq } => {
                             if heartbeat.is_some_and(|(pending, _)| pending == seq) {
                                 heartbeat = None;
+                                if assessment_delivery.heartbeat_acknowledged(seq) {
+                                    handler.approved_report_delivered()?;
+                                }
                             }
                         }
                         FromConsole::CertRenewalResponse { request_id, cert_chain_pem } => {
@@ -1253,7 +1384,11 @@ async fn session<'a>(
                 pending.legacy = None;
                 let response = response?;
                 ingress.record_response(&response);
+                let approved_id = matches!(response.outcome, pilot_proto::Outcome::ApprovedReport { .. })
+                    .then(|| response.id.clone()).flatten();
                 send(socket, FromPilot::Response { response }).await?;
+                assessment_delivery.response_sent(approved_id);
+
             }
             Some((lane, response)) = pending.hosted.next(), if !pending.hosted.is_empty() => {
                 let session = hosted.as_mut().expect("hosted request");
@@ -1287,6 +1422,34 @@ async fn session<'a>(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_ack_only_delivers_the_report_on_its_own_session_in_order() {
+        let mut delivery = AssessmentDelivery::default();
+        delivery.heartbeat_sent(12);
+        delivery.response_sent(Some("first".into()));
+        assert!(!delivery.heartbeat_acknowledged(12));
+        assert!(!AssessmentDelivery::default().heartbeat_acknowledged(13));
+        delivery.heartbeat_sent(13);
+        assert!(!delivery.heartbeat_acknowledged(14));
+        assert!(delivery.heartbeat_acknowledged(13));
+        assert!(!delivery.heartbeat_acknowledged(13));
+    }
+
+    #[test]
+    fn gateway_addresses_exclude_local_and_metadata_ranges() {
+        for test in [
+            "127.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "::ffff:127.0.0.1",
+            "fe80::1",
+            "fd00::1",
+        ] {
+            assert!(!gateway_ip_allowed(test.parse().unwrap()), "{test}");
+        }
+        assert!(gateway_ip_allowed("192.0.2.1".parse().unwrap()));
+    }
     #[test]
     fn missing_fleet_progress_returns_to_idle_cadence() {
         let mut heartbeat = super::FleetHeartbeat::default();

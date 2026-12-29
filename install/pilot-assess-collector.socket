@@ -1,0 +1,16 @@
+
+[Unit]
+Description=Paperplanes read-only assessment trigger
+
+[Socket]
+ListenStream=/run/pilot-assess-trigger.sock
+Accept=yes
+SocketUser=root
+SocketGroup=pilot
+SocketMode=0660
+RemoveOnStop=yes
+MaxConnections=1
+Backlog=1
+
+[Install]
+WantedBy=sockets.target
