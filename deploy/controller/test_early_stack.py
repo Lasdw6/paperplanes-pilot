@@ -2,7 +2,10 @@ import copy
 import hashlib
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -11,7 +14,7 @@ from aws_transport import GuardedTransport
 from delete_provisioner import managed_dns_identity
 from early_stack import CAPACITY, REGIONS, CandidateError, active, enrollment_bytes, plan_candidate, scoped, select
 from fleet_diagnostics import NETWORK_QUOTAS, account_types, checks, network_quota
-from fleet_gate import deployment_for, write
+from fleet_gate import FORMAT, Gate, deployment_for, digest, encoded, write
 from render_provisioner import ACCOUNT, regional_capacity, require_regional_setup_receipts, template
 from test_provisioner import policy_fixture
 
@@ -82,6 +85,124 @@ class EarlyStackTests(unittest.TestCase):
                 runner.authorize_launch({"InstanceType": "c8i.4xlarge"})
         self.assertEqual(caught.exception.code, "instance_type")
 
+    def test_preflight_helper_stdout_is_one_json_document(self):
+        config = self.config | {"aws_transport": True, "aws_home": "fixture",
+                                "deployment": self.config["deployment"] | {"name": "ppr-12345678"},
+                                "test_runtime_key_parameter": "/fixture/key"}
+        self.revision["host"]["market"] = "on-demand"
+        self.revision["endpoint"]["mode"] = "private"
+        deployment = deployment_for(self.revision, config)
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            write(base / "config.json", config)
+            write(base / "host.json", {"profile": "host", "session_arn_prefix": "fixture"})
+            write(base / "deployment.json", deployment)
+            helper = r"""
+import json
+from pathlib import Path
+import sys
+from unittest.mock import Mock, patch
+import fleet_host
+
+base = Path(sys.argv.pop(1))
+config = json.loads((base / "config.json").read_text())
+deployment = json.loads((base / "deployment.json").read_text())["deployment"]
+zones = deployment["availability_zones"]
+transport = Mock()
+transport.identity.return_value = {"Account": config["deployment"]["account_id"], "Arn": "fixture/session"}
+transport.dispatch.return_value = (200, {}, b'{"Quota":{"Value":64}}')
+guard = Mock()
+guard.transport.return_value = transport
+responses = {
+    "describe-availability-zones": {"AvailabilityZones": [{"ZoneName": zone} for zone in zones]},
+    "describe-instance-type-offerings": {"InstanceTypeOfferings": [{"Location": zone} for zone in zones]},
+    "describe-instance-types": {"InstanceTypes": [{
+        "SupportedUsageClasses": ["on-demand"], "VCpuInfo": {"DefaultVCpus": 8}}]},
+    "describe-instances": {"Reservations": []},
+}
+guard.host_call.side_effect = lambda env, service, operation, args: responses[operation]
+with (patch.multiple(fleet_host, CONFIG=base / "config.json", HOST_CONFIG=base / "host.json", STATE=base,
+                     protected=lambda path: Path(path).read_text(), AwsGuard=Mock(return_value=guard)),
+      patch.object(fleet_host.Host, "trust")):
+    fleet_host.main()
+transport.dispatch.assert_called_once()
+"""
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", helper, str(base), "preflight", str(base / "deployment.json")],
+                cwd=Path(__file__).resolve().parent, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"verified": True})
+            self.assertIn("servicequotas:GetServiceQuota", result.stderr)
+
+    def test_new_plan_and_prior_approval_are_serialized_across_restart(self):
+        config = self.config | {"host_id": "fixture", "module_commit": "a" * 40}
+        first = "00000000-0000-0000-0000-000000000001"
+        second = "00000000-0000-0000-0000-000000000002"
+
+        def prepare_frame(operation, revision, size):
+            document = encoded({"host": {"instance": size}})
+            return {"operation_id": operation, "revision_sha256": digest(document),
+                    "command": {"kind": "prepare", "action": "apply", "revision": revision, "revision_json": document}}
+
+        original = prepare_frame(first, 1, "c8i.2xlarge")
+        replacement = prepare_frame(second, 2, "c8i.4xlarge")
+
+        for approval_first in (False, True):
+            with self.subTest(approval_first=approval_first), tempfile.TemporaryDirectory() as scratch:
+                base = Path(scratch)
+                for name in ("private", "inbox"):
+                    (base / name).mkdir()
+
+                def start_gate():
+                    gate = Gate(config, base, verify_paths=False)
+
+                    def prepare(frame, operation):
+                        manifest = encoded({"format": FORMAT, "action": "apply", "operation_id": frame["operation_id"],
+                                            "expires_at_ms": int(time.time() * 1000) + 900_000})
+                        write(operation / "prepared.json", manifest)
+                        gate.emit(frame, "prepared", manifest)
+
+                    def execute(frame, operation):
+                        write(operation / "dispatch.json", digest(frame["command"]["manifest"]))
+                        gate.emit(frame, "verified")
+                        return True
+
+                    gate.prepare_plan = Mock(side_effect=prepare)
+                    gate.execute_plan = Mock(side_effect=execute)
+                    return gate
+
+                gate = start_gate()
+                self.assertTrue(gate.step(original))
+                original_manifest = gate.current["manifest"]
+                approval = original | {"command": {"kind": "execute", "manifest": original_manifest}}
+
+                winning, delayed = (approval, replacement) if approval_first else (replacement, approval)
+                self.assertTrue(gate.step(winning))
+                restarted = start_gate()
+                self.assertTrue(restarted.step(delayed))
+                restarted.prepare_plan.assert_not_called()
+                restarted.execute_plan.assert_not_called()
+                self.assertEqual(restarted.current["operation_id"], first if approval_first else second)
+                self.assertEqual((base / "private" / first / "dispatch.json").exists(), approval_first)
+
+    def test_prepared_apply_with_dispatch_cannot_be_replaced_after_restart(self):
+        config = self.config | {"host_id": "fixture", "module_commit": "a" * 40}
+        state = {"operation_id": "original", "phase": "prepared", "sequence": 1, "revision_sha256": "a" * 64,
+                 "manifest": encoded({"format": FORMAT, "action": "apply"})}
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            (base / "inbox").mkdir()
+            operation = base / "private" / "original"
+            operation.mkdir(parents=True)
+            write(operation / "dispatch.json", digest(state["manifest"]))
+            write(base / "progress.json", state)
+            restarted = Gate(config, base, verify_paths=False)
+            self.assertTrue(restarted.step({"operation_id": "replacement", "revision_sha256": "b" * 64,
+                                            "command": {"kind": "prepare", "action": "apply", "revision_json": "{}"}}))
+            self.assertEqual(restarted.current, state)
+            self.assertFalse((base / "private" / "replacement").exists())
+
     def test_rejects_unqualified_and_inflated_selection(self):
         candidate = plan_candidate(self.revision["host"], self.revision["endpoint"])
         for changes, code in (({"instance_type": "c8i.xlarge"}, "instance_type_not_qualified"),
@@ -149,6 +270,16 @@ class EarlyStackTests(unittest.TestCase):
                     transport.record_customer_zone()
                 save.assert_not_called()
 
+    def test_managed_address_clears_an_unbound_own_domain_record(self):
+        deployment = deployment_for(self.revision, self.config)["deployment"]
+        old = {"id": None, "existing_zone": "ZOTHER", "hostname": "sandbox.earlier.test"}
+        with tempfile.TemporaryDirectory() as directory:
+            transport = GuardedTransport(scoped(self.config, deployment), Path(directory), "apply", "controller", "session")
+            with (patch.object(transport, "read_control", return_value=(old, "etag")),
+                  patch.object(transport, "write_control") as save):
+                transport.record_customer_zone()
+                save.assert_called_once_with("zone", {"id": None}, "etag")
+
     def test_catalog_uses_real_account_offerings_and_two_eligible_azs(self):
         aws = Mock(side_effect=[
             {"AvailabilityZones": [{"ZoneName": REGION + z} for z in ("d", "c", "e")]},
@@ -181,11 +312,9 @@ class EarlyStackTests(unittest.TestCase):
         self.assertTrue(report['ready'])
         self.assertEqual(terraform.call_count, 2)
         generic_quota.assert_called_once()
-        self.assertEqual({row['id'] for row in report['readiness']}, {
-            'iam_permissions', 'state_backend', 'terraform', 'approval_gate', 'trust', 'dns_delegation',
-            'az_availability', 'quota:c8i.2xlarge', 'quota:vpcs', 'quota:internet-gateways',
-            'quota:elastic-ips', 'quota:nat-gateways',
-        })
+        fixture = json.loads((Path(__file__).parents[2] / "contracts/early-stack-preflight.json").read_bytes())
+        expected = [row["id"].replace("c8i.4xlarge", candidate["instance_type"]) for row in fixture["readiness"]]
+        self.assertEqual([row["id"] for row in report["readiness"]], expected)
 
     def test_failed_offerings_retry_distinguishes_an_empty_success(self):
         with (patch('fleet_diagnostics.early_cache', {}), patch('fleet_diagnostics.Gate') as gate,

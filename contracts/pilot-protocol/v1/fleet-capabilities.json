@@ -23,7 +23,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^(iam_permissions|state_backend|terraform|approval_gate|trust|dns_delegation|az_availability|candidate|regional_quotas|quota:[a-z0-9.-]{1,32})$"
+          "pattern": "^(iam_permissions|state_backend|terraform|approval_gate|trust|dns_delegation|az_availability|candidate|instance_type_offerings|regional_quotas|runtime_launch|quota:[a-z0-9.-]{1,32})$"
         },
         "ok": {
           "type": "boolean"

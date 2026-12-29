@@ -1578,7 +1578,34 @@ class Gate:
         self.verify_host(frame, handoff, "verify-enrollment")
 
     def busy_for_prepare(self, prior, frame=None):
-        if not prior or prior["phase"] not in ACTIVE:
+        if not prior:
+            return False
+        if (getattr(self, "config", {}).get("early_stack") and frame
+                and frame["command"]["action"] == "apply" and frame["operation_id"] != prior["operation_id"]
+                and prior["phase"] in {"prepared", "verifying", "verified", "quarantined", "recovery_required"}):
+            try:
+                revision = json.loads(frame["command"]["revision_json"])
+            except (KeyError, TypeError, ValueError):
+                revision = None
+            if isinstance(revision, dict) and "sandbox_internet_change" not in revision:
+                dispatched = (self.private / prior["operation_id"] / "dispatch.json").exists()
+                if dispatched:
+                    if prior["phase"] in {"prepared", "verifying", "verified"}:
+                        return True
+                    if self.config.get("early_active"):
+                        try:
+                            deployment_for(revision, self.config)
+                        except (KeyError, TypeError, ValueError):
+                            # Keep the dispatched operation available for recovery.
+                            return True
+                if prior["phase"] == "prepared" and prior.get("manifest"):
+                    prepared = json.loads(prior["manifest"])
+                    if prepared.get("format") == FORMAT and prepared.get("action") == "apply":
+                        # The gate serializes inbox processing and persists progress
+                        # before preparing the replacement. Execute still matches
+                        # that operation ID and ignores a superseded approval.
+                        return False
+        if prior["phase"] not in ACTIVE:
             return False
         if prior["phase"] == "prepared" and prior.get("manifest"):
             manifest = json.loads(prior["manifest"])

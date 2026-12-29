@@ -1,0 +1,77 @@
+{
+  "ready": true,
+  "readiness": [
+    {
+      "id": "iam_permissions",
+      "ok": true,
+      "detail": "Scoped runner roles and EC2 VPC creation authorization verified",
+      "remediation": ""
+    },
+    {
+      "id": "state_backend",
+      "ok": true,
+      "detail": "Versioned encrypted state with TLS enforcement and an S3 lockfile",
+      "remediation": ""
+    },
+    {
+      "id": "terraform",
+      "ok": true,
+      "detail": "Terraform 1.14.3",
+      "remediation": ""
+    },
+    {
+      "id": "approval_gate",
+      "ok": true,
+      "detail": "Local approval gate",
+      "remediation": ""
+    },
+    {
+      "id": "trust",
+      "ok": true,
+      "detail": "Customer trust",
+      "remediation": ""
+    },
+    {
+      "id": "quota:c8i.4xlarge",
+      "ok": true,
+      "detail": "16 vCPUs required, 126 available",
+      "remediation": ""
+    },
+    {
+      "id": "dns_delegation",
+      "ok": true,
+      "detail": "Public DNS delegates to the four customer Route 53 nameservers",
+      "remediation": ""
+    },
+    {
+      "id": "az_availability",
+      "ok": true,
+      "detail": "EC2 availability zone offering",
+      "remediation": ""
+    },
+    {
+      "id": "quota:vpcs",
+      "ok": true,
+      "detail": "VPCs in us-west-2: 1 of 5 (AWS default estimate) in use. The runtime needs 1 more.",
+      "remediation": "Verify available capacity in AWS Service Quotas."
+    },
+    {
+      "id": "quota:internet-gateways",
+      "ok": true,
+      "detail": "Internet gateways in us-west-2: 1 of 5 (AWS default estimate) in use. The runtime needs 1 more.",
+      "remediation": "Verify available capacity in AWS Service Quotas."
+    },
+    {
+      "id": "quota:elastic-ips",
+      "ok": true,
+      "detail": "Elastic IPs in us-west-2: 0 of 5 (AWS default estimate) in use. The runtime needs 1 more.",
+      "remediation": "Verify available capacity in AWS Service Quotas."
+    },
+    {
+      "id": "quota:nat-gateways",
+      "ok": true,
+      "detail": "NAT gateways in us-west-2c: 0 of 5 (AWS default estimate) in use. The runtime needs 1 more.",
+      "remediation": "Verify available capacity in AWS Service Quotas."
+    }
+  ]
+}

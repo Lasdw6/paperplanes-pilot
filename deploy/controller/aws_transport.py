@@ -570,16 +570,22 @@ class GuardedTransport:
 
     def record_customer_zone(self):
         endpoint = self.deployment["endpoint"]
-        if endpoint["mode"] != "public" or endpoint.get("managed_public_zone"):
+        if endpoint["mode"] != "public":
+            return
+        managed = endpoint.get("managed_public_zone")
+        if managed and self.config.get("early_active"):
             return
         current, etag = self.read_control("zone")
-        reviewed = {"id": None, "existing_zone": endpoint["public_zone_id"], "hostname": endpoint["hostname"]}
+        empty = {"id": None}
+        reviewed = empty if managed else empty | {
+            "existing_zone": endpoint["public_zone_id"], "hostname": endpoint["hostname"]
+        }
         if current == reviewed:
             return
         # A failed write before the apply fence must not reserve a customer zone forever.
-        previous_selection = (isinstance(current, dict) and current.keys() == reviewed.keys()
+        previous_selection = (isinstance(current, dict) and current.keys() == {"id", "existing_zone", "hostname"}
                               and current["id"] is None and not self.config.get("early_active"))
-        if current == {"id": None} or previous_selection:
+        if current == empty or previous_selection:
             self.write_control("zone", reviewed, etag)
         else:
             raise GuardDenied("resource", "The existing hosted zone differs from the approved deployment.")

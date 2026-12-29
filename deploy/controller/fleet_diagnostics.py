@@ -6,6 +6,7 @@ import os
 import re
 import socketserver
 import subprocess
+import sys
 from threading import Lock, Thread
 import time
 from urllib.parse import quote, urlencode
@@ -74,7 +75,8 @@ def check(check_id, action, detail, remediation):
         return {"id": check_id, "ok": False, "detail": detail + " check failed", "remediation": remediation}
     finally:
         print(encoded({"event": "fleet_diagnostics_check", "check": check_id,
-                       "duration_ms": round((time.monotonic() - started) * 1000), "outcome": outcome}), flush=True)
+                       "duration_ms": round((time.monotonic() - started) * 1000), "outcome": outcome}),
+              file=sys.stderr, flush=True)
 
 
 def within_deadline(deadline, call, *args):
@@ -283,7 +285,7 @@ def network_request(transport, service, operation, method, target, headers, body
     finally:
         print(encoded({"event": "network_preflight_call", "operation": f"{service}:{operation}",
                        "started_at_ms": started_at_ms, "duration_ms": round((time.monotonic() - started) * 1000),
-                       "outcome": outcome}), flush=True)
+                       "outcome": outcome}), file=sys.stderr, flush=True)
 
 
 def network_ec2_items(transport, operation, collection, *filters):
@@ -714,7 +716,9 @@ def checks(config, host_config, candidate=None, *, deadline=None):
     if (early and candidate is None and gate.current
             and gate.current.get("phase") in {"quarantined", "recovery_required"}):
         operation = STATE / "private" / gate.current["operation_id"]
-        if (operation / "dispatch.json").exists() and not (operation / "apply-complete.json").exists():
+        prepared = operation / "prepared.json"
+        if ((operation / "dispatch.json").exists() and not (operation / "apply-complete.json").exists()
+                and prepared.is_file() and json.loads(read(prepared)).get("action") == "apply"):
             readiness.append({"id": "runtime_launch", "ok": False,
                               "detail": "AWS did not finish launching the approved server.",
                               "remediation": "Check what AWS created before retrying. The manager keeps the approved size and settings."})
