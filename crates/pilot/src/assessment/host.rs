@@ -34,7 +34,7 @@ pub(super) async fn system(labels: &HardwareLabels, errors: &mut Errors) -> Valu
     }
     json!({
         "hostname": hostname(),
-        "os_id": errors.fact(ReadArea::System, os.get("ID")).and_then(|id| labels.visible(id)),
+        "os_id": errors.fact(ReadArea::System, os.get("ID")).and_then(|id| os_id(id, labels)),
         "os_version": errors.fact(ReadArea::System, os.get("VERSION_ID")).and_then(|raw| labels.visible(raw)),
         "kernel": errors.read(ReadArea::System, labels.read_visible("/proc/sys/kernel/osrelease")).flatten(),
         "arch": std::env::consts::ARCH,
@@ -58,6 +58,31 @@ fn os_release(contents: &str) -> BTreeMap<&str, &str> {
             matches!(key, "ID" | "VERSION_ID").then_some((key, value))
         })
         .collect()
+}
+
+/// A public distribution ID stays visible even when the hostname is the same word,
+/// such as the default hostname `ubuntu`. Hiding it would hide a supported system.
+fn os_id<'a>(id: &'a str, labels: &HardwareLabels) -> Option<&'a str> {
+    const PUBLIC: &[&str] = &[
+        "almalinux",
+        "alpine",
+        "amzn",
+        "arch",
+        "centos",
+        "debian",
+        "fedora",
+        "linuxmint",
+        "opensuse-leap",
+        "rhel",
+        "rocky",
+        "sles",
+        "ubuntu",
+    ];
+    if PUBLIC.contains(&id) {
+        Some(id)
+    } else {
+        labels.visible(id)
+    }
 }
 
 fn approved<'a>(input: &str, values: &[&'a str], fallback: &'a str) -> &'a str {
@@ -1211,6 +1236,16 @@ mod tests {
             root.path(),
             &mut Errors::default()
         ));
+    }
+
+    #[test]
+    fn a_hostname_equal_to_the_distribution_does_not_hide_it() {
+        let mut labels = HardwareLabels::default();
+        labels.remember("ubuntu\n");
+        labels.remember("private-os");
+        assert_eq!(os_id("ubuntu", &labels), Some("ubuntu"));
+        assert_eq!(os_id("private-os", &labels), None);
+        assert_eq!(os_id("nixos", &labels), Some("nixos"));
     }
 
     #[test]
