@@ -140,6 +140,12 @@ CloudFormation refuses the replacement and rolls back the parameter update.
 Treat changes to bootstrap parameters or template revision as a planned
 manager replacement.
 
+During manager startup, a temporary transport failure while checking the
+host role's AWS identity is retried in place. Each attempt has an eight-second
+deadline. Once local preparation succeeds, the manager records it before
+waiting for enrollment. If enrollment has to restart, completed preparation
+is reused.
+
 The stack binds the IAM runner's launch permissions to the selected type, region,
 AMI and installation tags. The plan role reads state and writes or releases its
 lock. The bootstrap role can seed only an absent state object with an empty,

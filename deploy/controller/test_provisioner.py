@@ -1405,6 +1405,67 @@ class ProvisionerTests(unittest.TestCase):
                 provisioner_bootstrap.prepare_provider.assert_not_called()
                 provisioner_bootstrap.initialize_installation.assert_called_once_with(config, *configured)
 
+    def test_bootstrap_retries_host_identity_in_place_with_a_bounded_request(self):
+        from aws_guard import request_deadline
+
+        config, document, host = {}, {}, object()
+        deadlines = []
+
+        def connect(_document, _config, **_kwargs):
+            deadlines.append(request_deadline.get())
+            if len(deadlines) == 1:
+                raise TimeoutError("STS connect timed out")
+            return host
+
+        with patch("fleet_host.Host", side_effect=connect) as connect_host, patch.multiple(
+            provisioner_bootstrap, milestone=Mock(), time=Mock(),
+        ):
+            provisioner_bootstrap.time.monotonic.side_effect = [100, 110]
+            self.assertIs(provisioner_bootstrap.initialize_host(document, config), host)
+            self.assertEqual(connect_host.call_args_list, [call(document, config, caller="controller")] * 2)
+            self.assertEqual(deadlines, [108, 118])
+            self.assertIsNone(request_deadline.get())
+            provisioner_bootstrap.time.sleep.assert_called_once_with(1)
+
+        refused = GuardDenied("role", "wrong session")
+        with patch("fleet_host.Host", side_effect=refused) as connect_host:
+            with self.assertRaises(GuardDenied):
+                provisioner_bootstrap.initialize_host(document, config)
+        connect_host.assert_called_once()
+        self.assertIsNone(request_deadline.get())
+
+    def test_enrollment_retry_keeps_the_completed_manager_preparation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            scratch = Path(folder)
+            config_file = scratch / "config.json"
+            config_file.write_text("{}")
+            failure = subprocess.CalledProcessError(1, ["systemctl", "start", "pilot-controller-enrollment.service"])
+
+            def write_file(path, body, *_args):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(body)
+
+            with patch.multiple(
+                provisioner_bootstrap,
+                CONF=scratch,
+                UNITS=scratch / "units",
+                __file__=str(scratch / "provisioner_bootstrap.py"),
+                configure=Mock(), early_terraform=Mock(return_value=True), install_release=Mock(),
+                private_directory=Mock(), atomic_write=write_file, run=Mock(side_effect=[failure, None, None, None]),
+                milestone=Mock(),
+            ), patch("provisioner_bootstrap.pwd.getpwnam", return_value=Mock()), patch.object(
+                provisioner_bootstrap.sys, "argv", ["provisioner_bootstrap.py", str(config_file)],
+            ):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    provisioner_bootstrap.main()
+                self.assertTrue((scratch / "fleet-prepared").exists())
+                self.assertFalse((scratch / "fleet-enabled").exists())
+                provisioner_bootstrap.main()
+                provisioner_bootstrap.configure.assert_called_once()
+                provisioner_bootstrap.early_terraform.assert_called_once()
+                provisioner_bootstrap.install_release.assert_called_once()
+                self.assertTrue((scratch / "fleet-enabled").exists())
+
     def test_state_readiness_checks_the_fixed_backend_through_the_broker(self):
         host = Mock()
         host.gate = {"aws_transport": True}
