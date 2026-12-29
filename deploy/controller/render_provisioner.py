@@ -340,7 +340,9 @@ def bundle(output, module_tar, pins, pilot, plugin, gateway_ca=None, runtime_cer
     files["pilot-fleet-gate.service"] = files["pilot-fleet-gate.service"].replace(
         b"/usr/bin/python3 ", b"/usr/bin/python3.12 ").replace(
             b"[Unit]\n", b"[Unit]\nRequires=pilot-controller-imds.service\nAfter=pilot-controller-imds.service\n", 1)
-    files.update({"runtime-module.tar": module_tar, "release.json": json.dumps(pins, sort_keys=True).encode(),
+    # Receipts attest to the bundle bytes, so they cannot themselves be part of the bundle.
+    release = {key: value for key, value in pins.items() if key != "regional_setup_acceptance"}
+    files.update({"runtime-module.tar": module_tar, "release.json": json.dumps(release, sort_keys=True).encode(),
                   ARCHIVE: pilot, "session-manager-plugin.rpm": plugin.read_bytes()})
     if cleanup_binary is not None:
         files["paperplanes-backup-cleanup"] = cleanup_binary
@@ -723,34 +725,28 @@ def qualified_capacity(pins):
     return regions
 
 
-def regional_capacity(pins, *, acceptance=False):
+def regional_capacity(pins):
     from decimal import Decimal
     from early_stack import REGIONS
 
     metadata = pins["early_stack_regions"]
-    receipts = pins.get("regional_setup_acceptance", [])
     rates = json.loads((HERE / "early-stack-prices.json").read_bytes())["regions"]
     if not metadata or not set(metadata) <= set(REGIONS):
         raise ValueError("early setup requires explicitly reviewed AWS regions")
+    zone_prefixes = {"us-east-2": "use2", "us-east-1": "use1", "us-west-2": "usw2", "eu-west-1": "euw1"}
     catalog = {}
     for region, entry in sorted(metadata.items()):
         runtime_ami = pins["runtime_amis"][region]
         controller_ami = entry["controller_ami"]
         if any(not re.fullmatch(r"ami-[a-f0-9]{17}", ami) for ami in (runtime_ami, controller_ami)):
             raise ValueError(f"{region} requires pinned runtime and controller AMIs")
+        if not re.fullmatch(zone_prefixes[region] + r"-az[1-9][0-9]?", entry.get("manager_zone_id", "")):
+            raise ValueError(f"{region} requires a verified t3.small management zone ID")
         types = entry["instance_types"]
         if not types or not set(types) <= set(offered_instance_types(pins)):
             raise ValueError(f"{region} has no independently qualified instance types")
         if not {*types, "t3.small"} <= rates[region]["instances"].keys():
             raise ValueError(f"{region} requires current prices for each offered size and the manager")
-        if not acceptance and not any(all(receipt.get(key) == value for key, value in {
-                "region": region, "runtime_ami": runtime_ami, "controller_ami": controller_ami,
-                "runtime_commit": pins["deployment"]["runtime"]["commit"], "module_commit": pins["module_commit"],
-                "template_mode": "plan", "pilot_version": pins.get("pilot_artifact", {}).get("version"),
-                "pilot_sha256": pins.get("pilot_artifact", {}).get("sha256"),
-                "manager_enrolled": True, "passkey_approved": True, "sandbox_verified": True,
-                "cleanup_verified": True}.items()) and receipt.get("instance_type") in types for receipt in receipts):
-            raise ValueError(f"{region} requires a passing AWS setup, owner approval, sandbox and teardown receipt")
         catalog[region] = {}
         for kind in sorted(types):
             markets = types[kind]
@@ -762,10 +758,32 @@ def regional_capacity(pins, *, acceptance=False):
             if "spot" in markets:
                 # On-Demand is a circuit-breaker ceiling. Spot price and
                 # available capacity still have to pass the live AZ checks.
-                regional = Decimal(rates[region]["instances"][kind]["on_demand"])
-                fixed = Decimal(str(pins.get("spot_ceiling_hourly_usd") or regional))
-                pins.setdefault("regional_spot_ceiling", {}).setdefault(region, {})[kind] = float(min(fixed, regional))
+                prices = rates[region]["instances"][kind]
+                regional = Decimal(prices["on_demand"])
+                if Decimal(prices.get("spot", "0")) != regional:
+                    raise ValueError(f"{kind} in {region} requires its On-Demand rate as the Spot ceiling")
+                pins.setdefault("regional_spot_ceiling", {}).setdefault(region, {})[kind] = float(regional)
     pins["regional_capacity"] = catalog
+
+
+def require_regional_setup_receipts(pins, controller_bundle_sha256):
+    if not re.fullmatch(r"[a-f0-9]{64}", controller_bundle_sha256):
+        raise ValueError("a controller bundle checksum is required for regional acceptance")
+    receipts = pins.get("regional_setup_acceptance", [])
+    for region, types in pins["regional_capacity"].items():
+        required = {
+            "region": region, "runtime_ami": pins["runtime_amis"][region],
+            "controller_ami": pins["early_stack_regions"][region]["controller_ami"],
+            "controller_bundle_sha256": controller_bundle_sha256,
+            "runtime_commit": pins["deployment"]["runtime"]["commit"], "module_commit": pins["module_commit"],
+            "template_mode": "plan", "pilot_version": pins["pilot_artifact"]["version"],
+            "pilot_sha256": pins["pilot_artifact"]["sha256"],
+            "manager_enrolled": True, "passkey_approved": True, "sandbox_verified": True,
+            "cleanup_verified": True,
+        }
+        if not any(all(receipt.get(key) == value for key, value in required.items())
+                   and receipt.get("instance_type") in types for receipt in receipts):
+            raise ValueError(f"{region} requires a passing AWS setup, approval, sandbox and teardown receipt for this controller bundle")
 
 
 def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN, *, qualified_regions=None):
@@ -866,7 +884,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     installation = installation_name()
     resources["RuntimeBoundary"] = resource("IAM::ManagedPolicy", ManagedPolicyName={"Fn::Join": ["", [installation, "-runtime-boundary"]]},
                                            PolicyDocument=policies.pop("Boundary"))
-    role_arns = []
+    role_arns, tagged_role_arns = [], []
     for phase, documents in policies.items():
         role = phase + "Role"
         role_arns.append(getatt(role, "Arn"))
@@ -875,16 +893,18 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             logical = phase + "Policy" + str(index)
             resources[logical] = resource("IAM::ManagedPolicy", PolicyDocument=document)
             managed.append(ref(logical))
-        trust = allow_trust(getatt("ControllerRole", "Arn"), early and not private)
-        if early and not private:
+        needs_dns_tags = early and not private and phase != "Bootstrap"
+        trust = allow_trust(getatt("ControllerRole", "Arn"), needs_dns_tags)
+        if needs_dns_tags:
+            tagged_role_arns.append(getatt(role, "Arn"))
             trust["Condition"] = {"ForAllValues:StringEquals": {"aws:TagKeys": list(DNS_TAGS)}}
         resources[role] = resource("IAM::Role", ManagedPolicyArns=managed, AssumeRolePolicyDocument=policy([trust]))
     # Attach after role creation to avoid a cycle in the trust dependency graph.
     records = [{"Fn::Sub": [f"${{StateBucket.Arn}}/installations/${{Installation}}/controller-{name}.json",
                            {"Installation": installation}]} for name in (("launch", "certificate", "zone") if early else ("launch", "certificate"))]
     assume = [allow("sts:AssumeRole", role_arns)]
-    if early and not private:
-        assume.append(allow("sts:TagSession", role_arns, {"ForAllValues:StringEquals": {"aws:TagKeys": list(DNS_TAGS)}}))
+    if tagged_role_arns:
+        assume.append(allow("sts:TagSession", tagged_role_arns, {"ForAllValues:StringEquals": {"aws:TagKeys": list(DNS_TAGS)}}))
     resources["ControllerAssume"] = resource("IAM::Policy", PolicyName="AssumeFleetRoles", Roles=[ref("ControllerRole")],
                                             PolicyDocument=policy([*assume,
                                                 allow("logs:PutLogEvents", sub("arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ControllerAuditLog}:log-stream:controller")),
@@ -983,7 +1003,12 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         if not result["Conditions"]:
             del result["Conditions"]
         del result["Mappings"]["RuntimeTypes"]
-        result["Mappings"]["ControllerImages"] = {region: {"ImageId": pins["early_stack_regions"][region]["controller_ami"]} for region in regions}
+        result["Mappings"]["ControllerImages"] = {
+            region: {"ImageId": pins["early_stack_regions"][region]["controller_ami"],
+                     "ZoneId": pins["early_stack_regions"][region]["manager_zone_id"]} for region in regions
+        }
+        resources["ManagementSubnet"]["Properties"]["AvailabilityZoneId"] = {
+            "Fn::FindInMap": ["ControllerImages", ref("AWS::Region"), "ZoneId"]}
         result["Mappings"]["RegionalInstanceTypes"] = {region: {"Types": sorted(types)} for region, types in regions.items()}
         for output in {"RuntimeInstanceType", *CAPACITY_FIELDS}:
             result["Outputs"].pop(output, None)
@@ -1064,7 +1089,7 @@ def main():
     parser.add_argument("--test-gateway-ca", type=Path)
     parser.add_argument("--test-private-runtime-certificate", type=Path)
     parser.add_argument("--test-run")
-    parser.add_argument("--test-early-stack", action="store_true")
+    parser.add_argument("--test-early-stack", action="store_true", help="render an unpublished early qualification candidate")
     parser.add_argument("--publish-template", metavar="s3://BUCKET/KEY")
     args = parser.parse_args()
     ca = None
@@ -1075,8 +1100,8 @@ def main():
         if len(ca) > 16_384 or not re.fullmatch(rb"(?:-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*)+", ca):
             parser.error("use a PEM bundle containing only CA certificates")
     pins = json.loads(args.release_pins.read_bytes()) | {"module_commit": args.runtime_commit}
-    if args.test_early_stack and (not pins.get("early_stack") or not ca or args.publish_template):
-        parser.error("early-stack acceptance requires a separate gateway CA, origin and unpublished template")
+    if args.test_early_stack and (not pins.get("early_stack") or args.publish_template):
+        parser.error("early-stack qualification requires early-stack pins and an unpublished template")
     try:
         pins["release_signing_keys"] = release_signing_keys(args.release_signing_key)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -1121,7 +1146,7 @@ def main():
     try:
         qualified_regions = qualified_capacity(pins)
         if pins.get("early_stack") is True:
-            regional_capacity(pins, acceptance=args.test_early_stack)
+            regional_capacity(pins)
     except ValueError as error:
         parser.error(str(error))
     runtime_certificate = None
@@ -1160,7 +1185,13 @@ def main():
     pins["aws_transport"] = transport_operations(policies, backups)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate, cleanup_binary)
-    manifest = template(runtime_policies, pins, args.bundle_url, sha256(payload).hexdigest(), len(payload), args.test_origin,
+    bundle_sha256 = sha256(payload).hexdigest()
+    if pins.get("early_stack") and not args.test_early_stack:
+        try:
+            require_regional_setup_receipts(pins, bundle_sha256)
+        except ValueError as error:
+            parser.error(str(error))
+    manifest = template(runtime_policies, pins, args.bundle_url, bundle_sha256, len(payload), args.test_origin,
                         qualified_regions=qualified_regions)
     output = args.output_dir / "controller.json"
     output.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")

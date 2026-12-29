@@ -4,19 +4,20 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from aws_guard import GuardDenied
 from aws_transport import GuardedTransport
 from delete_provisioner import managed_dns_identity
 from early_stack import CAPACITY, REGIONS, CandidateError, active, enrollment_bytes, plan_candidate, scoped, select
-from fleet_diagnostics import account_types
+from fleet_diagnostics import NETWORK_QUOTAS, account_types, checks, network_quota
 from fleet_gate import deployment_for, write
-from render_provisioner import ACCOUNT, regional_capacity, template
+from render_provisioner import ACCOUNT, regional_capacity, require_regional_setup_receipts, template
 from test_provisioner import policy_fixture
 
 
 REGION = "us-east-2"
+MANAGEMENT_ZONES = {"us-east-2": "use2-az1", "us-east-1": "use1-az1", "us-west-2": "usw2-az1", "eu-west-1": "euw1-az1"}
 
 
 def pins():
@@ -24,8 +25,10 @@ def pins():
     return {
         "early_stack": True, "module_commit": "a" * 40,
         "deployment": {"instance_type": "c8i.2xlarge", "purchase": "on-demand", "runtime": {"commit": "b" * 40}},
+        "pilot_artifact": {"version": "v0.1.0-test", "sha256": "c" * 64},
         "runtime_amis": {region: "ami-123456789abcdef01" for region in REGIONS},
         "early_stack_regions": {region: {"controller_ami": "ami-123456789abcdef02",
+                                        "manager_zone_id": MANAGEMENT_ZONES[region],
                                         "instance_types": {kind: ["on-demand", "spot"] for kind in types}}
                                 for region in REGIONS},
         "instance_types": types,
@@ -39,13 +42,14 @@ def pins():
 class EarlyStackTests(unittest.TestCase):
     def setUp(self):
         self.pins = pins()
-        regional_capacity(self.pins, acceptance=True)
+        regional_capacity(self.pins)
         self.config = {
             "early_stack": {"hostname": "runtime.example.test", "managed_zone_id": "ZSTACK123",
                             "types": self.pins["regional_capacity"][REGION]},
             "aws_guard": {"instance_types": list(self.pins["instance_types"])},
             "stack_arn": "fixture",
             "profile_ref": "agent",
+            "starter_profile": {"profile_id": "agent", "label": "Agent", "resources": {}},
             "deployment": {"region": REGION, "account_id": ACCOUNT, "host_count": 1, "vpc_cidr": "10.40.0.0/16",
                            "build_digest": "sha256:" + "a" * 64},
         }
@@ -128,6 +132,23 @@ class EarlyStackTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             managed_dns_identity(values, outputs | {"ManagedRuntimeZoneId": "ZOTHER"}, tracked, "attempt")
 
+    def test_own_domain_record_can_change_only_before_the_deployment_is_bound(self):
+        endpoint = self.revision['endpoint'] | {'domain': 'sandbox.customer.test', 'publicZoneId': 'ZCUSTOMER123'}
+        deployment = deployment_for(self.revision | {'endpoint': endpoint}, self.config)['deployment']
+        old = {'id': None, 'existing_zone': 'ZOTHER', 'hostname': 'sandbox.earlier.test'}
+        with tempfile.TemporaryDirectory() as directory:
+            transport = GuardedTransport(scoped(self.config, deployment), Path(directory), 'apply', 'controller', 'session')
+            with (patch.object(transport, 'read_control', return_value=(old, 'etag')),
+                  patch.object(transport, 'write_control') as save):
+                transport.record_customer_zone()
+                save.assert_called_once_with('zone', {'id': None, 'existing_zone': 'ZCUSTOMER123',
+                                                      'hostname': 'sandbox.customer.test'}, 'etag')
+                save.reset_mock()
+                transport.config['early_active'] = True
+                with self.assertRaises(GuardDenied):
+                    transport.record_customer_zone()
+                save.assert_not_called()
+
     def test_catalog_uses_real_account_offerings_and_two_eligible_azs(self):
         aws = Mock(side_effect=[
             {"AvailabilityZones": [{"ZoneName": REGION + z} for z in ("d", "c", "e")]},
@@ -138,6 +159,48 @@ class EarlyStackTests(unittest.TestCase):
         catalog = account_types(Mock(aws=aws), self.config["early_stack"]["types"])
         self.assertEqual(list(catalog), ["c8i.2xlarge"])
         self.assertEqual(catalog["c8i.2xlarge"]["availability_zones"], [REGION + "c", REGION + "d"])
+
+    def test_plan_preflight_has_only_console_rows_and_checks_again_after_capabilities(self):
+        config = self.config | {"test_runtime_key_parameter": "/isolated/key"}
+        candidate = plan_candidate(self.revision["host"], {"mode": "private", "domain": self.config["early_stack"]["hostname"]})
+        candidate["availability_zones"] = [REGION + "a"]
+        advisory = [network_quota(resource, label, REGION, None, None, None, config["deployment"])
+                    for resource, label, _, _ in NETWORK_QUOTAS]
+        with (patch('fleet_diagnostics.early_cache', {}), patch('fleet_diagnostics.Gate') as gate,
+              patch('fleet_diagnostics.Host') as host, patch('fleet_diagnostics.state_backend', return_value=None),
+              patch('fleet_diagnostics.terraform', return_value=None) as terraform,
+              patch('fleet_diagnostics.approval_gate', return_value=None),
+              patch('fleet_diagnostics.trust', return_value=None), patch('fleet_diagnostics.vcpu_quota', return_value=None),
+              patch('fleet_diagnostics.regional_quotas', return_value=None) as generic_quota,
+              patch('fleet_diagnostics.network_checks', return_value=advisory)):
+            gate.return_value.current = None
+            gate.return_value.check_iam.return_value = host.return_value.check_offerings.return_value = None
+            host.return_value.aws.side_effect = [{"AvailabilityZones": []}, {"InstanceTypeOfferings": []}]
+            checks(config, {})
+            report = checks(config, {}, candidate)
+        self.assertTrue(report['ready'])
+        self.assertEqual(terraform.call_count, 2)
+        generic_quota.assert_called_once()
+        self.assertEqual({row['id'] for row in report['readiness']}, {
+            'iam_permissions', 'state_backend', 'terraform', 'approval_gate', 'trust', 'dns_delegation',
+            'az_availability', 'quota:c8i.2xlarge', 'quota:vpcs', 'quota:internet-gateways',
+            'quota:elastic-ips', 'quota:nat-gateways',
+        })
+
+    def test_failed_offerings_retry_distinguishes_an_empty_success(self):
+        with (patch('fleet_diagnostics.early_cache', {}), patch('fleet_diagnostics.Gate') as gate,
+              patch('fleet_diagnostics.Host') as host, patch('fleet_diagnostics.state_backend', return_value=None),
+              patch('fleet_diagnostics.terraform', return_value=None), patch('fleet_diagnostics.approval_gate', return_value=None),
+              patch('fleet_diagnostics.trust', return_value=None), patch('fleet_diagnostics.regional_quotas', return_value=None)):
+            gate.return_value.current = gate.return_value.check_iam.return_value = None
+            host.return_value.aws.side_effect = [TimeoutError(), {"AvailabilityZones": []}, {"InstanceTypeOfferings": []}]
+            failed, empty = checks(self.config, {}), checks(self.config, {})
+        for expected, report in ((False, failed), (True, empty)):
+            offerings = next(row for row in report['readiness'] if row['id'] == 'instance_type_offerings')
+            self.assertEqual(offerings['ok'], expected)
+            self.assertEqual(report['supported']['instance_types'], [])
+            self.assertEqual(report['supported']['size_in_plan']['types'], {})
+            self.assertEqual(report['supported']['size_in_plan']['region'], REGION)
 
     def test_regional_template_and_legacy_template(self):
         rendered = template(policy_fixture, self.pins, "https://example.test/bundle", "a" * 64, 1)
@@ -156,6 +219,7 @@ class EarlyStackTests(unittest.TestCase):
             self.assertNotIn(action, json.dumps(policy_resources))
         self.assertEqual(rendered["Outputs"]["RuntimeSelectionMode"]["Value"], "plan")
         for region in REGIONS:
+            self.assertEqual(rendered['Mappings']['ControllerImages'][region]['ZoneId'], MANAGEMENT_ZONES[region])
             self.assertEqual(rendered["Mappings"]["RegionalInstanceTypes"][region]["Types"],
                              sorted(self.pins["instance_types"]))
             self.assertEqual(rendered["Mappings"]["RuntimeImages"][region]["ImageId"], self.pins["runtime_amis"][region])
@@ -165,10 +229,27 @@ class EarlyStackTests(unittest.TestCase):
         self.assertIn("RuntimeInstanceType", legacy["Parameters"])
         self.assertIn("ManagedRuntimeZone", legacy["Resources"])
         self.assertNotIn("RuntimeSelectionMode", legacy["Outputs"])
+        self.assertNotIn('AvailabilityZoneId', legacy['Resources']['ManagementSubnet']['Properties'])
 
     def test_regional_metadata_alone_cannot_publish(self):
         with self.assertRaisesRegex(ValueError, "passing AWS setup"):
-            regional_capacity(self.pins)
+            require_regional_setup_receipts(self.pins, 'f' * 64)
+
+    def test_only_receipts_for_the_exact_controller_bundle_count(self):
+        self.pins['regional_setup_acceptance'] = [{
+            'region': region, 'runtime_ami': self.pins['runtime_amis'][region],
+            'controller_ami': self.pins['early_stack_regions'][region]['controller_ami'],
+            'runtime_commit': 'b' * 40, 'module_commit': 'a' * 40, 'template_mode': 'plan',
+            'pilot_version': 'v0.1.0-test', 'pilot_sha256': 'c' * 64, 'instance_type': 'c8i.2xlarge',
+            'manager_enrolled': True, 'passkey_approved': True, 'sandbox_verified': True, 'cleanup_verified': True,
+        } for region in REGIONS]
+        with self.assertRaisesRegex(ValueError, 'this controller bundle'):
+            require_regional_setup_receipts(self.pins, 'f' * 64)
+        for receipt in self.pins['regional_setup_acceptance']:
+            receipt['controller_bundle_sha256'] = 'e' * 64
+        require_regional_setup_receipts(self.pins, 'e' * 64)
+        with self.assertRaisesRegex(ValueError, 'this controller bundle'):
+            require_regional_setup_receipts(self.pins, 'f' * 64)
 
 
 if __name__ == "__main__":

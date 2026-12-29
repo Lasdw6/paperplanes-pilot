@@ -510,7 +510,27 @@ a release pins JSON document with these fields:
   pins, plus the profile revision and build digests. The stack supplies account,
   region, installation name, endpoint, state, zones, boundary and SSH public key.
 - `profile_ref` and `starter_profile` with the approved profile ID, label and
-  resource limits. Set `spot_ceiling_hourly_usd` for a Spot release.
+  resource limits. Set `spot_ceiling_hourly_usd` for a legacy Spot release.
+
+Early stacks pin a management AZ ID that offers `t3.small` in each region.
+The runtime AZs come from the account's live offerings. The On-Demand rate is
+the maximum compute rate for an early Spot plan. The manager checks the live
+Spot price in the selected AZs before applying. The Console setup offers
+On-Demand in this release.
+
+The controller can choose the hostname and public Route 53 zone for its DNS
+and ACM session tags after the customer approves a plan. IAM limits the tag
+keys. A principal with access to the controller role can supply tag values for
+another public zone and hostname in the same account. The manager's signed
+plan, zone ownership check and AWS request guard enforce the approved values.
+Bootstrap sessions do not use these tags.
+
+Each regional setup receipt includes `controller_bundle_sha256` for the
+controller bundle tested in AWS. To qualify a release, render a local early
+candidate with `--test-early-stack` using the release's bundle inputs. Record
+the exact checksum after launch, a verified sandbox and verified removal in
+each region. A bundle with test certificates or other test-only inputs has a
+separate checksum. Publication requires receipts matching the release bundle.
 
 The [capacity release pins example](release-pins.capacity.example.json) is
 an overlay for the last reviewed release pins. Its Pilot archive fields are

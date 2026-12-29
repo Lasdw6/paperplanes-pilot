@@ -3,13 +3,14 @@
   "hardware_test_ami": "ami-064e9f551eeaee19a",
   "runtime_amis": {
     "us-east-2": "ami-064e9f551eeaee19a",
-    "us-east-1": "ami-0effa751368f23f99",
-    "us-west-2": "ami-05fbeb7d7a1df9950",
-    "eu-west-1": "ami-046d081cf9eca0463"
+    "us-east-1": "ami-0a084a1652a5603a3",
+    "us-west-2": "ami-07c8d811e6ed3823c",
+    "eu-west-1": "ami-079351fe31fba7f26"
   },
   "early_stack_regions": {
     "us-east-2": {
       "controller_ami": "ami-0f96abf95aafa8434",
+      "manager_zone_id": "use2-az1",
       "instance_types": {
         "c8i.2xlarge": [
           "on-demand",
@@ -51,6 +52,7 @@
     },
     "us-east-1": {
       "controller_ami": "ami-03bb220679d2049ac",
+      "manager_zone_id": "use1-az1",
       "instance_types": {
         "c8i.2xlarge": [
           "on-demand",
@@ -92,6 +94,7 @@
     },
     "us-west-2": {
       "controller_ami": "ami-013b861a9a786347f",
+      "manager_zone_id": "usw2-az1",
       "instance_types": {
         "c8i.2xlarge": [
           "on-demand",
@@ -133,6 +136,7 @@
     },
     "eu-west-1": {
       "controller_ami": "ami-01552ab9e4036d558",
+      "manager_zone_id": "euw1-az1",
       "instance_types": {
         "c8i.2xlarge": [
           "on-demand",

@@ -133,7 +133,12 @@ class Host:
             self.check_public_zone()
         with ThreadPoolExecutor(max_workers=2) as checks:
             offerings = checks.submit(self.check_offerings)
-            quota = checks.submit(self.check_quota)
+            if self.gate.get("early_stack"):
+                from fleet_diagnostics import vcpu_quota
+
+                quota = checks.submit(vcpu_quota, self)
+            else:
+                quota = checks.submit(self.check_quota)
             self.trust()
             offerings.result()
             quota.result()

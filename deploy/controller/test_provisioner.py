@@ -1010,6 +1010,30 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual(transport.dispatch.call_args.args[3]["x-amz-target"],
                          "ServiceQuotasV20190624.GetServiceQuota")
 
+    def test_vcpu_quota_retries_throttling_without_hiding_confirmed_capacity(self):
+        from fleet_diagnostics import vcpu_quota
+        from fleet_host import VcpuQuotaExceeded
+
+        host = Mock(gate={"aws_transport": True}, config={"profile": "host"})
+        transport = host.audit_guard.transport.return_value
+
+        def compare(read_quota):
+            available = read_quota("L-1216C47A")
+            if available < 8:
+                raise VcpuQuotaExceeded(8, available)
+            return available
+
+        host.check_quota.side_effect = compare
+        throttled = (400, {}, b'{"__type":"ThrottlingException"}')
+        with patch('fleet_diagnostics.time.sleep') as backoff:
+            transport.dispatch.side_effect = [throttled, throttled]
+            self.assertIn('throttled', vcpu_quota(host))
+            backoff.assert_called_once()
+            transport.dispatch.side_effect = [throttled, (200, {}, b'{"Quota":{"Value":4}}')]
+            with self.assertRaises(VcpuQuotaExceeded):
+                vcpu_quota(host)
+        self.assertEqual(transport.dispatch.call_count, 4)
+
     def test_enrollment_retries_in_place_while_the_stack_is_pending(self):
         config = {"origin": "https://example.test"}
         csr = b"existing CSR"

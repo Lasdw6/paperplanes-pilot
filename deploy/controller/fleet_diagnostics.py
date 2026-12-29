@@ -113,14 +113,22 @@ def candidate_for(deployment):
 
 def account_types(host, qualified, *, private=False):
     available = host.aws("ec2", "describe-availability-zones", "--filters", "Name=state,Values=available")
-    zones = {row["ZoneName"] for row in available["AvailabilityZones"] if row.get("ZoneType", "availability-zone") == "availability-zone"}
+    rows = available["AvailabilityZones"]
+    if not isinstance(rows, list) or any(not isinstance(row.get("ZoneName"), str) for row in rows):
+        raise ValueError("AWS returned invalid availability zones")
+    zones = {row["ZoneName"] for row in rows if row.get("ZoneType", "availability-zone") == "availability-zone"}
     if not qualified:
         return {}
     offers = host.aws("ec2", "describe-instance-type-offerings", "--location-type", "availability-zone",
                       "--filters", "Name=instance-type,Values=" + ",".join(sorted(qualified)))
+    offerings = offers["InstanceTypeOfferings"]
+    if (offers.get("NextToken") or not isinstance(offerings, list)
+            or any(not isinstance(row.get("InstanceType"), str) or not isinstance(row.get("Location"), str)
+                   for row in offerings)):
+        raise ValueError("AWS returned invalid or incomplete server offerings")
     result = {}
     for kind, row in sorted(qualified.items()):
-        selected = sorted({entry["Location"] for entry in offers["InstanceTypeOfferings"]
+        selected = sorted({entry["Location"] for entry in offerings
                            if entry["InstanceType"] == kind and entry["Location"] in zones})[:2]
         if len(selected) >= (1 if private else 2):
             result[kind] = row | {"availability_zones": selected}
@@ -136,9 +144,17 @@ def early_candidate_failure(code, detail):
 
 def regional_quotas(host):
     transport = network_transport(host)
+    throttled = False
     for _, _, service, code in NETWORK_QUOTAS:
-        if service_quota_limit(transport, service, code, allow_default=True)[0] <= 0:
+        try:
+            limit, _ = service_quota_limit(transport, service, code, allow_default=True)
+        except QuotaThrottled:
+            throttled = True
+            continue
+        if limit <= 0:
             raise ValueError("a regional networking quota is unavailable")
+    if throttled:
+        return "AWS throttled a regional networking quota check after retrying. AWS still enforces its quotas."
 
 
 def terraform():
@@ -365,16 +381,28 @@ def network_transport(host):
     return host.audit_guard.transport(host.config["profile"])
 
 
+class QuotaThrottled(ValueError):
+    pass
+
+
 def service_quota_limit(transport, service, code, *, allow_default=True):
     payload = encoded({"ServiceCode": service, "QuotaCode": code}).encode()
     operations = ("GetServiceQuota", "GetAWSDefaultServiceQuota") if allow_default else ("GetServiceQuota",)
     for operation in operations:
-        status, headers, body = network_request(transport, "servicequotas", operation, "POST", "/", {
-            "content-type": "application/x-amz-json-1.1",
-            "x-amz-target": "ServiceQuotasV20190624." + operation,
-        }, payload)
+        for attempt in range(2):
+            status, headers, body = network_request(transport, "servicequotas", operation, "POST", "/", {
+                "content-type": "application/x-amz-json-1.1",
+                "x-amz-target": "ServiceQuotasV20190624." + operation,
+            }, payload)
+            error = aws_error_code("servicequotas", headers, body) if status != 200 else None
+            if status != 429 and error not in {"Throttling", "ThrottlingException", "TooManyRequestsException",
+                                               "RequestLimitExceeded"}:
+                break
+            if attempt or remaining_request_time() <= 0.2:
+                raise QuotaThrottled("AWS throttled the quota lookup")
+            time.sleep(0.15)
         applied = operation == "GetServiceQuota"
-        if applied and status != 200 and aws_error_code("servicequotas", headers, body) == "NoSuchResourceException":
+        if applied and error == "NoSuchResourceException":
             continue
         if status != 200:
             raise ValueError("quota lookup failed")
@@ -409,7 +437,10 @@ def vcpu_quota(host, *, capabilities=False):
     if not host.gate.get("aws_transport"):
         return host.check_quota(**options)
     transport = network_transport(host)
-    return host.check_quota(lambda code: service_quota_limit(transport, "ec2", code, allow_default=False)[0], **options)
+    try:
+        return host.check_quota(lambda code: service_quota_limit(transport, "ec2", code, allow_default=False)[0], **options)
+    except QuotaThrottled:
+        return "AWS throttled the EC2 vCPU quota check after retrying. AWS still enforces its quotas."
 
 
 def network_state_request(transport, deployment, method, *, list_lock=False):
@@ -605,7 +636,7 @@ def checks(config, host_config, candidate=None, *, deadline=None):
     if kind and (not early or candidate is not None):
         pending.append(("quota:" + kind, lambda: vcpu_quota(make_host(), capabilities=candidate is None),
                         "EC2 regional vCPU quota", "Request the required EC2 quota or free capacity."))
-    if early:
+    if early and candidate is None:
         pending.append(("regional_quotas", lambda: regional_quotas(make_host()), "AWS regional quotas",
                         "Review the regional networking quotas for this account."))
     endpoint = config["deployment"].get("endpoint", {})
@@ -641,7 +672,7 @@ def checks(config, host_config, candidate=None, *, deadline=None):
         fleet_types = diagnostics_pool.submit(within_deadline, deadline,
             lambda: account_types(make_host(), early["types"], private=bool(config.get("test_runtime_key_parameter"))))
     cached = {}
-    if early:
+    if early and candidate is None:
         with early_cache_lock:
             at, base_rows = early_cache.get(config["stack_arn"], (0, {}))
             if time.monotonic() < at + EARLY_CACHE_TTL:
@@ -660,7 +691,7 @@ def checks(config, host_config, candidate=None, *, deadline=None):
             readiness.append({"id": check_id, "ok": False, "detail": detail + " check timed out", "remediation": remediation})
         else:
             readiness.append(future.result())
-    if early and not cached:
+    if early and candidate is None and not cached:
         base_rows = {row["id"]: row for row in readiness if row["id"] in EARLY_BASE_CHECKS}
         if base_rows.keys() == EARLY_BASE_CHECKS and all(row["ok"] for row in base_rows.values()):
             with early_cache_lock:
@@ -680,6 +711,13 @@ def checks(config, host_config, candidate=None, *, deadline=None):
             detail = f"{last['action']}: {last['message']}" if last.get("action") else last["message"]
             readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": detail,
                               "remediation": "Review the stack limits and the customer CloudWatch audit log."})
+    if (early and candidate is None and gate.current
+            and gate.current.get("phase") in {"quarantined", "recovery_required"}):
+        operation = STATE / "private" / gate.current["operation_id"]
+        if (operation / "dispatch.json").exists() and not (operation / "apply-complete.json").exists():
+            readiness.append({"id": "runtime_launch", "ok": False,
+                              "detail": "AWS did not finish launching the approved server.",
+                              "remediation": "Check what AWS created before retrying. The manager keeps the approved size and settings."})
     if candidate is None and gate.current and gate.current.get("phase") == "recovery_required":
         retry = STATE / "private" / gate.current["operation_id"] / "verify-empty-retry.json"
         try:
@@ -698,7 +736,12 @@ def checks(config, host_config, candidate=None, *, deadline=None):
                 **({"candidate_error": error} if error else {})}
     regional_types = None
     if early:
-        regional_types = (fleet_types.result() if fleet_types not in overdue and fleet_types.exception() is None else {})
+        available = fleet_types not in overdue and fleet_types.exception() is None
+        regional_types = fleet_types.result() if available else {}
+        readiness.append({"id": "instance_type_offerings", "ok": available,
+                          "detail": "AWS server size availability checked" if available else
+                          "AWS server size availability is temporarily unavailable",
+                          "remediation": None if available else "Retry the AWS server size check."})
     result = {"readiness": readiness, "supported": supported(config, regional_types)}
     report = zone.result() if zone and zone not in overdue and zone.exception() is None else None
     if report is not None:

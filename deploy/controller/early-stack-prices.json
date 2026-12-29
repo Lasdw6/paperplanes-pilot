@@ -4,31 +4,40 @@
     "us-east-2": {
       "instances": {
         "c8i.2xlarge": {
-          "on_demand": "0.37484"
+          "on_demand": "0.37484",
+          "spot": "0.37484"
         },
         "c8i.4xlarge": {
-          "on_demand": "0.74968"
+          "on_demand": "0.74968",
+          "spot": "0.74968"
         },
         "c8i.8xlarge": {
-          "on_demand": "1.49936"
+          "on_demand": "1.49936",
+          "spot": "1.49936"
         },
         "m8i.2xlarge": {
-          "on_demand": "0.42336"
+          "on_demand": "0.42336",
+          "spot": "0.42336"
         },
         "m8i.4xlarge": {
-          "on_demand": "0.84672"
+          "on_demand": "0.84672",
+          "spot": "0.84672"
         },
         "m8i.8xlarge": {
-          "on_demand": "1.69344"
+          "on_demand": "1.69344",
+          "spot": "1.69344"
         },
         "r8i.2xlarge": {
-          "on_demand": "0.55568"
+          "on_demand": "0.55568",
+          "spot": "0.55568"
         },
         "r8i.4xlarge": {
-          "on_demand": "1.11136"
+          "on_demand": "1.11136",
+          "spot": "1.11136"
         },
         "r8i.8xlarge": {
-          "on_demand": "2.22272"
+          "on_demand": "2.22272",
+          "spot": "2.22272"
         },
         "t3.small": {
           "on_demand": "0.0208"
@@ -45,31 +54,40 @@
     "us-east-1": {
       "instances": {
         "c8i.2xlarge": {
-          "on_demand": "0.37484"
+          "on_demand": "0.37484",
+          "spot": "0.37484"
         },
         "c8i.4xlarge": {
-          "on_demand": "0.74968"
+          "on_demand": "0.74968",
+          "spot": "0.74968"
         },
         "c8i.8xlarge": {
-          "on_demand": "1.49936"
+          "on_demand": "1.49936",
+          "spot": "1.49936"
         },
         "m8i.2xlarge": {
-          "on_demand": "0.42336"
+          "on_demand": "0.42336",
+          "spot": "0.42336"
         },
         "m8i.4xlarge": {
-          "on_demand": "0.84672"
+          "on_demand": "0.84672",
+          "spot": "0.84672"
         },
         "m8i.8xlarge": {
-          "on_demand": "1.69344"
+          "on_demand": "1.69344",
+          "spot": "1.69344"
         },
         "r8i.2xlarge": {
-          "on_demand": "0.55568"
+          "on_demand": "0.55568",
+          "spot": "0.55568"
         },
         "r8i.4xlarge": {
-          "on_demand": "1.11136"
+          "on_demand": "1.11136",
+          "spot": "1.11136"
         },
         "r8i.8xlarge": {
-          "on_demand": "2.22272"
+          "on_demand": "2.22272",
+          "spot": "2.22272"
         },
         "t3.small": {
           "on_demand": "0.0208"
@@ -86,31 +104,40 @@
     "us-west-2": {
       "instances": {
         "c8i.2xlarge": {
-          "on_demand": "0.37484"
+          "on_demand": "0.37484",
+          "spot": "0.37484"
         },
         "c8i.4xlarge": {
-          "on_demand": "0.74968"
+          "on_demand": "0.74968",
+          "spot": "0.74968"
         },
         "c8i.8xlarge": {
-          "on_demand": "1.49936"
+          "on_demand": "1.49936",
+          "spot": "1.49936"
         },
         "m8i.2xlarge": {
-          "on_demand": "0.42336"
+          "on_demand": "0.42336",
+          "spot": "0.42336"
         },
         "m8i.4xlarge": {
-          "on_demand": "0.84672"
+          "on_demand": "0.84672",
+          "spot": "0.84672"
         },
         "m8i.8xlarge": {
-          "on_demand": "1.69344"
+          "on_demand": "1.69344",
+          "spot": "1.69344"
         },
         "r8i.2xlarge": {
-          "on_demand": "0.55568"
+          "on_demand": "0.55568",
+          "spot": "0.55568"
         },
         "r8i.4xlarge": {
-          "on_demand": "1.11136"
+          "on_demand": "1.11136",
+          "spot": "1.11136"
         },
         "r8i.8xlarge": {
-          "on_demand": "2.22272"
+          "on_demand": "2.22272",
+          "spot": "2.22272"
         },
         "t3.small": {
           "on_demand": "0.0208"
@@ -127,31 +154,40 @@
     "eu-west-1": {
       "instances": {
         "c8i.2xlarge": {
-          "on_demand": "0.4022"
+          "on_demand": "0.4022",
+          "spot": "0.4022"
         },
         "c8i.4xlarge": {
-          "on_demand": "0.8044"
+          "on_demand": "0.8044",
+          "spot": "0.8044"
         },
         "c8i.8xlarge": {
-          "on_demand": "1.6088"
+          "on_demand": "1.6088",
+          "spot": "1.6088"
         },
         "m8i.2xlarge": {
-          "on_demand": "0.47188"
+          "on_demand": "0.47188",
+          "spot": "0.47188"
         },
         "m8i.4xlarge": {
-          "on_demand": "0.94376"
+          "on_demand": "0.94376",
+          "spot": "0.94376"
         },
         "m8i.8xlarge": {
-          "on_demand": "1.88752"
+          "on_demand": "1.88752",
+          "spot": "1.88752"
         },
         "r8i.2xlarge": {
-          "on_demand": "0.6218"
+          "on_demand": "0.6218",
+          "spot": "0.6218"
         },
         "r8i.4xlarge": {
-          "on_demand": "1.2436"
+          "on_demand": "1.2436",
+          "spot": "1.2436"
         },
         "r8i.8xlarge": {
-          "on_demand": "2.4872"
+          "on_demand": "2.4872",
+          "spot": "2.4872"
         },
         "t3.small": {
           "on_demand": "0.0228"

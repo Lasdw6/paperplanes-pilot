@@ -15,6 +15,7 @@ import time
 
 from aws_guard import AwsGuard, GuardDenied
 from backup_cleanup_review import ApprovalClockSkew, ApprovalExpired, Review, private_directory, review_lock, review_report
+from early_stack import active
 from fleet_gate import STATE, internet_apply_source, read, write
 from fleet_host import Host, protected
 from guided_backup import PREFIX, RETENTION_DAYS
@@ -544,7 +545,7 @@ def remove_stale_scratch(root, *, stages=False):
 
 
 def main(*, review_only=False):
-    gate = json.loads(protected("/etc/pilot/fleet-gate.json"))
+    gate = active(json.loads(protected("/etc/pilot/fleet-gate.json")), STATE / "private")
     settings = gate.get("backup_cleanup")
     if not settings:
         return

@@ -1169,12 +1169,13 @@ class Gate:
                 raise ValueError("approval expired during verification")
             if action == "teardown" and not original:
                 write(operation / "original-teardown.json", exact)
+            if early:
+                self.aws_transport(env).record_customer_zone()
             if not resuming:
                 write(fence, digest(exact))
             if early:
                 from early_stack import ACTIVE
 
-                self.aws_transport(env).record_customer_zone()
                 write(self.private / ACTIVE, self.config["deployment"])
                 self.config["early_active"] = True
             self.emit(frame, "destroying" if action == "teardown" else "applying")

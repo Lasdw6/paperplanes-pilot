@@ -295,8 +295,7 @@ class GuardedTransport:
         self.session = session
         self.upstream = upstream
         self.credential_source = credential_source
-        self.credentials = None
-        self.credential_tags = None
+        self.credentials_by_tags = {}
         self.lock = threading.Lock()
         self.launch_approval = launch_approval
         self.ssm_session = None
@@ -362,13 +361,16 @@ class GuardedTransport:
         return {key: caller.findtext("{*}" + key, "") for key in ("Account", "Arn")}
 
     def role_credentials(self, tags=None):
+        tag_set = tuple(sorted((tags or {}).items()))
         wait = request_deadline.get() is not None
         if not self.lock.acquire(timeout=remaining_request_time() if wait else -1):
             raise TimeoutError("guarded AWS credential lock deadline elapsed")
         try:
-            if (self.credentials is not None and self.credential_tags == tags
-                    and self.credentials["Expiration"] > datetime.datetime.now(datetime.timezone.utc)):
-                return self.credentials
+            now = datetime.datetime.now(datetime.timezone.utc)
+            self.credentials_by_tags = {key: value for key, value in self.credentials_by_tags.items()
+                                        if value["Expiration"] > now}
+            if tag_set in self.credentials_by_tags:
+                return self.credentials_by_tags[tag_set]
             role = self.config["authority"][self.phase]["role_arn"]
             account = self.deployment["account_id"]
             if not re.fullmatch(rf"arn:aws:iam::{account}:role/[\w+=,.@/-]{{1,128}}", role):
@@ -376,7 +378,7 @@ class GuardedTransport:
             if not re.fullmatch(r"[\w+=,.@-]{2,64}", self.session):
                 raise GuardDenied("role", "Invalid runner session name.")
             request = {"Action": "AssumeRole", "Version": "2011-06-15", "RoleArn": role, "RoleSessionName": self.session}
-            for index, (key, value) in enumerate((tags or {}).items(), 1):
+            for index, (key, value) in enumerate(tag_set, 1):
                 request.update({f"Tags.member.{index}.Key": key, f"Tags.member.{index}.Value": value})
             body = urlencode(request).encode()
             response = self.forward("sts", "AssumeRole", self.credential_source(), "POST", "/",
@@ -384,12 +386,12 @@ class GuardedTransport:
             if response[0] != 200:
                 raise GuardDenied("role", "AWS did not issue the scoped controller session.")
             root = ElementTree.fromstring(response[2])
-            credentials = next(element for element in root.iter() if element.tag.endswith("}Credentials"))
-            self.credentials = {element.tag.split("}")[-1]: element.text for element in credentials}
-            self.credentials["Expiration"] = (datetime.datetime.fromisoformat(self.credentials["Expiration"])
-                                               - datetime.timedelta(minutes=2))
-            self.credential_tags = tags
-            return self.credentials
+            element = next(item for item in root.iter() if item.tag.endswith("}Credentials"))
+            credentials = {item.tag.split("}")[-1]: item.text for item in element}
+            credentials["Expiration"] = (datetime.datetime.fromisoformat(credentials["Expiration"])
+                                         - datetime.timedelta(minutes=2))
+            self.credentials_by_tags[tag_set] = credentials
+            return credentials
         finally:
             self.lock.release()
 
@@ -572,9 +574,14 @@ class GuardedTransport:
             return
         current, etag = self.read_control("zone")
         reviewed = {"id": None, "existing_zone": endpoint["public_zone_id"], "hostname": endpoint["hostname"]}
-        if current == {"id": None}:
+        if current == reviewed:
+            return
+        # A failed write before the apply fence must not reserve a customer zone forever.
+        previous_selection = (isinstance(current, dict) and current.keys() == reviewed.keys()
+                              and current["id"] is None and not self.config.get("early_active"))
+        if current == {"id": None} or previous_selection:
             self.write_control("zone", reviewed, etag)
-        elif current != reviewed:
+        else:
             raise GuardDenied("resource", "The existing hosted zone differs from the approved deployment.")
 
     def dns_tags(self):
