@@ -1141,6 +1141,35 @@ class ProvisionerTests(unittest.TestCase):
         over_limit.assert_called_once()
         self.assertFalse(live)
 
+    def test_capacity_cleanup_retries_only_busy_deletions(self):
+        import capacity_workload
+
+        busy = capacity_workload.UnexpectedStatus("DELETE", "/v0/sandboxes/test", 503, 204, "lifecycle_busy", {})
+        denied = capacity_workload.UnexpectedStatus("DELETE", "/v0/sandboxes/test", 403, 204, "denied", {})
+        with patch.object(capacity_workload, "call", side_effect=[busy, None, denied]) as request, patch.object(
+            capacity_workload.time, "sleep",
+        ) as sleep:
+            capacity_workload.delete("test", "token")
+            with self.assertRaises(capacity_workload.UnexpectedStatus):
+                capacity_workload.delete("test", "token")
+        self.assertEqual(request.call_count, 3)
+        sleep.assert_called_once_with(0.2)
+
+    def test_capacity_latency_counts_only_traced_warm_spare_adoptions(self):
+        import capacity_workload
+
+        guests = [f"00000000-0000-0000-0000-{index:012x}" for index in range(24)]
+        journal = "\n".join(f'sandbox={guest} phase="warm_pool_adopt"' for guest in guests[:22])
+        responses = [entry for guest in guests for entry in ({"id": guest}, None)]
+        with patch.object(capacity_workload, "call", side_effect=responses), patch.object(
+            capacity_workload.subprocess, "check_output", return_value=journal,
+        ), patch.object(capacity_workload.time, "sleep"), patch.object(
+            capacity_workload.time, "perf_counter", side_effect=[index / 1000 for index in range(48)],
+        ):
+            result = capacity_workload.benchmark({"operate": "test", "admin": "test"}, "agent", "warm_pool_adopt")
+        self.assertEqual((result["samples"], result["attempts"]), (22, 24))
+        self.assertEqual((result["median_ms"], result["p95_ms"]), (1, 1))
+
     def test_capacity_cleanup_waits_for_the_tagged_spot_request_to_close(self):
         from capacity_acceptance import attest_cleanup
 

@@ -592,10 +592,10 @@ the exact Terraform module commit used by the manager. The host checks that
 the pinned module configures XFS with reflink, then verifies those features
 on the mounted test volume.
 
-Run the nine-size C8i, M8i and R8i sweep after the runtime with the burst
-admission fix is available. This command runs one host at a time, does both
-workloads on each host, and checks the combined cost ceiling before creating
-anything. Use a new directory for the receipts.
+The nine-size C8i, M8i and R8i sweep runs both workloads on each host and
+checks the combined cost ceiling before it creates anything. It runs up to
+three independent hosts when quotas allow, with AWS CLI calls serialized
+through the shared lock. Use a new directory for the receipts.
 
 ```powershell
 python deploy/controller/capacity_acceptance.py --sweep `
@@ -603,11 +603,13 @@ python deploy/controller/capacity_acceptance.py --sweep `
   --runtime-tag $RuntimeTag --runtime-commit $RuntimeCommit `
   --runtime-checksums-sha256 $RuntimeChecksumsSha256 `
   --terraform-module-commit $TerraformModuleCommit `
-  --purchase spot --budget-usd 8 --evidence ohio-capacity
+  --purchase spot --parallel 3 --budget-usd 8 --evidence ohio-capacity
 ```
 
-For one candidate, replace `--sweep` with the instance type and `--both`, and
-pass a new JSON file to `--evidence`.
+For one candidate, replace `--sweep` with the instance type and `--both`,
+omit `--parallel`, and pass a new JSON file to `--evidence`. To rerun part of the sweep, supply
+`--only` once per size and use the remaining budget. Add `--probe-xlarge`
+to include the smaller C8i as a diagnostic.
 
 Use Spot where capacity allows it. A successful Spot or On-Demand run qualifies
 the hardware for either purchase option and records the option used.
@@ -620,8 +622,15 @@ including refusal of one request beyond the limit. The instance
 terminates itself after 18 minutes. The runner deletes the stack on exit and
 uses AWS describe calls to check for remaining resources. The cost estimate
 includes the bounded compute, gp3 and IPv4 charges and an allowance for data.
-The sweep stops on the first failure and keeps the earlier receipts.
-Single-workload runs help diagnose admission failures. [Runtime admission results](CAPACITY-ADMISSION.md)
+The runner records workload failures and continues with the other sizes.
+If Spot capacity is unavailable, it tries other zones and then On-Demand
+when the remaining budget covers another attempt. Use the receipts to
+check teardown and the accompanying guest logs to diagnose failed workloads.
+Warm latency samples require a runtime trace for adoption from the warm
+pool. Cold samples use the same profile resources with cold startup and
+require a Firecracker boot trace. The burst duration runs from the start
+of the simultaneous requests to the last create response.
+[Runtime admission results](CAPACITY-ADMISSION.md)
 
 Each size in a new template, including the two existing C8i sizes, requires
 hardware-scaled release pins and a passing qualification receipt. Put each

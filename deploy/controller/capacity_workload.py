@@ -14,6 +14,12 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 
+class UnexpectedStatus(RuntimeError):
+    def __init__(self, method, route, status, expected, code, detail):
+        self.status, self.code = status, code
+        super().__init__(f"{method} {route} returned {status}, expected {expected} ({code} {json.dumps(detail)})")
+
+
 def call(method, route, token, status, payload=None, binary=False):
     headers = {"Authorization": "Bearer " + token}
     if payload is not None:
@@ -34,9 +40,18 @@ def call(method, route, token, status, payload=None, binary=False):
             if not isinstance(detail, dict):
                 detail = {}
             capacity = {key: detail[key] for key in ("scope", "limit", "current", "resource") if key in detail}
-            raise RuntimeError(f"{method} {route} returned {response.code}, expected {status} "
-                               f"({error.get('code', 'no error code')} {json.dumps(capacity)})")
+            raise UnexpectedStatus(method, route, response.code, status, error.get("code", "no error code"), capacity)
         return body
+
+
+def delete(sandbox, admin):
+    for attempt in range(10):
+        try:
+            return call("DELETE", "/v0/sandboxes/" + sandbox, admin, 204)
+        except UnexpectedStatus as error:
+            if (error.status, error.code) != (503, "lifecycle_busy") or attempt == 9:
+                raise
+            time.sleep(0.2)
 
 
 def exercise(limit, tokens, *, burst=False, timings=None):
@@ -63,9 +78,6 @@ def exercise(limit, tokens, *, burst=False, timings=None):
         call("PUT", path, operate, 204, content, binary=True)
         if call("GET", path, operate, 200) != content:
             raise RuntimeError("sandbox file round trip failed")
-
-    def delete(sandbox):
-        call("DELETE", "/v0/sandboxes/" + sandbox, admin, 204)
 
     with ThreadPoolExecutor(max_workers=limit if burst else min(limit, 8)) as tasks:
         try:
@@ -97,7 +109,8 @@ def exercise(limit, tokens, *, burst=False, timings=None):
             list(tasks.map(verify, guests))
         finally:
             remaining = call("GET", "/v0/sandboxes", admin, 200)["items"]
-            list(tasks.map(delete, (guest["id"] for guest in remaining)))
+            with ThreadPoolExecutor(max_workers=min(limit, 8)) as cleanup:
+                list(cleanup.map(lambda guest: delete(guest["id"], admin), remaining))
             for _ in range(30):
                 if not call("GET", "/v0/sandboxes", admin, 200)["items"]:
                     break
@@ -114,7 +127,7 @@ def benchmark(tokens, profile, phase):
         started = time.perf_counter()
         guest = call("POST", "/v0/sandboxes", operate, 201, {"profile_id": profile})["id"]
         samples[guest] = round((time.perf_counter() - started) * 1000, 3)
-        call("DELETE", "/v0/sandboxes/" + guest, admin, 204)
+        delete(guest, admin)
         if profile == "agent":
             time.sleep(0.75)
 

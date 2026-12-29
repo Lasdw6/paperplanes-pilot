@@ -216,7 +216,7 @@ def console_result(aws, instance, deadline, guest_log):
             return json.loads(match[1])
         failure = re.search(r"PAPERPLANES_CAPACITY_FAILED ([a-z]+:[0-9]+)", output)
         if failure:
-            errors = re.findall(r"RuntimeError: ([^\r\n]{1,200})", output[:failure.start()])
+            errors = re.findall(r"(?:RuntimeError|UnexpectedStatus): ([^\r\n]{1,200})", output[:failure.start()])
             detail = f" ({errors[-1]})" if errors else ""
             progress = ", ".join(re.findall(r"PAPERPLANES_CAPACITY_PROGRESS ([a-z]+=\d+)", output))
             raise RuntimeError(f"guest bootstrap or sandbox workload failed at {failure[1]}{detail}"
@@ -368,6 +368,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("instance_type", nargs="?", metavar="INSTANCE_TYPE")
     parser.add_argument("--sweep", action="store_true", help="qualify all nine C8i, M8i and R8i 2xlarge through 8xlarge sizes")
+    parser.add_argument("--only", action="append", choices=SWEEP_TYPES, help="limit a sweep to a selected size; repeat for retries")
     parser.add_argument("--probe-xlarge", action="store_true", help="also test c8i.xlarge without offering it")
     parser.add_argument("--parallel", type=int, choices=(1, 2, 3), default=1, help="concurrent sweep hosts, subject to AWS quotas")
     parser.add_argument("--account", required=True, help="approved AWS account used with pprplanes")
@@ -394,12 +395,12 @@ def main():
             parser.error(f"invalid {key}")
     if args.sweep and (args.instance_type or args.mode == "burst"):
         parser.error("--sweep runs both workloads and takes no instance type")
-    if not args.sweep and (args.probe_xlarge or args.parallel != 1):
-        parser.error("--probe-xlarge and --parallel require --sweep")
+    if not args.sweep and (args.only or args.probe_xlarge or args.parallel != 1):
+        parser.error("--only, --probe-xlarge and --parallel require --sweep")
     if not args.sweep and args.instance_type not in CATALOG:
         parser.error("choose a candidate instance type or specify --sweep")
     args.mode = "sequential_and_burst" if args.sweep else (args.mode or "sequential")
-    types = SWEEP_TYPES if args.sweep else (args.instance_type,)
+    types = tuple(dict.fromkeys(args.only or SWEEP_TYPES)) if args.sweep else (args.instance_type,)
     if args.probe_xlarge:
         types += ("c8i.xlarge",)
     costs = {kind: maximum_cost(CATALOG[kind]) for kind in types}
