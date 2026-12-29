@@ -1687,7 +1687,11 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual(ssm_document["parameters"]["Operation"]["allowedValues"], ["Bootstrap", "HostKey"])
         launch = result["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
         self.assertNotIn("IamInstanceProfile", launch)
-        self.assertEqual(result["Controller"]["Properties"]["IamInstanceProfile"], {"Ref": "ControllerProfile"})
+        profile_name = {"Fn::Sub": "${AWS::StackName}-profile"}
+        self.assertEqual(result["ControllerProfile"]["Properties"]["InstanceProfileName"], profile_name)
+        self.assertEqual(result["Controller"]["Properties"]["IamInstanceProfile"], profile_name)
+        self.assertNotIn("ControllerProfile", result["Controller"]["DependsOn"])
+        self.assertIn("ControllerAssume", result["Controller"]["DependsOn"])
         self.assertEqual(result["ControllerProfile"]["Properties"]["Roles"], [{"Ref": "ControllerRole"}])
         tags = {spec["ResourceType"]: {tag["Key"]: tag["Value"] for tag in spec["Tags"]}
                 for spec in launch["TagSpecifications"]}

@@ -552,6 +552,12 @@ version for `PPR_AWS_SETUP_ONE_STACK_TEMPLATE_URL`. The revision identifier
 stays `pilot-controller-v2`. Existing attempts keep their original template
 URLs and parameters.
 
+New v2 instances use the stack-owned profile's deterministic name. EC2 can
+start after the controller policy attachment while Standard CloudFormation
+finishes stabilizing the profile. The verified bundle starts Terraform
+preparation during package installation, including the provider lockfile
+check. Console enrollment continues to require a completed stack.
+
 ### AWS runtime size qualification
 
 The [candidate catalog](runtime-capacity-candidates.json) covers 15 sizes,
@@ -583,7 +589,7 @@ terminates itself after 18 minutes. The runner deletes the stack on exit and
 uses AWS describe calls to check for remaining resources. The cost estimate
 includes the bounded compute, gp3 and IPv4 charges and an allowance for data.
 Record the total budget across runs. Use `--burst` to test concurrent sandbox
-admission under the same host and profile limits.
+admission under the same host and profile limits. [Host memory admission results](CAPACITY-ADMISSION.md)
 
 For a newly offered size, use hardware-scaled release pins. Put the completed
 run JSON in the release pins' `runtime_capacity_acceptance` array and add

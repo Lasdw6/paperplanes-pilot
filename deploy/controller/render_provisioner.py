@@ -849,10 +849,13 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     script = LOADER.replace("@CONFIG@", json.dumps(config)).replace("@URL@", bundle_url)
     script = script.replace("@SHA@", bundle_sha).replace("@SIZE@", str(bundle_size))
     launch = resources["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
-    # Build the launch template while IAM creates the profile. EC2 still receives
-    # the stack-owned profile at launch, after CloudFormation has stabilized it.
+    # EC2 starts after the controller's policies are attached. The stack owns
+    # the named profile and still waits for its IAM stabilization, while the
+    # instance can boot as soon as EC2 can resolve its name.
     del launch["IamInstanceProfile"]
-    resources["Controller"]["Properties"]["IamInstanceProfile"] = ref("ControllerProfile")
+    profile_name = sub("${AWS::StackName}-profile")
+    resources["ControllerProfile"]["Properties"]["InstanceProfileName"] = profile_name
+    resources["Controller"]["Properties"]["IamInstanceProfile"] = profile_name
     launch["InstanceType"] = "t3.small"
     launch["CreditSpecification"] = {"CpuCredits": ref("ControllerCpuCredits")}
     tags = [{"Key": CONTROLLER_STACK_TAG, "Value": ref("AWS::StackId")},
