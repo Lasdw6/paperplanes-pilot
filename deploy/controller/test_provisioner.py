@@ -1084,6 +1084,11 @@ class ProvisionerTests(unittest.TestCase):
             "sandboxes_verified": CATALOG[kind]["max_sandboxes"], "sequential_sandboxes_verified": CATALOG[kind]["max_sandboxes"],
             "burst_sandboxes_verified": CATALOG[kind]["max_sandboxes"], "over_limit_refused": True, "cleanup_verified": True,
         } for kind in sizes]
+        default_pins = {key: value for key, value in pins.items() if key not in ("instance_types",)}
+        with self.assertRaisesRegex(ValueError, r"c8i\.2xlarge requires a passing AWS capacity test"):
+            qualified_capacity(default_pins | {"runtime_capacity_acceptance": [evidence[1]]})
+        self.assertEqual(qualified_capacity(default_pins | {"runtime_capacity_acceptance": evidence[:2]}),
+                         {"c8i.2xlarge": ["us-east-2"], "c8i.4xlarge": ["us-east-2"]})
         for kind in sizes:
             with self.subTest(missing=kind), self.assertRaisesRegex(ValueError, rf"{kind} requires a passing AWS capacity test"):
                 qualified_capacity(pins | {"runtime_capacity_acceptance": [row for row in evidence if row["instance_type"] != kind]})

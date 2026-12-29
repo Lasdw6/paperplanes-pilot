@@ -659,9 +659,18 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup
     substitutions["GuidedBackupBucket"] = {"Fn::If": ["BackupsEnabled", bucket, ""]}
 
 
+def offered_instance_types(pins):
+    deployment = pins["deployment"]
+    baseline = deployment["instance_type"]
+    defaults = {baseline: deployment.get("virtualization", "nested")}
+    if baseline in ESTABLISHED_TYPES and deployment["purchase"] == "on-demand":
+        defaults.update({"c8i.2xlarge": "nested", "c8i.4xlarge": "nested"})
+    return pins.get("instance_types", defaults)
+
+
 def qualified_capacity(pins):
     """Bind every offered size to completed AWS qualification for these pins."""
-    selected = pins.get("instance_types", {pins["deployment"]["instance_type"]: pins["deployment"].get("virtualization", "nested")})
+    selected = offered_instance_types(pins)
     candidates = json.loads((HERE / "runtime-capacity-candidates.json").read_bytes())
     results = pins.pop("runtime_capacity_acceptance", [])
     if not isinstance(results, list) or any(not isinstance(result, dict) for result in results):
@@ -720,10 +729,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     }
     result["Parameters"].update({name: {"Type": "String", "AllowedPattern": rule} for name, rule in params.items()})
     baseline = pins["deployment"]["instance_type"]
-    default_types = {baseline: pins["deployment"].get("virtualization", "nested")}
-    if baseline in ESTABLISHED_TYPES and pins["deployment"]["purchase"] == "on-demand":
-        default_types.update({"c8i.2xlarge": "nested", "c8i.4xlarge": "nested"})
-    instance_types = pins.get("instance_types", default_types)
+    instance_types = offered_instance_types(pins)
     if baseline not in instance_types or any(not supported_instance(kind, mode) for kind, mode in instance_types.items()):
         raise ValueError("configure reviewed nested c8i/m8i/r8i or metal instance types")
     result["Parameters"].update({
