@@ -412,7 +412,7 @@ pub(super) async fn disks(
         errors.add(LocalIssue::InvalidBlockInventory);
         return (Vec::new(), None);
     };
-    for block in list.blockdevices.iter().take(128) {
+    for block in &list.blockdevices {
         if let Some(serial) = &block.serial {
             labels.remember(serial);
         }
