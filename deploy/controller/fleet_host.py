@@ -235,7 +235,7 @@ class Host:
             if "instance_type" not in deployment:
                 # Validate signer trust and the pinned profile before choosing.
                 # The validation-only document never leaves this process.
-                deployment = deployment | {"availability_zones": [self.region + "a"], "max_sandboxes": 1,
+                deployment = deployment | {"availability_zones": ["pending"], "max_sandboxes": 1,
                                            "endpoint": {"mode": "public", "hostname": self.gate["early_stack"]["hostname"]}}
             contents = enrollment_bytes(seed, deployment)
             raw = contents.decode("utf-8")
