@@ -112,16 +112,16 @@
   "existing": [
     {
       "kind": "daytona",
-      "version": "fixture",
+      "version": null,
       "confidence": "certain",
       "evidence": [
         "container_image"
       ],
       "running": 1,
-      "stopped": 0,
-      "vcpus": 2,
-      "memory_mib": 2048,
-      "disk_gib": 2
+      "stopped": null,
+      "vcpus": null,
+      "memory_mib": null,
+      "disk_gib": null
     }
   ],
   "images": [
@@ -133,14 +133,7 @@
     }
   ],
   "images_truncated": false,
-  "workloads": [
-    {
-      "kind": "daytona",
-      "vcpu": 2,
-      "memory_mib": 2048,
-      "count": 1
-    }
-  ],
+  "workloads": [],
   "workloads_truncated": false,
   "checks": [
     {

@@ -192,3 +192,9 @@ Install and removal use a root-only lock file. Removal targets the assessment un
 - A network interface without a reported speed uses `speed_mbps: null` without a read error. This includes inactive links and drivers that do not implement speed reporting. A real speed read or parse failure still adds an error. Missing speed alone does not make a report incomplete.
 - In the CPU and memory limits reported for a container and its runtime, a null limit may also mean the container's cgroup has no local limit (`max`). No read error is added for a successfully read unlimited value. Read CPU and memory independently. A missing or invalid applicable limit still marks the report incomplete. A runtime aggregate is null for any dimension that has an unbounded container limit or could not be fully read.
 - These exceptions extend the null rule in revision 2. Field types, check rules and the wire schema ID are unchanged. The ready fixture now has a null link speed and no errors.
+
+# Revision 11
+
+- Inventory sources report the facts they provide. An image reference without a size, a product recognized by its image or process, or a cgroup limit of `max` can leave fields null without making the report incomplete. These are separate from known-in-use evidence, which still produces its own warning.
+- Failed, timed-out, truncated or unparsable reads mark the report incomplete. The collector records the affected source in `errors[]`. It still reports denied runtime access and a stopped service whose inventory it did not read. CPU and memory limit errors are separate. A missing active container cgroup has its own error.
+- `host-assessment-v1.rules.json` defines the closed `errors` catalogue as area to code to one customer-facing sentence. The schema permits these area and code combinations only. The catalogue also retains old codes so saved reports remain readable. The Console uses the exact area and code to find the sentence.

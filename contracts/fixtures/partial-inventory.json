@@ -8,7 +8,7 @@
   "errors": [
     {
       "area": "docker",
-      "code": "inventory_partial"
+      "code": "container_list_truncated"
     }
   ],
   "system": {
@@ -117,11 +117,11 @@
       "evidence": [
         "runtime_socket"
       ],
-      "running": 1,
-      "stopped": 0,
-      "vcpus": 2,
-      "memory_mib": 2048,
-      "disk_gib": 2
+      "running": null,
+      "stopped": null,
+      "vcpus": null,
+      "memory_mib": null,
+      "disk_gib": null
     }
   ],
   "images": [

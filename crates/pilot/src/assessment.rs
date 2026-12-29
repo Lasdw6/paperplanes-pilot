@@ -189,9 +189,6 @@ pub(crate) async fn local(hide: bool) -> Value {
             inventory::Inventory::default()
         }
     };
-    if inventory.partial {
-        errors.add("inventory", "inventory_partial");
-    }
     let (capacity, reason) = match (
         cpu["logical_cpus"].as_u64(),
         memory["usable_mib"].as_u64(),
@@ -872,6 +869,42 @@ mod tests {
     }
 
     #[test]
+    fn report_error_pairs_match_the_customer_catalogue() {
+        let schema: Value = serde_json::from_str(include_str!(
+            "../../../contracts/host-assessment-v1.schema.json"
+        ))
+        .unwrap();
+        let rules: Value = serde_json::from_str(RULES).unwrap();
+        let documented = rules["errors"].as_object().unwrap();
+        let mut schema_errors = schema["properties"]["errors"]["items"].clone();
+        let choices = schema_errors["oneOf"].as_array().unwrap();
+        assert_eq!(choices.len(), documented.len());
+        for choice in choices {
+            let area = choice["properties"]["area"]["const"].as_str().unwrap();
+            let pairs = documented[area].as_object().unwrap();
+            let schema_codes = choice["properties"]["code"]["enum"].as_array().unwrap();
+            assert_eq!(schema_codes.len(), pairs.len());
+            for code in schema_codes {
+                let message = pairs[code.as_str().unwrap()].as_str().unwrap();
+                assert!(message.ends_with('.'));
+            }
+        }
+        schema_errors["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
+        let validator = jsonschema::validator_for(&schema_errors).unwrap();
+        assert!(
+            validator.is_valid(&json!({"area":"docker","code":"runtime_socket_access_denied"}))
+        );
+        assert!(
+            validator.is_valid(&json!({"area":"firecracker","code":"inventory_facts_unavailable"}))
+        );
+        assert!(
+            !validator
+                .is_valid(&json!({"area":"firecracker","code":"runtime_socket_access_denied"}))
+        );
+        assert!(!validator.is_valid(&json!({"area":"docker","code":"arbitrary_message"})));
+    }
+
+    #[test]
     fn shared_report_schema_and_fixtures() {
         let schema: Value = serde_json::from_str(include_str!(
             "../../../contracts/host-assessment-v1.schema.json"
@@ -937,6 +970,11 @@ mod tests {
             (
                 "not-supported",
                 include_str!("../../../contracts/fixtures/not-supported.json"),
+                true,
+            ),
+            (
+                "inventory-read-failures",
+                include_str!("../../../contracts/fixtures/inventory-read-failures.json"),
                 true,
             ),
             (
