@@ -62,6 +62,8 @@ struct Container {
     #[serde(rename = "ImageID", default)]
     image_id: String,
     state: String,
+    #[serde(skip)]
+    namespace: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +84,7 @@ struct Version {
 
 struct RuntimeList {
     version: Option<String>,
+    api_minor: Option<u16>,
     containers: Vec<Container>,
     images: Vec<Image>,
     partial: bool,
@@ -90,7 +93,33 @@ struct RuntimeList {
 
 type RuntimeResult = Result<Option<RuntimeList>, Issue>;
 
+struct RuntimeProbe {
+    socket_present: bool,
+    result: RuntimeResult,
+}
+
+async fn probe_socket(
+    area: RuntimeArea,
+    socket: &str,
+    absent_issue: Option<Issue>,
+    read_inventory: impl Future<Output = RuntimeResult>,
+) -> RuntimeProbe {
+    let (socket_present, result) = match is_socket(socket) {
+        Ok(true) => (true, read_inventory.await),
+        Ok(false) => (false, absent_issue.map_or(Ok(None), Err)),
+        Err(error) => (
+            false,
+            Err(area.read_failure(error, area.issue(RuntimeIssue::SocketUnavailable))),
+        ),
+    };
+    RuntimeProbe {
+        socket_present,
+        result,
+    }
+}
+
 pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
+    let recheck_deadline = tokio::time::Instant::now() + Duration::from_secs(14);
     let mut seen = Observed::new();
     let salt = if hide {
         let salt = machine_id();
@@ -106,35 +135,58 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
         .get("docker")
         .is_some_and(|e| e.sources.contains("process_name"));
     let podman_running = service_running("podman");
-    let (docker, podman, containerd) = tokio::join!(
-        docker_compatible(DOCKER, docker_running, seen.contains_key("docker")),
-        docker_compatible(PODMAN, podman_running, seen.contains_key("podman")),
-        containerd(),
+    let docker_detected = seen.contains_key("docker");
+    let podman_detected = seen.contains_key("podman");
+    let (mut docker, mut podman, mut containerd) = tokio::join!(
+        probe_socket(
+            RuntimeArea::Docker,
+            DOCKER,
+            (docker_detected && !docker_running).then(|| LocalIssue::DockerNotRunning.into()),
+            docker_compatible(DOCKER, docker_running, docker_detected),
+        ),
+        probe_socket(
+            RuntimeArea::Podman,
+            PODMAN,
+            (podman_detected && !podman_running).then(|| LocalIssue::PodmanNotRunning.into()),
+            docker_compatible(PODMAN, podman_running, podman_detected),
+        ),
+        probe_socket(RuntimeArea::Containerd, CONTAINERD, None, containerd()),
     );
+    let groups = if [&docker, &podman, &containerd].into_iter().any(|probe| {
+        probe.result.as_ref().is_ok_and(|runtime| {
+            runtime.as_ref().is_some_and(|list| {
+                list.containers
+                    .iter()
+                    .any(|container| needs_cgroup(&container.state))
+            })
+        })
+    }) {
+        cgroups(Path::new("/sys/fs/cgroup"), errors)
+    } else {
+        BTreeMap::new()
+    };
+    // One status pass per affected engine or namespace. The outer inventory
+    // timeout still applies, and this pass has its own short shared budget.
+    let deadline = recheck_deadline.min(tokio::time::Instant::now() + Duration::from_secs(3));
+    let _ = tokio::time::timeout_at(deadline, async {
+        tokio::join!(
+            recheck_engine(DOCKER, &mut docker, &groups),
+            recheck_engine(PODMAN, &mut podman, &groups),
+            recheck_containerd(&mut containerd, &groups),
+        )
+    })
+    .await;
     let lists = [
         (RuntimeArea::Docker, docker),
         (RuntimeArea::Podman, podman),
         (RuntimeArea::Containerd, containerd),
     ];
-    let groups = if lists.iter().any(|(_, result)| {
-        result.as_ref().is_ok_and(|runtime| {
-            runtime.as_ref().is_some_and(|list| {
-                list.containers
-                    .iter()
-                    .any(|container| running(&container.state))
-            })
-        })
-    }) {
-        cgroups(errors)
-    } else {
-        BTreeMap::new()
-    };
     assemble_inventory(seen, lists, &groups, hide, salt.as_deref(), errors)
 }
 
 fn assemble_inventory(
     mut seen: Observed,
-    lists: [(RuntimeArea, RuntimeResult); 3],
+    lists: [(RuntimeArea, RuntimeProbe); 3],
     groups: &BTreeMap<String, PathBuf>,
     hide: bool,
     salt: Option<&str>,
@@ -144,13 +196,19 @@ fn assemble_inventory(
     let mut sizes = Sizing::new();
     for (area, inventory) in lists {
         let kind = area.name();
+        if inventory.socket_present {
+            seen.entry(kind)
+                .or_default()
+                .observe("runtime_socket", true);
+        }
         let RuntimeList {
             version,
             containers,
             images,
             partial,
             issues,
-        } = match inventory {
+            ..
+        } = match inventory.result {
             Ok(Some(value)) => value,
             Ok(None) => {
                 if seen.contains_key(kind) {
@@ -168,7 +226,6 @@ fn assemble_inventory(
         }
         result.partial |= partial;
         let entry = seen.entry(kind).or_default();
-        entry.observe("runtime_socket", true);
         if let Some(version) = version {
             entry.version = Some(version);
         }
@@ -191,18 +248,22 @@ fn assemble_inventory(
                 entry.observe("container_image", true);
                 entry.version = entry.version.take().or(tag);
                 let counter = if active {
-                    &mut entry.running
+                    Some(&mut entry.running)
+                } else if container.state != "UNKNOWN" {
+                    Some(&mut entry.stopped)
                 } else {
-                    &mut entry.stopped
+                    None
                 };
-                *counter = Some(counter.unwrap_or(0) + 1);
+                if let Some(counter) = counter {
+                    *counter = Some(counter.unwrap_or(0) + 1);
+                }
             }
             if active {
-                let limits = container_limits(
-                    groups.get(&container.id).map(PathBuf::as_path),
-                    area,
-                    errors,
-                );
+                let limits = if needs_cgroup(&container.state) {
+                    container_limits(cgroup_path(groups, &container.id), area, errors)
+                } else {
+                    CgroupLimits::default()
+                };
                 totals.cpu = totals.cpu.add(limits.cpu);
                 totals.memory = totals.memory.add(limits.memory);
                 *sizes
@@ -273,8 +334,31 @@ fn assemble_inventory(
 fn running(state: &str) -> bool {
     matches!(
         state,
-        "running" | "paused" | "restarting" | "RUNNING" | "PAUSED"
+        "running" | "paused" | "restarting" | "CREATED" | "RUNNING" | "PAUSED" | "PAUSING"
     )
+}
+
+fn needs_cgroup(state: &str) -> bool {
+    running(state) && state != "restarting"
+}
+
+fn cgroup_path<'a>(groups: &'a BTreeMap<String, PathBuf>, id: &str) -> Option<&'a Path> {
+    groups
+        .get(id)
+        .map(PathBuf::as_path)
+        .filter(|path| !matches!(path.try_exists(), Ok(false)))
+}
+
+fn needs_recheck(container: &Container, groups: &BTreeMap<String, PathBuf>) -> bool {
+    needs_cgroup(&container.state) && cgroup_path(groups, &container.id).is_none()
+}
+
+fn rechecked_state(container: &mut Container, state: Option<&str>, partial: bool) {
+    if let Some(state) = state {
+        container.state = state.to_owned();
+    } else if !partial {
+        container.state = "STOPPED".to_owned();
+    }
 }
 
 pub(crate) fn machine_id() -> Option<String> {
@@ -418,6 +502,37 @@ fn request_error(error: reqwest::Error) -> io::Error {
     })
 }
 
+fn runtime_client(socket: &str) -> io::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .unix_socket(socket)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+        .map_err(request_error)
+}
+
+fn reported_version(
+    raw: Option<&str>,
+    area: RuntimeArea,
+    issues: &mut BTreeSet<Issue>,
+) -> Option<String> {
+    let version = raw.and_then(|value| label(value.trim()));
+    if version.is_none() {
+        issues.insert(area.issue(RuntimeIssue::VersionUnavailable));
+    }
+    version
+}
+
+fn containerd_version(text: &str, issues: &mut BTreeSet<Issue>) -> Option<String> {
+    let raw = text
+        .lines()
+        .skip_while(|line| line.trim() != "Server:")
+        .skip(1)
+        .find_map(|line| line.trim().strip_prefix("Version:"));
+    reported_version(raw, RuntimeArea::Containerd, issues)
+}
+
 fn is_socket(path: &str) -> io::Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => Ok(metadata.file_type().is_socket()),
@@ -444,27 +559,8 @@ async fn docker_compatible(socket: &'static str, running: bool, detected: bool) 
             Ok(None)
         };
     }
-    if !is_socket(socket)
-        .map_err(|err| area.read_failure(err, area.issue(RuntimeIssue::SocketUnavailable)))?
-    {
-        return if detected {
-            Ok(None)
-        } else {
-            Err(area.issue(RuntimeIssue::SocketUnavailable))
-        };
-    }
-    let client = reqwest::Client::builder()
-        .unix_socket(socket)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(3))
-        .build()
-        .map_err(|err| {
-            area.read_failure(
-                request_error(err),
-                area.issue(RuntimeIssue::SocketUnavailable),
-            )
-        })?;
+    let client = runtime_client(socket)
+        .map_err(|err| area.read_failure(err, area.issue(RuntimeIssue::SocketUnavailable)))?;
     let (raw_version, truncated) = socket_bytes(&client, 0, None)
         .await
         .map_err(|err| area.read_failure(err, area.issue(RuntimeIssue::VersionUnavailable)))?;
@@ -479,7 +575,32 @@ async fn docker_compatible(socket: &'static str, running: bool, detected: bool) 
         api_minor(version.api_version.as_deref())
             .ok_or(area.issue(RuntimeIssue::VersionUnavailable))?
     };
-    let client = &client;
+    let mut issues = BTreeSet::new();
+    let version = reported_version(version.version.as_deref(), area, &mut issues);
+    let (containers, images, partial) = match engine_lists(&client, area, minor, &mut issues).await
+    {
+        Ok(lists) => lists,
+        Err(issue) => {
+            issues.insert(issue);
+            (Vec::new(), Vec::new(), true)
+        }
+    };
+    Ok(Some(RuntimeList {
+        version,
+        api_minor: Some(minor),
+        containers,
+        images,
+        partial,
+        issues,
+    }))
+}
+
+async fn engine_lists(
+    client: &reqwest::Client,
+    area: RuntimeArea,
+    minor: u16,
+    issues: &mut BTreeSet<Issue>,
+) -> Result<(Vec<Container>, Vec<Image>, bool), Issue> {
     let reads = |index, code| async move {
         socket_bytes(client, index, Some(minor))
             .await
@@ -493,24 +614,13 @@ async fn docker_compatible(socket: &'static str, running: bool, detected: bool) 
         .map_err(|_| area.issue(RuntimeIssue::ContainerListUnavailable))?;
     let (images, images_partial) = decode_list(&images.0, images.1)
         .map_err(|_| area.issue(RuntimeIssue::ImageListUnavailable))?;
-    let mut issues = BTreeSet::new();
     if containers_partial {
         issues.insert(area.issue(RuntimeIssue::ContainerListTruncated));
     }
     if images_partial {
         issues.insert(area.issue(RuntimeIssue::ImageListTruncated));
     }
-    let label = version.version.as_deref().and_then(label);
-    if version.version.is_some() && label.is_none() {
-        issues.insert(area.issue(RuntimeIssue::VersionUnavailable));
-    }
-    Ok(Some(RuntimeList {
-        version: label,
-        containers,
-        images,
-        partial: containers_partial || images_partial,
-        issues,
-    }))
+    Ok((containers, images, containers_partial || images_partial))
 }
 
 fn api_minor(version: Option<&str>) -> Option<u16> {
@@ -556,29 +666,26 @@ async fn read_ctr(
 
 async fn containerd() -> RuntimeResult {
     let area = RuntimeArea::Containerd;
-    if !is_socket(CONTAINERD)
-        .map_err(|err| area.read_failure(err, area.issue(RuntimeIssue::SocketUnavailable)))?
-    {
-        return Ok(None);
-    }
-    let ((version, version_partial), (namespaces, namespaces_partial)) = tokio::try_join!(
+    let (version, namespaces) = tokio::join!(
         read_ctr(0, None, area.issue(RuntimeIssue::VersionUnavailable)),
         read_ctr(1, None, LocalIssue::NamespaceListUnavailable.into()),
-    )?;
-    let mut partial = namespaces_partial;
+    );
+    let (version, version_partial) = version?;
     let mut issues = BTreeSet::new();
     if version_partial {
         issues.insert(area.issue(RuntimeIssue::VersionUnavailable));
     }
-    let raw_version = version.split_once("Server:").and_then(|(_, server)| {
-        server
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("Version:"))
-    });
-    let version = raw_version.and_then(|value| label(value.trim()));
-    if raw_version.is_some() && version.is_none() {
-        issues.insert(area.issue(RuntimeIssue::VersionUnavailable));
-    }
+    let version = containerd_version(&version, &mut issues);
+    let mut partial = false;
+    let (namespaces, namespaces_partial) = match namespaces {
+        Ok(namespaces) => namespaces,
+        Err(issue) => {
+            issues.insert(issue);
+            partial = true;
+            (String::new(), false)
+        }
+    };
+    partial |= namespaces_partial;
     let mut listed_containers = Vec::new();
     let mut listed_images = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
@@ -628,11 +735,14 @@ async fn containerd() -> RuntimeResult {
                 partial = true;
             }
         }
-        let Ok(tasks) = parse_ctr_tasks(&tasks) else {
+        let Ok((tasks, unknown_task)) = parse_ctr_tasks(&tasks) else {
             issues.insert(LocalIssue::TaskListUnavailable.into());
             partial = true;
             continue;
         };
+        if unknown_task {
+            record_unknown_task(&mut partial, &mut issues);
+        }
         for line in containers.lines().skip(1) {
             let mut columns = line.split_ascii_whitespace();
             let (Some(id), Some(image)) = (columns.next(), columns.next()) else {
@@ -659,6 +769,7 @@ async fn containerd() -> RuntimeResult {
                     .copied()
                     .unwrap_or(if b { "UNKNOWN" } else { "STOPPED" })
                     .to_owned(),
+                namespace: Some(namespace.to_owned()),
             });
         }
         for name in images.lines() {
@@ -678,11 +789,78 @@ async fn containerd() -> RuntimeResult {
     }
     Ok(Some(RuntimeList {
         version,
+        api_minor: None,
         containers: listed_containers,
         images: listed_images,
         partial,
         issues,
     }))
+}
+
+async fn recheck_engine(
+    socket: &str,
+    probe: &mut RuntimeProbe,
+    groups: &BTreeMap<String, PathBuf>,
+) {
+    let Ok(Some(list)) = &mut probe.result else {
+        return;
+    };
+    let Some(minor) = list.api_minor else { return };
+    if !list.containers.iter().any(|row| needs_recheck(row, groups)) {
+        return;
+    }
+    let Ok(client) = runtime_client(socket) else {
+        return;
+    };
+    let Ok((raw, over)) = socket_bytes(&client, 1, Some(minor)).await else {
+        return;
+    };
+    let Ok((latest, partial)) = decode_list::<Container>(&raw, over) else {
+        return;
+    };
+    let states: BTreeMap<_, _> = latest
+        .iter()
+        .map(|row| (row.id.as_str(), row.state.as_str()))
+        .collect();
+    for row in list
+        .containers
+        .iter_mut()
+        .filter(|row| needs_recheck(row, groups))
+    {
+        let state = states.get(row.id.as_str()).copied();
+        rechecked_state(row, state, partial);
+    }
+}
+
+async fn recheck_containerd(probe: &mut RuntimeProbe, groups: &BTreeMap<String, PathBuf>) {
+    let Ok(Some(list)) = &mut probe.result else {
+        return;
+    };
+    let namespaces: BTreeSet<_> = list
+        .containers
+        .iter()
+        .filter(|row| needs_recheck(row, groups))
+        .filter_map(|row| row.namespace.clone())
+        .collect();
+    for namespace in namespaces {
+        let Ok((text, truncated)) =
+            read_ctr(3, Some(&namespace), LocalIssue::TaskListUnavailable.into()).await
+        else {
+            continue;
+        };
+        let Ok((tasks, unknown)) = parse_ctr_tasks(&text) else {
+            continue;
+        };
+        if unknown {
+            record_unknown_task(&mut list.partial, &mut list.issues);
+        }
+        for row in list.containers.iter_mut().filter(|row| {
+            row.namespace.as_deref() == Some(namespace.as_str()) && needs_recheck(row, groups)
+        }) {
+            let state = tasks.get(row.id.as_str()).copied();
+            rechecked_state(row, state, truncated);
+        }
+    }
 }
 
 fn limited_namespaces(raw: &str) -> (Vec<&str>, bool) {
@@ -691,7 +869,18 @@ fn limited_namespaces(raw: &str) -> (Vec<&str>, bool) {
     (namespaces, lines.next().is_some())
 }
 
-fn parse_ctr_tasks(text: &str) -> io::Result<BTreeMap<&str, &str>> {
+fn record_unknown_task(partial: &mut bool, issues: &mut BTreeSet<Issue>) {
+    *partial = true;
+    issues.insert(LocalIssue::TaskListUnavailable.into());
+}
+
+fn parse_ctr_tasks(text: &str) -> io::Result<(BTreeMap<&str, &str>, bool)> {
+    let mut unknown = false;
+    let tasks = parse_ctr_rows(text, &mut unknown)?;
+    Ok((tasks, unknown))
+}
+
+fn parse_ctr_rows<'a>(text: &'a str, unknown: &mut bool) -> io::Result<BTreeMap<&'a str, &'a str>> {
     text.lines()
         .skip(1)
         .map(|line| {
@@ -704,7 +893,13 @@ fn parse_ctr_tasks(text: &str) -> io::Result<BTreeMap<&str, &str>> {
                 .next()
                 .and_then(|pid| pid.parse::<u32>().ok())
                 .ok_or(io::ErrorKind::InvalidData)?;
-            let state = columns.next().ok_or(io::ErrorKind::InvalidData)?;
+            let state = match columns.next().ok_or(io::ErrorKind::InvalidData)? {
+                state @ ("CREATED" | "RUNNING" | "STOPPED" | "PAUSED" | "PAUSING") => state,
+                _ => {
+                    *unknown = true;
+                    "UNKNOWN"
+                }
+            };
             Ok((id, state))
         })
         .collect()
@@ -894,13 +1089,23 @@ fn cgroup_id(name: &str) -> Option<&str> {
     (id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
 }
 
-fn cgroups(errors: &mut Errors) -> BTreeMap<String, PathBuf> {
+fn cgroup_entry<T>(result: io::Result<T>, is_root: bool, errors: &mut Errors) -> Option<T> {
+    match result {
+        Ok(entry) => Some(entry),
+        Err(error) if !is_root && error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => {
+            errors.add(LocalIssue::CgroupInventoryUnavailable);
+            None
+        }
+    }
+}
+
+fn cgroups(root: &Path, errors: &mut Errors) -> BTreeMap<String, PathBuf> {
     let mut result = BTreeMap::new();
-    let mut directories = vec![(PathBuf::from("/sys/fs/cgroup"), 0)];
+    let mut directories = vec![(root.to_path_buf(), 0)];
     let mut visited = 0;
     while let Some((path, depth)) = directories.pop() {
-        let Ok(entries) = fs::read_dir(path) else {
-            errors.add(LocalIssue::CgroupInventoryUnavailable);
+        let Some(entries) = cgroup_entry(fs::read_dir(path), depth == 0, errors) else {
             continue;
         };
         for entry in entries {
@@ -909,12 +1114,10 @@ fn cgroups(errors: &mut Errors) -> BTreeMap<String, PathBuf> {
                 errors.add(LocalIssue::CgroupInventoryTruncated);
                 return result;
             }
-            let Ok(entry) = entry else {
-                errors.add(LocalIssue::CgroupInventoryUnavailable);
+            let Some(entry) = cgroup_entry(entry, false, errors) else {
                 continue;
             };
-            let Ok(file_type) = entry.file_type() else {
-                errors.add(LocalIssue::CgroupInventoryUnavailable);
+            let Some(file_type) = cgroup_entry(entry.file_type(), false, errors) else {
                 continue;
             };
             if !file_type.is_dir() {
@@ -1016,6 +1219,7 @@ mod tests {
     fn runtime(rows: &[(&str, &str)], image_size: Option<u64>) -> RuntimeResult {
         Ok(Some(RuntimeList {
             version: None,
+            api_minor: None,
             containers: rows
                 .iter()
                 .map(|(id, image)| Container {
@@ -1023,6 +1227,7 @@ mod tests {
                     image: (*image).into(),
                     image_id: (*image).into(),
                     state: "running".into(),
+                    namespace: None,
                 })
                 .collect(),
             images: vec![Image {
@@ -1033,6 +1238,191 @@ mod tests {
             partial: false,
             issues: BTreeSet::new(),
         }))
+    }
+
+    fn probe(result: RuntimeResult) -> RuntimeProbe {
+        RuntimeProbe {
+            socket_present: matches!(&result, Ok(Some(_))),
+            result,
+        }
+    }
+
+    fn task_state(state: &str) -> (String, bool, BTreeSet<Issue>) {
+        let text = format!("TASK PID STATUS\nworkload 42 {state}\n");
+        let (tasks, unknown) = parse_ctr_tasks(&text).unwrap();
+        let mut partial = false;
+        let mut issues = BTreeSet::new();
+        if unknown {
+            record_unknown_task(&mut partial, &mut issues);
+        }
+        (tasks["workload"].to_owned(), partial, issues)
+    }
+
+    #[test]
+    fn created_task_is_active() {
+        let (state, partial, issues) = task_state("CREATED");
+        assert!(running(&state));
+        assert!(!partial && issues.is_empty());
+    }
+
+    #[test]
+    fn pausing_task_is_active() {
+        let (state, partial, issues) = task_state("PAUSING");
+        assert!(running(&state));
+        assert!(!partial && issues.is_empty());
+    }
+
+    #[test]
+    fn unknown_task_is_partial() {
+        let (state, partial, issues) = task_state("UNKNOWN");
+        assert_eq!(state, "UNKNOWN");
+        assert!(partial);
+        assert_eq!(
+            issues,
+            BTreeSet::from([LocalIssue::TaskListUnavailable.into()])
+        );
+    }
+
+    #[test]
+    fn unrecognized_task_is_partial() {
+        let (state, partial, issues) = task_state("UNRECOGNIZED");
+        assert_eq!(state, "UNKNOWN");
+        assert!(partial);
+        assert_eq!(
+            issues,
+            BTreeSet::from([LocalIssue::TaskListUnavailable.into()])
+        );
+    }
+
+    #[test]
+    fn missing_child_cgroup_directory_is_normal_churn() {
+        let parent = tempfile::tempdir().unwrap();
+        let vanished = parent.path().join("gone");
+        let mut errors = Errors::default();
+        assert!(cgroup_entry(fs::read_dir(&vanished), false, &mut errors).is_none());
+        assert!(errors.0.is_empty());
+        assert!(cgroup_entry(fs::read_dir(&vanished), true, &mut errors).is_none());
+        assert_eq!(
+            errors.0,
+            BTreeSet::from([("inventory", "cgroup_inventory_unavailable")])
+        );
+    }
+
+    #[test]
+    fn restarting_container_does_not_require_cgroup() {
+        let mut docker = runtime(&[("workload", "example/sandbox:current")], None)
+            .unwrap()
+            .unwrap();
+        docker.containers[0].state = "restarting".into();
+        let groups = BTreeMap::new();
+        assert!(!needs_recheck(&docker.containers[0], &groups));
+        let mut errors = Errors::default();
+        let inventory = assemble_inventory(
+            Observed::new(),
+            [
+                (RuntimeArea::Docker, probe(Ok(Some(docker)))),
+                (RuntimeArea::Podman, probe(Ok(None))),
+                (RuntimeArea::Containerd, probe(Ok(None))),
+            ],
+            &groups,
+            false,
+            None,
+            &mut errors,
+        );
+        assert_eq!(inventory.existing[0]["running"], 1);
+        assert_eq!(inventory.workloads[0]["count"], 1);
+        assert!(errors.0.is_empty());
+    }
+
+    #[test]
+    fn missing_cgroup_uses_one_fresh_container_state() {
+        let mut docker = runtime(&[("workload", "example/sandbox:current")], None)
+            .unwrap()
+            .unwrap();
+        let groups = BTreeMap::new();
+        let row = &mut docker.containers[0];
+        assert!(needs_recheck(row, &groups));
+        rechecked_state(row, None, true);
+        assert!(needs_recheck(row, &groups));
+        rechecked_state(row, Some("exited"), false);
+        assert!(!needs_recheck(row, &groups));
+        let mut errors = Errors::default();
+        let inventory = assemble_inventory(
+            Observed::new(),
+            [
+                (RuntimeArea::Docker, probe(Ok(Some(docker)))),
+                (RuntimeArea::Podman, probe(Ok(None))),
+                (RuntimeArea::Containerd, probe(Ok(None))),
+            ],
+            &groups,
+            false,
+            None,
+            &mut errors,
+        );
+        assert_eq!(inventory.existing[0]["running"], 0);
+        assert_eq!(inventory.existing[0]["stopped"], 1);
+        assert!(errors.0.is_empty());
+    }
+
+    #[tokio::test]
+    async fn present_socket_survives_first_read_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("engine.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let area = RuntimeArea::Containerd;
+        let failure = area.issue(RuntimeIssue::AccessDenied);
+        let engine =
+            probe_socket(area, socket.to_str().unwrap(), None, async { Err(failure) }).await;
+        let mut errors = Errors::default();
+        let inventory = assemble_inventory(
+            Observed::new(),
+            [
+                (RuntimeArea::Docker, probe(Ok(None))),
+                (RuntimeArea::Podman, probe(Ok(None))),
+                (area, engine),
+            ],
+            &BTreeMap::new(),
+            false,
+            None,
+            &mut errors,
+        );
+        assert_eq!(inventory.existing.len(), 1);
+        assert_eq!(inventory.existing[0]["kind"], "containerd");
+        assert_eq!(inventory.existing[0]["evidence"], json!(["runtime_socket"]));
+        assert_eq!(inventory.existing[0]["running"], Value::Null);
+        assert_eq!(errors.0, BTreeSet::from([failure.pair()]));
+    }
+
+    #[test]
+    fn docker_without_version_reports_unavailable() {
+        let reply: Version = serde_json::from_str(r#"{"ApiVersion":"1.51"}"#).unwrap();
+        let area = RuntimeArea::Docker;
+        let mut issues = BTreeSet::new();
+        assert!(reported_version(reply.version.as_deref(), area, &mut issues).is_none());
+        assert_eq!(
+            issues,
+            BTreeSet::from([area.issue(RuntimeIssue::VersionUnavailable)])
+        );
+    }
+
+    #[test]
+    fn containerd_without_server_section_reports_unavailable() {
+        let mut issues = BTreeSet::new();
+        assert!(containerd_version("Client:\n  Version: 2.1.0\n", &mut issues).is_none());
+        assert_eq!(
+            issues,
+            BTreeSet::from([RuntimeArea::Containerd.issue(RuntimeIssue::VersionUnavailable)])
+        );
+        issues.clear();
+        assert_eq!(
+            containerd_version(
+                "Client:\n  Version: 2.1.0\nServer:\n  Version: 2.0.0\n",
+                &mut issues
+            )
+            .as_deref(),
+            Some("2.0.0")
+        );
+        assert!(issues.is_empty());
     }
 
     #[test]
@@ -1060,9 +1450,9 @@ mod tests {
             let inventory = assemble_inventory(
                 seen.clone(),
                 [
-                    (RuntimeArea::Docker, runtime(rows, Some(GIB))),
-                    (RuntimeArea::Podman, Ok(None)),
-                    (RuntimeArea::Containerd, runtime(rows, None)),
+                    (RuntimeArea::Docker, probe(runtime(rows, Some(GIB)))),
+                    (RuntimeArea::Podman, probe(Ok(None))),
+                    (RuntimeArea::Containerd, probe(runtime(rows, None))),
                 ],
                 &groups,
                 false,
@@ -1114,9 +1504,9 @@ mod tests {
         assemble_inventory(
             seen.clone(),
             [
-                (RuntimeArea::Docker, Err(denied)),
-                (RuntimeArea::Podman, Ok(None)),
-                (RuntimeArea::Containerd, Err(ctr_failed)),
+                (RuntimeArea::Docker, probe(Err(denied))),
+                (RuntimeArea::Podman, probe(Ok(None))),
+                (RuntimeArea::Containerd, probe(Err(ctr_failed))),
             ],
             &BTreeMap::new(),
             false,
@@ -1146,9 +1536,9 @@ mod tests {
         let inventory = assemble_inventory(
             seen,
             [
-                (RuntimeArea::Docker, stopped),
-                (RuntimeArea::Podman, Ok(None)),
-                (RuntimeArea::Containerd, Ok(Some(list))),
+                (RuntimeArea::Docker, probe(stopped)),
+                (RuntimeArea::Podman, probe(Ok(None))),
+                (RuntimeArea::Containerd, probe(Ok(Some(list)))),
             ],
             &groups,
             false,
@@ -1287,8 +1677,9 @@ mod tests {
         let packages = packages("podman:amd64\tii \t5.4.2+ds1-2\nold\trc \t1.2.3\n");
         assert_eq!(packages.get("podman"), Some(&"5.4.2+ds1-2"));
         assert!(!packages.contains_key("old"));
-        let tasks =
+        let (tasks, unknown) =
             parse_ctr_tasks("TASK        PID    STATUS\nfixture     1469   RUNNING\n").unwrap();
+        assert!(!unknown);
         assert_eq!(tasks.get("fixture"), Some(&"RUNNING"));
         assert!(parse_ctr_tasks("TASK PID STATUS\n../bad 123 RUNNING\n").is_err());
     }
