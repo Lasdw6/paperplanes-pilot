@@ -60,8 +60,11 @@ PY
 }
 snapshot "$working/before"
 
-# Test the production file installer, actual socket activation under systemd,
-# its local report, and the production removal command. No gateway is started.
+# Test the production installer, actual systemd activation and restart,
+# alias continuity across local retries and reconnect, and production removal.
+# A locally signed receipt lets the offline test resume without a gateway.
+PILOT_ASSESS_PROOF_BINARY="$1" "$2" \
+    --ignored --exact datacenter::install::tests::system_aliases_survive_restart_and_change_on_reconnect --nocapture
 PILOT_ASSESS_PROOF_BINARY="$1" "$2" \
     --ignored --exact datacenter::install::tests::system_install_and_remove --nocapture
 

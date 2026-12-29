@@ -46,17 +46,28 @@ const VARIANTS: &[&str] = &[
 ];
 
 pub(super) fn version(input: &str) -> Option<&str> {
+    numeric_version(input, |major| decimal(major, 2))
+}
+
+pub(super) fn dated_version(input: &str) -> Option<&str> {
+    numeric_version(input, |major| {
+        decimal(major, 8)
+            && major.len() == 8
+            && major.starts_with("20")
+            && ("01"..="12").contains(&&major[4..6])
+            && ("01"..="31").contains(&&major[6..8])
+    })
+}
+
+fn decimal(part: &str, max: usize) -> bool {
+    !part.is_empty() && part.len() <= max && part.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn numeric_version(input: &str, valid_major: impl FnOnce(&str) -> bool) -> Option<&str> {
     let number = input.strip_prefix('v').unwrap_or(input);
     let mut parts = number.split('.');
-    let major = parts.next()?;
-    let number = |part: &str, max| {
-        !part.is_empty() && part.len() <= max && part.bytes().all(|b| b.is_ascii_digit())
-    };
-    if number(major, 2) && parts.clone().count() <= 2 && parts.all(|part| number(part, 3)) {
-        Some(input)
-    } else {
-        None
-    }
+    (valid_major(parts.next()?) && parts.clone().count() <= 2 && parts.all(|part| decimal(part, 3)))
+        .then_some(input)
 }
 
 fn public_tag(tag: &str) -> Option<&str> {

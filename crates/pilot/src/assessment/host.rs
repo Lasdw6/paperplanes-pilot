@@ -1,9 +1,8 @@
 use super::errors::{LocalIssue, ReadArea};
 use super::hardware_labels::HardwareLabels;
-use super::{Errors, GIB, MIB, hostname, read, tool};
+use super::{Errors, GIB, MIB, aliases, read, tool};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
@@ -15,7 +14,11 @@ use std::{
     path::Path,
 };
 
-pub(super) async fn system(labels: &HardwareLabels, errors: &mut Errors) -> Value {
+pub(super) async fn system(
+    labels: &HardwareLabels,
+    key: Option<&[u8]>,
+    errors: &mut Errors,
+) -> Value {
     let release = errors
         .read(ReadArea::System, read("/etc/os-release", 16 * 1024))
         .unwrap_or_default();
@@ -33,10 +36,10 @@ pub(super) async fn system(labels: &HardwareLabels, errors: &mut Errors) -> Valu
         errors.add(LocalIssue::VirtualizationUnknown);
     }
     json!({
-        "hostname": hostname(),
+        "hostname": aliases::host(key),
         "os_id": errors.fact(ReadArea::System, os.get("ID")).and_then(|id| os_id(id, labels)),
         "os_version": errors.fact(ReadArea::System, os.get("VERSION_ID")).and_then(|raw| labels.visible(raw)),
-        "kernel": errors.read(ReadArea::System, labels.read_visible("/proc/sys/kernel/osrelease")).flatten(),
+        "kernel": errors.read(ReadArea::System, labels.read_kernel("/proc/sys/kernel/osrelease")).flatten(),
         "arch": std::env::consts::ARCH,
         "systemd": errors.read(ReadArea::System, read("/proc/1/comm", 256)).map(|data| data == "systemd\n"),
         "cgroup_v2": cgroup_v2(errors),
@@ -416,6 +419,7 @@ struct Block {
 
 pub(super) async fn disks(
     labels: &mut HardwareLabels,
+    key: Option<&[u8]>,
     errors: &mut Errors,
 ) -> (Vec<Value>, Option<u64>) {
     let result = tool(
@@ -459,7 +463,7 @@ pub(super) async fn disks(
             errors.add(LocalIssue::InvalidDeviceName);
             continue;
         }
-        let disk_id = device_label(&block.kname);
+        let disk_id = device_label(key, &block.kname);
         let mut partitions = Vec::new();
         let mut is_system = system_mount(block);
         let disk_layers = layers(block);
@@ -535,7 +539,7 @@ pub(super) async fn disks(
                 None
             };
             partitions.push(json!({
-                "id":device_label(&part.kname),
+                "id":device_label(key, &part.kname),
                 "size_gib":errors.fact(ReadArea::Disk, part.size.map(to_gib)),
                 "filesystem":filesystem,
                 "mounted_at_kind":mount_kind(part),
@@ -607,13 +611,10 @@ fn device_name(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
-fn device_label(name: &str) -> String {
+fn device_label(key: Option<&[u8]>, name: &str) -> String {
     let path = fs::canonicalize(Path::new("/sys/class/block").join(name)).ok();
     let path = path.as_ref().and_then(|path| path.to_str()).unwrap_or(name);
-    format!(
-        "disk-{}",
-        hex::encode(&Sha256::digest(path.as_bytes())[..8])
-    )
+    aliases::disk(key, path)
 }
 
 fn layers(block: &Block) -> BTreeSet<&'static str> {

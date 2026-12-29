@@ -3,9 +3,7 @@ use super::names::{image_product, version, visible_image_name};
 use super::{Errors, GIB, MIB, TOOL_BYTES, read, tool, tool_prefix};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::{
-    cell::OnceCell,
     collections::{BTreeMap, BTreeSet},
     fs, io,
     os::unix::fs::FileTypeExt,
@@ -120,7 +118,7 @@ async fn probe_socket(
     }
 }
 
-pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
+pub(super) async fn collect(hide: bool, key: Option<&[u8]>, errors: &mut Errors) -> Inventory {
     let recheck_deadline = tokio::time::Instant::now() + Duration::from_secs(14);
     let mut seen = Observed::new();
     local_evidence(&mut seen, errors).await;
@@ -174,7 +172,7 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
         (RuntimeArea::Podman, podman),
         (RuntimeArea::Containerd, containerd),
     ];
-    assemble_inventory(seen, lists, &groups, hide, machine_id, errors)
+    assemble_inventory(seen, lists, &groups, hide, key, errors)
 }
 
 fn assemble_inventory(
@@ -182,22 +180,11 @@ fn assemble_inventory(
     lists: [(RuntimeArea, RuntimeProbe); 3],
     groups: &BTreeMap<String, PathBuf>,
     hide: bool,
-    read_alias_key: impl Fn() -> Option<String>,
+    key: Option<&[u8]>,
     errors: &mut Errors,
 ) -> Inventory {
-    let key = OnceCell::new();
-    let alias_key = |errors: &mut Errors| {
-        key.get_or_init(|| {
-            let key = read_alias_key();
-            if key.is_none() {
-                errors.add(LocalIssue::ImageAliasKeyUnavailable);
-            }
-            key
-        })
-        .as_deref()
-    };
-    if hide {
-        let _ = alias_key(errors);
+    if hide && key.is_none() {
+        errors.add(LocalIssue::ImageAliasKeyUnavailable);
     }
     let mut result = Inventory::default();
     let mut sizes = Sizing::new();
@@ -303,8 +290,9 @@ fn assemble_inventory(
                 }
                 let display_name = if hide { None } else { visible_image_name(name) };
                 let Some(name) =
-                    display_name.or_else(|| alias_key(errors).map(|key| image_alias(name, key)))
+                    display_name.or_else(|| key.map(|key| super::aliases::image(key, name)))
                 else {
+                    errors.add(LocalIssue::ImageAliasKeyUnavailable);
                     continue;
                 };
                 result.images.push(json!({
@@ -367,15 +355,6 @@ pub(crate) fn machine_id() -> Option<String> {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
     .then(|| content.to_owned())
-}
-
-fn image_alias(name: &str, key: &str) -> String {
-    let mut hash = Sha256::new();
-    hash.update(b"paperplanes.image-label.v1\0");
-    hash.update(key.as_bytes());
-    hash.update(b"\0");
-    hash.update(name.as_bytes());
-    format!("image-{}", hex::encode(&hash.finalize()[..12]))
 }
 
 async fn socket_bytes(
@@ -904,8 +883,37 @@ fn parse_ctr_rows<'a>(text: &'a str, unknown: &mut bool) -> io::Result<BTreeMap<
 }
 
 fn package_version(raw: &str) -> Option<String> {
-    let version_text = raw.split_once(':').map_or(raw, |(_, version)| version);
-    version(version_text.split('-').next()?).map(str::to_owned)
+    let upstream = match raw.split_once(':') {
+        Some((epoch, version))
+            if !epoch.is_empty() && epoch.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            version
+        }
+        Some(_) => return None,
+        None => raw,
+    };
+    let upstream = upstream.split('-').next()?;
+    let upstream = match upstream.split_once('+') {
+        Some((version, suffix)) => {
+            let suffix = suffix
+                .strip_prefix("dfsg")
+                .or_else(|| suffix.strip_prefix("ds"))?;
+            if !suffix.is_empty()
+                && !suffix
+                    .strip_prefix('.')
+                    .unwrap_or(suffix)
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return None;
+            }
+            version
+        }
+        None => upstream,
+    };
+    version(upstream)
+        .or_else(|| super::names::dated_version(upstream))
+        .map(str::to_owned)
 }
 
 fn packages(text: &str) -> BTreeMap<&str, &str> {
@@ -1329,7 +1337,7 @@ mod tests {
             ],
             &groups,
             false,
-            || None,
+            None,
             &mut errors,
         );
         assert_eq!(inventory.existing[0]["running"], 1);
@@ -1372,7 +1380,7 @@ mod tests {
             ],
             &groups,
             false,
-            || None,
+            None,
             &mut errors,
         );
         assert_eq!(inventory.existing[0]["running"], 0);
@@ -1447,7 +1455,7 @@ mod tests {
             ],
             &BTreeMap::new(),
             false,
-            || None,
+            None,
             &mut errors,
         );
         assert_eq!(inventory.existing.len(), 1);
@@ -1520,7 +1528,7 @@ mod tests {
                 ],
                 &groups,
                 false,
-                || None,
+                None,
                 &mut errors,
             );
             assert!(errors.0.is_empty(), "{:?}", errors.0);
@@ -1574,7 +1582,7 @@ mod tests {
             ],
             &BTreeMap::new(),
             false,
-            || None,
+            None,
             &mut errors,
         );
         assert_eq!(errors.0, BTreeSet::from([denied.pair(), ctr_failed.pair()]));
@@ -1603,7 +1611,7 @@ mod tests {
             ],
             &groups,
             false,
-            || None,
+            None,
             &mut errors,
         );
         assert!(inventory.partial);
@@ -1659,6 +1667,40 @@ mod tests {
     }
 
     #[test]
+    fn package_versions_allow_repack_suffixes_and_dates_without_widening_image_tags() {
+        for (raw, expected) in [
+            ("8.2.2+ds", "8.2.2"),
+            ("4.9.3+ds1", "4.9.3"),
+            ("20240807.0", "20240807.0"),
+            ("1:8.2.2+dfsg.2-1ubuntu1", "8.2.2"),
+            ("20240807.0+dfsg1-2", "20240807.0"),
+        ] {
+            assert_eq!(package_version(raw).as_deref(), Some(expected), "{raw}");
+            if !raw.contains(':') {
+                assert_eq!(
+                    visible_image_name(&format!("ubuntu:{raw}")).as_deref(),
+                    Some("ubuntu")
+                );
+            }
+        }
+        assert_eq!(
+            visible_image_name("ubuntu:8.2.2").as_deref(),
+            Some("ubuntu:8.2.2")
+        );
+        for raw in [
+            "8.2.2+dssecret",
+            "8.2.2+dfsg..1",
+            "8.2.2+build",
+            "host:8.2.2",
+            "20249907.0",
+            "20240800.0",
+            "192.0.2.10",
+        ] {
+            assert_eq!(package_version(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
     fn list_parser_discards_unapproved_fields() {
         let raw = br#"[{"Id":"container-id","Image":"daytonaio/daytona-runner:0.190.0","ImageID":"sha256:fixture","State":"running","Command":"SECRET_COMMAND","Env":["SECRET_ENV"],"Names":["SECRET_NAME"],"Labels":{"planted":"SECRET_LABEL"},"Mounts":[{"Source":"SECRET_VOLUME"}],"Ports":[{"IP":"SECRET_ADDRESS"}]}]"#;
         let items: Vec<Container> = serde_json::from_slice(raw).unwrap();
@@ -1684,15 +1726,15 @@ mod tests {
         assert!(visible_image_name("registry.example/image:\nsecret").is_none());
         assert!(visible_image_name(&"x".repeat(1024 * 1024)).is_none());
         assert_ne!(
-            image_alias("example/image:latest", "host-a"),
-            image_alias("example/image:latest", "host-b")
+            super::super::aliases::image(b"host-a", "example/image:latest"),
+            super::super::aliases::image(b"host-b", "example/image:latest")
         );
     }
 
     fn inventory_with_image_names(
         names: &[&str],
         hide: bool,
-        read_key: impl Fn() -> Option<String>,
+        key: Option<&[u8]>,
         errors: &mut Errors,
     ) -> Inventory {
         let mut docker = runtime(&[("workload", "ubuntu:latest")], Some(2 * MIB))
@@ -1709,7 +1751,7 @@ mod tests {
             ],
             &BTreeMap::new(),
             hide,
-            read_key,
+            key,
             errors,
         )
     }
@@ -1722,21 +1764,16 @@ mod tests {
             "example/ff:02:11:22:33:44:55",
             "example/image:02-11-22-33-44-55",
         ];
-        let reads = std::cell::Cell::new(0);
-        let read_key = || {
-            reads.set(reads.get() + 1);
-            Some("fixture-key".to_owned())
-        };
+        let key = Some(b"fixture-key".as_slice());
         let mut errors = Errors::default();
-        let redacted = inventory_with_image_names(&names, false, read_key, &mut errors);
-        let hidden = inventory_with_image_names(&names, true, read_key, &mut errors);
-        assert_eq!(reads.get(), 2, "each report reads the key once");
+        let redacted = inventory_with_image_names(&names, false, key, &mut errors);
+        let hidden = inventory_with_image_names(&names, true, key, &mut errors);
         assert!(errors.0.is_empty());
         assert!(!redacted.partial);
         assert_eq!(redacted.images, hidden.images);
         assert_eq!(redacted.images.len(), names.len());
         for (name, row) in names.iter().zip(&redacted.images) {
-            let alias = image_alias(name, "fixture-key");
+            let alias = super::super::aliases::image(b"fixture-key", name);
             let hex = alias.strip_prefix("image-").unwrap();
             assert_eq!(hex.len(), 24);
             assert!(
@@ -1756,7 +1793,7 @@ mod tests {
         let inventory = inventory_with_image_names(
             &["ubuntu:stable", "docker.io/library/nginx"],
             false,
-            || panic!("safe names should not read the key"),
+            None,
             &mut errors,
         );
         assert_eq!(inventory.images[0]["name"], "ubuntu:stable");
@@ -1769,7 +1806,7 @@ mod tests {
         let names = ["ubuntu:stable", "private.invalid/image:192.0.2.10"];
         for hide in [false, true] {
             let mut errors = Errors::default();
-            let inventory = inventory_with_image_names(&names, hide, || None, &mut errors);
+            let inventory = inventory_with_image_names(&names, hide, None, &mut errors);
             assert_eq!(
                 errors.0,
                 BTreeSet::from([("images", "image_alias_key_unavailable")])

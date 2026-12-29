@@ -17,18 +17,7 @@ pub(super) struct HardwareLabels {
 impl HardwareLabels {
     pub(super) fn local() -> Self {
         let mut labels = Self::default();
-        for name in [
-            "product_serial",
-            "product_uuid",
-            "board_serial",
-            "board_asset_tag",
-            "chassis_serial",
-            "chassis_asset_tag",
-        ] {
-            if let Ok(value) = read(Path::new("/sys/class/dmi/id").join(name), LABEL_BYTES + 2) {
-                labels.remember(&value);
-            }
-        }
+        labels.remember_dmi(Path::new("/sys/class/dmi/id"));
         for path in ["/proc/sys/kernel/hostname", "/etc/machine-id"] {
             if let Ok(value) = read(path, LABEL_BYTES + 2) {
                 labels.remember(&value);
@@ -44,6 +33,35 @@ impl HardwareLabels {
         labels
     }
 
+    fn remember_dmi(&mut self, path: &Path) {
+        let read_field = |name| read(path.join(name), LABEL_BYTES + 2).ok();
+        for name in [
+            "product_serial",
+            "product_uuid",
+            "board_serial",
+            "chassis_serial",
+        ] {
+            if let Some(value) = read_field(name) {
+                self.remember(&value);
+            }
+        }
+
+        let vendor = read_field("sys_vendor");
+        let product = read_field("product_name");
+        for name in ["board_asset_tag", "chassis_asset_tag"] {
+            if let Some(value) = read_field(name)
+                && let Some(tag) = printable(&value)
+                && ![vendor.as_deref(), product.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .filter_map(printable)
+                    .any(|label| label.eq_ignore_ascii_case(tag))
+            {
+                self.remember(tag);
+            }
+        }
+    }
+
     pub(super) fn remember(&mut self, value: &str) {
         if let Some(value) = printable(value) {
             self.identifiers.insert(value.to_ascii_lowercase());
@@ -51,38 +69,80 @@ impl HardwareLabels {
     }
 
     pub(super) fn read_visible(&self, path: impl AsRef<Path>) -> io::Result<Option<String>> {
-        const SOURCE_BYTES: usize = 4096;
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(SOURCE_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > SOURCE_BYTES {
-            return Ok(None);
-        }
-        Ok(std::str::from_utf8(&bytes)
-            .ok()
-            .and_then(|raw| self.visible(raw))
-            .map(str::to_owned))
+        read_label(path, |raw| self.visible(raw))
+    }
+
+    pub(super) fn read_kernel(&self, path: impl AsRef<Path>) -> io::Result<Option<String>> {
+        read_label(path, |raw| self.kernel(raw))
     }
 
     pub(super) fn visible<'a>(&self, raw: &'a str) -> Option<&'a str> {
         let value = printable(raw)?;
-        let lower = value.to_ascii_lowercase();
-        if address_like(value.as_bytes())
-            || self.identifiers.iter().any(|identity| {
-                lower == *identity
-                    || (identity.len() >= 6
-                        && lower.match_indices(identity).any(|(offset, _)| {
-                            let left = byte_before(lower.as_bytes(), offset);
-                            let right = lower.as_bytes().get(offset + identity.len()).copied();
-                            left.is_none_or(|b| !b.is_ascii_alphanumeric())
-                                && right.is_none_or(|b| !b.is_ascii_alphanumeric())
-                        }))
-            })
+        (!address_like(value.as_bytes()) && !self.contains_identifier(value)).then_some(value)
+    }
+
+    fn kernel<'a>(&self, raw: &'a str) -> Option<&'a str> {
+        let value = printable(raw)?;
+        let Some(flavour) = kernel_flavour(value) else {
+            return self.visible(value);
+        };
+        if self.contains_identifier(value)
+            || flavour.is_some_and(|name| self.visible(name).is_none())
         {
             return None;
         }
         Some(value)
+    }
+
+    fn contains_identifier(&self, value: &str) -> bool {
+        let lower = value.to_ascii_lowercase();
+        self.identifiers.iter().any(|identity| {
+            lower == *identity
+                || (identity.len() >= 6
+                    && lower.match_indices(identity).any(|(offset, _)| {
+                        let left = byte_before(lower.as_bytes(), offset);
+                        let right = lower.as_bytes().get(offset + identity.len()).copied();
+                        left.is_none_or(|b| !b.is_ascii_alphanumeric())
+                            && right.is_none_or(|b| !b.is_ascii_alphanumeric())
+                    }))
+        })
+    }
+}
+
+fn read_label(
+    path: impl AsRef<Path>,
+    visible: impl FnOnce(&str) -> Option<&str>,
+) -> io::Result<Option<String>> {
+    const SOURCE_BYTES: usize = 4096;
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(SOURCE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > SOURCE_BYTES {
+        return Ok(None);
+    }
+    Ok(std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(visible)
+        .map(str::to_owned))
+}
+
+// Linux distributors commonly use N.N.N-ABI[-flavour]. Only the numeric
+// prefix is exempt from the address check, and only in the kernel field.
+fn kernel_flavour(value: &str) -> Option<Option<&str>> {
+    let mut parts = value.splitn(3, '-');
+    let mut release = parts.next()?.split('.');
+    let abi = parts.next()?;
+    let number = |part: &str, max| {
+        !part.is_empty() && part.len() <= max && part.bytes().all(|b| b.is_ascii_digit())
+    };
+    if (0..3).all(|_| release.next().is_some_and(|part| number(part, 3)))
+        && release.next().is_none()
+        && number(abi, 5)
+    {
+        Some(parts.next())
+    } else {
+        None
     }
 }
 
@@ -194,6 +254,18 @@ fn ipv6_like(bytes: &[u8]) -> bool {
         let mut hex = false;
         for (index, &b) in bytes[start..].iter().take(normalized.len()).enumerate() {
             if separator(b) {
+                if let Some(previous) = index.checked_sub(1).map(|at| bytes[start + at])
+                    && separator(previous)
+                    && (previous == b' ') != (b == b' ')
+                    && (!hex
+                        || !bytes
+                            .get(start + index + 1)
+                            .is_some_and(u8::is_ascii_hexdigit))
+                {
+                    // Mixed whitespace and punctuation need a group on
+                    // either side to count as an IPv6 compression marker.
+                    break;
+                }
                 normalized[index] = b':';
                 separators += 1;
             } else if b.is_ascii_hexdigit() {
@@ -256,6 +328,10 @@ mod tests {
             "TOSHIBA MG09ACA18TE",
             "SEAGATE ST18000NM000J",
             "HGST HUS726060AL5210",
+            "AS -1114S-WN10RT",
+            "AS -2124US-TNRP",
+            "ThinkSystem SR650 -[7X06CTO1WW]-",
+            "System x3650 M5 -[5462AC1]-",
         ];
         assert!(hardware_models.len() >= 25);
         for model in hardware_models {
@@ -293,9 +369,14 @@ mod tests {
             "CPU at 192.0.2.10",
             "Model-192_0_2_10",
             "Factory-192-0-2-10",
+            "192.0.2-10",
             "address 2001:db8::1",
             "address 2001-db8--1",
             "address 2001_db8--1",
+            "address 2001 db8  1",
+            "address 2001- db8",
+            "address 2001: db8",
+            "address --1",
             "MAC prefix_02_11_22_33_44_55_suffix",
             "MAC prefix-0211.2233.4455-suffix",
             "MAC prefix021122334455suffix",
@@ -306,6 +387,73 @@ mod tests {
             assert_eq!(labels.visible(raw), None, "{raw:?}");
         }
         assert_eq!(labels.visible(&"Z".repeat(129)), None);
+    }
+
+    #[test]
+    fn distribution_kernel_releases_keep_the_safe_abi_and_flavour() {
+        let mut labels = HardwareLabels::default();
+        labels.remember("fixture-hostname");
+        labels.remember("node");
+        let cases = [
+            "6.8.0-45-generic",
+            "6.8.0-90-generic",
+            "6.14.0-37-generic",
+            "6.1.0-28-amd64",
+            "6.8.12-4-pve",
+            "6.8.0-1021-aws",
+            "8.0.0-1021",
+            "6.8.0-45",
+            "6.8.0+",
+        ];
+        let temp = tempfile::tempdir().unwrap();
+        let release = temp.path().join("osrelease");
+        for text in cases {
+            fs::write(&release, format!("{text}\n")).unwrap();
+            assert_eq!(labels.read_kernel(&release).unwrap().as_deref(), Some(text));
+        }
+        for text in [
+            "6.8.0-45-fixture-hostname",
+            "6.8.0-45-generic-fixture-hostname",
+            "6.8.0-45-node",
+            "6.8.0-45-192.0.2.10",
+            "6.8.0-45-192.0.2-10",
+            "6.8.0-45-2001_db8--1",
+            "6.8.0-45-::1",
+            "6.8.0-45-02-11-22-33-44-55",
+            "6.8.0-45-generic\nmalicious",
+        ] {
+            assert_eq!(labels.kernel(text), None, "{text:?}");
+        }
+        assert_eq!(labels.visible("6.8.0-45-generic"), None);
+    }
+
+    #[test]
+    fn asset_tags_equal_to_the_dmi_vendor_or_product_are_ignored() {
+        let fixture = tempfile::tempdir().unwrap();
+        for (file, contents) in [
+            ("sys_vendor", "Amazon EC2\n"),
+            ("product_name", "Fixture Server\n"),
+            ("board_asset_tag", " amazon EC2 \n"),
+            ("chassis_asset_tag", "Fixture Server\n"),
+        ] {
+            fs::write(fixture.path().join(file), contents).unwrap();
+        }
+        let mut labels = HardwareLabels::default();
+        labels.remember_dmi(fixture.path());
+        assert_eq!(labels.visible("Amazon EC2"), Some("Amazon EC2"));
+        assert_eq!(labels.visible("Fixture Server"), Some("Fixture Server"));
+
+        fs::write(
+            fixture.path().join("board_asset_tag"),
+            "private fixture tag\n",
+        )
+        .unwrap();
+        fs::write(fixture.path().join("product_serial"), "Amazon EC2\n").unwrap();
+        labels.remember_dmi(fixture.path());
+        assert_eq!(labels.visible("Amazon EC2"), None);
+        assert_eq!(labels.visible("Model private fixture tag"), None);
+        labels.remember("Fixture Server");
+        assert_eq!(labels.visible("Fixture Server"), None);
     }
 
     #[test]

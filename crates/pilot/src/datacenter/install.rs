@@ -694,6 +694,225 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "connects and restarts a real systemd Pilot on a disposable offline host"]
+    fn system_aliases_survive_restart_and_change_on_reconnect() {
+        let binary =
+            std::env::var_os("PILOT_ASSESS_PROOF_BINARY").expect("real built Pilot binary");
+        let first = offline_connection(&binary, "first-account");
+        let second = offline_connection(&binary, "second-account");
+        assert_ne!(first.0, second.0, "host alias was reused");
+        assert!(
+            first.1.is_disjoint(&second.1),
+            "a disk or partition alias was reused"
+        );
+        assert!(first.2.is_disjoint(&second.2), "an image alias was reused");
+        println!(
+            "The claim and installed reports use the same aliases across retry and restart. A new connection uses different aliases."
+        );
+    }
+
+    type ReportAliases = (
+        String,
+        std::collections::BTreeSet<String>,
+        std::collections::BTreeSet<String>,
+    );
+
+    fn report_aliases(report: &serde_json::Value) -> ReportAliases {
+        let hostname = report["system"]["hostname"].as_str().unwrap();
+        assert!(hostname.starts_with("host-"));
+        let mut disks = std::collections::BTreeSet::new();
+        for disk in report["disks"].as_array().unwrap() {
+            for row in std::iter::once(disk).chain(disk["partitions"].as_array().unwrap()) {
+                let id = row["id"].as_str().unwrap();
+                assert!(id.starts_with("disk-"));
+                disks.insert(id.to_owned());
+            }
+        }
+        let images: std::collections::BTreeSet<_> = report["images"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|image| {
+                let name = image["name"].as_str().unwrap();
+                assert!(name.starts_with("image-"));
+                name.to_owned()
+            })
+            .collect();
+        if std::env::var_os("PILOT_ASSESS_PROOF_IMAGE").is_some() {
+            assert!(
+                !images.is_empty(),
+                "the test runtime image was not assessed"
+            );
+            assert!(!disks.is_empty(), "no disk was assessed");
+        }
+        (hostname.to_owned(), disks, images)
+    }
+
+    fn offline_connection(binary: &std::ffi::OsStr, account: &str) -> ReportAliases {
+        use rcgen::PublicKeyData;
+        use rcgen::{
+            BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
+            KeyPair, SanType,
+        };
+
+        assert!(super::load_pending().unwrap().is_none());
+        let code = "fixture-assessment-pairing-code";
+        let run_connect = || {
+            Command::new(binary)
+                .args([
+                    "connect",
+                    "--code",
+                    code,
+                    "--console",
+                    "https://127.0.0.1:9",
+                    "--gateway",
+                    "wss://127.0.0.1:9/link",
+                    "--hide-image-names",
+                    "--yes",
+                ])
+                .output()
+                .unwrap()
+        };
+        let first = run_connect();
+        assert!(!first.status.success());
+        assert!(String::from_utf8_lossy(&first.stderr).contains("The claim was interrupted"));
+        let mut pending = super::load_pending().unwrap().unwrap();
+        let stage_file = fs::metadata(state_record()).unwrap();
+        assert_eq!(
+            (
+                stage_file.uid(),
+                stage_file.gid(),
+                stage_file.mode() & 0o777
+            ),
+            (0, 0, 0o600)
+        );
+        let first_report: serde_json::Value =
+            serde_json::from_str(pending.first_report.get()).unwrap();
+        let displayed = String::from_utf8(first.stdout).unwrap();
+        assert!(
+            displayed
+                .lines()
+                .any(|line| line == pending.first_report.get())
+        );
+
+        let tls_key = KeyPair::from_pem(&pending.key_pem).unwrap();
+        let claim = super::super::claim_input(&pending, code, &tls_key).unwrap();
+        let claim: serde_json::Value = serde_json::from_slice(&claim).unwrap();
+        assert_eq!(claim["hostname"], first_report["system"]["hostname"]);
+        assert!(claim.get("label_key").is_none());
+        assert!(first_report.get("label_key").is_none());
+        let expected = report_aliases(&first_report);
+
+        let retry = run_connect();
+        assert!(!retry.status.success());
+        assert!(String::from_utf8_lossy(&retry.stderr).contains("The claim was interrupted"));
+        let retried = super::load_pending().unwrap().unwrap();
+        assert!(
+            json_bytes(&pending).unwrap() == json_bytes(&retried).unwrap(),
+            "the retry changed its approval or keys"
+        );
+
+        // Supply a locally signed receipt to resume the real installer on this
+        // offline host. This exercises enrollment validation without a server.
+        let identity = Identity {
+            account_id: account.into(),
+            pilot_id: "assessor".into(),
+        };
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let issuer = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
+        let mut cert = CertificateParams::default();
+        cert.subject_alt_names = vec![SanType::URI(identity.san_uri().try_into().unwrap())];
+        cert.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        let leaf = cert.signed_by(&tls_key, &issuer).unwrap();
+        let enrollment = Enrollment {
+            schema: "paperplanes.connect-claim-result.v1".into(),
+            pilot_id: identity.pilot_id,
+            account_id: identity.account_id,
+            site: "Test fixture".into(),
+            mode: "assess".into(),
+            certificate_pem: leaf.pem(),
+            client_ca_pem: issuer.pem(),
+            gateway_url: pending.gateway_override.clone().unwrap(),
+            confirm_phrase: super::super::confirm_phrase(&tls_key.subject_public_key_info())
+                .unwrap(),
+        };
+        super::super::validate_enrollment(
+            &pending,
+            &tls_key.subject_public_key_info(),
+            &enrollment,
+        )
+        .unwrap();
+        pending.enrollment = Some(enrollment);
+        {
+            let _lock = super::lock().unwrap();
+            super::save_pending(&pending).unwrap();
+        }
+
+        let installed = run_connect();
+        assert!(
+            installed.status.success(),
+            "local installation failed: {}",
+            String::from_utf8_lossy(&installed.stderr)
+        );
+        let check = (|| -> Result<(), Error> {
+            let key_file = fs::metadata(config_path("client.key"))?;
+            let settings = fs::metadata(config_path("settings.json"))?;
+            assert_eq!(
+                (settings.uid(), settings.gid(), settings.mode() & 0o777),
+                (key_file.uid(), key_file.gid(), key_file.mode() & 0o777)
+            );
+            let approved: serde_json::Value =
+                super::read_json(config_path("first.json"), REPORT_BYTES)?;
+            assert_eq!(expected, report_aliases(&approved));
+            let service_pid = || {
+                let output = Command::new("/usr/bin/systemctl")
+                    .args(["show", "--value", "--property=MainPID", SERVICE])
+                    .output()
+                    .unwrap();
+                assert!(output.status.success());
+                let pid = String::from_utf8(output.stdout)
+                    .unwrap()
+                    .trim()
+                    .parse::<u32>()
+                    .unwrap();
+                assert!(pid > 1, "the installed Pilot service was not running");
+                pid
+            };
+            let before = service_pid();
+            super::systemctl(&["restart", SERVICE])?;
+            assert_ne!(service_pid(), before);
+            let triggered = Command::new("/usr/sbin/runuser").args([
+                "-u", "pilot", "--", "/usr/bin/python3", "-c",
+                "import socket\ns=socket.socket(socket.AF_UNIX)\ns.settimeout(62)\ns.connect('/run/pilot-assess-trigger.sock')\nassert s.recv(1)==b'\\x01'",
+            ]).status()?;
+            assert!(
+                triggered.success(),
+                "the restarted installation did not collect a report"
+            );
+            let later: serde_json::Value =
+                super::read_json(config_path("collector.json"), REPORT_BYTES)?;
+            assert_eq!(expected, report_aliases(&later));
+            assert!(
+                later["started_at_ms"].as_u64().unwrap()
+                    > approved["started_at_ms"].as_u64().unwrap()
+            );
+            Ok(())
+        })();
+        let removed = Command::new(binary)
+            .args(["disconnect", "--remove"])
+            .output()
+            .unwrap();
+        assert!(
+            removed.status.success(),
+            "removal failed: {}",
+            String::from_utf8_lossy(&removed.stderr)
+        );
+        check.unwrap();
+        expected
+    }
+
+    #[test]
     #[ignore = "installs a real systemd collector and service account on a disposable host"]
     fn system_install_and_remove() {
         let binary =
@@ -710,6 +929,7 @@ mod tests {
         let console = url::Url::parse("https://console.example.invalid").unwrap();
         let gateway = url::Url::parse("wss://gateway.example.invalid").unwrap();
         let settings = Settings {
+            label_key: crate::assessment::LabelKey::generate().unwrap(),
             console: console.clone(),
             gateway: gateway.clone(),
             identity: identity.clone(),
@@ -731,6 +951,7 @@ mod tests {
             confirm_phrase: String::new(),
         };
         let mut pending = Pending {
+            label_key: settings.label_key.clone(),
             approved_at: settings.approved_at,
             code_sha256: String::new(),
             key_pem: String::new(),

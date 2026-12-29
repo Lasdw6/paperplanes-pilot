@@ -1,8 +1,10 @@
+mod aliases;
 mod errors;
 mod hardware_labels;
 mod host;
 mod inventory;
 mod names;
+pub(crate) use aliases::LabelKey;
 pub(crate) use inventory::machine_id;
 
 use errors::{Issue, LocalIssue, ReadArea, ReadIssue};
@@ -103,34 +105,26 @@ pub(super) async fn tool_prefix(path: &str, args: &[&str]) -> io::Result<(bool, 
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
-pub(crate) fn hostname() -> String {
-    host_label(machine_id().as_deref())
-}
-
-fn host_label(machine_id: Option<&str>) -> String {
-    use sha2::{Digest, Sha256};
-    machine_id.map_or_else(
-        || "server".to_owned(),
-        |id| {
-            let mut hash = Sha256::new();
-            hash.update(b"paperplanes.host-label.v1\0");
-            hash.update(id.as_bytes());
-            format!("host-{}", hex::encode(&hash.finalize()[..12]))
-        },
-    )
-}
-
 pub(crate) async fn local(hide: bool) -> Value {
+    let id = machine_id();
+    collect(hide, id.as_deref().map(str::as_bytes)).await
+}
+
+pub(crate) async fn local_for_connection(hide: bool, key: &LabelKey) -> Value {
+    collect(hide, Some(key.bytes())).await
+}
+
+async fn collect(hide: bool, key: Option<&[u8]>) -> Value {
     let started = Instant::now();
     let started_at_ms = pilot_proto::unix_ms();
     let mut errors = Errors::default();
     let mut labels = hardware_labels::HardwareLabels::local();
-    let system = host::system(&labels, &mut errors).await;
+    let system = host::system(&labels, key, &mut errors).await;
     let cpu = host::cpu(&labels, &mut errors);
     let memory = host::memory(&mut errors);
     let (disks, disk_mib) = match tokio::time::timeout(
         Duration::from_secs(15),
-        host::disks(&mut labels, &mut errors),
+        host::disks(&mut labels, key, &mut errors),
     )
     .await
     {
@@ -143,7 +137,7 @@ pub(crate) async fn local(hide: bool) -> Value {
     let network = host::network(&mut errors).await;
     let inventory = match tokio::time::timeout(
         Duration::from_secs(15),
-        inventory::collect(hide, &mut errors),
+        inventory::collect(hide, key, &mut errors),
     )
     .await
     {
@@ -997,13 +991,13 @@ mod tests {
     #[test]
     fn host_labels_use_only_stable_aliases() {
         let id = "09b0f89ee18540d39fc47143e83a05b1";
-        let alias = host_label(Some(id));
+        let alias = aliases::host(Some(id.as_bytes()));
         assert!(alias.starts_with("host-"));
         assert_eq!(alias.len(), 29);
         assert!(!alias.contains(id));
-        assert_eq!(alias, host_label(Some(id)));
-        assert_ne!(alias, host_label(Some("1c324154b66d480ab6e5522e53f7bfa1")));
-        assert_eq!(host_label(None), "server");
+        assert_eq!(alias, aliases::host(Some(id.as_bytes())));
+        assert_ne!(alias, aliases::host(Some(b"different fixture key")));
+        assert_eq!(aliases::host(None), "server");
     }
 
     #[tokio::test]

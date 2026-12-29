@@ -1,6 +1,6 @@
 mod install;
 
-use crate::assessment::{self, REPORT_BYTES};
+use crate::assessment::{self, LabelKey, REPORT_BYTES};
 use clap::Args;
 use pilot_audit::IngressCounts;
 use pilot_link::{Cancellation, Handler, HandlerError, Link, Received};
@@ -82,6 +82,7 @@ impl Enrollment {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    label_key: LabelKey,
     console: Url,
     gateway: Url,
     identity: Identity,
@@ -96,6 +97,7 @@ struct Settings {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Pending {
+    label_key: LabelKey,
     approved_at: u64,
     code_sha256: String,
     key_pem: String,
@@ -310,16 +312,20 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
                 "Run from a terminal or use --yes to approve this report.",
             ));
         }
+        let label_key = LabelKey::generate()?;
         let local = timeout(
             Duration::from_secs(55),
-            assessment::local(options.hide_image_names),
+            assessment::local_for_connection(options.hide_image_names, &label_key),
         )
         .await
         .map_err(|_| Error::Message("Local assessment timed out."))?;
         let report = unprivileged_probe(local, &options.console, ca.as_deref()).await?;
-        let hostname = assessment::hostname();
         let machine_key = assessment::machine_id().as_deref().map(machine_key);
         let value: Value = serde_json::from_str(report.get()).map_err(|_| invalid())?;
+        let hostname = value["system"]["hostname"]
+            .as_str()
+            .ok_or_else(invalid)?
+            .to_owned();
         assessment::print(&value);
         println!("Paperplanes can repeat this same check until you disconnect.");
         println!(
@@ -342,6 +348,7 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
         let key = KeyPair::generate_for(&PKCS_ED25519)
             .map_err(|_| Error::Message("Could not create a local key."))?;
         let pending = Pending {
+            label_key,
             approved_at: unix_ms(),
             code_sha256,
             key_pem: key.serialize_pem(),
@@ -396,6 +403,7 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
     }
     let enrollment = pending.enrollment.clone().ok_or_else(invalid)?;
     let settings = Settings {
+        label_key: pending.label_key.clone(),
         console: pending.console.clone(),
         gateway: enrollment.gateway_url.clone(),
         identity: enrollment.identity(),
@@ -467,7 +475,7 @@ fn show_enrollment(enrollment: &Enrollment) {
     println!("{}", enrollment.confirm_phrase);
 }
 
-async fn claim(pending: &Pending, code: &str, key: &KeyPair) -> Result<Option<Enrollment>, Error> {
+fn claim_input(pending: &Pending, code: &str, key: &KeyPair) -> Result<Vec<u8>, Error> {
     let csr = CertificateParams::new(Vec::<String>::new())
         .map_err(|_| invalid())?
         .serialize_request(key)
@@ -486,6 +494,11 @@ async fn claim(pending: &Pending, code: &str, key: &KeyPair) -> Result<Option<En
     if input.len() > CLAIM_LIMIT {
         return Err(invalid().into());
     }
+    Ok(input)
+}
+
+async fn claim(pending: &Pending, code: &str, key: &KeyPair) -> Result<Option<Enrollment>, Error> {
+    let input = claim_input(pending, code, key)?;
     let mut builder = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -956,7 +969,7 @@ pub(crate) async fn collector() -> Result<(), Error> {
     }
     let report = timeout(
         Duration::from_secs(55),
-        assessment::local(settings.hide_image_names),
+        assessment::local_for_connection(settings.hide_image_names, &settings.label_key),
     )
     .await
     .map_err(|_| Error::Message("Local assessment timed out."))?;
@@ -974,6 +987,7 @@ mod tests {
 
     fn pending() -> Pending {
         Pending {
+            label_key: LabelKey::generate().unwrap(),
             approved_at: 0,
             code_sha256: "same".into(),
             key_pem: "test key".into(),
@@ -1099,6 +1113,7 @@ mod tests {
         let result = enrollment();
         let mut handler = AssessHandler {
             settings: Settings {
+                label_key: LabelKey::generate().unwrap(),
                 console: pending().console,
                 gateway: result.gateway_url.clone(),
                 identity: result.identity(),
