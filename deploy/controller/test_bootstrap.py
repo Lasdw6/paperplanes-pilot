@@ -3,8 +3,9 @@ import json
 from pathlib import Path
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
-from bootstrap import ARTIFACT, ARTIFACT_BYTES, aws_proof, download_release
+from bootstrap import ARTIFACT, ARTIFACT_BYTES, InstanceCredentialsPending, aws_proof, download_release, enroll
 from render import ORIGIN, render
 
 
@@ -30,6 +31,34 @@ class BootstrapTests(unittest.TestCase):
         for field in payload:
             modified = aws_proof(credentials, "us-east-2", dict(payload, **{field: "different"}), when)
             self.assertNotEqual(proof["authorization"], modified["authorization"], field)
+
+    def test_incomplete_metadata_credentials_never_reach_console(self):
+        identity = b'{"accountId":"123456789012","region":"us-east-2","instanceId":"i-abc"}'
+        config = {"aws_account": "123456789012", "region": "us-east-2", "attempt": "test"}
+        with patch("bootstrap.request", side_effect=[b"imds-token", identity, b'{"Code":"Success","Token":"pending"}']) as request:
+            with self.assertRaises(InstanceCredentialsPending):
+                enroll(config, b"test CSR")
+        self.assertEqual(request.call_count, 3)
+
+    def test_enrollment_resumes_its_issued_challenge_after_a_transient_failure(self):
+        url = "https://example.test/v0/bootstrap/aws"
+        config = {"aws_account": "123456789012", "region": "us-east-2", "origin": "https://example.test",
+                  "attempt": "test", "console_account": "tenant", "external_id": "example"}
+        metadata = [b"imds-token", b'{"accountId":"123456789012","region":"us-east-2","instanceId":"i-abc"}',
+                    b'{"AccessKeyId":"fixture","SecretAccessKey":"fixture","Token":"fixture"}']
+        pending = HTTPError(url, 503, "Pending", None, None)
+        outstanding = HTTPError(url, 409, "Challenge outstanding", None, None)
+        state = {}
+        with patch("bootstrap.request", side_effect=[
+            *metadata, b'{"enrollment_token":"challenge"}', pending,
+            *metadata, outstanding, b'{"certificate":"issued"}',
+        ]) as request:
+            with self.assertRaises(HTTPError):
+                enroll(config, b"same CSR", exchange_state=state)
+            self.assertEqual(enroll(config, b"same CSR", exchange_state=state), {"certificate": "issued"})
+        payloads = [json.loads(invocation.kwargs["data"]) for invocation in request.call_args_list if invocation.args == (url, 8192)]
+        self.assertEqual([payload.get("enrollment_token") for payload in payloads], [None, "challenge", None, "challenge"])
+        self.assertEqual({payload["csr_pem"] for payload in payloads}, {"same CSR"})
 
     def test_release_uses_private_bootstrap_and_deletable_resources(self):
         expected = Path(__file__).resolve().with_name("controller.json")

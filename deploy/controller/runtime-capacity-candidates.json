@@ -1,0 +1,17 @@
+{
+  "c8i.xlarge":     { "virtualization": "nested", "vcpu": 4,  "memory_gib": 8,   "max_sandboxes": 3,  "sandbox_volume_gib": 57,  "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125, "ohio_on_demand": "0.18742" },
+  "c8i.2xlarge":    { "virtualization": "nested", "vcpu": 8,  "memory_gib": 16,  "max_sandboxes": 7,  "sandbox_volume_gib": 89,  "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125, "ohio_on_demand": "0.37484" },
+  "c8i.4xlarge":    { "virtualization": "nested", "vcpu": 16, "memory_gib": 32,  "max_sandboxes": 16, "sandbox_volume_gib": 161, "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 134, "ohio_on_demand": "0.74968" },
+  "c8i.8xlarge":    { "virtualization": "nested", "vcpu": 32, "memory_gib": 64,  "max_sandboxes": 32, "sandbox_volume_gib": 289, "sandbox_volume_iops": 3200, "sandbox_volume_throughput": 267, "ohio_on_demand": "1.49936" },
+  "m8i.xlarge":     { "virtualization": "nested", "vcpu": 4,  "memory_gib": 16,  "max_sandboxes": 4,  "sandbox_volume_gib": 65,  "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125, "ohio_on_demand": "0.21168" },
+  "m8i.2xlarge":    { "virtualization": "nested", "vcpu": 8,  "memory_gib": 32,  "max_sandboxes": 8,  "sandbox_volume_gib": 97,  "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125, "ohio_on_demand": "0.42336" },
+  "m8i.4xlarge":    { "virtualization": "nested", "vcpu": 16, "memory_gib": 64,  "max_sandboxes": 16, "sandbox_volume_gib": 161, "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 134, "ohio_on_demand": "0.84672" },
+  "m8i.8xlarge":    { "virtualization": "nested", "vcpu": 32, "memory_gib": 128, "max_sandboxes": 32, "sandbox_volume_gib": 289, "sandbox_volume_iops": 3200, "sandbox_volume_throughput": 267, "ohio_on_demand": "1.69344" },
+  "r8i.2xlarge":    { "virtualization": "nested", "vcpu": 8,  "memory_gib": 64,  "max_sandboxes": 8,  "sandbox_volume_gib": 97,  "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125, "ohio_on_demand": "0.55568" },
+  "r8i.4xlarge":    { "virtualization": "nested", "vcpu": 16, "memory_gib": 128, "max_sandboxes": 16, "sandbox_volume_gib": 161, "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 134, "ohio_on_demand": "1.11136" },
+  "r8i.8xlarge":    { "virtualization": "nested", "vcpu": 32, "memory_gib": 256, "max_sandboxes": 32, "sandbox_volume_gib": 289, "sandbox_volume_iops": 3200, "sandbox_volume_throughput": 267, "ohio_on_demand": "2.22272" },
+  "c7i.metal-24xl": { "virtualization": "metal",  "vcpu": 96, "memory_gib": 192, "max_sandboxes": 96, "sandbox_volume_gib": 801, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800, "ohio_on_demand": "4.284" },
+  "m7i.metal-24xl": { "virtualization": "metal",  "vcpu": 96, "memory_gib": 384, "max_sandboxes": 96, "sandbox_volume_gib": 801, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800, "ohio_on_demand": "4.83840" },
+  "r7i.metal-24xl": { "virtualization": "metal",  "vcpu": 96, "memory_gib": 768, "max_sandboxes": 96, "sandbox_volume_gib": 801, "sandbox_volume_iops": 9600, "sandbox_volume_throughput": 800, "ohio_on_demand": "6.35040" },
+  "r7iz.metal-16xl":{ "virtualization": "metal",  "vcpu": 64, "memory_gib": 512, "max_sandboxes": 64, "sandbox_volume_gib": 545, "sandbox_volume_iops": 6400, "sandbox_volume_throughput": 534, "ohio_on_demand": "5.952" }
+}

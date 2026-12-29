@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Receipt-bound installation, smoke test, and drain for a managed runtime host."""
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -137,41 +138,58 @@ class Host:
     def check_offerings(self):
         kind = self.deployment['instance_type']
         zones = self.deployment['availability_zones']
-        available = self.aws('ec2', 'describe-availability-zones', '--zone-names', *zones,
-                             '--filters', 'Name=state,Values=available')['AvailabilityZones']
+        with ThreadPoolExecutor(max_workers=2) as checks:
+            available = checks.submit(copy_context().run, self.aws, 'ec2', 'describe-availability-zones',
+                                      '--zone-names', *zones, '--filters', 'Name=state,Values=available')
+            offering = self.aws('ec2', 'describe-instance-type-offerings', '--location-type', 'availability-zone',
+                                '--filters', 'Name=instance-type,Values=' + kind)['InstanceTypeOfferings']
+            available = available.result()['AvailabilityZones']
         if len(set(zones)) != len(zones) or set(zones) != {row['ZoneName'] for row in available}:
             raise ValueError('the reviewed zones are not distinct and available')
-        offering = self.aws('ec2', 'describe-instance-type-offerings', '--location-type', 'availability-zone',
-                            '--filters', 'Name=instance-type,Values=' + kind)['InstanceTypeOfferings']
         if not set(zones).issubset(row['Location'] for row in offering):
             raise ValueError('reviewed instance type unavailable in a selected zone')
         market = self.deployment['purchase']
         if market == 'spot':
             now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
-            for zone in zones:
-                prices = self.aws('ec2', 'describe-spot-price-history', '--instance-types', kind,
-                                  '--product-descriptions', 'Linux/UNIX', '--availability-zone', zone,
-                                  '--start-time', now, '--end-time', now)['SpotPriceHistory']
-                if not prices or float(prices[0]['SpotPrice']) > self.config['spot_ceiling_hourly_usd']:
-                    raise ValueError('Spot exceeds the independently approved hourly ceiling')
+            with ThreadPoolExecutor(max_workers=2) as checks:
+                pending = [checks.submit(copy_context().run, self.aws, 'ec2', 'describe-spot-price-history',
+                                         '--instance-types', kind, '--product-descriptions', 'Linux/UNIX',
+                                         '--availability-zone', zone, '--start-time', now, '--end-time', now)
+                           for zone in zones]
+                for result in pending:
+                    prices = result.result()['SpotPriceHistory']
+                    if not prices or float(prices[0]['SpotPrice']) > self.config['spot_ceiling_hourly_usd']:
+                        raise ValueError('Spot exceeds the independently approved hourly ceiling')
 
-    def check_quota(self, applied_quota=None):
+    def instance_type_capacity(self):
+        selected, = self.aws('ec2', 'describe-instance-types', '--instance-types',
+                             self.deployment['instance_type'])['InstanceTypes']
+        return tuple(selected['SupportedUsageClasses']), selected['VCpuInfo']['DefaultVCpus']
+
+    def check_quota(self, applied_quota=None, instance_capacity=None):
         kind = self.deployment['instance_type']
-        selected, = self.aws('ec2', 'describe-instance-types', '--instance-types', kind)['InstanceTypes']
         market = self.deployment['purchase']
-        if market not in selected['SupportedUsageClasses']:
-            raise ValueError('instance does not support the approved purchase option')
         standard = re.compile(r'^[acdhimrtz][0-9][a-z0-9-]*\.')
         if not standard.match(kind):
             raise ValueError('instance type is not in the standard EC2 quota group')
         quota_code = 'L-34B43A08' if market == 'spot' else 'L-1216C47A'
-        quota = (applied_quota(quota_code) if applied_quota is not None else
-                 self.aws('service-quotas', 'get-service-quota', '--service-code', 'ec2', '--quota-code', quota_code)['Quota']['Value'])
-        inventory = self.aws('ec2', 'describe-instances', '--filters', 'Name=instance-state-name,Values=pending,running')['Reservations']
+        def read_quota():
+            if applied_quota is not None:
+                return applied_quota(quota_code)
+            return self.aws('service-quotas', 'get-service-quota', '--service-code', 'ec2', '--quota-code', quota_code)['Quota']['Value']
+
+        with ThreadPoolExecutor(max_workers=2) as checks:
+            capacity = checks.submit(copy_context().run, instance_capacity or self.instance_type_capacity)
+            quota = checks.submit(copy_context().run, read_quota)
+            inventory = self.aws('ec2', 'describe-instances', '--filters',
+                                 'Name=instance-state-name,Values=pending,running')['Reservations']
+            markets, needed = capacity.result()
+            if market not in markets:
+                raise ValueError('instance does not support the approved purchase option')
+            quota = quota.result()
         used = sum(item['CpuOptions']['CoreCount'] * item['CpuOptions']['ThreadsPerCore']
                    for reservation in inventory for item in reservation['Instances']
                    if standard.match(item['InstanceType']) and (item.get('InstanceLifecycle') == 'spot') == (market == 'spot'))
-        needed = selected['VCpuInfo']['DefaultVCpus']
         available = max(0, quota - used)
         if needed > available:
             raise VcpuQuotaExceeded(needed, available)

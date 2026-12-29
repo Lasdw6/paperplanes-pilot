@@ -21,7 +21,7 @@ from cleanup_inventory import RemainingResources
 from fleet_gate import PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, teardown_finding, write
 from fleet_host import Host
 import fleet_host_remote
-from provisioner_bootstrap import TF_SHA256, TF_URL
+from provisioner_terraform import TF_SHA256, TF_URL
 
 
 class GateTests(unittest.TestCase):

@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from threading import Event, Thread, Timer
+from threading import Barrier, Event, Thread, Timer, get_ident
 import time
 import unittest
 from unittest.mock import Mock, call, patch
@@ -43,7 +43,9 @@ from managed_dns import assert_parent_delegation_removed, check_delegation, zone
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
 from provisioner_summary import OHIO_ON_DEMAND, add_guided_prices
 import provisioner_bootstrap
-from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, role_policies, template, with_public_readiness
+import provisioner_enrollment
+import provisioner_terraform
+from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, qualified_capacity, role_policies, template, with_public_readiness
 
 
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
@@ -1008,16 +1010,171 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual(transport.dispatch.call_args.args[3]["x-amz-target"],
                          "ServiceQuotasV20190624.GetServiceQuota")
 
+    def test_enrollment_retries_in_place_while_the_stack_is_pending(self):
+        config = {"origin": "https://example.test"}
+        csr = b"existing CSR"
+        url = config["origin"] + "/v0/bootstrap/aws"
+        errors = [HTTPError(url, code, "Pending", None, None) for code in (409, 429, 500, 503, 599)]
+        errors.extend([
+            HTTPError(provisioner_enrollment.IMDS + "/meta-data/iam", 404, "Pending", None, None),
+            provisioner_enrollment.InstanceCredentialsPending(), OSError(),
+        ])
+        response = {"certificate": "issued"}
+        with tempfile.TemporaryDirectory() as scratch, patch.multiple(
+            provisioner_enrollment, CONF=Path(scratch), install_identity=Mock(),
+            milestone=Mock(), enroll=Mock(side_effect=[*errors, response]),
+        ), patch("provisioner_enrollment.time.sleep") as sleep:
+            install = provisioner_enrollment.install_identity
+
+            def install_once(config, **kwargs):
+                self.assertEqual(kwargs["operations"], provisioner_enrollment.OPERATIONS)
+                self.assertEqual(kwargs["enroller"](config, csr), response)
+
+            install.side_effect = install_once
+            provisioner_enrollment.enroll_controller(config)
+            install.assert_called_once()
+            self.assertEqual(provisioner_enrollment.enroll.call_args_list,
+                             [call(config, csr, exchange_state={})] * (len(errors) + 1))
+            self.assertEqual(sleep.call_args_list, [call(5)] * len(errors))
+
+    def test_enrollment_surfaces_permanent_console_failure(self):
+        error = HTTPError("https://example.test/v0/bootstrap/aws", 404, "Missing", None, None)
+        with patch.object(provisioner_enrollment, "enroll", side_effect=error) as enroll, patch.object(
+            provisioner_enrollment, "milestone",
+        ), patch("provisioner_enrollment.time.sleep") as sleep:
+            with self.assertRaises(HTTPError):
+                provisioner_enrollment.enroll_with_retry({}, b"existing CSR")
+        enroll.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_only_capabilities_reuse_capacity_metadata(self):
+        from fleet_diagnostics import vcpu_quota
+
+        host = Mock(gate={}, deployment={"account_id": "123456789012", "region": "us-east-2",
+                                          "instance_type": "c8i.xlarge"})
+        host.instance_type_capacity.return_value = (("on-demand",), 4)
+        host.check_quota.side_effect = lambda instance_capacity=None: (instance_capacity or host.instance_type_capacity)()
+        with patch("fleet_diagnostics.instance_capacity_entry", None), patch("fleet_diagnostics.time.monotonic") as clock:
+            clock.return_value = 100
+            self.assertEqual(vcpu_quota(host, capabilities=True), (("on-demand",), 4))
+            clock.return_value = 101
+            vcpu_quota(host, capabilities=True)
+            self.assertEqual(host.instance_type_capacity.call_count, 1)
+            vcpu_quota(host)
+            self.assertEqual(host.instance_type_capacity.call_count, 2)
+            clock.return_value = 160
+            vcpu_quota(host, capabilities=True)
+            self.assertEqual(host.instance_type_capacity.call_count, 3)
+            self.assertEqual(host.check_quota.call_count, 4)
+
+    def test_every_size_needs_both_matching_capacity_workloads(self):
+        from capacity_acceptance import CATALOG
+
+        sizes = {"c8i.2xlarge": "nested", "c8i.4xlarge": "nested", "c8i.xlarge": "nested"}
+        pins = PINS | {
+            "module_commit": "c" * 40,
+            "deployment": PINS["deployment"] | {"runtime": {"commit": "a" * 40, "checksums_sha256": "b" * 64}},
+            "instance_types": sizes,
+            "hardware_capacity": {},
+        }
+        evidence = [CATALOG[kind] | {
+            "instance_type": kind, "region": "us-east-2", "ami_id": pins["runtime_amis"]["us-east-2"], "purchase": "spot",
+            "runtime_commit": "a" * 40, "runtime_checksums_sha256": "b" * 64, "terraform_module_commit": "c" * 40,
+            "sandbox_creation": "sequential_and_burst", "filesystem": "xfs", "filesystem_reflink": True,
+            "sandboxes_verified": CATALOG[kind]["max_sandboxes"], "sequential_sandboxes_verified": CATALOG[kind]["max_sandboxes"],
+            "burst_sandboxes_verified": CATALOG[kind]["max_sandboxes"], "over_limit_refused": True, "cleanup_verified": True,
+        } for kind in sizes]
+        default_pins = {key: value for key, value in pins.items() if key not in ("instance_types",)}
+        with self.assertRaisesRegex(ValueError, r"c8i\.2xlarge requires a passing AWS capacity test"):
+            qualified_capacity(default_pins | {"runtime_capacity_acceptance": [evidence[1]]})
+        self.assertEqual(qualified_capacity(default_pins | {"runtime_capacity_acceptance": evidence[:2]}),
+                         {"c8i.2xlarge": ["us-east-2"], "c8i.4xlarge": ["us-east-2"]})
+        for kind in sizes:
+            with self.subTest(missing=kind), self.assertRaisesRegex(ValueError, rf"{kind} requires a passing AWS capacity test"):
+                qualified_capacity(pins | {"runtime_capacity_acceptance": [row for row in evidence if row["instance_type"] != kind]})
+        for wrong in ({"sandboxes_verified": 2}, {"sandbox_creation": "sequential"}, {"burst_sandboxes_verified": 2},
+                      {"sequential_sandboxes_verified": 2}, {"over_limit_refused": False},
+                      {"filesystem": "ext4"}, {"filesystem_reflink": False}, {"terraform_module_commit": "d" * 40}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
+                qualified_capacity(pins | {"runtime_capacity_acceptance": [*evidence[:-1], evidence[-1] | wrong]})
+        regions = qualified_capacity(pins | {"runtime_capacity_acceptance": evidence})
+        self.assertEqual(regions, {kind: ["us-east-2"] for kind in sizes})
+        document = template(policy_fixture, pins, "https://example.test/release", "a" * 64, 12345,
+                            qualified_regions=regions)
+        self.assertEqual(document["Rules"]["QualifiedRuntimeRegion0"]["Assertions"][0]["Assert"],
+                         {"Fn::Contains": [["us-east-2"], {"Ref": "AWS::Region"}]})
+        self.assertEqual(document["Mappings"]["RuntimeTypes"]["c8i.xlarge"]["RuntimeMaxSandboxes"], "3")
+
+    def test_capacity_burst_submits_the_full_limit_before_any_create_finishes(self):
+        import capacity_workload
+
+        limit = 10
+        requests = Barrier(limit, timeout=5)
+        live = {}
+        over_limit = Mock(return_value={"error": {"code": "capacity_exceeded"}})
+
+        def api(method, path, token, status, payload=None, binary=False):
+            if (method, path, status) == ("POST", "/v0/sandboxes", 201):
+                sandbox = str(get_ident())
+                requests.wait()
+                live[sandbox] = None
+                return {"id": sandbox}
+            if (method, path, status) == ("POST", "/v0/sandboxes", 409):
+                self.assertEqual(len(live), limit)
+                return over_limit()
+            if path == "/v0/sandboxes":
+                return {"items": [{"id": sandbox} for sandbox in live]}
+            if path.endswith("/exec"):
+                return {"exit_code": 0, "stdout": "Linux\n"}
+            if path == "/v0/healthz":
+                return {}
+            sandbox = path.split("/")[3]
+            if method == "PUT":
+                live[sandbox] = payload
+                return None
+            if method == "DELETE":
+                return live.pop(sandbox)
+            return live[sandbox]
+
+        with patch.object(capacity_workload, "call", side_effect=api):
+            self.assertEqual(capacity_workload.exercise(limit, {"operate": "test", "admin": "test"}, burst=True), limit)
+        over_limit.assert_called_once()
+        self.assertFalse(live)
+
+    def test_capacity_cleanup_waits_for_the_tagged_spot_request_to_close(self):
+        from capacity_acceptance import attest_cleanup
+
+        run = "ppr-capacity-test"
+        request_id = "sir-12345678"
+        spot_status = iter([[{"SpotInstanceRequestId": request_id}], [{"SpotInstanceRequestId": request_id}], [], []])
+
+        def aws(service, operation, *args, **kwargs):
+            if service == "cloudformation" and operation == "describe-stacks":
+                return {"Stacks": [{"StackStatus": "DELETE_COMPLETE"}]}
+            if operation == "describe-spot-instance-requests":
+                self.assertIn(f"Name=tag:ppr.test,Values={run}", args)
+                return {"SpotInstanceRequests": next(spot_status)}
+            if operation.startswith("describe-"):
+                return dict.fromkeys(("Reservations", "Volumes", "NetworkInterfaces", "Vpcs", "Subnets",
+                                      "SecurityGroups", "InternetGateways", "RouteTables", "LaunchTemplates"), [])
+            return {}
+
+        client = Mock(side_effect=aws)
+        with patch("capacity_acceptance.time.sleep") as sleep:
+            inventory = attest_cleanup(client, run, run)
+        self.assertEqual(inventory["SpotInstanceRequests"], 0)
+        self.assertEqual(sleep.call_count, 2)
+        client.assert_any_call("ec2", "cancel-spot-instance-requests", "--spot-instance-request-ids", request_id, change=True)
     def test_vcpu_diagnostics_report_required_and_available_slots(self):
         from fleet_diagnostics import check
 
         host = Host.__new__(Host)
         host.deployment = {"instance_type": "c7i.metal-24xl", "purchase": "on-demand"}
-        host.aws = Mock(side_effect=[
-            {"InstanceTypes": [{"SupportedUsageClasses": ["on-demand"], "VCpuInfo": {"DefaultVCpus": 96}}]},
-            {"Reservations": [{"Instances": [{"InstanceType": "t3.small",
-                                             "CpuOptions": {"CoreCount": 1, "ThreadsPerCore": 2}}]}]},
-        ])
+        host.aws = Mock(side_effect=lambda _, operation, *args: {
+            "describe-instance-types": {"InstanceTypes": [{"SupportedUsageClasses": ["on-demand"], "VCpuInfo": {"DefaultVCpus": 96}}]},
+            "describe-instances": {"Reservations": [{"Instances": [{"InstanceType": "t3.small",
+                                                                   "CpuOptions": {"CoreCount": 1, "ThreadsPerCore": 2}}]}]},
+        }[operation])
         result = check("quota:c7i.metal-24xl", lambda: host.check_quota(lambda _: 96), "EC2 vCPU quota", "Free capacity.")
         self.assertFalse(result["ok"])
         self.assertIn("96 vCPUs required, 94 available", result["detail"])
@@ -1188,7 +1345,7 @@ class ProvisionerTests(unittest.TestCase):
             self.assertEqual(args, ["/usr/local/bin/terraform", "init", "-backend=false",
                                     "-input=false", "-lockfile=readonly", "-no-color"])
             options = terraform.call_args.kwargs
-            self.assertEqual(options["cwd"], provisioner_bootstrap.ROOT)
+            self.assertEqual(options["cwd"], provisioner_terraform.ROOT)
             self.assertTrue(options["check"])
             config = aws_home / "terraform.rc"
             self.assertEqual(options["env"]["TF_CLI_CONFIG_FILE"], str(config))
@@ -1226,6 +1383,88 @@ class ProvisionerTests(unittest.TestCase):
                     provisioner_bootstrap.configure({}, bundle, Mock())
                 self.assertIs(error.exception, failure)
                 provisioner_bootstrap.initialize_installation.assert_not_called()
+
+    def test_completed_early_terraform_skips_duplicate_init(self):
+        configured = ({}, {}, None)
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder)
+            (bundle / "release.json").write_text('{"module_commit":"test-pin"}')
+            with patch.multiple(
+                provisioner_bootstrap,
+                STATE=bundle / "state",
+                private_directory=Mock(),
+                install_controller_files=Mock(),
+                install_module=Mock(),
+                prepare_provider=Mock(),
+                configure_installation=Mock(return_value=configured),
+                initialize_installation=Mock(),
+            ), patch.object(provisioner_bootstrap.shutil, "copytree"):
+                config = {}
+                provisioner_bootstrap.configure(config, bundle, Mock(), provider_ready=True)
+                provisioner_bootstrap.install_module.assert_not_called()
+                provisioner_bootstrap.prepare_provider.assert_not_called()
+                provisioner_bootstrap.initialize_installation.assert_called_once_with(config, *configured)
+
+    def test_bootstrap_retries_host_identity_in_place_with_a_bounded_request(self):
+        from aws_guard import request_deadline
+
+        config, document, host = {}, {}, object()
+        deadlines = []
+
+        def connect(_document, _config, **_kwargs):
+            deadlines.append(request_deadline.get())
+            if len(deadlines) == 1:
+                raise TimeoutError("STS connect timed out")
+            return host
+
+        with patch("fleet_host.Host", side_effect=connect) as connect_host, patch.multiple(
+            provisioner_bootstrap, milestone=Mock(), time=Mock(),
+        ):
+            provisioner_bootstrap.time.monotonic.side_effect = [100, 110]
+            self.assertIs(provisioner_bootstrap.initialize_host(document, config), host)
+            self.assertEqual(connect_host.call_args_list, [call(document, config, caller="controller")] * 2)
+            self.assertEqual(deadlines, [108, 118])
+            self.assertIsNone(request_deadline.get())
+            provisioner_bootstrap.time.sleep.assert_called_once_with(1)
+
+        refused = GuardDenied("role", "wrong session")
+        with patch("fleet_host.Host", side_effect=refused) as connect_host:
+            with self.assertRaises(GuardDenied):
+                provisioner_bootstrap.initialize_host(document, config)
+        connect_host.assert_called_once()
+        self.assertIsNone(request_deadline.get())
+
+    def test_enrollment_retry_keeps_the_completed_manager_preparation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            scratch = Path(folder)
+            config_file = scratch / "config.json"
+            config_file.write_text("{}")
+            failure = subprocess.CalledProcessError(1, ["systemctl", "start", "pilot-controller-enrollment.service"])
+
+            def write_file(path, body, *_args):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(body)
+
+            with patch.multiple(
+                provisioner_bootstrap,
+                CONF=scratch,
+                UNITS=scratch / "units",
+                __file__=str(scratch / "provisioner_bootstrap.py"),
+                configure=Mock(), early_terraform=Mock(return_value=True), install_release=Mock(),
+                private_directory=Mock(), atomic_write=write_file, run=Mock(side_effect=[failure, None, None, None]),
+                milestone=Mock(),
+            ), patch("provisioner_bootstrap.pwd.getpwnam", return_value=Mock()), patch.object(
+                provisioner_bootstrap.sys, "argv", ["provisioner_bootstrap.py", str(config_file)],
+            ):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    provisioner_bootstrap.main()
+                self.assertTrue((scratch / "fleet-prepared").exists())
+                self.assertFalse((scratch / "fleet-enabled").exists())
+                provisioner_bootstrap.main()
+                provisioner_bootstrap.configure.assert_called_once()
+                provisioner_bootstrap.early_terraform.assert_called_once()
+                provisioner_bootstrap.install_release.assert_called_once()
+                self.assertTrue((scratch / "fleet-enabled").exists())
 
     def test_state_readiness_checks_the_fixed_backend_through_the_broker(self):
         host = Mock()
@@ -1546,7 +1785,7 @@ class ProvisionerTests(unittest.TestCase):
         self.assertTrue(audit["Resource"]["Fn::Sub"].endswith(":log-stream:controller"))
         self.assertEqual(result["ControllerAuditLog"]["Properties"]["RetentionInDays"], {"Ref": "AuditRetentionDays"})
         for logical in ("ControllerAuditLog", "ControllerAuditStream"):
-            self.assertEqual(result[logical]["DeletionPolicy"], "Retain")
+            self.assertEqual(result[logical]["DeletionPolicy"], "RetainExceptOnCreate")
             self.assertEqual(result[logical]["UpdateReplacePolicy"], "Retain")
         def statements(role):
             return [item for logical, policy in result.items() if logical.startswith(role + "Policy")
@@ -1582,18 +1821,39 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual(ssm_document["parameters"]["Operation"]["allowedValues"], ["Bootstrap", "HostKey"])
         launch = result["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
         self.assertNotIn("IamInstanceProfile", launch)
-        self.assertEqual(result["Controller"]["Properties"]["IamInstanceProfile"], {"Ref": "ControllerProfile"})
+        profile_name = {"Fn::Sub": "${AWS::StackName}-profile"}
+        self.assertEqual(result["ControllerProfile"]["Properties"]["InstanceProfileName"], profile_name)
+        self.assertEqual(result["Controller"]["Properties"]["IamInstanceProfile"], profile_name)
+        self.assertNotIn("ControllerProfile", result["Controller"]["DependsOn"])
+        self.assertIn("ControllerAssume", result["Controller"]["DependsOn"])
         self.assertEqual(result["ControllerProfile"]["Properties"]["Roles"], [{"Ref": "ControllerRole"}])
         tags = {spec["ResourceType"]: {tag["Key"]: tag["Value"] for tag in spec["Tags"]}
                 for spec in launch["TagSpecifications"]}
         expected_tags = {CONTROLLER_STACK_TAG: {"Ref": "AWS::StackId"},
                          "PaperplanesDeployment": document["Outputs"]["Installation"]["Value"]}
         self.assertEqual(tags, {"volume": expected_tags, "network-interface": expected_tags})
+        instance = result["Controller"]["Properties"]
+        self.assertNotIn("UserData", instance)
+        self.assertEqual(instance["LaunchTemplate"], {
+            "LaunchTemplateId": {"Ref": "ControllerLaunch"}, "Version": {"Fn::GetAtt": ["ControllerLaunch", "LatestVersionNumber"]},
+        })
         script, _ = launch["UserData"]["Fn::Base64"]["Fn::Sub"]
+        self.assertIn('"applies_per_hour": "${MaxAppliesPerHour}"', script)
         self.assertEqual(launch["CreditSpecification"]["CpuCredits"], {"Ref": "ControllerCpuCredits"})
         self.assertEqual(document["Parameters"]["ControllerCpuCredits"]["Default"], "unlimited")
         self.assertEqual(document["Parameters"]["ControllerCpuCredits"]["AllowedValues"], ["standard", "unlimited"])
         self.assertIn("a" * 64, script)
+        self.assertIn('"aws_account": "${AWS::AccountId}"', script)
+        self.assertLess(script.index("systemctl start --no-block pilot-controller-enrollment.service"), script.index("dnf install"))
+        self.assertEqual(document["Parameters"]["ExpectedAccountId"],
+                         {"Type": "String", "Default": "", "AllowedPattern": "([0-9]{12})?"})
+        self.assertRegex("signup-" + "x" * 48, "^" + document["Parameters"]["ConsoleAccountId"]["AllowedPattern"] + "$")
+        location = document["Rules"]["ExpectedLocation"]["Assertions"]
+        self.assertEqual(location[0]["Assert"], {"Fn::Or": [
+            {"Fn::Equals": [{"Ref": "ExpectedAccountId"}, ""]},
+            {"Fn::Equals": [{"Ref": "ExpectedAccountId"}, {"Ref": "AWS::AccountId"}]},
+        ]})
+        self.assertEqual(location[1]["Assert"], {"Fn::Equals": [{"Ref": "ExpectedRegion"}, {"Ref": "AWS::Region"}]})
         self.assertIn("--max-filesize 12345", script)
         self.assertLess(len(script) + 8192, 16 * 1024)
         self.assertIn("OnActiveSec=1s\nOnUnitInactiveSec=30s\nAccuracySec=1s", script)

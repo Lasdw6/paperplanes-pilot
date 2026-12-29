@@ -8,23 +8,20 @@ from pathlib import Path
 import pwd
 import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import tarfile
-import tempfile
-import zipfile
+import time
 
-from bootstrap import CONF, atomic_write, digest, install_identity, request, run
+from bootstrap import CONF, atomic_write, digest, run
 from fleet_gate import SANDBOX_INTERNET_MAX_SLOTS
 from provisioner_artifact import ARCHIVE, pin_from, verify
+from provisioner_enrollment import milestone
+from provisioner_terraform import STATE, install_module, install_terraform, prepare_provider
 
-STATE = Path("/var/lib/paperplanes-fleet-ops")
 LIB = Path("/usr/local/lib/pilot")
 UNITS = Path("/etc/systemd/system")
-ROOT = STATE / "private/release/deploy/terraform/aws/root"
-TF_URL = "https://releases.hashicorp.com/terraform/1.14.3/terraform_1.14.3_linux_amd64.zip"
-TF_SHA256 = "178b2a602251bb68b94732aceca2cc1023d87597cb83dba92cab31b6689edb4d"
-OPERATIONS = ("pilot.info", "fleet.capabilities.v1", "fleet.preflight.v1")
 
 
 def install_release(bundle):
@@ -32,13 +29,6 @@ def install_release(bundle):
     pin = pin_from(pins)
     with (bundle / ARCHIVE).open("rb") as archive:
         pilot = verify(archive, pin)
-    binary = Path("/usr/local/bin/terraform")
-    if not binary.is_file():
-        archive = request(TF_URL, 64 * 1024 * 1024)
-        if digest(archive) != TF_SHA256:
-            raise ValueError("Terraform checksum mismatch")
-        with zipfile.ZipFile(io.BytesIO(archive)) as package:
-            atomic_write(binary, package.read("terraform"), 0o755)
     with tarfile.open(fileobj=io.BytesIO(pilot)) as package:
         for name, path, mode in (
             ("pilot", Path("/usr/local/bin/pilot"), 0o755),
@@ -72,38 +62,7 @@ def install_controller_files(bundle):
         atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
 
 
-def install_module(bundle, aws_home, module_commit):
-    module = ROOT.parents[3]
-    if not module.exists():
-        with tempfile.TemporaryDirectory(dir=aws_home) as scratch:
-            with tarfile.open(bundle / "runtime-module.tar") as package:
-                package.extractall(scratch, filter="data")
-            os.rename(scratch, module)
-    write_json(aws_home / "release.json", module_commit)
-
-
-def prepare_provider(aws_home):
-    mirror = aws_home / "terraform-provider-mirror"
-    terraform_env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "TF_IN_AUTOMATION": "1",
-                     "AWS_EC2_METADATA_DISABLED": "true", "HOME": str(aws_home)}
-    if not mirror.exists():
-        # Resolve the bundled local child module before asking Terraform for its providers.
-        subprocess.run(["/usr/local/bin/terraform", "get", "-no-color"], cwd=ROOT, check=True,
-                       timeout=60, stdout=subprocess.DEVNULL, env=terraform_env)
-        with tempfile.TemporaryDirectory(dir=aws_home) as scratch:
-            target = Path(scratch) / "mirror"
-            subprocess.run(["/usr/local/bin/terraform", "providers", "mirror", "-platform=linux_amd64", str(target)],
-                           cwd=ROOT, check=True, timeout=300, stdout=subprocess.DEVNULL,
-                           env=terraform_env)
-            os.rename(target, mirror)
-    atomic_write(aws_home / "terraform.rc", f'provider_installation {{\n  filesystem_mirror {{ path = "{mirror}" }}\n}}\n'.encode())
-    # Verify and unpack the pinned provider before the first guarded plan.
-    subprocess.run(["/usr/local/bin/terraform", "init", "-backend=false", "-input=false", "-lockfile=readonly", "-no-color"],
-                   cwd=ROOT, check=True, timeout=120, stdout=subprocess.DEVNULL,
-                   env={**terraform_env, "TF_CLI_CONFIG_FILE": str(aws_home / "terraform.rc")})
-
-
-def configure(config, bundle, user):
+def configure(config, bundle, user, *, provider_ready=False):
     aws_home = STATE / "private"
     private_directory(STATE, 0o750, gid=user.pw_gid)
     private_directory(STATE / "inbox", 0o700, user.pw_uid, user.pw_gid)
@@ -111,11 +70,14 @@ def configure(config, bundle, user):
     shutil.copytree(bundle / "python", aws_home / "python", dirs_exist_ok=True)
     install_controller_files(bundle)
     pins = json.loads((bundle / "release.json").read_bytes())
-    install_module(bundle, aws_home, pins["module_commit"])
-    with ThreadPoolExecutor(max_workers=1) as tasks:
-        provider = tasks.submit(prepare_provider, aws_home)
+    if provider_ready:
         document, host_config, manifest = configure_installation(config, bundle, pins, aws_home)
-        provider.result()
+    else:
+        install_module(bundle, aws_home, pins["module_commit"])
+        with ThreadPoolExecutor(max_workers=1) as tasks:
+            provider = tasks.submit(prepare_provider, aws_home)
+            document, host_config, manifest = configure_installation(config, bundle, pins, aws_home)
+            provider.result()
     initialize_installation(config, document, host_config, manifest)
 
 
@@ -249,7 +211,6 @@ def configure_installation(config, bundle, pins, aws_home):
 def initialize_installation(config, document, host_config, manifest):
     sys.path.insert(0, str(LIB))
     from fleet_gate import Gate
-    from fleet_host import Host
     from aws_transport import isolated_command
 
     # systemd can ignore IP filtering when the kernel cannot load the cgroup program.
@@ -266,7 +227,7 @@ def initialize_installation(config, document, host_config, manifest):
     bootstrap_env = gate.environment("bootstrap")
     gate.runtime(bootstrap_env, "seed-state", manifest)
     gate.aws_transport(bootstrap_env).seed_control()
-    host = Host(document, host_config, caller="controller")
+    host = initialize_host(document, host_config)
     if private_tls := host_config.get("private_tls"):
         name = document["test_runtime_key_parameter"]
         parameter = host.aws("ssm", "get-parameter", "--name", name, "--with-decryption")["Parameter"]
@@ -278,6 +239,25 @@ def initialize_installation(config, document, host_config, manifest):
         if run("openssl", "x509", "-in", str(certificate), "-noout", "-pubkey") != run("openssl", "pkey", "-in", str(key), "-pubout"):
             raise ValueError("the test runtime certificate and TLS key do not match")
     host.trust()
+
+
+def initialize_host(document, host_config):
+    from aws_guard import request_deadline
+    from fleet_host import Host
+
+    # A slow initial connection to STS should not replay manifest generation
+    # and state initialization. A role denial still fails closed.
+    for attempt in range(1, 4):
+        deadline = request_deadline.set(time.monotonic() + 8)
+        try:
+            return Host(document, host_config, caller="controller")
+        except OSError as error:
+            if attempt == 3 or isinstance(error, ssl.SSLError) or isinstance(error.__cause__, ssl.SSLError):
+                raise
+            milestone("installation_host_identity_retry", attempt=attempt, error=type(error).__name__)
+        finally:
+            request_deadline.reset(deadline)
+        time.sleep(attempt)
 
 
 def main():
@@ -296,18 +276,34 @@ def main():
             ca_file = CONF / "gateway-ca.pem"
             atomic_write(ca_file, bundled_ca.read_bytes(), 0o640, user.pw_gid)
             config["gateway_ca"] = str(ca_file)
-        install_release(bundle)
-        configure(config, bundle, user)
-        if not (CONF / "pilot.toml").exists():
-            install_identity(config, release_installer=lambda _origin: None, operations=OPERATIONS)
+        prepared = CONF / "fleet-prepared"
+        if not prepared.exists():
+            with ThreadPoolExecutor(max_workers=1) as tasks:
+                terraform = tasks.submit(early_terraform)
+                install_release(bundle)
+                provider_ready = terraform.result()
+            configure(config, bundle, user, provider_ready=provider_ready)
+            atomic_write(prepared, b"", 0o644)
+            milestone("installation_configured")
+        run("systemctl", "start", "pilot-controller-enrollment.service")
         drop_in = UNITS / "pilot.service.d"
         private_directory(drop_in, 0o755)
         atomic_write(drop_in / "controller.conf", b"[Unit]\nRequires=pilot-controller-imds.service\nAfter=pilot-controller-imds.service\n", 0o644)
         atomic_write(CONF / "fleet-enabled", b"", 0o644)
     run("systemctl", "daemon-reload")
     run("systemctl", "enable", "--now", "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot.service")
+    milestone("controller_services_started")
     if (CONF / "backup-cleanup-enabled").is_file():
         run("systemctl", "enable", "--now", "pilot-backup-cleanup.timer", "pilot-backup-cleanup-review.timer")
+
+
+def early_terraform():
+    result = subprocess.run(["systemctl", "start", "pilot-controller-terraform.service"],
+                            check=False, timeout=540)
+    if result.returncode == 0:
+        return True
+    install_terraform()
+    return False
 
 
 if __name__ == "__main__":

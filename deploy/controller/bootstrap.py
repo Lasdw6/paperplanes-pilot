@@ -115,7 +115,11 @@ def install_release(origin):
     atomic_write(Path("/etc/systemd/system/pilot.service"), unit, 0o644)
 
 
-def enroll(config, csr):
+class InstanceCredentialsPending(Exception):
+    """The instance profile has not delivered usable credentials yet."""
+
+
+def enroll(config, csr, *, exchange_state=None):
     token = request(IMDS + "/api/token", 4096, method="PUT",
                     headers={"X-aws-ec2-metadata-token-ttl-seconds": "60"}).decode()
     headers = {"X-aws-ec2-metadata-token": token}
@@ -124,6 +128,10 @@ def enroll(config, csr):
         raise ValueError("instance does not match the reviewed AWS account and region")
     role = f"ppr-onboard-{config['attempt']}-controller"
     credentials = json.loads(request(IMDS + "/meta-data/iam/security-credentials/" + role, 8192, headers=headers))
+    if not isinstance(credentials, dict) or not all(
+        isinstance(credentials.get(key), str) and credentials[key] for key in ("AccessKeyId", "SecretAccessKey", "Token")
+    ):
+        raise InstanceCredentialsPending("waiting for EC2 instance profile credentials")
     payload = {
         "account_id": config["console_account"], "attempt_id": config["attempt"], "external_id": config["external_id"],
         "instance_id": identity["instanceId"], "csr_pem": csr.decode(),
@@ -135,14 +143,24 @@ def enroll(config, csr):
                                   data=encode(dict(payload, proof=proof)), headers={"Content-Type": "application/json"},
                                   ca_file=config.get("gateway_ca")))
 
-    response = exchange()
+    try:
+        response = exchange()
+    except HTTPError as error:
+        # A previous attempt may still own a challenge. Ask without it first
+        # so the same instance and CSR can recover a certificate if the
+        # successful response was lost.
+        if error.code != 409 or not exchange_state:
+            raise
+        response = exchange_state
     if "enrollment_token" in response:
         payload["enrollment_token"] = response["enrollment_token"]
+        if exchange_state is not None:
+            exchange_state["enrollment_token"] = payload["enrollment_token"]
         response = exchange()
     return response
 
 
-def install_identity(config, *, release_installer=install_release, operations=("pilot.info",)):
+def install_identity(config, *, release_installer=install_release, operations=("pilot.info",), enroller=enroll):
     import grp
     import pwd
 
@@ -163,7 +181,7 @@ def install_identity(config, *, release_installer=install_release, operations=("
     if not csr.exists():
         atomic_write(csr, run("openssl", "req", "-new", "-sha256", "-subj", "/CN=Paperplanes Pilot controller", "-key", str(key)))
 
-    response = enroll(config, csr.read_bytes())
+    response = enroller(config, csr.read_bytes())
     cert = staging / "identity.pem"
     ca = staging / "client-ca.pem"
     atomic_write(cert, response["certificate"].encode())

@@ -126,8 +126,25 @@ the installation's `PaperplanesDeployment`, `Name` and `ppr.owner` tags, the
 regional tagged host inventory, and a persistent `MaxAppliesPerHour` limit. The
 default permits two approved apply attempts per hour. The default AWS mutation
 rate is 300 requests per minute, shared across processes by the controller.
-CFN updates to bootstrap
-pin values should be reviewed as controller replacements.
+Existing stacks stay on the versioned template pinned to their setup attempt.
+That template and its verified bundle preserve the enrollment, identity and
+approval contract the manager was created with. A newly published revision
+applies to new setup attempts. Keep the original template available for setups
+already in progress.
+
+Bootstrap parameters such as `MaxAppliesPerHour` are part of the EC2 launch
+template's user data. Changing one creates a launch template version and
+requires manager replacement, so the next manager boots with the new values.
+If the stack uses the [controller stack policy](stack-policy.json),
+CloudFormation refuses the replacement and rolls back the parameter update.
+Treat changes to bootstrap parameters or template revision as a planned
+manager replacement.
+
+During manager startup, a temporary transport failure while checking the
+host role's AWS identity is retried in place. Each attempt has an eight-second
+deadline. Once local preparation succeeds, the manager records it before
+waiting for enrollment. If enrollment has to restart, completed preparation
+is reused.
 
 The stack binds the IAM runner's launch permissions to the selected type, region,
 AMI and installation tags. The plan role reads state and writes or releases its
@@ -478,7 +495,8 @@ a release pins JSON document with these fields:
   The [guided price snapshot](provisioner_summary.py) includes larger nested
   and metal options in Ohio. Allowlist a type after verifying the pinned
   Ubuntu amd64 AMI, the intended Availability Zones, enrollment and removal
-  on that type. Match the Console's `PPR_AWS_SETUP_INSTANCE_TYPES` list to
+  on that type. See [AWS runtime size qualification](#aws-runtime-size-qualification).
+  Match the Console's `PPR_AWS_SETUP_INSTANCE_TYPES` list to
   the immutable template's `RuntimeInstanceType.AllowedValues`.
 - Set `scale_with_hardware` to `true` at the top level of the release pins to
   use the runtime module's per-type limits and provisioned gp3 settings.
@@ -542,6 +560,80 @@ requires versioning and verifies the public Pilot archive and public bundle
 before uploading. The installer verifies the bundle, the inner Pilot
 archive and Terraform against their respective pins. The bundle includes
 the hash-pinned Linux Python wheels' contents for manifest validation.
+
+The manager stack includes the named read-only status role. New attempts can
+omit `ExpectedAccountId` and let the Console discover the account through
+signed controller enrollment. When supplied, the account and region must
+match the stack. Publish this as a new object version and use that exact
+version for `PPR_AWS_SETUP_ONE_STACK_TEMPLATE_URL`. The revision identifier
+stays `pilot-controller-v2`. Existing attempts keep their original template
+URLs and parameters.
+
+New v2 instances use the stack-owned profile's deterministic name. EC2 can
+start after the controller policy attachment while Standard CloudFormation
+finishes stabilizing the profile. The verified bundle starts Terraform
+preparation during package installation, including the provider lockfile
+check. Console enrollment continues to require a completed stack.
+
+### AWS runtime size qualification
+
+The [candidate catalog](runtime-capacity-candidates.json) covers 15 sizes,
+including the two existing C8i choices. Its capacity values are proposed
+limits. The nested entries use Intel C8i, M8i and R8i with EC2 nested
+virtualization enabled. The bare-metal entries use native KVM. Verify the
+nested virtualization feature, amd64 AMI, and offerings in the intended
+Availability Zones with EC2. [AWS nested virtualization documentation](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-nested-virtualization.html)
+
+Run qualification from Windows with the verified `pprplanes` profile in
+`us-east-2`. Pass the reviewed Ubuntu AMI, public runtime release pins, and
+the exact Terraform module commit used by the manager. The host checks that
+the pinned module configures XFS with reflink, then verifies those features
+on the mounted test volume.
+
+Run the nine-size C8i, M8i and R8i sweep after the runtime with the burst
+admission fix is available. This command runs one host at a time, does both
+workloads on each host, and checks the combined cost ceiling before creating
+anything. Use a new directory for the receipts.
+
+```powershell
+python deploy/controller/capacity_acceptance.py --sweep `
+  --account $ApprovedAccount --ami-id $ReviewedAmi --ami-owner $AmiOwner `
+  --runtime-tag $RuntimeTag --runtime-commit $RuntimeCommit `
+  --runtime-checksums-sha256 $RuntimeChecksumsSha256 `
+  --terraform-module-commit $TerraformModuleCommit `
+  --purchase spot --budget-usd 8 --evidence ohio-capacity
+```
+
+For one candidate, replace `--sweep` with the instance type and `--both`, and
+pass a new JSON file to `--evidence`.
+
+Use Spot where capacity allows it. A successful Spot or On-Demand run qualifies
+the hardware for either purchase option and records the option used.
+Check Standard EC2 vCPU quota before the run, particularly for 64- and
+96-vCPU metal instances. The test creates a dedicated tagged stack, uses
+encrypted root and sandbox volumes. It creates the full count sequentially,
+verifies every guest and the admission limit, and clears the sandboxes. It
+then starts one concurrent request per planned slot and repeats the checks,
+including refusal of one request beyond the limit. The instance
+terminates itself after 18 minutes. The runner deletes the stack on exit and
+uses AWS describe calls to check for remaining resources. The cost estimate
+includes the bounded compute, gp3 and IPv4 charges and an allowance for data.
+The sweep stops on the first failure and keeps the earlier receipts.
+Single-workload runs help diagnose admission failures. [Runtime admission results](CAPACITY-ADMISSION.md)
+
+Each size in a new template, including the two existing C8i sizes, requires
+hardware-scaled release pins and a passing qualification receipt. Put each
+receipt in the release pins' `runtime_capacity_acceptance` array and list the
+size and virtualization mode in `instance_types`. The renderer checks both
+workloads, excess-request refusal, cleanup, XFS with reflink, and the matching
+region, AMI, runtime commit, checksum, Terraform module commit and disk settings.
+IAM conditions and the manager's guarded transport
+continue to use the one instance type chosen in the stack. The template pins
+the exact slot limit and gp3 size, IOPS and throughput for that choice.
+Carry those values into the Console catalog with the matching regional
+compute and volume prices. [AWS Ohio Linux On-Demand price data](https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/ec2/USD/current/ec2-ondemand-without-sec-sel/US%20East%20%28Ohio%29/Linux/index.json)
+
+### Private end-to-end acceptance
 
 For a disposable acceptance run in the `pprplanes` profile and `us-east-2`,
 use a dedicated tagged `t3.small` for the Console and gateway. Allow inbound

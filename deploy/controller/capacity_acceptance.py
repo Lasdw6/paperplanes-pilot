@@ -1,0 +1,348 @@
+"""Qualify candidates on disposable Ohio EC2 infrastructure from Windows."""
+import argparse
+from base64 import b64decode, b64encode
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from decimal import Decimal
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import subprocess
+import tempfile
+import time
+from uuid import uuid4
+
+
+HERE = Path(__file__).resolve().parent
+CATALOG = json.loads((HERE / "runtime-capacity-candidates.json").read_bytes())
+REGION = "us-east-2"
+STACK_LIMIT_MINUTES = 8
+INSTANCE_LIMIT_MINUTES = 18
+ALLOCATION_MINS = STACK_LIMIT_MINUTES + INSTANCE_LIMIT_MINUTES
+SWEEP_TYPES = tuple(f"{family}.{size}xlarge" for family in ("c8i", "m8i", "r8i") for size in (2, 4, 8))
+
+
+@contextmanager
+def locked(path):
+    import msvcrt
+
+    with path.open("a+b") as lock:
+        while True:
+            lock.seek(0)
+            try:
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                break
+            except OSError:
+                time.sleep(0.2)
+        try:
+            yield
+        finally:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+class AwsError(ValueError):
+    def __init__(self, operation, stderr):
+        match = re.search(r"An error occurred \(([^)]+)\)", stderr)
+        self.code = match[1] if match else "CLI failure"
+        if re.search(r"token has expired|expired token|SSO session.*expired|refresh failed", stderr, re.IGNORECASE):
+            self.code = "ExpiredToken"
+        super().__init__(f"{operation}: {self.code}")
+
+
+class Aws:
+    def __init__(self, account):
+        self.account = account
+        self.lock = Path.home() / ".t3/aws-serial.lock"
+        self.env = {key: value for key, value in os.environ.items() if not key.startswith("AWS_")}
+        self.env.update(AWS_PAGER="", AWS_MAX_ATTEMPTS="2", AWS_CLI_OUTPUT_ENCODING="UTF-8")
+
+    def invoke(self, *args):
+        answer = subprocess.run(["aws", "--profile", "pprplanes", "--region", REGION, "--no-cli-pager",
+                                 "--output", "json", "--cli-connect-timeout", "8", "--cli-read-timeout", "20", *args],
+                                env=self.env, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
+        if answer.returncode:
+            raise AwsError(" ".join(args[:2]), answer.stderr)
+        return json.loads(answer.stdout) if answer.stdout else {}
+
+    def __call__(self, *args, change=False):
+        with locked(self.lock):
+            if change or args == ("sts", "get-caller-identity"):
+                result = self.invoke("sts", "get-caller-identity")
+                if result["Account"] != self.account:
+                    raise ValueError("AWS account differs from the approved test account")
+                if not change:
+                    return result
+            return self.invoke(*args)
+
+
+def userdata(args, capacity):
+    return ("#!/bin/bash\nset -euo pipefail\numask 077\n"
+            f"shutdown -P +{INSTANCE_LIMIT_MINUTES}\n" +
+            f"export RUNTIME_TAG={shlex.quote(args.runtime_tag)} RUNTIME_COMMIT={args.runtime_commit} "
+            f"TERRAFORM_MODULE_COMMIT={args.terraform_module_commit} "
+            f"RUNTIME_CHECKSUMS={args.runtime_checksums_sha256} SLOTS={capacity['max_sandboxes']} "
+            f"DISK_GIB={capacity['sandbox_volume_gib']} CREATE_MODE={args.mode}\n" +
+            (HERE / "capacity_bootstrap.sh").read_text() +
+            '\npython3 /root/ppr-capacity-workload.py "$SLOTS" /root/ppr-capacity-tokens.json "$CREATE_MODE" "$TERRAFORM_MODULE_COMMIT"\n').replace(
+                "# WORKLOAD", "cat >/root/ppr-capacity-workload.py <<'PY_WORKLOAD'\n" +
+                (HERE / "capacity_workload.py").read_text() + "PY_WORKLOAD").encode()
+
+
+def template(args, capacity, zone, ami, run, spot_ceiling):
+    def ref(name):
+        return {"Ref": name}
+
+    def resource(kind, **properties):
+        return {"Type": "AWS::EC2::" + kind, "Properties": properties}
+
+    tags = [{"Key": "ppr.test", "Value": run}]
+    root_device = ami["RootDeviceName"]
+    gp3 = {"Encrypted": True, "VolumeType": "gp3", "DeleteOnTermination": True}
+    volumes = [{"DeviceName": root_device, "Ebs": {**gp3, "VolumeSize": 20}},
+               {"DeviceName": "/dev/sdf", "Ebs": {**gp3, "VolumeSize": capacity["sandbox_volume_gib"],
+                                                 "Iops": capacity["sandbox_volume_iops"],
+                                                 "Throughput": capacity["sandbox_volume_throughput"]}}]
+    network = {"DeviceIndex": 0, "AssociatePublicIpAddress": True, "DeleteOnTermination": True,
+               "SubnetId": ref("Subnet"), "Groups": [ref("Firewall")]}
+    data = {
+        "ImageId": args.ami_id, "InstanceType": args.instance_type, "BlockDeviceMappings": volumes,
+        "MetadataOptions": {"HttpEndpoint": "enabled", "HttpTokens": "required", "HttpPutResponseHopLimit": 1},
+        "NetworkInterfaces": [network], "InstanceInitiatedShutdownBehavior": "terminate",
+        "UserData": b64encode(userdata(args, capacity)).decode(),
+        "TagSpecifications": [{"ResourceType": kind, "Tags": tags} for kind in ("instance", "network-interface", "volume")],
+    }
+    if capacity["virtualization"] == "nested":
+        data["CpuOptions"] = {"NestedVirtualization": "enabled"}
+    if args.purchase == "spot":
+        data["InstanceMarketOptions"] = {"MarketType": "spot", "SpotOptions": {
+            "SpotInstanceType": "one-time", "InstanceInterruptionBehavior": "terminate", "MaxPrice": str(spot_ceiling),
+        }}
+        data["TagSpecifications"].append({"ResourceType": "spot-instances-request", "Tags": tags})
+    return {"Resources": {
+        "Vpc": resource("VPC", CidrBlock="10.194.0.0/24", EnableDnsSupport=True, Tags=tags),
+        "Subnet": resource("Subnet", VpcId=ref("Vpc"), CidrBlock="10.194.0.0/28", AvailabilityZone=zone, Tags=tags),
+        "Gateway": resource("InternetGateway", Tags=tags),
+        "Attachment": resource("VPCGatewayAttachment", VpcId=ref("Vpc"), InternetGatewayId=ref("Gateway")),
+        "Routes": resource("RouteTable", VpcId=ref("Vpc"), Tags=tags),
+        "Internet": dict(resource("Route", RouteTableId=ref("Routes"), DestinationCidrBlock="0.0.0.0/0",
+                                  GatewayId=ref("Gateway")), DependsOn="Attachment"),
+        "Association": resource("SubnetRouteTableAssociation", SubnetId=ref("Subnet"), RouteTableId=ref("Routes")),
+        "Firewall": resource("SecurityGroup", VpcId=ref("Vpc"), GroupDescription="Capacity test with no ingress",
+                             SecurityGroupEgress=[{"IpProtocol": "tcp", "FromPort": port, "ToPort": port, "CidrIp": "0.0.0.0/0"}
+                                                  for port in (80, 443)], Tags=tags),
+        "Launch": resource("LaunchTemplate", LaunchTemplateData=data, TagSpecifications=[{"ResourceType": "launch-template", "Tags": tags}]),
+        "Instance": dict(resource("Instance", LaunchTemplate={"LaunchTemplateId": ref("Launch"),
+                         "Version": {"Fn::GetAtt": ["Launch", "LatestVersionNumber"]}}), DependsOn=["Internet", "Association"]),
+    }, "Outputs": {"Instance": {"Value": ref("Instance")}}}
+
+
+def stack_status(aws, stack):
+    return aws("cloudformation", "describe-stacks", "--stack-name", stack)["Stacks"][0]
+
+
+def wait_stack(aws, stack, pending, deadline):
+    while time.monotonic() < deadline:
+        try:
+            result = stack_status(aws, stack)
+        except AwsError as error:
+            if pending == "delete" and error.code == "ValidationError":
+                return {"StackStatus": "DELETE_COMPLETE"}
+            raise
+        status = result["StackStatus"]
+        if (pending == "create" and status != "CREATE_IN_PROGRESS"
+                or pending == "delete" and status in {"DELETE_COMPLETE", "DELETE_FAILED"}):
+            return result
+        time.sleep(8)
+    raise TimeoutError(f"stack {pending} did not finish")
+
+
+def attest_cleanup(aws, run, stack):
+    aws("cloudformation", "delete-stack", "--stack-name", stack, change=True)
+    result = wait_stack(aws, stack, "delete", time.monotonic() + 300)
+    if result["StackStatus"] != "DELETE_COMPLETE":
+        raise RuntimeError(f"{run} cleanup failed with {result['StackStatus']}")
+    tag = f"Name=tag:ppr.test,Values={run}"
+    spot_state = "Name=state,Values=open,active"
+    spot = aws("ec2", "describe-spot-instance-requests", "--filters", tag, spot_state)["SpotInstanceRequests"]
+    if spot:
+        aws("ec2", "cancel-spot-instance-requests", "--spot-instance-request-ids",
+            *(request["SpotInstanceRequestId"] for request in spot), change=True)
+        deadline = time.monotonic() + 120
+        while spot and time.monotonic() < deadline:
+            time.sleep(5)
+            spot = aws("ec2", "describe-spot-instance-requests", "--filters", tag, spot_state)["SpotInstanceRequests"]
+        if spot:
+            raise RuntimeError(f"{run} still has {len(spot)} active Spot requests")
+    operations = (
+        ("describe-instances", "Reservations", ["Name=instance-state-name,Values=pending,running,stopping,stopped"]),
+        ("describe-volumes", "Volumes", []), ("describe-network-interfaces", "NetworkInterfaces", []),
+        ("describe-vpcs", "Vpcs", []), ("describe-subnets", "Subnets", []),
+        ("describe-security-groups", "SecurityGroups", []), ("describe-internet-gateways", "InternetGateways", []),
+        ("describe-route-tables", "RouteTables", []), ("describe-launch-templates", "LaunchTemplates", []),
+        ("describe-spot-instance-requests", "SpotInstanceRequests", [spot_state]),
+    )
+    for operation, key, filters in operations:
+        found = aws("ec2", operation, "--filters", tag, *filters)[key]
+        if found:
+            raise RuntimeError(f"{run} still has {len(found)} {key}")
+    return {key: 0 for _, key, _ in operations}
+
+
+def console_result(aws, instance, deadline):
+    while time.monotonic() < deadline:
+        output = aws("ec2", "get-console-output", "--instance-id", instance, "--latest").get("Output", "")
+        if output and "PAPERPLANES_CAPACITY_RESULT" not in output and re.fullmatch("[A-Za-z0-9+/=\n]+", output):
+            output = b64decode(output).decode(errors="replace")
+        match = re.search(r"PAPERPLANES_CAPACITY_RESULT (\{[^\r\n]+\})", output)
+        if match:
+            return json.loads(match[1])
+        failure = re.search(r"PAPERPLANES_CAPACITY_FAILED ([a-z]+:[0-9]+)", output)
+        if failure:
+            errors = re.findall(r"RuntimeError: ([^\r\n]{1,200})", output[:failure.start()])
+            detail = f" ({errors[-1]})" if errors else ""
+            raise RuntimeError(f"guest bootstrap or sandbox workload failed at {failure[1]}{detail}")
+        time.sleep(10)
+    raise TimeoutError("instance did not finish the sandbox workload")
+
+
+def qualify(args, aws, capacity, cost):
+    selected, = aws("ec2", "describe-instance-types", "--instance-types", args.instance_type)["InstanceTypes"]
+    features = selected["ProcessorInfo"]
+    if (("x86_64" not in features["SupportedArchitectures"]) or args.purchase not in selected["SupportedUsageClasses"]
+            or selected["VCpuInfo"]["DefaultVCpus"] != capacity["vcpu"]
+            or selected["MemoryInfo"]["SizeInMiB"] != 1024 * capacity["memory_gib"]
+            or bool(selected["BareMetal"]) != (capacity["virtualization"] == "metal")
+            or (capacity["virtualization"] == "nested" and "nested-virtualization" not in features.get("SupportedFeatures", []))):
+        raise ValueError("EC2 instance hardware or purchase option differs from the reviewed candidate")
+    ami, = aws("ec2", "describe-images", "--image-ids", args.ami_id, "--owners", args.ami_owner)["Images"]
+    if ami["Architecture"] != "x86_64" or ami["State"] != "available" or "ubuntu-noble" not in ami["Name"]:
+        raise ValueError("use the reviewed Ubuntu Noble amd64 AMI")
+    quota_code = "L-34B43A08" if args.purchase == "spot" else "L-1216C47A"
+    quota = aws("service-quotas", "get-service-quota", "--service-code", "ec2", "--quota-code", quota_code)["Quota"]["Value"]
+    if quota < capacity["vcpu"]:
+        raise ValueError(f"{args.instance_type} needs {capacity['vcpu']} vCPUs and this EC2 quota is {quota:g}")
+    offerings = aws("ec2", "describe-instance-type-offerings", "--location-type", "availability-zone", "--filters",
+                    f"Name=instance-type,Values={args.instance_type}")["InstanceTypeOfferings"]
+    zone = args.zone or sorted(row["Location"] for row in offerings)[0]
+    if not any(row["Location"] == zone for row in offerings):
+        raise ValueError("the selected zone does not offer the candidate")
+    run = "ppr-capacity-" + uuid4().hex[:12]
+    print(f"{run} {args.instance_type} {zone} {args.purchase} maximum estimate USD {cost:.2f}", flush=True)
+    started = time.monotonic()
+    stack = run
+    with tempfile.TemporaryDirectory() as scratch:
+        path = Path(scratch) / "template.json"
+        path.write_text(json.dumps(template(args, capacity, zone, ami, run, Decimal(capacity["ohio_on_demand"]))))
+        try:
+            stack = aws("cloudformation", "create-stack", "--stack-name", run, "--template-body", "file://" + str(path),
+                        "--tags", f"Key=ppr.test,Value={run}", "--timeout-in-minutes", str(STACK_LIMIT_MINUTES),
+                        change=True)["StackId"]
+            result = wait_stack(aws, stack, "create", started + STACK_LIMIT_MINUTES * 60 + 30)
+            if result["StackStatus"] != "CREATE_COMPLETE":
+                events = aws("cloudformation", "describe-stack-events", "--stack-name", stack)["StackEvents"]
+                failed = next((row for row in events if row["ResourceStatus"] == "CREATE_FAILED"
+                               and row["LogicalResourceId"] == "Instance"), {})
+                reason = re.sub(r"\b[0-9]{12}\b", "[account]", failed.get("ResourceStatusReason", ""))[:300]
+                raise RuntimeError(f"{run} launch failed with {result['StackStatus']} {reason}".rstrip())
+            instance = next(row["OutputValue"] for row in result["Outputs"] if row["OutputKey"] == "Instance")
+            workload = console_result(aws, instance, started + ALLOCATION_MINS * 60)
+            expected = {"sandbox_creation": args.mode, "filesystem": "xfs", "filesystem_reflink": True,
+                        "terraform_module_commit": args.terraform_module_commit, "over_limit_refused": True,
+                        "sandboxes_verified": capacity["max_sandboxes"]}
+            if args.mode in ("sequential", "sequential_and_burst"):
+                expected["sequential_sandboxes_verified"] = capacity["max_sandboxes"]
+            if args.mode in ("burst", "sequential_and_burst"):
+                expected["burst_sandboxes_verified"] = capacity["max_sandboxes"]
+            if any(workload.get(key) != value for key, value in expected.items()):
+                raise ValueError("capacity workload did not verify the pinned configuration and planned limits")
+            print(json.dumps({"run": run, **workload}), flush=True)
+        finally:
+            cleanup = attest_cleanup(aws, run, stack)
+            print(json.dumps({"run": run, "cleanup_inventory": cleanup}), flush=True)
+    return {
+        "run": run, "completed_at": datetime.now(timezone.utc), "region": REGION, "zone": zone,
+        "instance_type": args.instance_type, "ami_id": args.ami_id, "purchase": args.purchase,
+        "runtime_commit": args.runtime_commit, "runtime_checksums_sha256": args.runtime_checksums_sha256,
+        **capacity, **workload, "cleanup_verified": True, "cleanup_inventory": cleanup,
+        "maximum_estimated_usd": str(cost), "elapsed_seconds": round(time.monotonic() - started),
+    }
+
+
+def maximum_cost(capacity):
+    # Includes gp3, IPv4, and an allowance for data and AWS rounding.
+    return (Decimal(capacity["ohio_on_demand"]) + Decimal("0.005")
+            + Decimal(capacity["sandbox_volume_gib"] + 20) * Decimal("0.08") / 730
+            + Decimal(max(0, capacity["sandbox_volume_iops"] - 3000)) * Decimal("0.005") / 730
+            + Decimal(max(0, capacity["sandbox_volume_throughput"] - 125)) * Decimal("0.04") / 730
+            ) * Decimal(ALLOCATION_MINS) / 60 + Decimal("0.15")
+
+
+def run_candidate(args, aws, evidence_path, capacity, cost):
+    with evidence_path.open("x", encoding="utf-8") as report:
+        try:
+            evidence = qualify(args, aws, capacity, cost)
+        except Exception as error:
+            json.dump({"instance_type": args.instance_type, "failed": str(error)}, report)
+            raise
+        print(json.dumps(evidence, default=str), file=report)
+        print(json.dumps(evidence, default=str), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("instance_type", nargs="?", metavar="INSTANCE_TYPE")
+    parser.add_argument("--sweep", action="store_true", help="qualify all nine C8i, M8i and R8i 2xlarge through 8xlarge sizes")
+    parser.add_argument("--account", required=True, help="approved AWS account used with pprplanes")
+    parser.add_argument("--ami-id", required=True)
+    parser.add_argument("--ami-owner", required=True)
+    parser.add_argument("--runtime-tag", required=True)
+    parser.add_argument("--runtime-commit", required=True)
+    parser.add_argument("--runtime-checksums-sha256", required=True)
+    parser.add_argument("--terraform-module-commit", required=True)
+    parser.add_argument("--zone", choices=tuple(f"{REGION}{letter}" for letter in "abcdef"))
+    parser.add_argument("--purchase", choices=("spot", "on-demand"), default="spot")
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--burst", dest="mode", action="store_const", const="burst", help="diagnostic burst only")
+    workload.add_argument("--both", dest="mode", action="store_const", const="sequential_and_burst",
+                          help="run sequential and all-at-once qualification on the same host")
+    parser.add_argument("--budget-usd", type=Decimal, default=Decimal("3.50"))
+    parser.add_argument("--evidence", required=True, type=Path, help="new JSON file, or a new directory for --sweep")
+    args = parser.parse_args()
+    for key, pattern in {"account": "[0-9]{12}", "ami_owner": "[0-9]{12}", "ami_id": "ami-[a-f0-9]{17}",
+                         "runtime_tag": "v[0-9][A-Za-z0-9.-]{0,78}", "runtime_commit": "[a-f0-9]{40}",
+                         "terraform_module_commit": "[a-f0-9]{40}",
+                         "runtime_checksums_sha256": "[a-f0-9]{64}"}.items():
+        if not re.fullmatch(pattern, getattr(args, key)):
+            parser.error(f"invalid {key}")
+    if args.sweep and (args.instance_type or args.mode == "burst"):
+        parser.error("--sweep runs both workloads and takes no instance type")
+    if not args.sweep and args.instance_type not in CATALOG:
+        parser.error("choose a candidate instance type or specify --sweep")
+    args.mode = "sequential_and_burst" if args.sweep else (args.mode or "sequential")
+    types = SWEEP_TYPES if args.sweep else (args.instance_type,)
+    costs = {kind: maximum_cost(CATALOG[kind]) for kind in types}
+    total = sum(costs.values())
+    minimum_budget = total.quantize(Decimal("0.01"), rounding="ROUND_CEILING")
+    if not args.budget_usd.is_finite() or not total <= args.budget_usd <= Decimal("15"):
+        parser.error(f"the bounded run needs a budget of at least USD {minimum_budget} and at most USD 15")
+    if os.name != "nt":
+        parser.error("run from Windows to share the AWS CLI lock")
+    signal.signal(signal.SIGBREAK, signal.default_int_handler)
+    aws = Aws(args.account)
+    aws("sts", "get-caller-identity")
+    with locked(Path.home() / ".t3/ppr-capacity-run.lock"):
+        if args.sweep:
+            args.evidence.mkdir()
+        print(f"Maximum estimated total USD {minimum_budget}", flush=True)
+        for kind in types:
+            args.instance_type = kind
+            evidence_path = args.evidence / (kind + ".json") if args.sweep else args.evidence
+            run_candidate(args, aws, evidence_path, CATALOG[kind], costs[kind])
+
+
+if __name__ == "__main__":
+    main()
