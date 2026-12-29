@@ -127,7 +127,6 @@ wire_values!(LocalIssue, (&'static str, &'static str), {
     ProcessInventoryUnavailable => ("inventory", "process_inventory_unavailable"),
     WorkloadReportTruncated => ("inventory", "workload_report_truncated"),
     ImageAliasKeyUnavailable => ("images", "image_alias_key_unavailable"),
-    ImageNameRedacted => ("images", "image_name_redacted"),
     ImageReportTruncated => ("images", "image_report_truncated"),
     DockerNotRunning => ("docker", "service_not_running"),
     PodmanNotRunning => ("podman", "service_not_running"),

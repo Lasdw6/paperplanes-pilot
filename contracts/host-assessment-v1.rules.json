@@ -201,7 +201,6 @@
     },
     "images": {
       "image_alias_key_unavailable": "Pilot could not read the machine label needed to hide image names.",
-      "image_name_redacted": "Pilot left out an image name that it could not safely report.",
       "image_report_truncated": "Pilot reached its report limit before including every image."
     },
     "inventory": {

@@ -1,7 +1,7 @@
 
 # Check a data center server
 
-Run `sudo pilot assess` for a local report. Add `--json` for the machine-readable report or `--hide-image-names` to replace image names with stable labels for this server. The local check works offline and does not need a Paperplanes account.
+Run `sudo pilot assess` for a local report. Add `--json` for the machine-readable report or `--hide-image-names` to replace image names with stable labels for this server. Pilot also uses these labels for names it cannot safely display. The local check works offline and does not need a Paperplanes account.
 
 To connect, open **Servers**, choose **Add servers**, then choose **Data center**. Run the command the Console gives you. The command checks the archive against the SHA-256 in the command. Pilot shows the report and asks whether to connect. Compare the six words on the server with the words in the Console. Use `--code-stdin --yes` in automation to pass the code without putting it in the command arguments or shell history.
 
