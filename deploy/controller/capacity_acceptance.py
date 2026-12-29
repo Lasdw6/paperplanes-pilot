@@ -47,6 +47,8 @@ class AwsError(ValueError):
     def __init__(self, operation, stderr):
         match = re.search(r"An error occurred \(([^)]+)\)", stderr)
         self.code = match[1] if match else "CLI failure"
+        if re.search(r"token has expired|expired token|SSO session.*expired|refresh failed", stderr, re.IGNORECASE):
+            self.code = "ExpiredToken"
         super().__init__(f"{operation}: {self.code}")
 
 
@@ -81,9 +83,9 @@ def userdata(args, capacity):
             f"shutdown -P +{INSTANCE_LIMIT_MINUTES}\n" +
             f"export RUNTIME_TAG={shlex.quote(args.runtime_tag)} RUNTIME_COMMIT={args.runtime_commit} "
             f"RUNTIME_CHECKSUMS={args.runtime_checksums_sha256} SLOTS={capacity['max_sandboxes']} "
-            f"DISK_GIB={capacity['sandbox_volume_gib']}\n" +
+            f"DISK_GIB={capacity['sandbox_volume_gib']} CREATE_MODE={'burst' if args.burst else 'sequential'}\n" +
             (HERE / "capacity_bootstrap.sh").read_text() +
-            "\npython3 /root/ppr-capacity-workload.py \"$SLOTS\" /root/ppr-capacity-tokens.json\n").replace(
+            "\npython3 /root/ppr-capacity-workload.py \"$SLOTS\" /root/ppr-capacity-tokens.json \"$CREATE_MODE\"\n").replace(
                 "# WORKLOAD", "cat >/root/ppr-capacity-workload.py <<'PY_WORKLOAD'\n" +
                 (HERE / "capacity_workload.py").read_text() + "PY_WORKLOAD").encode()
 
@@ -251,6 +253,7 @@ def qualify(args, aws, capacity, cost):
     return {
         "run": run, "completed_at": datetime.now(timezone.utc), "region": REGION, "zone": zone,
         "instance_type": args.instance_type, "ami_id": args.ami_id, "purchase": args.purchase,
+        "sandbox_creation": "burst" if args.burst else "sequential",
         "runtime_commit": args.runtime_commit, "runtime_checksums_sha256": args.runtime_checksums_sha256,
         **capacity, **workload, "cleanup_verified": True, "cleanup_inventory": cleanup,
         "maximum_estimated_usd": str(cost), "elapsed_seconds": round(time.monotonic() - started),
@@ -268,6 +271,7 @@ def main():
     parser.add_argument("--runtime-checksums-sha256", required=True)
     parser.add_argument("--zone", choices=tuple(f"{REGION}{letter}" for letter in "abcdef"))
     parser.add_argument("--purchase", choices=("spot", "on-demand"), default="spot")
+    parser.add_argument("--burst", action="store_true", help="submit concurrent sandbox creates")
     parser.add_argument("--budget-usd", type=Decimal, default=Decimal("3.50"))
     parser.add_argument("--evidence", required=True, type=Path)
     args = parser.parse_args()

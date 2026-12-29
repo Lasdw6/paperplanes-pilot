@@ -1,5 +1,5 @@
 """Exercise every advertised slot on the disposable EC2 test host."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 import json
 from pathlib import Path
 import sys
@@ -34,7 +34,7 @@ def call(method, route, token, status, payload=None, binary=False):
         return body
 
 
-def exercise(limit, tokens):
+def exercise(limit, tokens, *, burst=False):
     operate, admin = tokens["operate"], tokens["admin"]
     for _ in range(40):
         try:
@@ -64,9 +64,12 @@ def exercise(limit, tokens):
 
     with ThreadPoolExecutor(max_workers=8) as tasks:
         try:
-            # Keep every guest live and give the warm pool time to create
-            # guests during startup.
-            guests = [create() for _ in range(limit)]
+            if burst:
+                pending = [tasks.submit(create) for _ in range(limit)]
+                wait(pending)
+                guests = [task.result() for task in pending]
+            else:
+                guests = [create() for _ in range(limit)]
             if len(set(guests)) != limit:
                 raise RuntimeError("runtime did not create the expected distinct sandboxes")
             full = call("POST", "/v0/sandboxes", operate, 409, {"profile_id": "agent"})
@@ -86,4 +89,4 @@ def exercise(limit, tokens):
 
 
 if __name__ == "__main__":
-    exercise(int(sys.argv[1]), json.loads(Path(sys.argv[2]).read_bytes()))
+    exercise(int(sys.argv[1]), json.loads(Path(sys.argv[2]).read_bytes()), burst=sys.argv[3] == "burst")

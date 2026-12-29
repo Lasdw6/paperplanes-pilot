@@ -60,7 +60,7 @@ ELB_READS = ["DescribeCapacityReservation", "DescribeListeners", "DescribeListen
              "DescribeLoadBalancerAttributes", "DescribeRules", "DescribeSSLPolicies", "DescribeTags",
              "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth"]
 FILES = (
-    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_enrollment.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py", "guided_backup.py",
+    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_enrollment.py", "provisioner_terraform.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py", "guided_backup.py",
     "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
     "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
@@ -104,7 +104,8 @@ if [[ ! -f release/verified ]]; then
     useradd --system --user-group --home-dir /var/lib/pilot --shell /sbin/nologin pilot
   fi
   systemctl start --no-block pilot-controller-enrollment.service
-  dnf install -y awscli-2 python3.12 bind-utils openssh-clients iptables-nft ./release/session-manager-plugin.rpm
+  systemctl start --no-block pilot-controller-terraform.service
+  dnf install -y --setopt=install_weak_deps=False awscli-2 python3.12 bind-utils openssh-clients iptables-nft ./release/session-manager-plugin.rpm
   milestone packages_installed
   touch release/verified
 fi
@@ -125,6 +126,18 @@ UMask=0077
 WorkingDirectory=/opt/pilot-provisioner
 ExecStart=/usr/bin/python3 release/provisioner_enrollment.py config.json
 PILOT_ENROLLMENT
+cat >terraform.service <<'PILOT_TERRAFORM'
+[Unit]
+Description=Prepare the pinned fleet provisioner Terraform
+After=network-online.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=480
+UMask=0077
+WorkingDirectory=/opt/pilot-provisioner
+ExecStart=/usr/bin/python3 release/provisioner_terraform.py
+PILOT_TERRAFORM
 cat >bootstrap.timer <<'PILOT_TIMER'
 [Unit]
 Description=Retry provisioner bootstrap
@@ -137,6 +150,7 @@ WantedBy=timers.target
 PILOT_TIMER
 install -m 0644 bootstrap.service /etc/systemd/system/pilot-controller-bootstrap.service
 install -m 0644 enrollment.service /etc/systemd/system/pilot-controller-enrollment.service
+install -m 0644 terraform.service /etc/systemd/system/pilot-controller-terraform.service
 install -m 0644 bootstrap.timer /etc/systemd/system/pilot-controller-bootstrap.timer
 for unit in sshd.service amazon-ssm-agent.service dnf-makecache.timer; do
   if systemctl cat "$unit" >/dev/null 2>&1; then systemctl mask --now "$unit"; fi
@@ -662,15 +676,16 @@ def qualified_capacity(pins):
             raise ValueError(f"{kind} differs from the capacity pinned by the runtime module")
         approved = [
             region for region, ami in pins["runtime_amis"].items()
-            if any(all(record.get(field) == value for field, value in {
+            if any(record.get("purchase") in ("spot", "on-demand")
+                   and all(record.get(field) == value for field, value in {
                 **capacity, "instance_type": kind, "virtualization": selected[kind], "region": region, "ami_id": ami,
-                "purchase": pins["deployment"]["purchase"], "sandboxes_verified": capacity["max_sandboxes"],
+                "sandboxes_verified": capacity["max_sandboxes"],
                 "runtime_commit": pins["deployment"]["runtime"]["commit"],
                 "runtime_checksums_sha256": pins["deployment"]["runtime"]["checksums_sha256"], "cleanup_verified": True,
             }.items()) for record in results)
         ]
         if not approved:
-            raise ValueError(f"{kind} requires a passing AWS capacity test for the pinned AMI, runtime and purchase option")
+            raise ValueError(f"{kind} requires a passing AWS capacity test for the pinned region, AMI and runtime")
         pins["hardware_capacity"][kind] = capacity
         regions[kind] = approved
     return regions

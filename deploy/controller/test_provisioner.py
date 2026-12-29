@@ -44,6 +44,7 @@ from provisioner_artifact import PILOT_VERSION, pin_from, verify
 from provisioner_summary import OHIO_ON_DEMAND, add_guided_prices
 import provisioner_bootstrap
 import provisioner_enrollment
+import provisioner_terraform
 from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, qualified_capacity, role_policies, template, with_public_readiness
 
 
@@ -1054,7 +1055,7 @@ class ProvisionerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
             qualified_capacity(pins)
         evidence = capacity | {"instance_type": "c8i.xlarge", "virtualization": "nested", "region": "us-east-2",
-                               "ami_id": PINS["runtime_amis"]["us-east-2"], "purchase": "on-demand",
+                               "ami_id": PINS["runtime_amis"]["us-east-2"], "purchase": "spot",
                                "runtime_commit": "a" * 40, "runtime_checksums_sha256": "b" * 64,
                                "sandboxes_verified": 3, "cleanup_verified": True}
         with self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
@@ -1271,7 +1272,7 @@ class ProvisionerTests(unittest.TestCase):
             self.assertEqual(args, ["/usr/local/bin/terraform", "init", "-backend=false",
                                     "-input=false", "-lockfile=readonly", "-no-color"])
             options = terraform.call_args.kwargs
-            self.assertEqual(options["cwd"], provisioner_bootstrap.ROOT)
+            self.assertEqual(options["cwd"], provisioner_terraform.ROOT)
             self.assertTrue(options["check"])
             config = aws_home / "terraform.rc"
             self.assertEqual(options["env"]["TF_CLI_CONFIG_FILE"], str(config))
@@ -1309,6 +1310,27 @@ class ProvisionerTests(unittest.TestCase):
                     provisioner_bootstrap.configure({}, bundle, Mock())
                 self.assertIs(error.exception, failure)
                 provisioner_bootstrap.initialize_installation.assert_not_called()
+
+    def test_completed_early_terraform_skips_duplicate_init(self):
+        configured = ({}, {}, None)
+        with tempfile.TemporaryDirectory() as folder:
+            bundle = Path(folder)
+            (bundle / "release.json").write_text('{"module_commit":"test-pin"}')
+            with patch.multiple(
+                provisioner_bootstrap,
+                STATE=bundle / "state",
+                private_directory=Mock(),
+                install_controller_files=Mock(),
+                install_module=Mock(),
+                prepare_provider=Mock(),
+                configure_installation=Mock(return_value=configured),
+                initialize_installation=Mock(),
+            ), patch.object(provisioner_bootstrap.shutil, "copytree"):
+                config = {}
+                provisioner_bootstrap.configure(config, bundle, Mock(), provider_ready=True)
+                provisioner_bootstrap.install_module.assert_not_called()
+                provisioner_bootstrap.prepare_provider.assert_not_called()
+                provisioner_bootstrap.initialize_installation.assert_called_once_with(config, *configured)
 
     def test_state_readiness_checks_the_fixed_backend_through_the_broker(self):
         host = Mock()

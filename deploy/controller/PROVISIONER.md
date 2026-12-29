@@ -554,7 +554,7 @@ URLs and parameters.
 
 ### AWS runtime size qualification
 
-The [candidate catalog](runtime-capacity-candidates.json) covers 12 sizes,
+The [candidate catalog](runtime-capacity-candidates.json) covers 15 sizes,
 including the two existing C8i choices. Its capacity values are proposed
 limits. The nested entries use Intel C8i, M8i and R8i with EC2 nested
 virtualization enabled. The bare-metal entries use native KVM. Verify the
@@ -573,21 +573,23 @@ python deploy/controller/capacity_acceptance.py c8i.xlarge `
   --purchase spot --evidence c8i-xlarge-spot.json
 ```
 
-Use Spot where capacity allows it. Run the purchase option you intend to
-offer. Check Standard EC2 vCPU quota before the run, particularly for 64- and
+Use Spot where capacity allows it. A successful Spot or On-Demand run qualifies
+the hardware for either purchase option and records the option used.
+Check Standard EC2 vCPU quota before the run, particularly for 64- and
 96-vCPU metal instances. The test creates a dedicated tagged stack, uses
 encrypted root and sandbox volumes, and keeps all test sandboxes live while
 checking the admission limit, guest exec and a file round trip. The instance
 terminates itself after 18 minutes. The runner deletes the stack on exit and
 uses AWS describe calls to check for remaining resources. The cost estimate
 includes the bounded compute, gp3 and IPv4 charges and an allowance for data.
-Record the total budget across runs.
+Record the total budget across runs. Use `--burst` to test concurrent sandbox
+admission under the same host and profile limits.
 
 For a newly offered size, use hardware-scaled release pins. Put the completed
 run JSON in the release pins' `runtime_capacity_acceptance` array and add
 the size and virtualization mode to `instance_types`. The renderer checks
 that the test reached the full count and cleaned up, and that the tested
-region, AMI, purchase option, runtime commit, release checksum and disk
+region, AMI, runtime commit, release checksum and disk
 settings match the release. IAM conditions and the manager's guarded transport
 continue to use the one instance type chosen in the stack. The template pins
 the exact slot limit and gp3 size, IOPS and throughput for that choice.
