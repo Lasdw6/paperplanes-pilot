@@ -39,7 +39,7 @@ struct Evidence {
     certain: bool,
     running: Option<u64>,
     stopped: Option<u64>,
-    usage: Option<(u64, u64)>,
+    usage: Option<CgroupLimits>,
     size: Option<f64>,
 }
 
@@ -151,19 +151,15 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
         entry.stopped = (!partial).then_some(containers.len() as u64 - active);
 
         let mut image_counts = BTreeMap::new();
-        let mut totals = Some((0_u64, 0_u64));
+        let mut totals = CgroupLimits {
+            cpu: Limit::Value(0),
+            memory: Limit::Value(0),
+        };
         for container in &containers {
             *image_counts
                 .entry(container.image_id.as_str())
                 .or_insert(0_u64) += 1;
             let active = running(&container.state);
-            let limit = active
-                .then(|| {
-                    groups
-                        .get(&container.id)
-                        .and_then(|path| cgroup_limit(path))
-                })
-                .flatten();
             if let Some((product, tag)) = image_product(&container.image) {
                 let entry = seen.entry(product).or_default();
                 entry.observe("container_image", true);
@@ -176,25 +172,22 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
                 *counter = Some(counter.unwrap_or(0) + 1);
             }
             if active {
-                let (cpu, mem) = if let Some((cpu, mem)) = limit {
-                    (Some(cpu), Some(mem))
-                } else {
+                let limits = groups
+                    .get(&container.id)
+                    .map(|path| cgroup_limits(path))
+                    .unwrap_or_default();
+                if limits.unavailable() {
                     errors.add(kind, "cgroup_limit_unavailable");
-                    (None, None)
-                };
-                totals = totals
-                    .zip(limit)
-                    .map(|((cpu, memory), (more_cpu, more_memory))| {
-                        (
-                            cpu.saturating_add(more_cpu),
-                            memory.saturating_add(more_memory),
-                        )
-                    });
-                *sizes.entry((kind, cpu, mem)).or_default() += 1;
+                }
+                totals.cpu = totals.cpu.add(limits.cpu);
+                totals.memory = totals.memory.add(limits.memory);
+                *sizes
+                    .entry((kind, limits.cpu.value(), limits.memory.value()))
+                    .or_default() += 1;
             }
         }
         let entry = seen.get_mut(kind).expect("seen runtime");
-        entry.usage = (!partial).then_some(totals).flatten();
+        entry.usage = (!partial).then_some(totals);
         entry.size = images
             .iter()
             .try_fold(0_u64, |acc, image| Some(acc.saturating_add(image.size?)))
@@ -235,7 +228,7 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
         if e.version.is_none()
             || e.running.is_none()
             || e.stopped.is_none()
-            || e.usage.is_none()
+            || e.usage.is_none_or(CgroupLimits::unavailable)
             || e.size.is_none()
         {
             errors.add(kind, "inventory_facts_unavailable");
@@ -243,8 +236,8 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
         result.existing.push(json!({
             "kind":kind, "version":e.version, "confidence":if e.certain {"certain"} else {"likely"},
             "evidence":e.sources, "running":e.running, "stopped":e.stopped,
-            "vcpus":e.usage.map(|(cpu,_)|cpu as f64 / 1000.0),
-            "memory_mib":e.usage.map(|(_,memory)|memory), "disk_gib":e.size,
+            "vcpus":e.usage.and_then(|limits|limits.cpu.value()).map(|cpu|cpu as f64 / 1000.0),
+            "memory_mib":e.usage.and_then(|limits|limits.memory.value()), "disk_gib":e.size,
         }));
     }
     result.workloads_truncated = sizes.len() > 200;
@@ -542,6 +535,8 @@ async fn containerd() -> io::Result<Option<RuntimeList>> {
             listed_images.push(Image {
                 id: name.to_owned(),
                 repo_tags: Some(vec![name.to_owned()]),
+                // The metadata-only list returns references. Size calculation
+                // would read the image manifests and contents.
                 size: None,
             });
         }
@@ -792,19 +787,71 @@ fn cgroups(errors: &mut Errors) -> BTreeMap<String, PathBuf> {
     result
 }
 
-fn cgroup_limit(path: &Path) -> Option<(u64, u64)> {
-    let cpu = read(path.join("cpu.max"), 128).ok()?;
-    let mem = read(path.join("memory.max"), 128).ok()?;
-    parse_limits(&cpu, &mem)
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Limit {
+    Value(u64),
+    Unlimited,
+    #[default]
+    Unknown,
 }
 
-fn parse_limits(cpu: &str, memory: &str) -> Option<(u64, u64)> {
+impl Limit {
+    fn value(self) -> Option<u64> {
+        match self {
+            Self::Value(value) => Some(value),
+            Self::Unlimited | Self::Unknown => None,
+        }
+    }
+
+    fn add(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
+            (Self::Unlimited, _) | (_, Self::Unlimited) => Self::Unlimited,
+            (Self::Value(a), Self::Value(b)) => Self::Value(a.saturating_add(b)),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CgroupLimits {
+    cpu: Limit,
+    memory: Limit,
+}
+
+impl CgroupLimits {
+    fn unavailable(self) -> bool {
+        self.cpu == Limit::Unknown || self.memory == Limit::Unknown
+    }
+}
+
+fn cgroup_limits(path: &Path) -> CgroupLimits {
+    let cpu = read(path.join("cpu.max"), 128);
+    let memory = read(path.join("memory.max"), 128);
+    CgroupLimits {
+        cpu: cpu.as_deref().ok().and_then(cpu_limit).unwrap_or_default(),
+        memory: match memory.as_deref().map(str::trim) {
+            Ok("max") => Limit::Unlimited,
+            Ok(raw) => raw
+                .parse::<u64>()
+                .map(|bytes| Limit::Value(bytes / MIB))
+                .unwrap_or_default(),
+            Err(_) => Limit::Unknown,
+        },
+    }
+}
+
+fn cpu_limit(cpu: &str) -> Option<Limit> {
     let mut parts = cpu.split_ascii_whitespace();
-    let quota: u64 = parts.next()?.parse().ok()?;
+    let quota = parts.next()?;
     let period: u64 = parts.next()?.parse().ok()?;
-    let memory: u64 = memory.trim().parse().ok()?;
-    let milli = quota.checked_mul(1000)?.checked_div(period)?;
-    (parts.next().is_none() && milli > 0).then_some((milli, memory / MIB))
+    if period == 0 || parts.next().is_some() {
+        return None;
+    }
+    if quota == "max" {
+        return Some(Limit::Unlimited);
+    }
+    let milli = quota.parse::<u64>().ok()?.checked_mul(1000)? / period;
+    (milli > 0).then_some(Limit::Value(milli))
 }
 
 #[cfg(test)]
@@ -886,14 +933,44 @@ mod tests {
     }
 
     #[test]
-    fn parses_cgroup_package_and_containerd_metadata() {
+    fn cgroup_limits_preserve_unbounded_facts_and_independent_reads() {
+        let temp = tempfile::tempdir().unwrap();
+        let cpu = temp.path().join("cpu.max");
+        let memory = temp.path().join("memory.max");
+        fs::write(&cpu, "max 100000\n").unwrap();
+        fs::write(&memory, "2147483648\n").unwrap();
+        let limits = cgroup_limits(temp.path());
         assert_eq!(
-            parse_limits("150000 100000\n", "2147483648\n"),
-            Some((1500, 2048))
+            limits,
+            CgroupLimits {
+                cpu: Limit::Unlimited,
+                memory: Limit::Value(2048)
+            }
         );
-        assert_eq!(parse_limits("max 100000\n", "max\n"), None);
-        assert_eq!(parse_limits("150000 0\n", "2147483648\n"), None);
-        assert_eq!(parse_limits("18446744073709551615 1\n", "1\n"), None);
+        assert!(!limits.unavailable());
+        assert_eq!(limits.cpu.value(), None);
+        assert_eq!(limits.cpu.add(Limit::Value(1000)), Limit::Unlimited);
+        fs::write(&memory, "max\n").unwrap();
+        assert!(!cgroup_limits(temp.path()).unavailable());
+        fs::remove_file(&cpu).unwrap();
+        let limits = cgroup_limits(temp.path());
+        assert_eq!(
+            limits,
+            CgroupLimits {
+                cpu: Limit::Unknown,
+                memory: Limit::Unlimited
+            }
+        );
+        assert!(limits.unavailable());
+        assert_eq!(limits.cpu.add(Limit::Unlimited), Limit::Unknown);
+    }
+
+    #[test]
+    fn parses_cgroup_package_and_containerd_metadata() {
+        assert_eq!(cpu_limit("150000 100000\n"), Some(Limit::Value(1500)));
+        assert_eq!(cpu_limit("max 100000\n"), Some(Limit::Unlimited));
+        assert_eq!(cpu_limit("150000 0\n"), None);
+        assert_eq!(cpu_limit("18446744073709551615 1\n"), None);
         assert_eq!(
             cgroup_id(&format!("docker-{}.scope", "a".repeat(64))),
             Some("a".repeat(64).as_str())

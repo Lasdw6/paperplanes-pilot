@@ -738,6 +738,7 @@ pub(crate) async fn run() -> Result<(), Error> {
         .as_ref()
         .map(|path| assessment::read(path, CA_LIMIT))
         .transpose()?;
+    let gateway_probe_tls = renewal.server_probe_tls()?;
     let link = Link {
         url: settings.gateway.clone(),
         tls,
@@ -750,6 +751,7 @@ pub(crate) async fn run() -> Result<(), Error> {
     let handler = AssessHandler {
         settings,
         ca_bytes,
+        gateway_probe_tls,
         last: Mutex::new(None),
     };
     let (stop, shutdown) = tokio::sync::watch::channel(false);
@@ -765,6 +767,7 @@ pub(crate) async fn run() -> Result<(), Error> {
 struct AssessHandler {
     settings: Settings,
     ca_bytes: Option<String>,
+    gateway_probe_tls: rustls::ClientConfig,
     last: Mutex<Option<Instant>>,
 }
 
@@ -903,7 +906,8 @@ impl AssessHandler {
             &self.settings.console,
             Some((
                 &self.settings.gateway,
-                self.settings.gateway_override.is_none(),
+                self.restrict_gateway_addresses(),
+                &self.gateway_probe_tls,
             )),
             self.ca_bytes.as_deref().map(str::as_bytes),
         )
@@ -1106,6 +1110,13 @@ mod tests {
                 gateway_override: None,
             },
             ca_bytes: None,
+            gateway_probe_tls: rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth(),
             last: Mutex::new(None),
         };
         assert!(handler.restrict_gateway_addresses());

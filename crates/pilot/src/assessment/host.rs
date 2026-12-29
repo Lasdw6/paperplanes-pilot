@@ -832,9 +832,10 @@ fn network_interfaces(addresses: &[Value], errors: &mut Errors) -> (Vec<Value>, 
                 _ => None,
             });
         let speed = if state == Some("up") {
-            read(Path::new("/sys/class/net").join(name).join("speed"), 128)
-                .ok()
-                .and_then(|speed| speed.trim().parse::<u64>().ok())
+            link_speed(
+                read(Path::new("/sys/class/net").join(name).join("speed"), 128),
+                errors,
+            )
         } else {
             None
         };
@@ -873,10 +874,6 @@ fn network_interfaces(addresses: &[Value], errors: &mut Errors) -> (Vec<Value>, 
         } else {
             addresses_known = false;
         }
-        // An inactive or virtual link need not expose a negotiated speed.
-        if speed.is_none() && state == Some("up") {
-            errors.add("network", "link_speed_unavailable");
-        }
         if state.is_none() {
             errors.add("network", "link_state_unavailable");
         }
@@ -886,6 +883,33 @@ fn network_interfaces(addresses: &[Value], errors: &mut Errors) -> (Vec<Value>, 
     }
 
     (interfaces, addresses_known, address_conflict)
+}
+
+fn link_speed(result: io::Result<String>, errors: &mut Errors) -> Option<u32> {
+    match result {
+        Ok(raw) => match raw.trim() {
+            "-1" | "4294967295" | "0" => None,
+            speed => errors.fact("network", speed.parse().ok()),
+        },
+        Err(error)
+            if matches!(
+                rustix::io::Errno::from_io_error(&error),
+                Some(
+                    rustix::io::Errno::INVAL
+                        | rustix::io::Errno::OPNOTSUPP
+                        | rustix::io::Errno::NOENT
+                )
+            ) =>
+        {
+            // Virtual interfaces and drivers without link settings can omit
+            // the file, return EINVAL/EOPNOTSUPP, or report SPEED_UNKNOWN.
+            None
+        }
+        Err(error) => {
+            errors.add("network", error_code(&error));
+            None
+        }
+    }
 }
 
 fn command_json(result: io::Result<(bool, Vec<u8>)>, errors: &mut Errors) -> Option<Vec<Value>> {
@@ -1023,6 +1047,31 @@ mod tests {
         ] {
             assert!(label(value).is_none(), "{value}");
         }
+    }
+
+    #[test]
+    fn unreported_speed_is_not_a_failed_read() {
+        let mut errors = Errors::default();
+        for errno in [
+            rustix::io::Errno::INVAL,
+            rustix::io::Errno::OPNOTSUPP,
+            rustix::io::Errno::NOENT,
+        ] {
+            assert_eq!(link_speed(Err(errno.into()), &mut errors), None);
+        }
+        for raw in ["-1\n", "4294967295\n", "0\n"] {
+            assert_eq!(link_speed(Ok(raw.into()), &mut errors), None);
+        }
+        assert_eq!(link_speed(Ok("10000\n".into()), &mut errors), Some(10000));
+        assert!(errors.0.is_empty());
+        assert_eq!(
+            link_speed(Err(io::ErrorKind::PermissionDenied.into()), &mut errors),
+            None
+        );
+        assert_eq!(link_speed(Ok("invalid\n".into()), &mut errors), None);
+        assert_eq!(link_speed(Ok("4294967296\n".into()), &mut errors), None);
+        assert!(errors.0.contains(&("network", "permission_denied")));
+        assert!(errors.0.contains(&("network", "fact_unavailable")));
     }
 
     #[test]

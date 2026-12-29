@@ -264,18 +264,25 @@ fn read_client_pair(cert_path: &Path, key_path: &Path) -> Result<ClientPair, Tls
     Ok((certs, key))
 }
 
+fn server_tls(
+    roots: RootCertStore,
+) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>, TlsError> {
+    Ok(
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .map_err(|_| TlsError::Configuration)?
+            .with_root_certificates(roots),
+    )
+}
+
 fn make_tls(
     roots: RootCertStore,
     certs: Vec<CertificateDer<'static>>,
     key: PrivateKeyDer<'static>,
 ) -> Result<Arc<ClientConfig>, TlsError> {
-    let config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .map_err(|_| TlsError::Configuration)?
-            .with_root_certificates(roots)
-            .with_client_auth_cert(certs, key)
-            .map_err(|_| TlsError::Configuration)?;
+    let config = server_tls(roots)?
+        .with_client_auth_cert(certs, key)
+        .map_err(|_| TlsError::Configuration)?;
     Ok(Arc::new(config))
 }
 

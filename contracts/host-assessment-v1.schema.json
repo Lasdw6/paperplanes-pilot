@@ -658,6 +658,7 @@
                 "pattern": "^interface-[1-9][0-9]{0,9}$"
               },
               "speed_mbps": {
+                "description": "Null if the link does not report a speed or the speed could not be read.",
                 "anyOf": [
                   {
                     "type": "integer",
@@ -900,6 +901,7 @@
             ]
           },
           "vcpus": {
+            "description": "Total finite CPU quota. Null if any applicable quota is unlimited at its container cgroup or the total is unavailable.",
             "anyOf": [
               {
                 "type": "number",
@@ -912,6 +914,7 @@
             ]
           },
           "memory_mib": {
+            "description": "Total finite memory limit. Null if any applicable limit is unlimited at its container cgroup or the total is unavailable.",
             "anyOf": [
               {
                 "type": "integer",
@@ -1026,6 +1029,7 @@
             ]
           },
           "vcpu": {
+            "description": "Null if the CPU quota is unlimited at the container cgroup or is unavailable.",
             "anyOf": [
               {
                 "type": "number",
@@ -1038,6 +1042,7 @@
             ]
           },
           "memory_mib": {
+            "description": "Null if the memory limit is unlimited at the container cgroup or is unavailable.",
             "anyOf": [
               {
                 "type": "integer",

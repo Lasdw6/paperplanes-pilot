@@ -239,11 +239,10 @@ pub(crate) async fn local(hide: bool) -> Value {
 pub(crate) async fn connected(
     report: &mut Value,
     console: &url::Url,
-    gateway: Option<(&url::Url, bool)>,
+    gateway: Option<(&url::Url, bool, &rustls::ClientConfig)>,
     ca: Option<&[u8]>,
 ) -> io::Result<()> {
-    let builder = probe_client(ca)?;
-    let client = builder.build().map_err(io::Error::other)?;
+    let client = console_probe_client(ca)?;
     let mut console_probe = console.clone();
     console_probe.set_path("/");
     let release = url::Url::parse(RELEASES).expect("constant release URL");
@@ -251,34 +250,13 @@ pub(crate) async fn connected(
         outbound(&client, "console", console_probe),
         outbound(&client, "releases", release),
         async {
-            let (gateway, restricted) = gateway?;
-            let mut url = gateway.clone();
-            url.set_scheme("https").ok()?;
-            url.set_path("/");
-            url.set_query(None);
-            if restricted {
-                let host = url.domain()?;
-                let addresses = tokio::time::timeout(
-                    Duration::from_secs(3),
-                    pilot_link::public_gateway_addresses(gateway),
-                )
-                .await;
-                let Ok(Ok(addresses)) = addresses else {
-                    return Some((
-                        None,
-                        json!({"target":"gateway","ok":false,"code":"address_unavailable"}),
-                    ));
-                };
-                let result = probe_client(ca)
-                    .ok()?
-                    .resolve_to_addrs(host, &addresses)
-                    .build()
-                    .ok()?;
-                return Some(outbound_http(&result, "gateway", url, Some(true)).await);
-            }
-            Some(outbound(&client, "gateway", url).await)
+            let Some((gateway, restricted, tls)) = gateway else {
+                return Ok(None);
+            };
+            gateway_outbound(gateway, restricted, tls).await.map(Some)
         }
     );
+    let gateway_result = gateway_result?;
     let results = [Some(console_result), Some(release_result), gateway_result]
         .into_iter()
         .flatten();
@@ -307,18 +285,58 @@ pub(crate) async fn connected(
     Ok(())
 }
 
-fn probe_client(ca: Option<&[u8]>) -> io::Result<reqwest::ClientBuilder> {
-    let mut builder = reqwest::Client::builder()
+fn probe_client() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .timeout(Duration::from_secs(4));
+        .timeout(Duration::from_secs(4))
+}
+
+fn console_probe_client(ca: Option<&[u8]>) -> io::Result<reqwest::Client> {
+    let mut builder = probe_client();
     if let Some(ca) = ca {
         let roots = reqwest::Certificate::from_pem_bundle(ca).map_err(io::Error::other)?;
         for root in roots {
             builder = builder.add_root_certificate(root);
         }
     }
-    Ok(builder)
+    builder.build().map_err(io::Error::other)
+}
+
+async fn gateway_outbound(
+    gateway: &url::Url,
+    restricted: bool,
+    tls: &rustls::ClientConfig,
+) -> io::Result<(Option<bool>, Value)> {
+    let mut url = gateway.clone();
+    url.set_scheme("https")
+        .map_err(|()| io::ErrorKind::InvalidInput)?;
+    url.set_path("/");
+    url.set_query(None);
+    let builder = probe_client()
+        .http1_only()
+        .use_preconfigured_tls(tls.clone());
+    if restricted {
+        let host = url.domain().ok_or(io::ErrorKind::InvalidInput)?;
+        let addresses = tokio::time::timeout(
+            Duration::from_secs(3),
+            pilot_link::public_gateway_addresses(gateway),
+        )
+        .await;
+        let Ok(Ok(addresses)) = addresses else {
+            return Ok((
+                None,
+                json!({"target":"gateway","ok":false,"code":"address_unavailable"}),
+            ));
+        };
+        let client = builder
+            .resolve_to_addrs(host, &addresses)
+            .build()
+            .map_err(io::Error::other)?;
+        return Ok(outbound_http(&client, "gateway", url, Some(true)).await);
+    }
+    let client = builder.build().map_err(io::Error::other)?;
+    Ok(outbound(&client, "gateway", url).await)
 }
 
 async fn outbound(
@@ -731,6 +749,110 @@ fn count(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn gateway_probe_uses_the_links_private_trust_roots() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa,
+            KeyPair, SanType,
+        };
+        use rustls::pki_types::PrivatePkcs8KeyDer;
+        use std::{fs, net::Ipv4Addr, sync::Arc};
+        use tokio::io::AsyncWriteExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ca_path = dir.path().join("gateway-ca.pem");
+        let client_path = dir.path().join("client.pem");
+        let key_path = dir.path().join("client.key");
+        let mut ca = CertificateParams::default();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        let trusted =
+            CertifiedIssuer::self_signed(ca.clone(), KeyPair::generate().unwrap()).unwrap();
+        let untrusted = CertifiedIssuer::self_signed(ca, KeyPair::generate().unwrap()).unwrap();
+        let identity = pilot_proto::Identity {
+            account_id: "fixture".into(),
+            pilot_id: "pilot".into(),
+        };
+        let key = KeyPair::generate().unwrap();
+        let mut client = CertificateParams::default();
+        client.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+        client.subject_alt_names = vec![SanType::URI(identity.san_uri().try_into().unwrap())];
+        fs::write(&ca_path, trusted.pem()).unwrap();
+        fs::write(
+            &client_path,
+            client.signed_by(&key, &trusted).unwrap().pem(),
+        )
+        .unwrap();
+        fs::write(&key_path, key.serialize_pem()).unwrap();
+        let (_, renewal) = pilot_link::Renewal::load(
+            Some(&ca_path),
+            &client_path,
+            &key_path,
+            &ca_path,
+            &dir.path().join("no-renewal"),
+            &identity,
+        )
+        .unwrap();
+        let tls = renewal.server_probe_tls().unwrap();
+
+        for (issuer, use_link_roots, expected) in [
+            (&trusted, true, "ok"),
+            (&trusted, false, "tls_unreachable"),
+            (&untrusted, true, "tls_unreachable"),
+        ] {
+            let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let peer = listener.local_addr().unwrap();
+            let server_key = KeyPair::generate().unwrap();
+            let mut server = CertificateParams::new(vec![peer.ip().to_string()]).unwrap();
+            server.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            let cert = server.signed_by(&server_key, issuer).unwrap();
+            let server = rustls::ServerConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(server_key.serialize_der()).into(),
+            )
+            .unwrap();
+            let listener_task = tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+                if let Ok(mut stream) = acceptor.accept(stream).await {
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        if request.len() == 8192 {
+                            return;
+                        }
+                        request.push(stream.read_u8().await.unwrap());
+                    }
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                }
+            });
+            let gateway = url::Url::parse(&format!("wss://{peer}/link")).unwrap();
+            let (_, result) = if use_link_roots {
+                gateway_outbound(&gateway, false, &tls).await.unwrap()
+            } else {
+                let url = url::Url::parse(&format!("https://{peer}/")).unwrap();
+                outbound(&console_probe_client(None).unwrap(), "gateway", url).await
+            };
+            assert_eq!(result["code"], expected);
+            assert_eq!(result["ok"], expected == "ok");
+            tokio::time::timeout(Duration::from_secs(2), listener_task)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
 
     #[test]
     fn shared_capacity_cases() {

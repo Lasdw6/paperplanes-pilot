@@ -185,3 +185,10 @@ Both workers test this exact text in bash and dash: success, decline, bad checks
 ## 17. Removal
 
 Install and removal use a root-only lock file. Removal targets the assessment units by name, including a unit whose file was deleted. The installer records the binary digest before copying it. Removal preserves a replacement binary, and preserves any normal Pilot and the service account it is using. Removal leaves customer `pilot-assess.service.d` overrides in place and names their folders. The command names anything it preserves. Unexpected files in assessment configuration and state are removed without dereferencing symlinks. The earlier before-and-after bookkeeping exceptions still apply.
+
+# Revision 10
+
+- The gateway HTTPS probe uses the gateway link's trust roots, including the OS trust store when no explicit CA was configured. It verifies the server certificate and name. It sends no enrollment credentials. Console and release probes retain their own existing trust settings.
+- A network interface without a reported speed uses `speed_mbps: null` without a read error. This includes inactive links and drivers that do not implement speed reporting. A real speed read or parse failure still adds an error. Missing speed alone does not make a report incomplete.
+- In the CPU and memory limits reported for a container and its runtime, a null limit may also mean the container's cgroup has no local limit (`max`). No read error is added for a successfully read unlimited value. Read CPU and memory independently. A missing or invalid applicable limit still marks the report incomplete. A runtime aggregate is null for any dimension that has an unbounded container limit or could not be fully read.
+- These exceptions extend the null rule in revision 2. Field types, check rules and the wire schema ID are unchanged. The ready fixture now has a null link speed and no errors.

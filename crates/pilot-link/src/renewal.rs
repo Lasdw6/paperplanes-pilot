@@ -93,6 +93,12 @@ impl Renewal {
         ))
     }
 
+    /// Trust the same gateway roots as the link and renewed link credentials.
+    /// The HTTPS reachability probe does not present the enrollment identity.
+    pub fn server_probe_tls(&self) -> Result<ClientConfig, TlsError> {
+        Ok(super::server_tls(self.server_roots.clone())?.with_no_client_auth())
+    }
+
     /// Keep the enrolled key for assessment-only certificates. Their
     /// confirmation phrase is tied to this key across renewals.
     pub fn with_enrolled_key(mut self, path: &Path) -> Result<Self, TlsError> {

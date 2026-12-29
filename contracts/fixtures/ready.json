@@ -78,7 +78,7 @@
     "interfaces": [
       {
         "name": "interface-2",
-        "speed_mbps": 10000,
+        "speed_mbps": null,
         "state": "up",
         "address_kinds": [
           "private_v4"
