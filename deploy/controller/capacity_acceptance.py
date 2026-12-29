@@ -161,16 +161,22 @@ def attest_cleanup(aws, run, stack):
     result = wait_stack(aws, stack, "delete", time.monotonic() + 300)
     if result["StackStatus"] != "DELETE_COMPLETE":
         raise RuntimeError(f"{run} cleanup failed with {result['StackStatus']}")
+    tag = f"Name=tag:ppr.test,Values={run}"
+    spot_state = "Name=state,Values=open,active"
+    spot = aws("ec2", "describe-spot-instance-requests", "--filters", tag, spot_state)["SpotInstanceRequests"]
+    if spot:
+        aws("ec2", "cancel-spot-instance-requests", "--spot-instance-request-ids",
+            *(request["SpotInstanceRequestId"] for request in spot), change=True)
     operations = (
         ("describe-instances", "Reservations", ["Name=instance-state-name,Values=pending,running,stopping,stopped"]),
-        ("describe-spot-instance-requests", "SpotInstanceRequests", ["Name=state,Values=open,active"]),
         ("describe-volumes", "Volumes", []), ("describe-network-interfaces", "NetworkInterfaces", []),
         ("describe-vpcs", "Vpcs", []), ("describe-subnets", "Subnets", []),
         ("describe-security-groups", "SecurityGroups", []), ("describe-internet-gateways", "InternetGateways", []),
         ("describe-route-tables", "RouteTables", []), ("describe-launch-templates", "LaunchTemplates", []),
+        ("describe-spot-instance-requests", "SpotInstanceRequests", [spot_state]),
     )
     for operation, key, filters in operations:
-        found = aws("ec2", operation, "--filters", f"Name=tag:ppr.test,Values={run}", *filters)[key]
+        found = aws("ec2", operation, "--filters", tag, *filters)[key]
         if found:
             raise RuntimeError(f"{run} still has {len(found)} {key}")
     return {key: 0 for _, key, _ in operations}
@@ -186,7 +192,9 @@ def console_result(aws, instance, deadline):
             return json.loads(match[1])
         failure = re.search(r"PAPERPLANES_CAPACITY_FAILED ([a-z]+:[0-9]+)", output)
         if failure:
-            raise RuntimeError(f"guest bootstrap or sandbox workload failed at {failure[1]}")
+            errors = re.findall(r"RuntimeError: ([^\r\n]{1,200})", output[:failure.start()])
+            detail = f" ({errors[-1]})" if errors else ""
+            raise RuntimeError(f"guest bootstrap or sandbox workload failed at {failure[1]}{detail}")
         time.sleep(10)
     raise TimeoutError("instance did not finish the sandbox workload")
 
