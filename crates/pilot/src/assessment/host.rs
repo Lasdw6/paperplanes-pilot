@@ -1,3 +1,4 @@
+use super::errors::{LocalIssue, ReadArea};
 use super::{Errors, GIB, MIB, hostname, label, read, tool};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,7 +16,7 @@ use std::{
 
 pub(super) async fn system(errors: &mut Errors) -> Value {
     let release = errors
-        .read("system", read("/etc/os-release", 16 * 1024))
+        .read(ReadArea::System, read("/etc/os-release", 16 * 1024))
         .unwrap_or_default();
     let os = os_release(&release);
     let virtualized = match tool("/usr/bin/systemd-detect-virt", &[]).await {
@@ -28,15 +29,15 @@ pub(super) async fn system(errors: &mut Errors) -> Value {
         _ => "unknown",
     };
     if virtualized == "unknown" {
-        errors.add("system", "virtualization_unknown");
+        errors.add(LocalIssue::VirtualizationUnknown);
     }
     json!({
-        "hostname": errors.fact("system", hostname()),
-        "os_id": errors.fact("system", os.get("ID").and_then(|value| label(value))),
-        "os_version": errors.fact("system", os.get("VERSION_ID").and_then(|value| label(value))),
-        "kernel": errors.fact("system", read("/proc/sys/kernel/osrelease", 4096).ok().and_then(|data| label(data.trim_end()))),
+        "hostname": errors.fact(ReadArea::System, hostname()),
+        "os_id": errors.fact(ReadArea::System, os.get("ID").and_then(|value| label(value))),
+        "os_version": errors.fact(ReadArea::System, os.get("VERSION_ID").and_then(|value| label(value))),
+        "kernel": errors.fact(ReadArea::System, read("/proc/sys/kernel/osrelease", 4096).ok().and_then(|data| label(data.trim_end()))),
         "arch": std::env::consts::ARCH,
-        "systemd": errors.read("system", read("/proc/1/comm", 256)).map(|data| data == "systemd\n"),
+        "systemd": errors.read(ReadArea::System, read("/proc/1/comm", 256)).map(|data| data == "systemd\n"),
         "cgroup_v2": cgroup_v2(errors),
         "virtualized": virtualized,
         "vendor": dmi("sys_vendor", errors),
@@ -60,11 +61,11 @@ fn os_release(contents: &str) -> BTreeMap<&str, &str> {
 
 fn dmi(name: &str, errors: &mut Errors) -> Option<String> {
     match read(Path::new("/sys/class/dmi/id").join(name), 4096) {
-        Ok(value) => errors.fact("system", label(value.trim_end_matches('\n'))),
+        Ok(value) => errors.fact(ReadArea::System, label(value.trim_end_matches('\n'))),
         Err(error) if error.kind() == io::ErrorKind::NotFound && !cfg!(target_arch = "x86_64") => {
             Some("none".to_owned())
         }
-        Err(error) => errors.read("system", Err(error)),
+        Err(error) => errors.read(ReadArea::System, Err(error)),
     }
 }
 
@@ -72,12 +73,12 @@ fn cgroup_v2(errors: &mut Errors) -> Option<bool> {
     let controllers = match read("/sys/fs/cgroup/cgroup.controllers", 4096) {
         Ok(value) => value,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Some(false),
-        Err(error) => return errors.read("system", Err(error)),
+        Err(error) => return errors.read(ReadArea::System, Err(error)),
     };
     let nodes = read("/sys/devices/system/node/online", 4096)
         .ok()
         .and_then(|raw| cpu_list(&raw));
-    errors.fact("system", required_controllers(&controllers, nodes))
+    errors.fact(ReadArea::System, required_controllers(&controllers, nodes))
 }
 
 fn required_controllers(controllers: &str, nodes: Option<usize>) -> Option<bool> {
@@ -97,7 +98,7 @@ fn required_controllers(controllers: &str, nodes: Option<usize>) -> Option<bool>
 
 pub(super) fn cpu(errors: &mut Errors) -> Value {
     let raw = errors
-        .read("cpu", read("/proc/cpuinfo", 8 * MIB as usize))
+        .read(ReadArea::Cpu, read("/proc/cpuinfo", 8 * MIB as usize))
         .unwrap_or_default();
     let cpu = cpuinfo(&raw);
     let sockets = (!cpu.cores.is_empty()).then(|| {
@@ -110,26 +111,23 @@ pub(super) fn cpu(errors: &mut Errors) -> Value {
     let physical = (!cpu.cores.is_empty()).then_some(cpu.cores.len());
     let logical = (cpu.logical > 0).then_some(cpu.logical);
     let numa = errors
-        .read("cpu", read("/sys/devices/system/node/online", 4096))
+        .read(ReadArea::Cpu, read("/sys/devices/system/node/online", 4096))
         .and_then(|raw| cpu_list(&raw));
     let (device, kvm) = kvm_test();
     if matches!(kvm, None | Some("denied")) {
-        errors.add(
-            "cpu",
-            if kvm == Some("denied") {
-                "kvm_permission_denied"
-            } else {
-                "kvm_probe_unavailable"
-            },
-        );
+        errors.add(if kvm == Some("denied") {
+            LocalIssue::KvmPermissionDenied
+        } else {
+            LocalIssue::KvmProbeUnavailable
+        });
     }
     json!({
-        "model":errors.fact("cpu", cpu.model), "vendor":errors.fact("cpu", cpu.vendor),
-        "sockets":errors.fact("cpu", sockets), "physical_cores":errors.fact("cpu", physical),
-        "logical_cpus":errors.fact("cpu", logical),
-        "smt":errors.fact("cpu", physical.zip(logical).map(|(physical, logical)| logical > physical)),
-        "numa_nodes":errors.fact("cpu", numa),
-        "virtualization":errors.fact("cpu", cpu.virtualization),
+        "model":errors.fact(ReadArea::Cpu, cpu.model), "vendor":errors.fact(ReadArea::Cpu, cpu.vendor),
+        "sockets":errors.fact(ReadArea::Cpu, sockets), "physical_cores":errors.fact(ReadArea::Cpu, physical),
+        "logical_cpus":errors.fact(ReadArea::Cpu, logical),
+        "smt":errors.fact(ReadArea::Cpu, physical.zip(logical).map(|(physical, logical)| logical > physical)),
+        "numa_nodes":errors.fact(ReadArea::Cpu, numa),
+        "virtualization":errors.fact(ReadArea::Cpu, cpu.virtualization),
         "kvm_device":device, "kvm_create_vm":kvm,
     })
 }
@@ -335,15 +333,15 @@ fn kvm_test() -> (Option<bool>, Option<&'static str>) {
 
 pub(super) fn memory(errors: &mut Errors) -> Value {
     let raw = errors
-        .read("memory", read("/proc/meminfo", 32 * 1024))
+        .read(ReadArea::Memory, read("/proc/meminfo", 32 * 1024))
         .unwrap_or_default();
     let fields = meminfo_fields(&raw);
     json!({
-        "total_mib": errors.fact("memory", fields.get("MemTotal")),
-        "available_mib": errors.fact("memory", fields.get("MemAvailable")),
-        "usable_mib": errors.fact("memory", fields.get("MemTotal").zip(fields.get("Hugetlb")).map(|(total, reserved)| usable_memory(*total, *reserved))),
-        "swap_mib": errors.fact("memory", fields.get("SwapTotal")),
-        "hugepages_reserved_mib": errors.fact("memory", fields.get("Hugetlb")),
+        "total_mib": errors.fact(ReadArea::Memory, fields.get("MemTotal")),
+        "available_mib": errors.fact(ReadArea::Memory, fields.get("MemAvailable")),
+        "usable_mib": errors.fact(ReadArea::Memory, fields.get("MemTotal").zip(fields.get("Hugetlb")).map(|(total, reserved)| usable_memory(*total, *reserved))),
+        "swap_mib": errors.fact(ReadArea::Memory, fields.get("SwapTotal")),
+        "hugepages_reserved_mib": errors.fact(ReadArea::Memory, fields.get("Hugetlb")),
     })
 }
 
@@ -393,15 +391,15 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
         ],
     )
     .await;
-    let Some((true, bytes)) = errors.read("disk", result) else {
-        errors.add("disk", "block_inventory_unavailable");
+    let Some((true, bytes)) = errors.read(ReadArea::Disk, result) else {
+        errors.add(LocalIssue::BlockInventoryUnavailable);
         return (Vec::new(), None);
     };
     let Ok(list) = serde_json::from_slice::<BlockList>(&bytes) else {
-        errors.add("disk", "invalid_block_inventory");
+        errors.add(LocalIssue::InvalidBlockInventory);
         return (Vec::new(), None);
     };
-    let swaps = errors.read("disk", active_swaps());
+    let swaps = errors.read(ReadArea::Disk, active_swaps());
     let mut report = Vec::new();
     let mut best = None;
     for block in list.blockdevices.iter().filter(|block| {
@@ -411,11 +409,11 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
         ) || block.kind.starts_with("raid")
     }) {
         if report.len() == 128 {
-            errors.add("disk", "inventory_truncated");
+            errors.add(LocalIssue::DiskInventoryTruncated);
             break;
         }
         if !device_name(&block.kname) {
-            errors.add("disk", "invalid_device_name");
+            errors.add(LocalIssue::InvalidDeviceName);
             continue;
         }
         let disk_id = device_label(&block.kname);
@@ -441,12 +439,12 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
             .enumerate()
         {
             if index == 128 {
-                errors.add("disk", "inventory_truncated");
+                errors.add(LocalIssue::DiskInventoryTruncated);
                 used = true;
                 break;
             }
             if !device_name(&part.kname) {
-                errors.add("disk", "invalid_device_name");
+                errors.add(LocalIssue::InvalidDeviceName);
                 used = true;
                 continue;
             }
@@ -468,14 +466,14 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
             }
             let filesystem = fs.map_or_else(|| Some("none".to_owned()), label);
             let used_gib = if mounted(part) && !part_swap {
-                errors.fact("disk", part.fsused.map(to_gib))
+                errors.fact(ReadArea::Disk, part.fsused.map(to_gib))
             } else {
                 None
             };
             partitions.push(json!({
                 "id":device_label(&part.kname),
-                "size_gib":errors.fact("disk", part.size.map(to_gib)),
-                "filesystem":errors.fact("disk", filesystem),
+                "size_gib":errors.fact(ReadArea::Disk, part.size.map(to_gib)),
+                "filesystem":errors.fact(ReadArea::Disk, filesystem),
                 "mounted_at_kind":mount_kind(part),
                 "used_gib":used_gib,
                 "layers":part_layers,
@@ -522,8 +520,8 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
         };
         report.push(json!({
             "id": disk_id, "model": label_opt(block.model.as_deref()),
-            "size_gib":errors.fact("disk", block.size.map(to_gib)),
-            "rotational":errors.fact("disk", block.rota),
+            "size_gib":errors.fact(ReadArea::Disk, block.size.map(to_gib)),
+            "rotational":errors.fact(ReadArea::Disk, block.rota),
             "transport":label_opt(block.tran.as_deref()),
             "role":roles, "partitions":partitions, "fit":fit, "reason":reason,
         }));
@@ -621,7 +619,7 @@ fn direct_parent(
     let sysfs = sysfs_root.join(&block.kname);
     errors
         .read(
-            "disk",
+            ReadArea::Disk,
             sysfs.canonicalize().and_then(|path| direct_disk(&path)),
         )
         .unwrap_or(false)
@@ -721,10 +719,10 @@ async fn candidate_device(
     }
 
     let sysfs = sysfs_root.join(&block.kname);
-    let Some(path) = errors.read("disk", sysfs.canonicalize()) else {
+    let Some(path) = errors.read(ReadArea::Disk, sysfs.canonicalize()) else {
         return false;
     };
-    if errors.read("disk", directory_empty(&path.join("holders"))) != Some(true) {
+    if errors.read(ReadArea::Disk, directory_empty(&path.join("holders"))) != Some(true) {
         return false;
     }
 
@@ -733,11 +731,11 @@ async fn candidate_device(
     match signatures.await {
         Ok((true, bytes)) => signatures_absent(&bytes),
         Ok((false, _)) => {
-            errors.add("disk", "signature_probe_failed");
+            errors.add(LocalIssue::SignatureProbeFailed);
             false
         }
         Err(error) => {
-            errors.add("disk", error_code(&error));
+            errors.add(ReadArea::Disk.io_issue(&error));
             false
         }
     }
@@ -746,8 +744,6 @@ async fn candidate_device(
 fn signatures_absent(bytes: &[u8]) -> bool {
     bytes.iter().all(u8::is_ascii_whitespace)
 }
-
-use super::error_code;
 
 pub(super) async fn network(errors: &mut Errors) -> Value {
     let (addresses, ipv4, ipv6, nft) = tokio::join!(
@@ -787,12 +783,12 @@ pub(super) async fn network(errors: &mut Errors) -> Value {
 
     json!({
         "interfaces":interfaces,
-        "default_route":errors.fact("network",default),
-        "ip_forward":errors.fact("network",read("/proc/sys/net/ipv4/ip_forward",32).ok().and_then(|value| match value.trim() {"0"=>Some(false),"1"=>Some(true),_=>None})),
+        "default_route":errors.fact(ReadArea::Network,default),
+        "ip_forward":errors.fact(ReadArea::Network,read("/proc/sys/net/ipv4/ip_forward",32).ok().and_then(|value| match value.trim() {"0"=>Some(false),"1"=>Some(true),_=>None})),
         "firewall":firewall(nft, errors),
-        "transit_range_conflict":errors.fact("network",conflict),
+        "transit_range_conflict":errors.fact(ReadArea::Network,conflict),
         "dns_ok":null,"outbound":[],
-        "clock_synced":clock_synced().or_else(|| { errors.add("network", "clock_status_unavailable"); None }),
+        "clock_synced":clock_synced().or_else(|| { errors.add(LocalIssue::ClockStatusUnavailable); None }),
     })
 }
 
@@ -802,7 +798,7 @@ fn network_interfaces(addresses: &[Value], errors: &mut Errors) -> (Vec<Value>, 
     let mut addresses_known = !addresses.is_empty();
     for interface in addresses.iter().filter(|i| i["ifname"] != "lo") {
         if interfaces.len() == 128 {
-            errors.add("network", "inventory_truncated");
+            errors.add(LocalIssue::NetworkInventoryTruncated);
             addresses_known = false;
             break;
         }
@@ -810,12 +806,12 @@ fn network_interfaces(addresses: &[Value], errors: &mut Errors) -> (Vec<Value>, 
             .as_str()
             .filter(|name| interface_name(name))
         else {
-            errors.add("network", "invalid_interface_name");
+            errors.add(LocalIssue::InvalidInterfaceName);
             addresses_known = false;
             continue;
         };
         let Some(display_name) = interface_label(interface) else {
-            errors.add("network", "invalid_interface_index");
+            errors.add(LocalIssue::InvalidInterfaceIndex);
             addresses_known = false;
             continue;
         };
@@ -875,7 +871,7 @@ fn network_interfaces(addresses: &[Value], errors: &mut Errors) -> (Vec<Value>, 
             addresses_known = false;
         }
         if state.is_none() {
-            errors.add("network", "link_state_unavailable");
+            errors.add(LocalIssue::LinkStateUnavailable);
         }
         interfaces.push(
             json!({"name":display_name,"speed_mbps":speed,"state":state,"address_kinds":kinds}),
@@ -889,7 +885,7 @@ fn link_speed(result: io::Result<String>, errors: &mut Errors) -> Option<u32> {
     match result {
         Ok(raw) => match raw.trim() {
             "-1" | "4294967295" | "0" => None,
-            speed => errors.fact("network", speed.parse().ok()),
+            speed => errors.fact(ReadArea::Network, speed.parse().ok()),
         },
         Err(error)
             if matches!(
@@ -906,17 +902,17 @@ fn link_speed(result: io::Result<String>, errors: &mut Errors) -> Option<u32> {
             None
         }
         Err(error) => {
-            errors.add("network", error_code(&error));
+            errors.add(ReadArea::Network.io_issue(&error));
             None
         }
     }
 }
 
 fn command_json(result: io::Result<(bool, Vec<u8>)>, errors: &mut Errors) -> Option<Vec<Value>> {
-    match errors.read("network", result)? {
-        (true, bytes) => errors.fact("network", serde_json::from_slice(&bytes).ok()),
+    match errors.read(ReadArea::Network, result)? {
+        (true, bytes) => errors.fact(ReadArea::Network, serde_json::from_slice(&bytes).ok()),
         (false, _) => {
-            errors.add("network", "network_probe_failed");
+            errors.add(LocalIssue::NetworkProbeFailed);
             None
         }
     }
@@ -987,7 +983,7 @@ fn firewall(nft: io::Result<(bool, Vec<u8>)>, errors: &mut Errors) -> Option<&'s
         _ => None,
     };
     errors.fact(
-        "network",
+        ReadArea::Network,
         match (legacy, nftables) {
             (Some(true), Some(true)) => Some("mixed"),
             (Some(true), Some(false)) => Some("iptables"),

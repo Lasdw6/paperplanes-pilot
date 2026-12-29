@@ -1,3 +1,4 @@
+use super::errors::{Issue, LocalIssue, RuntimeArea, RuntimeIssue};
 use super::{Errors, GIB, MIB, TOOL_BYTES, label, read, tool, tool_prefix};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -84,17 +85,17 @@ struct RuntimeList {
     containers: Vec<Container>,
     images: Vec<Image>,
     partial: bool,
-    issues: BTreeSet<&'static str>,
+    issues: BTreeSet<Issue>,
 }
 
-type RuntimeResult = Result<Option<RuntimeList>, &'static str>;
+type RuntimeResult = Result<Option<RuntimeList>, Issue>;
 
 pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
     let mut seen = Observed::new();
     let salt = if hide {
         let salt = machine_id();
         if salt.is_none() {
-            errors.add("images", "image_alias_key_unavailable");
+            errors.add(LocalIssue::ImageAliasKeyUnavailable);
         }
         salt
     } else {
@@ -111,9 +112,9 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
         containerd(),
     );
     let lists = [
-        ("docker", docker),
-        ("podman", podman),
-        ("containerd", containerd),
+        (RuntimeArea::Docker, docker),
+        (RuntimeArea::Podman, podman),
+        (RuntimeArea::Containerd, containerd),
     ];
     let groups = if lists.iter().any(|(_, result)| {
         result.as_ref().is_ok_and(|runtime| {
@@ -133,7 +134,7 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
 
 fn assemble_inventory(
     mut seen: Observed,
-    lists: [(&'static str, RuntimeResult); 3],
+    lists: [(RuntimeArea, RuntimeResult); 3],
     groups: &BTreeMap<String, PathBuf>,
     hide: bool,
     salt: Option<&str>,
@@ -141,7 +142,8 @@ fn assemble_inventory(
 ) -> Inventory {
     let mut result = Inventory::default();
     let mut sizes = Sizing::new();
-    for (kind, inventory) in lists {
+    for (area, inventory) in lists {
+        let kind = area.name();
         let RuntimeList {
             version,
             containers,
@@ -152,17 +154,17 @@ fn assemble_inventory(
             Ok(Some(value)) => value,
             Ok(None) => {
                 if seen.contains_key(kind) {
-                    errors.add(kind, "runtime_socket_unavailable");
+                    errors.add(area.issue(RuntimeIssue::SocketUnavailable));
                 }
                 continue;
             }
             Err(code) => {
-                errors.add(kind, code);
+                errors.add(code);
                 continue;
             }
         };
         for code in issues {
-            errors.add(kind, code);
+            errors.add(code);
         }
         result.partial |= partial;
         let entry = seen.entry(kind).or_default();
@@ -198,7 +200,7 @@ fn assemble_inventory(
             if active {
                 let limits = container_limits(
                     groups.get(&container.id).map(PathBuf::as_path),
-                    kind,
+                    area,
                     errors,
                 );
                 totals.cpu = totals.cpu.add(limits.cpu);
@@ -231,7 +233,7 @@ fn assemble_inventory(
                     continue;
                 }
                 let Some(name) = image_name(name, salt) else {
-                    errors.add("images", "image_name_redacted");
+                    errors.add(LocalIssue::ImageNameRedacted);
                     continue;
                 };
                 if result.images.len() == 500 {
@@ -256,10 +258,10 @@ fn assemble_inventory(
     }
     result.workloads_truncated = sizes.len() > 200;
     if result.images_truncated {
-        errors.add("images", "image_report_truncated");
+        errors.add(LocalIssue::ImageReportTruncated);
     }
     if result.workloads_truncated {
-        errors.add("inventory", "workload_report_truncated");
+        errors.add(LocalIssue::WorkloadReportTruncated);
     }
     result.partial |= result.images_truncated || result.workloads_truncated;
     result.workloads = sizes.into_iter().take(200).map(|((kind, cpu, memory), count)|
@@ -429,27 +431,26 @@ fn service_running(name: &str) -> bool {
     read(path, 1024).is_ok_and(|events| events.lines().any(|line| line == "populated 1"))
 }
 
-fn runtime_read_error(error: io::Error, code: &'static str) -> &'static str {
-    if error.kind() == io::ErrorKind::PermissionDenied {
-        "runtime_socket_access_denied"
-    } else {
-        code
-    }
-}
-
 async fn docker_compatible(socket: &'static str, running: bool, detected: bool) -> RuntimeResult {
+    let (area, not_running) = if socket == PODMAN {
+        (RuntimeArea::Podman, LocalIssue::PodmanNotRunning)
+    } else {
+        (RuntimeArea::Docker, LocalIssue::DockerNotRunning)
+    };
     if !running {
         return if detected {
-            Err("service_not_running")
+            Err(not_running.into())
         } else {
             Ok(None)
         };
     }
-    if !is_socket(socket).map_err(|err| runtime_read_error(err, "runtime_socket_unavailable"))? {
+    if !is_socket(socket)
+        .map_err(|err| area.read_failure(err, area.issue(RuntimeIssue::SocketUnavailable)))?
+    {
         return if detected {
             Ok(None)
         } else {
-            Err("runtime_socket_unavailable")
+            Err(area.issue(RuntimeIssue::SocketUnavailable))
         };
     }
     let client = reqwest::Client::builder()
@@ -458,44 +459,50 @@ async fn docker_compatible(socket: &'static str, running: bool, detected: bool) 
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
         .build()
-        .map_err(|err| runtime_read_error(request_error(err), "runtime_socket_unavailable"))?;
+        .map_err(|err| {
+            area.read_failure(
+                request_error(err),
+                area.issue(RuntimeIssue::SocketUnavailable),
+            )
+        })?;
     let (raw_version, truncated) = socket_bytes(&client, 0, None)
         .await
-        .map_err(|err| runtime_read_error(err, "runtime_version_unavailable"))?;
+        .map_err(|err| area.read_failure(err, area.issue(RuntimeIssue::VersionUnavailable)))?;
     if truncated {
-        return Err("runtime_version_unavailable");
+        return Err(area.issue(RuntimeIssue::VersionUnavailable));
     }
-    let version: Version =
-        serde_json::from_slice(&raw_version).map_err(|_| "runtime_version_unavailable")?;
+    let version: Version = serde_json::from_slice(&raw_version)
+        .map_err(|_| area.issue(RuntimeIssue::VersionUnavailable))?;
     let minor = if socket == PODMAN {
         40
     } else {
-        api_minor(version.api_version.as_deref()).ok_or("runtime_version_unavailable")?
+        api_minor(version.api_version.as_deref())
+            .ok_or(area.issue(RuntimeIssue::VersionUnavailable))?
     };
     let client = &client;
     let reads = |index, code| async move {
         socket_bytes(client, index, Some(minor))
             .await
-            .map_err(|err| runtime_read_error(err, code))
+            .map_err(|err| area.read_failure(err, code))
     };
     let (containers, images) = tokio::try_join!(
-        reads(1, "container_list_unavailable"),
-        reads(2, "image_list_unavailable"),
+        reads(1, area.issue(RuntimeIssue::ContainerListUnavailable)),
+        reads(2, area.issue(RuntimeIssue::ImageListUnavailable)),
     )?;
-    let (containers, containers_partial) =
-        decode_list(&containers.0, containers.1).map_err(|_| "container_list_unavailable")?;
-    let (images, images_partial) =
-        decode_list(&images.0, images.1).map_err(|_| "image_list_unavailable")?;
+    let (containers, containers_partial) = decode_list(&containers.0, containers.1)
+        .map_err(|_| area.issue(RuntimeIssue::ContainerListUnavailable))?;
+    let (images, images_partial) = decode_list(&images.0, images.1)
+        .map_err(|_| area.issue(RuntimeIssue::ImageListUnavailable))?;
     let mut issues = BTreeSet::new();
     if containers_partial {
-        issues.insert("container_list_truncated");
+        issues.insert(area.issue(RuntimeIssue::ContainerListTruncated));
     }
     if images_partial {
-        issues.insert("image_list_truncated");
+        issues.insert(area.issue(RuntimeIssue::ImageListTruncated));
     }
     let label = version.version.as_deref().and_then(label);
     if version.version.is_some() && label.is_none() {
-        issues.insert("runtime_version_unavailable");
+        issues.insert(area.issue(RuntimeIssue::VersionUnavailable));
     }
     Ok(Some(RuntimeList {
         version: label,
@@ -540,27 +547,28 @@ async fn ctr(index: usize, namespace: Option<&str>) -> io::Result<(String, bool)
 async fn read_ctr(
     index: usize,
     namespace: Option<&str>,
-    code: &'static str,
-) -> Result<(String, bool), &'static str> {
+    issue: Issue,
+) -> Result<(String, bool), Issue> {
     ctr(index, namespace)
         .await
-        .map_err(|err| runtime_read_error(err, code))
+        .map_err(|err| RuntimeArea::Containerd.read_failure(err, issue))
 }
 
 async fn containerd() -> RuntimeResult {
+    let area = RuntimeArea::Containerd;
     if !is_socket(CONTAINERD)
-        .map_err(|err| runtime_read_error(err, "runtime_socket_unavailable"))?
+        .map_err(|err| area.read_failure(err, area.issue(RuntimeIssue::SocketUnavailable)))?
     {
         return Ok(None);
     }
     let ((version, version_partial), (namespaces, namespaces_partial)) = tokio::try_join!(
-        read_ctr(0, None, "runtime_version_unavailable"),
-        read_ctr(1, None, "namespace_list_unavailable"),
+        read_ctr(0, None, area.issue(RuntimeIssue::VersionUnavailable)),
+        read_ctr(1, None, LocalIssue::NamespaceListUnavailable.into()),
     )?;
     let mut partial = namespaces_partial;
     let mut issues = BTreeSet::new();
     if version_partial {
-        issues.insert("runtime_version_unavailable");
+        issues.insert(area.issue(RuntimeIssue::VersionUnavailable));
     }
     let raw_version = version.split_once("Server:").and_then(|(_, server)| {
         server
@@ -569,32 +577,40 @@ async fn containerd() -> RuntimeResult {
     });
     let version = raw_version.and_then(|value| label(value.trim()));
     if raw_version.is_some() && version.is_none() {
-        issues.insert("runtime_version_unavailable");
+        issues.insert(area.issue(RuntimeIssue::VersionUnavailable));
     }
     let mut listed_containers = Vec::new();
     let mut listed_images = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(7);
     let (namespaces, limited) = limited_namespaces(&namespaces);
     if limited || namespaces_partial {
-        issues.insert("namespace_list_truncated");
+        issues.insert(LocalIssue::NamespaceListTruncated.into());
     }
     partial |= limited;
     for namespace in namespaces {
         if !pilot_proto::valid_identifier(namespace) {
-            issues.insert("namespace_list_unavailable");
+            issues.insert(LocalIssue::NamespaceListUnavailable.into());
             partial = true;
             continue;
         }
         let reads = tokio::time::timeout_at(deadline, async {
             tokio::try_join!(
-                read_ctr(2, Some(namespace), "container_list_unavailable"),
-                read_ctr(3, Some(namespace), "task_list_unavailable"),
-                read_ctr(4, Some(namespace), "image_list_unavailable")
+                read_ctr(
+                    2,
+                    Some(namespace),
+                    area.issue(RuntimeIssue::ContainerListUnavailable)
+                ),
+                read_ctr(3, Some(namespace), LocalIssue::TaskListUnavailable.into()),
+                read_ctr(
+                    4,
+                    Some(namespace),
+                    area.issue(RuntimeIssue::ImageListUnavailable)
+                )
             )
         })
         .await;
         let ((containers, a), (tasks, b), (images, c)) =
-            match reads.unwrap_or(Err("namespace_read_timed_out")) {
+            match reads.unwrap_or(Err(LocalIssue::NamespaceReadTimedOut.into())) {
                 Ok(lists) => lists,
                 Err(code) => {
                     issues.insert(code);
@@ -603,9 +619,9 @@ async fn containerd() -> RuntimeResult {
                 }
             };
         for (truncated, code) in [
-            (a, "container_list_truncated"),
-            (b, "task_list_truncated"),
-            (c, "image_list_truncated"),
+            (a, area.issue(RuntimeIssue::ContainerListTruncated)),
+            (b, LocalIssue::TaskListTruncated.into()),
+            (c, area.issue(RuntimeIssue::ImageListTruncated)),
         ] {
             if truncated {
                 issues.insert(code);
@@ -613,24 +629,24 @@ async fn containerd() -> RuntimeResult {
             }
         }
         let Ok(tasks) = parse_ctr_tasks(&tasks) else {
-            issues.insert("task_list_unavailable");
+            issues.insert(LocalIssue::TaskListUnavailable.into());
             partial = true;
             continue;
         };
         for line in containers.lines().skip(1) {
             let mut columns = line.split_ascii_whitespace();
             let (Some(id), Some(image)) = (columns.next(), columns.next()) else {
-                issues.insert("container_list_unavailable");
+                issues.insert(area.issue(RuntimeIssue::ContainerListUnavailable));
                 partial = true;
                 continue;
             };
             if listed_containers.len() >= 4096 {
-                issues.insert("container_list_truncated");
+                issues.insert(area.issue(RuntimeIssue::ContainerListTruncated));
                 partial = true;
                 break;
             }
             if !pilot_proto::valid_identifier(id) {
-                issues.insert("container_list_unavailable");
+                issues.insert(area.issue(RuntimeIssue::ContainerListUnavailable));
                 partial = true;
                 continue;
             }
@@ -647,7 +663,7 @@ async fn containerd() -> RuntimeResult {
         }
         for name in images.lines() {
             if listed_images.len() >= 501 {
-                issues.insert("image_list_truncated");
+                issues.insert(area.issue(RuntimeIssue::ImageListTruncated));
                 partial = true;
                 break;
             }
@@ -800,24 +816,24 @@ async fn local_evidence(seen: &mut Observed, errors: &mut Errors) {
                 }
             }
         } else {
-            errors.add("inventory", "invalid_package_inventory");
+            errors.add(LocalIssue::InvalidPackageInventory);
         }
     } else {
-        errors.add("inventory", "package_inventory_unavailable");
+        errors.add(LocalIssue::PackageInventoryUnavailable);
     }
 
     let mut orchestrator = false;
     let Ok(processes) = fs::read_dir("/proc") else {
-        errors.add("inventory", "process_inventory_unavailable");
+        errors.add(LocalIssue::ProcessInventoryUnavailable);
         return;
     };
     for (index, entry) in processes.enumerate() {
         if index >= 16384 {
-            errors.add("inventory", "process_inventory_truncated");
+            errors.add(LocalIssue::ProcessInventoryTruncated);
             break;
         }
         let Ok(entry) = entry else {
-            errors.add("inventory", "process_inventory_unavailable");
+            errors.add(LocalIssue::ProcessInventoryUnavailable);
             continue;
         };
         if !entry
@@ -858,7 +874,7 @@ async fn local_evidence(seen: &mut Observed, errors: &mut Errors) {
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => errors.add("inventory", "process_inventory_unavailable"),
+            Err(_) => errors.add(LocalIssue::ProcessInventoryUnavailable),
         }
     }
     if orchestrator && seen.contains_key("nomad") && seen.contains_key("firecracker") {
@@ -884,21 +900,21 @@ fn cgroups(errors: &mut Errors) -> BTreeMap<String, PathBuf> {
     let mut visited = 0;
     while let Some((path, depth)) = directories.pop() {
         let Ok(entries) = fs::read_dir(path) else {
-            errors.add("inventory", "cgroup_inventory_unavailable");
+            errors.add(LocalIssue::CgroupInventoryUnavailable);
             continue;
         };
         for entry in entries {
             visited += 1;
             if visited > 32768 {
-                errors.add("inventory", "cgroup_inventory_truncated");
+                errors.add(LocalIssue::CgroupInventoryTruncated);
                 return result;
             }
             let Ok(entry) = entry else {
-                errors.add("inventory", "cgroup_inventory_unavailable");
+                errors.add(LocalIssue::CgroupInventoryUnavailable);
                 continue;
             };
             let Ok(file_type) = entry.file_type() else {
-                errors.add("inventory", "cgroup_inventory_unavailable");
+                errors.add(LocalIssue::CgroupInventoryUnavailable);
                 continue;
             };
             if !file_type.is_dir() {
@@ -910,7 +926,7 @@ fn cgroups(errors: &mut Errors) -> BTreeMap<String, PathBuf> {
             if depth < 12 {
                 directories.push((entry.path(), depth + 1));
             } else {
-                errors.add("inventory", "cgroup_inventory_truncated");
+                errors.add(LocalIssue::CgroupInventoryTruncated);
             }
         }
     }
@@ -948,17 +964,17 @@ struct CgroupLimits {
     memory: Limit,
 }
 
-fn container_limits(path: Option<&Path>, kind: &'static str, errors: &mut Errors) -> CgroupLimits {
+fn container_limits(path: Option<&Path>, area: RuntimeArea, errors: &mut Errors) -> CgroupLimits {
     let Some(path) = path else {
-        errors.add(kind, "container_cgroup_unavailable");
+        errors.add(area.issue(RuntimeIssue::ContainerCgroupUnavailable));
         return CgroupLimits::default();
     };
     let limits = cgroup_limits(path);
     if limits.cpu == Limit::Unknown {
-        errors.add(kind, "cpu_limit_unavailable");
+        errors.add(area.issue(RuntimeIssue::CpuLimitUnavailable));
     }
     if limits.memory == Limit::Unknown {
-        errors.add(kind, "memory_limit_unavailable");
+        errors.add(area.issue(RuntimeIssue::MemoryLimitUnavailable));
     }
     limits
 }
@@ -1044,9 +1060,9 @@ mod tests {
             let inventory = assemble_inventory(
                 seen.clone(),
                 [
-                    ("docker", runtime(rows, Some(GIB))),
-                    ("podman", Ok(None)),
-                    ("containerd", runtime(rows, None)),
+                    (RuntimeArea::Docker, runtime(rows, Some(GIB))),
+                    (RuntimeArea::Podman, Ok(None)),
+                    (RuntimeArea::Containerd, runtime(rows, None)),
                 ],
                 &groups,
                 false,
@@ -1084,30 +1100,30 @@ mod tests {
     async fn inventory_reports_attempted_failures_by_source() {
         let mut seen = Observed::new();
         seen.entry("docker").or_default().observe("unit", true);
-        let denied = runtime_read_error(
+        let denied = RuntimeArea::Docker.read_failure(
             io::ErrorKind::PermissionDenied.into(),
-            "container_list_unavailable",
+            RuntimeArea::Docker.issue(RuntimeIssue::ContainerListUnavailable),
         );
-        let ctr_failed = runtime_read_error(io::ErrorKind::Other.into(), "task_list_unavailable");
-        assert_eq!(denied, "runtime_socket_access_denied");
-        assert_eq!(ctr_failed, "task_list_unavailable");
+        let ctr_failed = RuntimeArea::Containerd.read_failure(
+            io::ErrorKind::Other.into(),
+            LocalIssue::TaskListUnavailable.into(),
+        );
+        assert_eq!(denied.pair(), ("docker", "runtime_socket_access_denied"));
+        assert_eq!(ctr_failed.pair(), ("containerd", "task_list_unavailable"));
         let mut errors = Errors::default();
         assemble_inventory(
             seen.clone(),
             [
-                ("docker", Err(denied)),
-                ("podman", Ok(None)),
-                ("containerd", Err(ctr_failed)),
+                (RuntimeArea::Docker, Err(denied)),
+                (RuntimeArea::Podman, Ok(None)),
+                (RuntimeArea::Containerd, Err(ctr_failed)),
             ],
             &BTreeMap::new(),
             false,
             None,
             &mut errors,
         );
-        assert_eq!(
-            errors.0,
-            BTreeSet::from([("docker", denied), ("containerd", ctr_failed)])
-        );
+        assert_eq!(errors.0, BTreeSet::from([denied.pair(), ctr_failed.pair()]));
 
         let mut errors = Errors::default();
         let stopped = docker_compatible(DOCKER, false, true).await;
@@ -1125,13 +1141,14 @@ mod tests {
         .unwrap()
         .unwrap();
         list.partial = true;
-        list.issues.insert("image_list_truncated");
+        list.issues
+            .insert(RuntimeArea::Containerd.issue(RuntimeIssue::ImageListTruncated));
         let inventory = assemble_inventory(
             seen,
             [
-                ("docker", stopped),
-                ("podman", Ok(None)),
-                ("containerd", Ok(Some(list))),
+                (RuntimeArea::Docker, stopped),
+                (RuntimeArea::Podman, Ok(None)),
+                (RuntimeArea::Containerd, Ok(Some(list))),
             ],
             &groups,
             false,

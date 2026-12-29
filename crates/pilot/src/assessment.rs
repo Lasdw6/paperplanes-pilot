@@ -1,7 +1,9 @@
+mod errors;
 mod host;
 mod inventory;
 pub(crate) use inventory::machine_id;
 
+use errors::{Issue, LocalIssue, ReadArea, ReadIssue};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::{
@@ -31,31 +33,19 @@ pub(crate) enum Mode {
 pub(super) struct Errors(BTreeSet<(&'static str, &'static str)>);
 
 impl Errors {
-    fn add(&mut self, area: &'static str, code: &'static str) {
-        self.0.insert((area, code));
+    fn add(&mut self, issue: impl Into<Issue>) {
+        self.0.insert(issue.into().pair());
     }
 
-    fn read<T>(&mut self, area: &'static str, result: io::Result<T>) -> Option<T> {
-        result
-            .map_err(|error| self.add(area, error_code(&error)))
-            .ok()
+    fn read<T>(&mut self, area: ReadArea, result: io::Result<T>) -> Option<T> {
+        result.map_err(|error| self.add(area.io_issue(&error))).ok()
     }
 
-    pub(super) fn fact<T>(&mut self, area: &'static str, value: Option<T>) -> Option<T> {
+    fn fact<T>(&mut self, area: ReadArea, value: Option<T>) -> Option<T> {
         if value.is_none() {
-            self.add(area, "fact_unavailable");
+            self.add(area.issue(ReadIssue::FactUnavailable));
         }
         value
-    }
-}
-
-fn error_code(error: &io::Error) -> &'static str {
-    match error.kind() {
-        io::ErrorKind::PermissionDenied => "permission_denied",
-        io::ErrorKind::NotFound => "source_missing",
-        io::ErrorKind::InvalidData => "invalid_source",
-        io::ErrorKind::TimedOut => "timed_out",
-        _ => "read_failed",
     }
 }
 
@@ -172,7 +162,7 @@ pub(crate) async fn local(hide: bool) -> Value {
         match tokio::time::timeout(Duration::from_secs(15), host::disks(&mut errors)).await {
             Ok(result) => result,
             Err(_) => {
-                errors.add("disk", "timed_out");
+                errors.add(ReadArea::Disk.issue(ReadIssue::TimedOut));
                 (Vec::new(), None)
             }
         };
@@ -185,7 +175,7 @@ pub(crate) async fn local(hide: bool) -> Value {
     {
         Ok(result) => result,
         Err(_) => {
-            errors.add("inventory", "timed_out");
+            errors.add(LocalIssue::InventoryTimedOut);
             inventory::Inventory::default()
         }
     };
@@ -206,7 +196,7 @@ pub(crate) async fn local(hide: bool) -> Value {
             match nodes {
                 Some(nodes) => (capacity(cpu_count, memory, disk, &nodes), None),
                 None => {
-                    errors.add("cpu", "numa_topology_unavailable");
+                    errors.add(LocalIssue::NumaTopologyUnavailable);
                     (Value::Null, Some("numa_unknown"))
                 }
             }
@@ -276,7 +266,7 @@ pub(crate) async fn connected(
     report["network"]["dns_ok"] = json!(dns_ok);
     report["network"]["outbound"] = json!(outbound);
     if dns_ok.is_none() {
-        record_error(report, "network", "dns_unavailable");
+        record_error(report, LocalIssue::DnsUnavailable);
     }
     judge(report, Mode::Connected);
     Ok(())
@@ -377,7 +367,8 @@ async fn outbound_http(
     (dns, json!({"target":target,"ok":ok,"code":code}))
 }
 
-fn record_error(report: &mut Value, area: &str, code: &str) {
+fn record_error(report: &mut Value, issue: LocalIssue) {
+    let (area, code) = Issue::from(issue).pair();
     report["complete"] = json!(false);
     report["errors"]
         .as_array_mut()
@@ -407,7 +398,7 @@ pub(crate) fn encode(mut report: Value) -> io::Result<Box<RawValue>> {
                         .iter()
                         .any(|e| e["code"] == "inventory_partial" && e["area"] == "inventory")
                 }) {
-                    record_error(&mut report, "inventory", "inventory_partial");
+                    record_error(&mut report, LocalIssue::ReportInventoryTruncated);
                 }
                 let mode = if report["mode"] == "connected" {
                     Mode::Connected
@@ -440,7 +431,7 @@ pub(crate) fn encode(mut report: Value) -> io::Result<Box<RawValue>> {
                     .iter()
                     .any(|error| error["code"] == "inventory_truncated")
             }) {
-                record_error(&mut report, "disk", "inventory_truncated");
+                record_error(&mut report, LocalIssue::DiskInventoryTruncated);
             }
             let mode = if report["mode"] == "connected" {
                 Mode::Connected
@@ -870,38 +861,45 @@ mod tests {
 
     #[test]
     fn report_error_pairs_match_the_customer_catalogue() {
+        let rules: Value = serde_json::from_str(RULES).unwrap();
+        let documented = rules["errors"].as_object().unwrap();
+        let documented_pairs: BTreeSet<_> = documented
+            .iter()
+            .flat_map(|(area, codes)| {
+                codes
+                    .as_object()
+                    .unwrap()
+                    .iter()
+                    .map(move |(code, message)| {
+                        assert!(message.as_str().unwrap().ends_with('.'));
+                        (area.as_str(), code.as_str())
+                    })
+            })
+            .collect();
+        let emittable: BTreeSet<_> = errors::emittable_pairs().collect();
+        assert_eq!(documented_pairs, emittable);
+        assert_eq!(
+            rules["unknown_error_message"],
+            "Pilot could not read part of the server assessment."
+        );
+    }
+
+    #[test]
+    fn report_error_schema_accepts_future_pairs_but_bounds_identifiers() {
         let schema: Value = serde_json::from_str(include_str!(
             "../../../contracts/host-assessment-v1.schema.json"
         ))
         .unwrap();
-        let rules: Value = serde_json::from_str(RULES).unwrap();
-        let documented = rules["errors"].as_object().unwrap();
-        let mut schema_errors = schema["properties"]["errors"]["items"].clone();
-        let choices = schema_errors["oneOf"].as_array().unwrap();
-        assert_eq!(choices.len(), documented.len());
-        for choice in choices {
-            let area = choice["properties"]["area"]["const"].as_str().unwrap();
-            let pairs = documented[area].as_object().unwrap();
-            let schema_codes = choice["properties"]["code"]["enum"].as_array().unwrap();
-            assert_eq!(schema_codes.len(), pairs.len());
-            for code in schema_codes {
-                let message = pairs[code.as_str().unwrap()].as_str().unwrap();
-                assert!(message.ends_with('.'));
-            }
-        }
-        schema_errors["$schema"] = json!("https://json-schema.org/draft/2020-12/schema");
-        let validator = jsonschema::validator_for(&schema_errors).unwrap();
-        assert!(
-            validator.is_valid(&json!({"area":"docker","code":"runtime_socket_access_denied"}))
-        );
-        assert!(
-            validator.is_valid(&json!({"area":"firecracker","code":"inventory_facts_unavailable"}))
-        );
+        let validator = jsonschema::validator_for(&schema["properties"]["errors"]).unwrap();
+        let future = json!({"area":"future_probe","code":"future_check_unavailable"});
+        assert!(validator.is_valid(&json!([future])));
         assert!(
             !validator
-                .is_valid(&json!({"area":"firecracker","code":"runtime_socket_access_denied"}))
+                .is_valid(&json!([{"area":"Future probe","code":"future_check_unavailable"}]))
         );
-        assert!(!validator.is_valid(&json!({"area":"docker","code":"arbitrary_message"})));
+        assert!(!validator.is_valid(&json!([{"area":"future_probe","code":"a".repeat(65)}])));
+        assert!(!validator.is_valid(&json!([{"area":"future_probe","code":"\u{1b}[31m"}])));
+        assert!(!validator.is_valid(&json!(vec![future; 129])));
     }
 
     #[test]
@@ -970,6 +968,11 @@ mod tests {
             (
                 "not-supported",
                 include_str!("../../../contracts/fixtures/not-supported.json"),
+                true,
+            ),
+            (
+                "unknown-error",
+                include_str!("../../../contracts/fixtures/unknown-error.json"),
                 true,
             ),
             (
