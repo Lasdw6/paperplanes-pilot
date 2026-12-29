@@ -52,7 +52,8 @@ def write_json(path, value):
 
 def install_controller_files(bundle):
     private_directory(LIB, 0o755)
-    for name in ("aws_guard.py", "aws_transport.py", "bootstrap.py", "cleanup_inventory.py", "fleet_gate.py", "fleet_diagnostics.py",
+    for name in ("aws_guard.py", "aws_transport.py", "bootstrap.py", "cleanup_inventory.py", "early_stack.py",
+                 "fleet_gate.py", "fleet_diagnostics.py",
                  "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py",
                  "ssm_transport.py", "managed_dns.py", "guided_backup.py", "backup_cleanup.py", "backup_cleanup_review.py"):
         atomic_write(LIB / name, (bundle / name).read_bytes(), 0o755 if name == "fleet_host.py" else 0o644)
@@ -60,6 +61,8 @@ def install_controller_files(bundle):
                  "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer",
                  "pilot-backup-cleanup-review.service", "pilot-backup-cleanup-review.timer"):
         atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
+    if (bundle / "early-stack-prices.json").is_file():
+        atomic_write(LIB / "early-stack-prices.json", (bundle / "early-stack-prices.json").read_bytes(), 0o644)
 
 
 def configure(config, bundle, user, *, provider_ready=False):
@@ -98,9 +101,20 @@ def configure_installation(config, bundle, pins, aws_home):
     trust = base64.b64decode(config["host_trust"], validate=True)
     if digest(trust) != config["host_trust_sha256"]:
         raise ValueError("runtime trust does not match the owner-reviewed fingerprint")
+    early = config.get("selection_mode") == "plan"
     slots = json.loads(trust).get("max_sandboxes")
     hardware = pins.get("hardware_capacity")
-    if hardware is not None:
+    if early:
+        from early_stack import verify_seed
+
+        provision = {"account_id": config["console_account"], "host_id": config["name"],
+                     "deployment": {"region": config["region"]}}
+        verify_seed(provision, json.loads(trust))
+        types = pins["regional_capacity"][config["region"]]
+        if not types:
+            raise ValueError("the early stack region has no qualified sizes")
+        storage = {}
+    elif hardware is not None:
         capacity = hardware.get(config["instance_type"], {})
         if type(slots) is not int or slots < 1 or slots != capacity.get("max_sandboxes"):
             raise ValueError("runtime trust sandbox limit differs from the immutable hardware capacity")
@@ -127,28 +141,32 @@ def configure_installation(config, bundle, pins, aws_home):
                             "session_arn_prefix": f"arn:aws:sts::{account}:assumed-role/{role.rsplit('/', 1)[1]}"}
     atomic_write(aws / "config", "\n".join(profile_config).encode())
 
-    deployment = pins["deployment"] | storage | {
+    placement = {} if early else {"max_sandboxes": slots, "instance_type": config["instance_type"],
+                                  "virtualization": config["virtualization"], "availability_zones": config["zones"].split(",")}
+    deployment = pins["deployment"] | storage | placement | {
         "name": name, "owner": config["console_account"], "account_id": account, "region": region,
-        "max_sandboxes": slots,
-        "instance_type": config["instance_type"], "virtualization": config["virtualization"], "vpc_cidr": config["vpc_cidr"],
+        "vpc_cidr": config["vpc_cidr"],
         "ami_id": pins["runtime_amis"][region], "ssh_public_key": ssh_public_key,
-        "availability_zones": config["zones"].split(","),
         "runtime_permissions_boundary_arn": config["runtime_boundary"],
         "endpoint": {"mode": "public", "hostname": config["hostname"], "certificate_mode": "acm-dns",
-                     "public_zone_id": config["zone_id"]},
+                     "public_zone_id": config.get("zone_id")},
         "state": {"bucket": config["state_bucket"], "key": f"installations/{name}/terraform.tfstate",
                   "region": region, "use_lockfile": True},
     }
     private = pins.get("test_private_endpoint")
-    if config["endpoint_mode"] == "private":
-        if not private or private["hostname"] != config["hostname"] or config["zone_id"] or not config.get("gateway_ca"):
+    if config.get("endpoint_mode") == "private" or early and private:
+        if not private or private["hostname"] != config["hostname"] or config.get("zone_id") or not config.get("gateway_ca"):
             raise ValueError("private acceptance endpoint does not match the release bundle")
         deployment["endpoint"] = {"mode": "private", "hostname": config["hostname"], "certificate_mode": "customer-tls"}
     if "release_signing_keys" in pins and not pins["release_signing_keys"]:
         raise ValueError("guided setup requires release signing keys")
-    managed_dns = config["endpoint_mode"] == "managed"
+    managed_dns = config.get("endpoint_mode") == "managed" and not early
     if managed_dns:
         deployment["endpoint"]["managed_public_zone"] = True
+    if early:
+        for field in ("instance_type", "virtualization", "max_sandboxes", "availability_zones", "purchase",
+                      "sandbox_volume_gib", "sandbox_volume_iops", "sandbox_volume_throughput"):
+            deployment.pop(field, None)
     backup = None
     if config.get("sandbox_backups") == "on":
         if pins.get("sandbox_backups") is not True:
@@ -165,13 +183,15 @@ def configure_installation(config, bundle, pins, aws_home):
                    "aws_account": config["aws_account"]}
         backup["cleanup_manager"] = True
     document = {
+        **({"early_stack": {"hostname": config["hostname"], "types": types,
+                           "spot_ceiling": pins.get("regional_spot_ceiling", {}).get(region, {})}} if early else {}),
         **({"backup_cleanup": cleanup} if cleanup else {}),
         **({"release_signing_keys": pins["release_signing_keys"]} if "release_signing_keys" in pins else {}),
         "account_id": config["console_account"], "pilot_id": config["attempt"], "stack_arn": config["stack_arn"],
         "host_id": name, "profile_ref": pins["profile_ref"], "starter_profile": pins["starter_profile"],
         "module_commit": pins["module_commit"], "bundled_module": True, "python": "/usr/bin/python3.12",
-        "sandbox_internet": slots <= SANDBOX_INTERNET_MAX_SLOTS and pins.get("sandbox_internet") is True,
-        "sandbox_internet_toggle": slots <= SANDBOX_INTERNET_MAX_SLOTS and pins.get("sandbox_internet_toggle") is True,
+        "sandbox_internet": (early or slots <= SANDBOX_INTERNET_MAX_SLOTS) and pins.get("sandbox_internet") is True,
+        "sandbox_internet_toggle": (early or slots <= SANDBOX_INTERNET_MAX_SLOTS) and pins.get("sandbox_internet_toggle") is True,
         **({"sandbox_backup": backup} if backup else {}),
         "teardown_parameter": config["teardown_parameter"],
         "deployment": deployment, "authority": authority, "aws_home": str(aws_home), "passkeys": str(passkeys),
@@ -179,7 +199,7 @@ def configure_installation(config, bundle, pins, aws_home):
         "host_document": config["host_document"],
         "aws_transport": pins["aws_transport"],
         "aws_guard": {
-            "regions": [region], "instance_types": [config["instance_type"]], "max_hosts": 1,
+            "regions": [region], "instance_types": sorted(types) if early else [config["instance_type"]], "max_hosts": 1,
             "vpc_cidr": config["vpc_cidr"], "ami_owners": config["ami_owners"].split(","),
             "required_tags": {"PaperplanesDeployment": name, "Name": name, "ppr.owner": config["console_account"]},
             "applies_per_hour": int(config["applies_per_hour"]), "mutations_per_minute": int(config["mutations_per_minute"]),
@@ -222,8 +242,9 @@ def initialize_installation(config, document, host_config, manifest):
     subprocess.run(isolated_command([sys.executable, "-c", probe]), check=True, timeout=10)
 
     gate = Gate(document, caller="controller")
-    env = gate.environment("plan")
-    gate.runtime(env, "compile-manifest", manifest)
+    if not document.get("early_stack"):
+        env = gate.environment("plan")
+        gate.runtime(env, "compile-manifest", manifest)
     bootstrap_env = gate.environment("bootstrap")
     gate.runtime(bootstrap_env, "seed-state", manifest)
     gate.aws_transport(bootstrap_env).seed_control()
@@ -285,6 +306,12 @@ def main():
             configure(config, bundle, user, provider_ready=provider_ready)
             atomic_write(prepared, b"", 0o644)
             milestone("installation_configured")
+        if config.get("selection_mode") == "plan":
+            # The local gate and diagnostics use the owner trust and scoped AWS
+            # roles already on disk. Pilot's gateway connection still waits for
+            # the verified client identity.
+            run("systemctl", "daemon-reload")
+            run("systemctl", "enable", "--now", "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service")
         run("systemctl", "start", "pilot-controller-enrollment.service")
         drop_in = UNITS / "pilot.service.d"
         private_directory(drop_in, 0o755)

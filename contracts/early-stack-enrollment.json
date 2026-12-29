@@ -1,0 +1,77 @@
+{
+  "hosted_trust": {
+    "account_id": "signup-one",
+    "host_id": "ppr-53c12e96979d4ec8",
+    "data_listener_enabled": true,
+    "management_url": "http://127.0.0.1:8081",
+    "lifecycle_token_file": "/etc/pilot/hosted-lifecycle.token",
+    "customer_delete_token_file": "/etc/pilot/hosted-customer-delete.token",
+    "trust_admin_token_file": "/etc/pilot/hosted-trust-admin.token",
+    "state_file": "/var/lib/pilot/hosted-state.json",
+    "trust_root_id": "test-root",
+    "root_public_jwk": {
+      "kty": "EC",
+      "x": "M0CpR_x8HGjHdi8kx8qQ2XKqzacvyqQWobWVYSPvqqY",
+      "y": "S_SJlS5FRnJdbDNil6CFnvJ9jmkOcDqyD6U6cfgx8ww",
+      "crv": "P-256"
+    },
+    "initial_signer_set": "eyJhbGciOiJFUzI1NiIsInR5cCI6InBwLXNpZ25lcnMrand0Iiwia2lkIjoidGVzdC1yb290In0.eyJhY2NvdW50X2lkIjoic2lnbnVwLW9uZSIsInJvb3RfaWQiOiJ0ZXN0LXJvb3QiLCJ2ZXJzaW9uIjoxLCJzaWduZXJzIjpbeyJraWQiOiJ0ZXN0LWRhdGEiLCJwdWJsaWNfandrIjp7Imt0eSI6IkVDIiwieCI6IkI3Q2YtMWNhX1B1QXNRMGNYalB6QzNUMTNqTE9hVGtwQ2poM3Z2TTQxd0UiLCJ5IjoiWUpMVTNNZzBuMU0tNXRueGpqSnNTX2h0TXFXU0NNU2JncVVSelNrWGlhTSIsImNydiI6IlAtMjU2In19XX0.KbbxfiMM1-KsPPDDEdWcewfqkW2S2mso_o3Z0oxc3Kqehl0YFxtiwaxcQmI4dKuQVC1gC5qbwCJIyxoed2sv2g",
+    "delete_issuer": "https://paperplanes.sh",
+    "customer_delete_keys": {
+      "test-delete": {
+        "kty": "EC",
+        "x": "-RCjzzRJYzHsWFiwWS1-eeN1Y8T2ma6jWTRLf_L49b8",
+        "y": "g9oq74A2vw2bOdOyDcmd5-dwwZn3rrDewRqzl62j1cE",
+        "crv": "P-256"
+      }
+    },
+    "placement": {
+      "region": "us-east-2",
+      "labels": {}
+    },
+    "profiles": [
+      {
+        "profile_id": "agent",
+        "profile_revision": "sha256-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+        "lease_policy": {
+          "default_seconds": 1800,
+          "maximum_seconds": 86400
+        },
+        "resources": {
+          "slots": 1,
+          "cpu_millis": 1000,
+          "memory_bytes": 1073741824,
+          "disk_bytes": 1073741824
+        },
+        "warm_slots": 0,
+        "binding_tier": "hosted",
+        "data_operations": [
+          "exec",
+          "files:read",
+          "files:write"
+        ]
+      }
+    ]
+  },
+  "approved_plan": {
+    "host": {
+      "instance": "c8i.2xlarge",
+      "region": "us-east-2",
+      "zones": [
+        "us-east-2c",
+        "us-east-2b"
+      ],
+      "count": 1,
+      "market": "spot",
+      "type": "nested"
+    },
+    "endpoint": {
+      "domain": "runtime.example.test",
+      "mode": "public",
+      "publicZoneId": null
+    }
+  },
+  "pinned_max_sandboxes": 7,
+  "enrollment_utf8": "{\"account_id\":\"signup-one\",\"customer_delete_keys\":{\"test-delete\":{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"-RCjzzRJYzHsWFiwWS1-eeN1Y8T2ma6jWTRLf_L49b8\",\"y\":\"g9oq74A2vw2bOdOyDcmd5-dwwZn3rrDewRqzl62j1cE\"}},\"customer_delete_token_file\":\"/etc/pilot/hosted-customer-delete.token\",\"data_listener_enabled\":true,\"data_origin\":\"https://runtime.example.test\",\"delete_issuer\":\"https://paperplanes.sh\",\"host_id\":\"ppr-53c12e96979d4ec8\",\"initial_signer_set\":\"eyJhbGciOiJFUzI1NiIsInR5cCI6InBwLXNpZ25lcnMrand0Iiwia2lkIjoidGVzdC1yb290In0.eyJhY2NvdW50X2lkIjoic2lnbnVwLW9uZSIsInJvb3RfaWQiOiJ0ZXN0LXJvb3QiLCJ2ZXJzaW9uIjoxLCJzaWduZXJzIjpbeyJraWQiOiJ0ZXN0LWRhdGEiLCJwdWJsaWNfandrIjp7Imt0eSI6IkVDIiwieCI6IkI3Q2YtMWNhX1B1QXNRMGNYalB6QzNUMTNqTE9hVGtwQ2poM3Z2TTQxd0UiLCJ5IjoiWUpMVTNNZzBuMU0tNXRueGpqSnNTX2h0TXFXU0NNU2JncVVSelNrWGlhTSIsImNydiI6IlAtMjU2In19XX0.KbbxfiMM1-KsPPDDEdWcewfqkW2S2mso_o3Z0oxc3Kqehl0YFxtiwaxcQmI4dKuQVC1gC5qbwCJIyxoed2sv2g\",\"lifecycle_token_file\":\"/etc/pilot/hosted-lifecycle.token\",\"management_url\":\"http://127.0.0.1:8081\",\"max_sandboxes\":7,\"placement\":{\"labels\":{},\"region\":\"us-east-2\",\"zone\":\"us-east-2c\"},\"profiles\":[{\"binding_tier\":\"hosted\",\"data_operations\":[\"exec\",\"files:read\",\"files:write\"],\"lease_policy\":{\"default_seconds\":1800,\"maximum_seconds\":86400},\"profile_id\":\"agent\",\"profile_revision\":\"sha256-ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff\",\"resources\":{\"cpu_millis\":1000,\"disk_bytes\":1073741824,\"memory_bytes\":1073741824,\"slots\":1},\"warm_slots\":0}],\"root_public_jwk\":{\"crv\":\"P-256\",\"kty\":\"EC\",\"x\":\"M0CpR_x8HGjHdi8kx8qQ2XKqzacvyqQWobWVYSPvqqY\",\"y\":\"S_SJlS5FRnJdbDNil6CFnvJ9jmkOcDqyD6U6cfgx8ww\"},\"state_file\":\"/var/lib/pilot/hosted-state.json\",\"trust_admin_token_file\":\"/etc/pilot/hosted-trust-admin.token\",\"trust_root_id\":\"test-root\"}",
+  "enrollment_sha256": "8e3ace88f958d152b1cd02012a1ee268a53e3ef5d5c4d0a25677fbee093b0cd4"
+}

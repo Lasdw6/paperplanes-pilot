@@ -23,7 +23,7 @@
       "properties": {
         "id": {
           "type": "string",
-          "pattern": "^(iam_permissions|state_backend|terraform|approval_gate|trust|dns_delegation|az_availability|candidate|quota:[a-z0-9.-]{1,32})$"
+          "pattern": "^(iam_permissions|state_backend|terraform|approval_gate|trust|dns_delegation|az_availability|candidate|regional_quotas|quota:[a-z0-9.-]{1,32})$"
         },
         "ok": {
           "type": "boolean"
@@ -57,6 +57,16 @@
             "on-demand",
             "spot"
           ]
+        },
+        "endpoint": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode", "hostname", "public_zone_id"],
+          "properties": {
+            "mode": {"enum": ["managed", "byo", "private"]},
+            "hostname": {"type": "string", "maxLength": 64, "format": "hostname"},
+            "public_zone_id": {"type": ["string", "null"], "pattern": "^Z[A-Z0-9]{1,31}$"}
+          }
         },
         "availability_zones": {
           "type": "array",
@@ -206,10 +216,35 @@
             },
             "instance_types": {
               "type": "array",
-              "minItems": 1,
               "uniqueItems": true,
               "items": {
                 "type": "string"
+              }
+            },
+            "size_in_plan": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["capability", "region", "types"],
+              "properties": {
+                "capability": {"const": "fleet.size-in-plan.v1"},
+                "region": {"enum": ["us-east-2", "us-east-1", "us-west-2", "eu-west-1"]},
+                "types": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["virtualization", "max_sandboxes", "sandbox_volume_gib", "sandbox_volume_iops", "sandbox_volume_throughput", "availability_zones", "purchase_options"],
+                    "properties": {
+                      "virtualization": {"enum": ["nested", "metal"]},
+                      "max_sandboxes": {"type": "integer", "minimum": 1},
+                      "sandbox_volume_gib": {"type": "integer", "minimum": 1},
+                      "sandbox_volume_iops": {"type": "integer", "minimum": 1},
+                      "sandbox_volume_throughput": {"type": "integer", "minimum": 1},
+                      "availability_zones": {"type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": true, "items": {"type": "string"}},
+                      "purchase_options": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"enum": ["on-demand", "spot"]}}
+                    }
+                  }
+                }
               }
             },
             "starter_profiles": {
@@ -234,6 +269,7 @@
         "ready": {
           "type": "boolean"
         },
+        "candidate_error": {"enum": ["instance_type_not_qualified", "instance_type_unavailable", "capacity_mismatch"]},
         "readiness": {
           "type": "array",
           "minItems": 1,

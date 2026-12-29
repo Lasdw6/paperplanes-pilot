@@ -25,6 +25,7 @@ from xml.etree import ElementTree
 from aws_guard import AwsGuard, EC2_RESOURCE, GuardDenied, check_deployment, remaining_request_time, request_deadline
 from bootstrap import IMDS, request
 from cleanup_inventory import CONTROL_DEFAULTS, backend_keys
+from early_stack import DEFERRED_ZONE
 from fleet_gate import read, strict_object, write
 
 
@@ -296,6 +297,7 @@ class GuardedTransport:
         self.upstream = upstream
         self.credential_source = credential_source
         self.credentials = None
+        self.credential_tags = None
         self.lock = threading.Lock()
         self.launch_approval = launch_approval
         self.ssm_session = None
@@ -303,7 +305,7 @@ class GuardedTransport:
 
     def control_request(self, name, method, value=None, etag=None):
         # Only the controller's own role reaches these objects. They are outside the runner's S3 allowlist.
-        if name not in CONTROL_DEFAULTS:
+        if name not in CONTROL_DEFAULTS and not (name == "zone" and self.config.get("early_stack")):
             raise ValueError("unknown controller record")
         state = self.deployment["state"]
         key = state["key"].rsplit("/", 1)[0] + f"/controller-{name}.json"
@@ -317,7 +319,8 @@ class GuardedTransport:
                             method, target, headers, body, [f"arn:aws:s3:::{state['bucket']}/{key}"])
 
     def seed_control(self):
-        for name, value in CONTROL_DEFAULTS.items():
+        records = CONTROL_DEFAULTS | ({"zone": {"id": None}} if self.config.get("early_stack") else {})
+        for name, value in records.items():
             status, _, _ = self.control_request(name, "PUT", value)
             if status not in {200, 412}:
                 raise GuardDenied("resource", "AWS could not initialize the installation's controller records.")
@@ -359,12 +362,13 @@ class GuardedTransport:
             raise GuardDenied("role", "AWS could not verify the scoped customer session.")
         return {key: caller.findtext("{*}" + key, "") for key in ("Account", "Arn")}
 
-    def role_credentials(self):
+    def role_credentials(self, tags=None):
         wait = request_deadline.get() is not None
         if not self.lock.acquire(timeout=remaining_request_time() if wait else -1):
             raise TimeoutError("guarded AWS credential lock deadline elapsed")
         try:
-            if self.credentials is not None and self.credentials["Expiration"] > datetime.datetime.now(datetime.timezone.utc):
+            if (self.credentials is not None and self.credential_tags == tags
+                    and self.credentials["Expiration"] > datetime.datetime.now(datetime.timezone.utc)):
                 return self.credentials
             role = self.config["authority"][self.phase]["role_arn"]
             account = self.deployment["account_id"]
@@ -372,8 +376,10 @@ class GuardedTransport:
                 raise GuardDenied("role", "The runner role is outside this customer account.")
             if not re.fullmatch(r"[\w+=,.@-]{2,64}", self.session):
                 raise GuardDenied("role", "Invalid runner session name.")
-            body = urlencode({"Action": "AssumeRole", "Version": "2011-06-15", "RoleArn": role,
-                              "RoleSessionName": self.session}).encode()
+            request = {"Action": "AssumeRole", "Version": "2011-06-15", "RoleArn": role, "RoleSessionName": self.session}
+            for index, (key, value) in enumerate((tags or {}).items(), 1):
+                request.update({f"Tags.member.{index}.Key": key, f"Tags.member.{index}.Value": value})
+            body = urlencode(request).encode()
             response = self.forward("sts", "AssumeRole", self.credential_source(), "POST", "/",
                                     {"content-type": "application/x-www-form-urlencoded"}, body, [role])
             if response[0] != 200:
@@ -383,6 +389,7 @@ class GuardedTransport:
             self.credentials = {element.tag.split("}")[-1]: element.text for element in credentials}
             self.credentials["Expiration"] = (datetime.datetime.fromisoformat(self.credentials["Expiration"])
                                                - datetime.timedelta(minutes=2))
+            self.credential_tags = tags
             return self.credentials
         finally:
             self.lock.release()
@@ -434,7 +441,15 @@ class GuardedTransport:
             return response
 
     def authorize(self, service, operation, parameters, headers, body, *, dry_run=False):
-        check_deployment(self.deployment, self.guard.limits)
+        if self.config.get("early_stack") and "instance_type" not in self.deployment:
+            if (self.deployment["region"] not in self.guard.limits["regions"]
+                    or self.deployment["vpc_cidr"] != self.guard.limits["vpc_cidr"]
+                    or self.deployment.get("existing_network")
+                    or not (READ_ACTION.match(operation) or (service, operation) == ("ec2", "CreateVpc") and dry_run
+                            or (self.phase, service, operation) == ("bootstrap", "s3", "PutObject"))):
+                raise GuardDenied("approval", "Select and approve an exact runtime deployment first.")
+        else:
+            check_deployment(self.deployment, self.guard.limits)
         permissions = self.config["aws_transport"][self.phase]
         permission_service = "tag" if service == "tagging" else service
         if operation == "HeadObject":
@@ -535,6 +550,8 @@ class GuardedTransport:
                            and parameters.get("WithDecryption") is True)
             if not is_test_key and name != self.config["teardown_parameter"]:
                 raise GuardDenied("resource", "The SSM parameter is outside this installation.")
+        elif service == "route53" and self.config.get("early_stack"):
+            return self.authorize_early_dns(operation, parameters["path"], body)
         elif service == "route53" and operation in {"GetHostedZone", "ChangeResourceRecordSets", "ListResourceRecordSets",
                                                     "ListTagsForResource"}:
             zone = self.deployment["endpoint"]["public_zone_id"]
@@ -547,6 +564,132 @@ class GuardedTransport:
             if any(name in parameters and parameters[name] != role_name for name in ("RoleName", "InstanceProfileName")):
                 raise GuardDenied("resource", "The IAM request targets a different instance role or profile.")
         if not READ_ACTION.match(operation) and not dry_run:
+            self.consume_mutation()
+        return None
+
+    def dns_zone(self):
+        endpoint = self.deployment["endpoint"]
+        zone = endpoint.get("public_zone_id")
+        if zone == DEFERRED_ZONE:
+            record, _ = self.read_control("zone")
+            zone = record.get("id")
+            if zone and (record.get("hostname") != endpoint["hostname"] or not re.fullmatch(r"Z[A-Z0-9]{1,31}", zone)):
+                raise GuardDenied("resource", "Invalid Route 53 installation record.")
+        return zone
+
+    def record_customer_zone(self):
+        endpoint = self.deployment["endpoint"]
+        if endpoint["mode"] != "public" or endpoint["public_zone_id"] == DEFERRED_ZONE:
+            return
+        current, etag = self.read_control("zone")
+        reviewed = {"id": None, "existing_zone": endpoint["public_zone_id"], "hostname": endpoint["hostname"]}
+        if current == {"id": None}:
+            self.write_control("zone", reviewed, etag)
+        elif current != reviewed:
+            raise GuardDenied("resource", "The existing hosted zone differs from the approved deployment.")
+
+    def dns_tags(self, operation):
+        endpoint = self.deployment["endpoint"]
+        if endpoint.get("mode") != "public" or "instance_type" not in self.deployment:
+            return None
+        tags = {"PprRuntimeHostname": endpoint["hostname"]}
+        if operation not in {"CreateHostedZone", "GetChange", "RequestCertificate", "AddTagsToCertificate", "DeleteCertificate"}:
+            if zone := self.dns_zone():
+                tags["PprRuntimeZone"] = zone
+        if endpoint.get("public_zone_id") == DEFERRED_ZONE and (
+                self.phase == "apply" and self.launch_approval or self.phase == "teardown"):
+            tags["PprManagedDns"] = "approved"
+        return tags
+
+    def authorize_early_dns(self, operation, path, body):
+        endpoint = self.deployment["endpoint"]
+        hostname = endpoint["hostname"]
+        managed = endpoint.get("public_zone_id") == DEFERRED_ZONE
+        prefix = "/2013-04-01"
+        if operation in {"GetChange", "ListHostedZones"}:
+            return None
+        if operation == "CreateHostedZone":
+            approval = self.launch_approval
+            request = dns_xml(body, "CreateHostedZoneRequest")
+            config = request.find("{*}HostedZoneConfig")
+            if (not managed or self.phase != "apply" or path != prefix + "/hostedzone" or not approval
+                    or approval["host_count"] != 1 or approval["expires_at_ms"] <= int(time.time() * 1000)
+                    or not re.fullmatch(r"[a-f0-9]{64}", self.session)
+                    or not re.fullmatch(r"[a-f0-9]{64}", approval["plan_sha256"])
+                    or (request.findtext("{*}Name") or "").rstrip(".") != hostname
+                    or not {child.tag.split("}")[-1] for child in request} <= {"Name", "CallerReference", "HostedZoneConfig"}
+                    or config is not None and any(child.tag.split("}")[-1] != "Comment" for child in config)):
+                raise GuardDenied("resource", "Only the approved public runtime zone can be created.")
+            caller_reference = request.findtext("{*}CallerReference")
+            if not caller_reference or not re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", caller_reference):
+                raise GuardDenied("resource", "Invalid managed-hosted-zone request identity.")
+            self.consume_mutation()
+            pending = {"id": None, "caller_reference": caller_reference, "hostname": hostname}
+
+            def reserve(_event):
+                current, etag = self.read_control("zone")
+                if current == {"id": None}:
+                    self.write_control("zone", pending, etag)
+                elif current != pending:
+                    raise GuardDenied("resource", "This installation already requested a managed public zone.")
+
+            def record(status, response):
+                current, etag = self.read_control("zone")
+                if current != pending:
+                    raise GuardDenied("resource", "The managed hosted zone request changed.")
+                if status == 201:
+                    hosted = dns_xml(response, "CreateHostedZoneResponse").find("{*}HostedZone")
+                    zone = hosted.findtext("{*}Id", "").removeprefix("/hostedzone/") if hosted is not None else ""
+                    if not re.fullmatch(r"Z[A-Z0-9]{1,31}", zone) or hosted.findtext("{*}Name", "").rstrip(".") != hostname:
+                        raise GuardDenied("resource", "AWS returned a different managed public zone.")
+                    self.write_control("zone", pending | {"id": zone}, etag)
+                elif 400 <= status < 500 and status not in {408, 409, 429}:
+                    if aws_error_code("route53", {}, response) not in {"HostedZoneAlreadyExists", "PriorRequestNotComplete"}:
+                        self.write_control("zone", {"id": None}, etag)
+
+            return reserve, record
+        zone = self.dns_zone()
+        zone_path = f"{prefix}/hostedzone/{zone}"
+        tags_path = f"{prefix}/tags/hostedzone/{zone}"
+        expected = {"GetHostedZone": zone_path, "ListResourceRecordSets": zone_path + "/rrset",
+                    "ChangeResourceRecordSets": zone_path + "/rrset", "ListTagsForResource": tags_path,
+                    "ChangeTagsForResource": tags_path, "DeleteHostedZone": zone_path}
+        if not zone or expected.get(operation) != path:
+            raise GuardDenied("resource", "The DNS request targets a different runtime zone.")
+        if operation in {"DeleteHostedZone", "ChangeTagsForResource"}:
+            phase = "teardown" if operation == "DeleteHostedZone" else "apply"
+            if not managed or self.phase != phase:
+                raise GuardDenied("resource", "Only the approved managed hosted zone can be tagged or deleted.")
+        if operation == "DeleteHostedZone":
+            try:
+                clearance = json.loads((self.guard.private / "managed-zone-clearance.json").read_bytes())
+            except (OSError, ValueError) as error:
+                raise GuardDenied("resource", "Managed DNS delegation clearance is required.") from error
+            if clearance.get("zone") != zone or not 0 < clearance.get("deadline", 0) <= time.time():
+                raise GuardDenied("resource", "Managed DNS is still inside its delegation safety deadline.")
+        if operation == "ChangeTagsForResource":
+            request = dns_xml(body, "ChangeTagsForResourceRequest")
+            additions = request.findall("{*}AddTags/{*}Tag")
+            values = {tag.findtext("{*}Key"): tag.findtext("{*}Value") for tag in additions}
+            required = self.guard.limits["required_tags"]
+            if (request.find("{*}RemoveTagKeys") is not None or len(values) != len(additions)
+                    or not set(values) <= set(required) | {"PaperplanesTestExpiresAt"}
+                    or any(values.get(key) != value for key, value in required.items())):
+                raise GuardDenied("required_tags", "Route 53 requires the installation tags.")
+        if operation == "ChangeResourceRecordSets":
+            request = dns_xml(body, "ChangeResourceRecordSetsRequest")
+            allowed = {"DELETE"} if self.phase == "teardown" else {"CREATE", "UPSERT"} if self.phase == "apply" else set()
+            changes = request.findall("{*}ChangeBatch/{*}Changes/{*}Change")
+            if not changes or len(changes) > 2:
+                raise GuardDenied("resource", "Unexpected number of runtime DNS record changes.")
+            for change in changes:
+                name = (change.findtext("{*}ResourceRecordSet/{*}Name") or "").rstrip(".")
+                kind = change.findtext("{*}ResourceRecordSet/{*}Type")
+                valid = (kind == "A" and name == hostname or kind == "CNAME"
+                         and re.fullmatch(r"_[a-f0-9]+\." + re.escape(hostname), name))
+                if not valid or change.findtext("{*}Action") not in allowed:
+                    raise GuardDenied("resource", "The DNS record is outside the approved runtime hostname.")
+        if not READ_ACTION.match(operation):
             self.consume_mutation()
         return None
 
@@ -846,7 +989,9 @@ class GuardedTransport:
             key.startswith("Filter.") and key.endswith(".Name") and value == "tag:PaperplanesDeployment"
             for key, value in parameters.items()))
         try:
-            response = self.forward(service, operation, self.role_credentials(), method, target, headers, body, ids,
+            tags = self.dns_tags(operation) if self.config.get("early_stack") and service in {"route53", "acm"} else None
+            credentials = self.role_credentials(tags) if tags else self.role_credentials()
+            response = self.forward(service, operation, credentials, method, target, headers, body, ids,
                                     include_returned, mutation=not READ_ACTION.match(operation) and not dry_run,
                                     before_dispatch=before_dispatch)
         except GuardDenied as error:
@@ -876,6 +1021,16 @@ class GuardedTransport:
         action = f"{service}:{operation}"
         write(self.guard.private / "aws-guard-denial.json",
               {"code": code, "message": message, "action": action, "operation_id": self.guard.caller})
+
+
+def dns_xml(body, root):
+    try:
+        value = ElementTree.fromstring(body)
+    except ElementTree.ParseError as error:
+        raise ValueError("Invalid Route 53 XML") from error
+    if value.tag.split("}")[-1] != root:
+        raise ValueError("Unexpected Route 53 document")
+    return value
 
 
 def tags_by_type(parameters):

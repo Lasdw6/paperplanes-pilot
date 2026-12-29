@@ -496,7 +496,7 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
 
 def backend_keys(name):
     prefix = f"installations/{name}/"
-    return prefix + "terraform.tfstate", {prefix + f"controller-{record}.json": record for record in CONTROL_DEFAULTS}
+    return prefix + "terraform.tfstate", {prefix + f"controller-{record}.json": record for record in (*CONTROL_DEFAULTS, "zone")}
 
 
 def backend_versions(call, bucket, account, *, prefix=None):
@@ -540,12 +540,21 @@ def read_backend_version(path, key, state_key, records, identities):
                 identities.add(("aws_instance", active["instance_id"]))
             else:
                 identities.add(("launch_client_token_sha256", active["client_token_sha256"]))
+    elif records[key] == "zone":
+        if set(document) == {"id", "existing_zone", "hostname"}:
+            if (document["id"] is not None or not re.fullmatch(r"Z[A-Z0-9]{1,31}", document["existing_zone"])
+                    or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", document["hostname"])):
+                raise ValueError("The hosted zone ledger contains an invalid customer zone.")
+        elif set(document) not in ({"id"}, {"id", "caller_reference", "hostname"}):
+            raise ValueError("The S3 hosted zone ledger contains an invalid reservation.")
+        if document["id"]:
+            identities.add(("aws_route53_zone", document["id"]))
     elif document["arn"]:
         identities.add(("aws_acm_certificate", document["arn"]))
     return document
 
 
-def inspect_backend(call, bucket, account, name, page, identities, *, read_session=None):
+def inspect_backend(call, bucket, account, name, page, identities, *, read_session=None, early=False):
     state_key, records = backend_keys(name)
     lock_key = state_key + ".tflock"
     evidence_keys = {state_key} | records.keys()
@@ -582,7 +591,7 @@ def inspect_backend(call, bucket, account, name, page, identities, *, read_sessi
                     continue
                 if latest:
                     current[key] = document
-    if not ({state_key} | records.keys()) <= current.keys():
+    if not ({state_key} | {key for key, record in records.items() if record != "zone" or early}) <= current.keys():
         errors.append("The current Terraform state or controller ledgers are missing from S3.")
     if lock_key in current:
         errors.append("The state bucket still has a lockfile.")
@@ -594,6 +603,8 @@ def inspect_backend(call, bucket, account, name, page, identities, *, read_sessi
             errors.append("The controller has an unresolved EC2 launch reservation.")
         if record == "certificate" and "requesting" in document:
             errors.append("The controller has an unresolved ACM certificate request.")
+        if record == "zone" and document["id"] is None and "caller_reference" in document:
+            errors.append("The controller has an unresolved Route 53 hosted zone request.")
     if errors:
         raise ValueError(" ".join(sorted(set(errors))))
     return current, sha256(json.dumps(sorted(fingerprint)).encode()).hexdigest()

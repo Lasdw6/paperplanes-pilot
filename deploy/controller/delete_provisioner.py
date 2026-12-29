@@ -338,6 +338,14 @@ def managed_dns_identity(parameters, outputs, tracked, attempt_id):
     mode = parameters.get("RuntimeEndpointMode")
     zone = tracked.get("ManagedRuntimeZone")
     output_zone = outputs.get("ManagedRuntimeZoneId")
+    if outputs.get("RuntimeSelectionMode") == "plan":
+        if (mode is not None or zone or output_zone != "pending" or not parameters.get("RuntimeHostname")
+                or parameters["RuntimeHostname"] != outputs.get("RuntimeHostname")
+                or parameters.get("SetupAttemptId") != attempt_id or outputs.get("SetupAttemptId") != attempt_id):
+            raise ValueError("CloudFormation could not verify the plan-selected endpoint settings.")
+        # Any created zone is owned by the runtime deployment. Backend inventory
+        # requires that zone to be removed before this manager stack is deleted.
+        return None
     if mode in {"byo", "private"} and not zone and not output_zone:
         return None
     hostname = parameters.get("RuntimeHostname")
@@ -365,7 +373,7 @@ def journal_identities(reviewed, field, *, required):
 
 def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *, abandoned_fleet=False,
             unrelated_vpcs=frozenset()):
-    pattern = r"arn:aws:cloudformation:(us-east-[12]):([0-9]{12}):stack/(ppr-onboard-[0-9a-f-]{36})/[0-9a-f-]+"
+    pattern = r"arn:aws:cloudformation:(us-east-[12]|us-west-2|eu-west-1):([0-9]{12}):stack/(ppr-onboard-[0-9a-f-]{36})/[0-9a-f-]+"
     match = re.fullmatch(pattern, stack_arn)
     if not match:
         raise ValueError("Select the exact ARN of the v2 Paperplanes manager stack.")
@@ -491,11 +499,16 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             assert_parent_delegation_removed(hostname, dig, deadline)
 
     def verified_backend(expected_fingerprint, incomplete=None):
+        nonlocal byo_dns
         progress("Checking saved setup state.")
         recorded = set()
         try:
             page = backend_versions(call, bucket, account)
-            current, fingerprint = inspect_backend(call, bucket, account, name, page, recorded, read_session=read_session)
+            current, fingerprint = inspect_backend(call, bucket, account, name, page, recorded, read_session=read_session,
+                                                   early=outputs.get("RuntimeSelectionMode") == "plan")
+            zone = current.get(f"installations/{name}/controller-zone.json", {})
+            if zone.get("existing_zone"):
+                byo_dns = {"hostname": zone["hostname"], "zones": [zone["existing_zone"]]}
             if expected_fingerprint is not None and fingerprint != expected_fingerprint:
                 raise ValueError("The backend versions differ from those reviewed before cleanup.")
         except INVENTORY_ERRORS as error:

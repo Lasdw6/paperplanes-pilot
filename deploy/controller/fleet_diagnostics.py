@@ -6,7 +6,7 @@ import os
 import re
 import socketserver
 import subprocess
-from threading import Lock
+from threading import Lock, Thread
 import time
 from urllib.parse import quote, urlencode
 from xml.etree import ElementTree
@@ -16,6 +16,7 @@ from fleet_host import HOST_CONFIG, Host, VcpuQuotaExceeded, protected
 from managed_dns import check_delegation, zone_report
 from aws_guard import GuardDenied, remaining_request_time, request_deadline
 from aws_transport import AUTHORIZATION_CODES, aws_error_code
+from early_stack import CAPABILITY, DEFERRED_ZONE, CandidateError, active, scoped, select
 
 
 TERRAFORM_VERSION = "1.14.3"
@@ -37,6 +38,10 @@ QUOTA_REPLY_RESERVE = 0.25
 INSTANCE_CAPACITY_TTL = 60
 instance_capacity_lock = Lock()
 instance_capacity_entry = None
+early_cache_lock = Lock()
+early_cache = {}
+EARLY_CACHE_TTL = 60
+EARLY_BASE_CHECKS = {"iam_permissions", "state_backend", "terraform", "approval_gate", "trust", "regional_quotas"}
 network_check_pool = ThreadPoolExecutor(max_workers=2 * len(NETWORK_QUOTAS) + 3)
 diagnostics_pool = ThreadPoolExecutor(max_workers=11)
 NETWORK_CHECK_ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError, AttributeError, StopIteration,
@@ -78,7 +83,7 @@ def within_deadline(deadline, call, *args):
         request_deadline.reset(token)
 
 
-def supported(config):
+def supported(config, regional_types=None):
     deployment = config["deployment"]
     profile = config["starter_profile"]
     return {
@@ -86,8 +91,11 @@ def supported(config):
         "network_modes": [NETWORK_MODE.replace("-", "_")],
         **({"sandbox_internet": True} if config.get("sandbox_internet") is True else {}),
         **({"sandbox_internet_toggle": True} if config.get("sandbox_internet_toggle") is True else {}),
-        "purchase_options": [deployment["purchase"]],
-        "instance_types": [deployment["instance_type"]],
+        "purchase_options": (sorted({market for row in regional_types.values() for market in row["purchase_options"]})
+                             if regional_types is not None else [deployment["purchase"]]),
+        "instance_types": sorted(regional_types) if regional_types is not None else [deployment["instance_type"]],
+        **({"size_in_plan": {"capability": CAPABILITY, "region": deployment["region"], "types": regional_types}}
+           if regional_types is not None else {}),
         "starter_profiles": [{
             "profile_id": profile["profile_id"], "label": profile["label"], "resources": profile["resources"],
             "image_digest": deployment["build_digest"],
@@ -98,6 +106,36 @@ def supported(config):
 def candidate_for(deployment):
     return {"instance_type": deployment["instance_type"], "purchase": deployment["purchase"],
             "availability_zones": deployment["availability_zones"]}
+
+
+def account_types(host, qualified, *, private=False):
+    available = host.aws("ec2", "describe-availability-zones", "--filters", "Name=state,Values=available")
+    zones = {row["ZoneName"] for row in available["AvailabilityZones"] if row.get("ZoneType", "availability-zone") == "availability-zone"}
+    if not qualified:
+        return {}
+    offers = host.aws("ec2", "describe-instance-type-offerings", "--location-type", "availability-zone",
+                      "--filters", "Name=instance-type,Values=" + ",".join(sorted(qualified)))
+    result = {}
+    for kind, row in sorted(qualified.items()):
+        selected = sorted({entry["Location"] for entry in offers["InstanceTypeOfferings"]
+                           if entry["InstanceType"] == kind and entry["Location"] in zones})[:2]
+        if len(selected) >= (1 if private else 2):
+            result[kind] = row | {"availability_zones": selected}
+    return result
+
+
+def early_candidate_failure(code, detail):
+    return {"ready": False, "candidate_error": code, "readiness": [{
+        "id": "candidate", "ok": False, "detail": detail,
+        "remediation": "Choose a server offered by this manager and refresh the available sizes if needed.",
+    }]}
+
+
+def regional_quotas(host):
+    transport = network_transport(host)
+    for _, _, service, code in NETWORK_QUOTAS:
+        if service_quota_limit(transport, service, code, allow_default=True)[0] <= 0:
+            raise ValueError("a regional networking quota is unavailable")
 
 
 def terraform():
@@ -530,7 +568,17 @@ def network_checks(make_host, deployment):
 def checks(config, host_config, candidate=None, *, deadline=None):
     if deadline is None:
         deadline = time.monotonic() + DIAGNOSTICS_TIMEOUT
-    if candidate is not None and candidate != candidate_for(config["deployment"]):
+    early = config.get("early_stack")
+    if early:
+        config = active(config, STATE / "private")
+        if candidate is not None:
+            try:
+                config = scoped(config, select(config, candidate))
+            except CandidateError as error:
+                return early_candidate_failure(error.code, str(error))
+            except (TypeError, ValueError):
+                return early_candidate_failure("capacity_mismatch", "The endpoint does not match the early stack configuration.")
+    elif candidate is not None and candidate != candidate_for(config["deployment"]):
         return {"ready": False, "readiness": [{
             "id": "candidate", "ok": False, "detail": "Candidate differs from the locally pinned deployment",
             "remediation": "Select the instance type, purchase option and ordered availability zones reviewed for this stack.",
@@ -543,25 +591,33 @@ def checks(config, host_config, candidate=None, *, deadline=None):
     def make_host():
         return host.result(timeout=remaining_request_time())
 
-    kind = config["deployment"]["instance_type"]
+    kind = config["deployment"].get("instance_type")
     pending = [
         ("iam_permissions", gate.check_iam, "Provisioning permissions", "Restore the roles defined by the manager stack."),
         ("state_backend", lambda: state_backend(make_host), "Terraform state backend", "Restore the state bucket policy and the exact state key."),
         ("terraform", terraform, "Terraform installation", "Restore the checksum-pinned Terraform installation."),
         ("approval_gate", approval_gate, "Local approval gate", "Check the approval gate service on the controller."),
         ("trust", lambda: trust(gate, make_host()), "Customer trust", "Verify the owner passkey and hosted data trust enrolled in this stack."),
-        ("quota:" + kind, lambda: vcpu_quota(make_host(), capabilities=candidate is None),
-         "EC2 regional vCPU quota", "Request the required EC2 quota or free capacity."),
     ]
+    if kind and (not early or candidate is not None):
+        pending.append(("quota:" + kind, lambda: vcpu_quota(make_host(), capabilities=candidate is None),
+                        "EC2 regional vCPU quota", "Request the required EC2 quota or free capacity."))
+    if early:
+        pending.append(("regional_quotas", lambda: regional_quotas(make_host()), "AWS regional quotas",
+                        "Review the regional networking quotas for this account."))
     endpoint = config["deployment"].get("endpoint", {})
     def managed_zone():
         try:
-            return zone_report(make_host())
+            selected = make_host()
+            if endpoint.get("public_zone_id") == DEFERRED_ZONE:
+                zone_id = selected.audit_guard.transport(selected.config["profile"]).dns_zone()
+                return zone_report(selected, zone_id) if zone_id else None
+            return zone_report(selected)
         except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
             return None
 
     zone = None
-    if endpoint.get("managed_public_zone"):
+    if endpoint.get("managed_public_zone") and (endpoint.get("public_zone_id") != DEFERRED_ZONE or config.get("early_active")):
         zone = diagnostics_pool.submit(within_deadline, deadline, managed_zone)
         def delegation():
             report = zone.result(timeout=remaining_request_time())
@@ -571,26 +627,45 @@ def checks(config, host_config, candidate=None, *, deadline=None):
 
         pending.append(("dns_delegation", delegation, "Managed runtime DNS",
                         "Wait for the console to verify and delegate the customer Route 53 zone."))
-    else:
+    elif early and candidate is not None and endpoint.get("mode") == "public" and not endpoint.get("managed_public_zone"):
+        pending.append(("dns_delegation", lambda: make_host().check_public_zone(), "Customer Route 53 zone",
+                        "Select the public zone that contains the runtime hostname."))
+    elif not early or candidate is not None and not endpoint.get("managed_public_zone"):
         pending.append(("dns_delegation", lambda: None, "This endpoint uses customer-managed DNS", ""))
     if candidate is not None:
         pending.append(("az_availability", lambda: make_host().check_offerings(), "EC2 availability zone offering",
                         "Use a supported zone or retry once the offering is available."))
     network = (diagnostics_pool.submit(within_deadline, deadline - QUOTA_REPLY_RESERVE, network_checks, make_host, config["deployment"])
                if candidate is not None else None)
+    fleet_types = None
+    if early and candidate is None:
+        fleet_types = diagnostics_pool.submit(within_deadline, deadline,
+            lambda: account_types(make_host(), early["types"], private=bool(config.get("test_runtime_key_parameter"))))
+    cached = {}
+    if early:
+        with early_cache_lock:
+            at, base_rows = early_cache.get(config["stack_arn"], (0, {}))
+            if time.monotonic() < at + EARLY_CACHE_TTL:
+                cached = base_rows
+    pending = [row for row in pending if row[0] not in cached]
     required = [diagnostics_pool.submit(within_deadline, deadline, check, *args) for args in pending]
-    optional = [future for future in (host, zone, network) if future is not None]
+    optional = [future for future in (host, zone, network, fleet_types) if future is not None]
     # Return before Pilot's 30-second socket deadline even when a check stalls.
     # Workers share the deadline and get no fresh budget when queued.
     _, overdue = wait([*required, *optional], timeout=max(0, deadline - time.monotonic()))
     for future in overdue:
         future.cancel()
-    readiness = []
+    readiness = list(cached.values())
     for (check_id, _, detail, remediation), future in zip(pending, required):
         if future in overdue or isinstance(future.exception(), TimeoutError):
             readiness.append({"id": check_id, "ok": False, "detail": detail + " check timed out", "remediation": remediation})
         else:
             readiness.append(future.result())
+    if early and not cached:
+        base_rows = {row["id"]: row for row in readiness if row["id"] in EARLY_BASE_CHECKS}
+        if base_rows.keys() == EARLY_BASE_CHECKS and all(row["ok"] for row in base_rows.values()):
+            with early_cache_lock:
+                early_cache[config["stack_arn"]] = (time.monotonic(), base_rows)
     if network:
         if network in overdue or isinstance(network.exception(), TimeoutError):
             readiness.extend(network_quota(resource, label,
@@ -620,7 +695,10 @@ def checks(config, host_config, candidate=None, *, deadline=None):
                                   " Delete what it lists as still in AWS." if last["code"] == "remaining" else "")})
     if candidate is not None:
         return {"ready": all(entry["ok"] for entry in readiness), "readiness": readiness}
-    result = {"readiness": readiness, "supported": supported(config)}
+    regional_types = None
+    if early:
+        regional_types = (fleet_types.result() if fleet_types not in overdue and fleet_types.exception() is None else {})
+    result = {"readiness": readiness, "supported": supported(config, regional_types)}
     report = zone.result() if zone and zone not in overdue and zone.exception() is None else None
     if report is not None:
         result["dns_delegation"] = report
@@ -665,6 +743,9 @@ def serve():
     with socketserver.UnixStreamServer(str(path), Handler) as server:
         os.chown(path, 0, (STATE / "inbox").stat().st_gid)
         path.chmod(0o660)
+        config = read(CONFIG)
+        if config.get("early_stack"):
+            Thread(target=checks, args=(config, json.loads(protected(str(HOST_CONFIG)))), daemon=True).start()
         server.serve_forever()
 
 

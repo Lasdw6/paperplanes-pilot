@@ -678,3 +678,34 @@ network, keys, certificates and parameter.
 
 See [FLEET.md](FLEET.md) for the manual controller and recovery procedures.
 
+## Early manager setup
+
+An early template connects the AWS account before the owner chooses a server.
+The stack enrolls the controller and pins the owner passkey, regional runtime
+AMI, server allowlist and VPC CIDR. The saved plan and the owner's signature
+bind the one runtime instance, purchase option, ordered Availability Zones,
+hostname and Route 53 zone choice. The manager takes sandbox count and gp3
+settings from the release's hardware table. Older stacks continue using their
+stack-selected size and endpoint.
+
+The early template's `RuntimeSelectionMode` output is `plan`.
+`ManagedRuntimeZoneId` is `pending`. For a managed address Terraform creates
+the dedicated public hosted zone during the approved apply. The controller
+reports the actual zone ID and name servers in `fleet.capabilities.v1` so the
+Console can verify and delegate it while ACM validates the certificate. AWS
+STS tags scope the DNS permissions to the selected hostname and zone.
+
+The [early-stack pins](release-pins.early-stack.example.json) contain reviewed
+AMI and instance availability metadata for Ohio, N. Virginia, Oregon and
+Ireland. Apply these as an overlay to the normal release pins. Hardware
+evidence is shared across regions for the same runtime and module build. Each
+region additionally requires its own successful owner-approved stack,
+sandbox and teardown receipt before the renderer will offer it. The private
+acceptance flag requires a separate gateway CA and origin and forbids
+publishing. [Regional price snapshot](early-stack-prices.json)
+
+Frankfurt, London, Tokyo, Singapore, Sydney, and Canada Central are further
+candidates from the AWS family catalog. Each still needs per-size and
+per-account Availability Zone checks, reviewed AMIs and prices, and a passing
+setup receipt. [Amazon EC2 instance types by Region](https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-regions.html)
+

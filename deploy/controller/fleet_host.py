@@ -122,18 +122,39 @@ class Host:
                 reviewed['guest_egress'] = self.deployment['guest_egress']
             else:
                 reviewed.pop('guest_egress')
-        if self.gate.get('sandbox_internet_toggle') is True and reviewed.get('managed_guest_egress') is True:
+        if (self.gate.get('sandbox_internet_toggle') is True and reviewed.get('managed_guest_egress') is True
+                and 'managed_guest_egress' not in self.deployment):
             reviewed.pop('managed_guest_egress')
         if reviewed != self.deployment:
             raise ValueError('preflight does not match independently pinned deployment')
-        if self.deployment["endpoint"].get("managed_public_zone"):
+        from early_stack import DEFERRED_ZONE
+
+        if (self.deployment["endpoint"].get("managed_public_zone")
+                and self.deployment["endpoint"].get("public_zone_id") != DEFERRED_ZONE):
             check_delegation(zone_report(self), run)
+        elif self.gate.get("early_stack") and self.deployment["endpoint"]["mode"] == "public":
+            self.check_public_zone()
         with ThreadPoolExecutor(max_workers=2) as checks:
             offerings = checks.submit(self.check_offerings)
             quota = checks.submit(self.check_quota)
             self.trust()
             offerings.result()
             quota.result()
+
+    def check_public_zone(self):
+        from early_stack import DEFERRED_ZONE
+
+        endpoint = self.deployment["endpoint"]
+        zone_id = endpoint["public_zone_id"]
+        if zone_id == DEFERRED_ZONE:
+            return
+        result = self.aws("route53", "get-hosted-zone", "--id", zone_id)
+        zone = result["HostedZone"]
+        apex = zone["Name"].lower().rstrip(".")
+        hostname = endpoint["hostname"]
+        if (zone["Id"].removeprefix("/hostedzone/") != zone_id or zone["Config"]["PrivateZone"]
+                or not (hostname == apex or hostname.endswith("." + apex))):
+            raise ValueError("the reviewed runtime hostname is outside the customer public hosted zone")
 
     def check_offerings(self):
         kind = self.deployment['instance_type']
@@ -150,6 +171,8 @@ class Host:
             raise ValueError('reviewed instance type unavailable in a selected zone')
         market = self.deployment['purchase']
         if market == 'spot':
+            ceiling = (self.gate["early_stack"]["spot_ceiling"][kind] if self.gate.get("early_stack")
+                       else self.config["spot_ceiling_hourly_usd"])
             now = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
             with ThreadPoolExecutor(max_workers=2) as checks:
                 pending = [checks.submit(copy_context().run, self.aws, 'ec2', 'describe-spot-price-history',
@@ -158,7 +181,7 @@ class Host:
                            for zone in zones]
                 for result in pending:
                     prices = result.result()['SpotPriceHistory']
-                    if not prices or float(prices[0]['SpotPrice']) > self.config['spot_ceiling_hourly_usd']:
+                    if not prices or float(prices[0]['SpotPrice']) > ceiling:
                         raise ValueError('Spot exceeds the independently approved hourly ceiling')
 
     def instance_type_capacity(self):
@@ -196,21 +219,39 @@ class Host:
         return f"{needed} vCPUs required, {available:g} available"
 
     def trust(self):
+        from early_stack import enrollment_bytes, verify_seed
+
         raw = protected(self.config['trust_file'])
         if hashlib.sha256(raw.encode()).hexdigest() != self.config['trust_sha256']:
             raise ValueError('host trust document changed')
-        if self.gate.get('bundled_module'):
+        deployment = self.deployment
+        if self.gate.get("early_stack"):
+            seed = json.loads(raw)
+            verify_seed(self.gate, seed)
+            if "instance_type" not in deployment:
+                # Validate signer trust and the pinned profile before choosing.
+                # The validation-only document never leaves this process.
+                deployment = deployment | {"availability_zones": [self.region + "a"], "max_sandboxes": 1,
+                                           "endpoint": {"mode": "public", "hostname": self.gate["early_stack"]["hostname"]}}
+            contents = enrollment_bytes(seed, deployment)
+            raw = contents.decode("utf-8")
+            with tempfile.NamedTemporaryFile(dir=STATE / "private") as local:
+                local.write(contents)
+                local.flush()
+                run(PILOT, 'check-hosted-enrollment', '--trust', local.name, '--account-id',
+                    self.gate['account_id'], '--sha256', hashlib.sha256(contents).hexdigest(), timeout=5)
+        elif self.gate.get('bundled_module'):
             run(PILOT, 'check-hosted-enrollment', '--trust', self.config['trust_file'], '--account-id',
                 self.gate['account_id'], '--sha256', self.config['trust_sha256'], timeout=5)
         trust = json.loads(raw)
-        endpoint = self.deployment['endpoint']
+        endpoint = deployment['endpoint']
         # Terraform pins a digest. The hosted runtime requires its revision identifier without a colon.
-        profile_revision = self.deployment['profile_revision'].replace('sha256:', 'sha256-', 1)
+        profile_revision = deployment['profile_revision'].replace('sha256:', 'sha256-', 1)
         if (trust['account_id'] != self.gate['account_id'] or trust['host_id'] != self.gate['host_id']
                 or trust['data_origin'] != 'https://' + endpoint['hostname']
-                or trust['max_sandboxes'] != self.deployment['max_sandboxes']
+                or trust['max_sandboxes'] != deployment['max_sandboxes']
                 or trust['placement']['region'] != self.region
-                or (self.gate.get('bundled_module') and trust['placement']['zone'] != self.deployment['availability_zones'][0])
+                or (self.gate.get('bundled_module') and trust['placement']['zone'] != deployment['availability_zones'][0])
                 or trust['profiles'][0]['profile_revision'] != profile_revision):
             raise ValueError('host trust is outside the installation scope')
         starter = self.gate.get('starter_profile')
@@ -725,12 +766,25 @@ def require_internet_result(result):
 
 
 def main():
+    from early_stack import active, scoped, select
+
     os.umask(0o077)
     action, path = sys.argv[1:]
-    host = Host(json.loads(protected(str(CONFIG))), json.loads(protected(str(HOST_CONFIG))))
+    gate = active(json.loads(protected(str(CONFIG))), STATE / "private")
+    document = read(Path(path)) if action == 'preflight' else None
+    if document and gate.get("early_stack") and not gate.get("early_active"):
+        desired = document["deployment"]
+        endpoint = desired["endpoint"]
+        mode = "private" if endpoint["mode"] == "private" else "managed" if endpoint.get("managed_public_zone") else "byo"
+        candidate = {"instance_type": desired["instance_type"], "purchase": desired["purchase"],
+                     "availability_zones": desired["availability_zones"],
+                     "endpoint": {"mode": mode, "hostname": endpoint["hostname"],
+                                  "public_zone_id": endpoint.get("public_zone_id") if mode == "byo" else None}}
+        gate = scoped(gate, select(gate, candidate))
+    host = Host(gate, json.loads(protected(str(HOST_CONFIG))))
     timings = None
     if action == 'preflight':
-        host.preflight(read(Path(path)))
+        host.preflight(document)
     elif action in {'enroll-and-verify', 'verify-enrollment'}:
         timings = host.enroll(path, verify_only=action == 'verify-enrollment')
     elif action == 'backup-recheck':

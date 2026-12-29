@@ -166,6 +166,7 @@ def read_request(path, config):
 
 def deployment_for(revision, config):
     from guided_backup import review_backup
+    from early_stack import CAPACITY, plan_candidate, select
 
     backup = review_backup(config.get("sandbox_backup"))
     if (revision.get("sandbox_backups") != backup
@@ -173,6 +174,22 @@ def deployment_for(revision, config):
         raise ValueError("reviewed backup storage differs from the locally pinned deployment")
     host, endpoint, network = (revision[key] for key in ("host", "endpoint", "network"))
     local = config["deployment"]
+    if config.get("early_stack"):
+        if type(host["count"]) is not int or host["count"] != 1:
+            raise ValueError("an early stack approves exactly one runtime host")
+        if any(type(mapping["peak"]) is not int or mapping["peak"] <= 0 for mapping in revision["mappings"]):
+            raise ValueError("requested sandbox slots must be positive integers")
+        candidate = plan_candidate(host, endpoint)
+        for field in CAPACITY:
+            if field in host:
+                candidate[field] = host[field]
+            if field in revision and revision[field] != config["early_stack"]["types"].get(host["instance"], {}).get(field):
+                raise ValueError("reviewed capacity differs from the manager's pinned hardware table")
+        selected = select(config, candidate)
+        if config.get("early_active") and any(
+                selected[key] != local[key] for key in ("instance_type", "purchase", "availability_zones", "endpoint")):
+            raise ValueError("this manager has already bound an approved deployment")
+        local = selected
     aws = revision["aws"]
     purchase = {"on-demand": "on-demand", "spot": "spot"}.get(host["market"])
     expected = (aws["aws_account_id"], host["region"], host["instance"], purchase, host["count"],
@@ -237,7 +254,9 @@ def internet_apply_source(private, progress):
 
 class Gate:
     def __init__(self, config, base=STATE, *, verify_paths=True, caller=None):
-        self.config = config
+        from early_stack import active
+
+        self.config = active(config, base / "private")
         self.caller = caller
         self.base = base
         self.private = base / "private"
@@ -872,6 +891,15 @@ class Gate:
             self.publish_internet_work(work)
 
     def prepare(self, frame, operation):
+        previous = self.config
+        try:
+            return self.prepare_plan(frame, operation)
+        finally:
+            self.config = previous
+
+    def prepare_plan(self, frame, operation):
+        from early_stack import scoped
+
         command = frame["command"]
         recovery = command.get("recovery") is True
         revision_json = command["revision_json"]
@@ -896,6 +924,8 @@ class Gate:
                 raise ValueError("settings require a fresh apply plan")
             return self.internet_plan(frame, operation, revision)
         deployment = deployment_for(revision, self.config)
+        if self.config.get("early_stack"):
+            self.config = scoped(self.config, deployment["deployment"])
         if self.config.get("aws_guard"):
             (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
         fence_acquired = False
@@ -1060,6 +1090,15 @@ class Gate:
         return read(fence_state).get("destroy_started") is True
 
     def execute(self, frame, operation):
+        from early_stack import active
+
+        previous = self.config
+        try:
+            return self.execute_plan(frame, operation)
+        finally:
+            self.config = active(previous, self.private)
+
+    def execute_plan(self, frame, operation):
         command = frame["command"]
         exact = read(operation / "prepared.json")
         manifest = json.loads(exact)
@@ -1080,6 +1119,9 @@ class Gate:
         receipt = operation / "receipt.json"
         tfvars = operation / "deployment.tfvars.json"
         action = manifest["action"]
+        early = self.config.get("early_stack") and action == "apply"
+        if early:
+            self.bind_early_plan(operation, manifest)
         if action == "apply":
             self.onboarding_time(frame, "execute_started")
         host_gone = action == "teardown" and self.controller_instance_gone(receipt)
@@ -1108,6 +1150,8 @@ class Gate:
                 state_version = self.state_version(env)
             if state_version != (manifest["state_lineage"], manifest["state_serial"]):
                 raise ValueError("state changed after the saved plan was prepared")
+            if action == "teardown" and self.config.get("early_stack"):
+                self.verify_early_zone_clearance(env, manifest["expires_at_ms"] / 1000)
             if action == "apply" and self.config.get("bundled_module"):
                 env = self.approved_apply_environment(env, operation, exact)
             if action == "apply" and self.config.get("aws_guard"):
@@ -1125,6 +1169,12 @@ class Gate:
                 write(operation / "original-teardown.json", exact)
             if not resuming:
                 write(fence, digest(exact))
+            if early:
+                from early_stack import ACTIVE
+
+                self.aws_transport(env).record_customer_zone()
+                write(self.private / ACTIVE, self.config["deployment"])
+                self.config["early_active"] = True
             self.emit(frame, "destroying" if action == "teardown" else "applying")
             if action == "teardown":
                 if not started and not host_gone:
@@ -1141,6 +1191,59 @@ class Gate:
         except Exception:
             if action == "teardown" and not host_gone:
                 self.release_teardown_fence(operation)
+            raise
+
+    def bind_early_plan(self, operation, manifest):
+        from early_stack import CAPACITY, scoped
+
+        approved = read(operation / "deployment.json")["deployment"]
+        plan = operation / "plan.tfplan"
+        if digest(plan.read_bytes()) != manifest["plan_sha256"]:
+            raise ValueError("the saved plan differs from the approval")
+        shown = json.loads(self.terraform(self.environment("plan"), "show", "-json", str(plan)))
+        deployment = shown["variables"]["deployment"]["value"]
+        canonical = json.dumps(deployment, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        keys = (*CAPACITY, "instance_type", "virtualization", "purchase", "availability_zones", "region", "host_count")
+        if (digest(canonical) != manifest["deployment_sha256"]
+                or any(approved[key] != deployment[key] for key in keys)
+                or any(deployment["endpoint"].get(key) != value for key, value in approved["endpoint"].items())):
+            raise ValueError("the deployment selection differs from the approved saved plan")
+        if self.config.get("early_active") and approved != self.config["deployment"]:
+            raise ValueError("this manager has already bound an approved deployment")
+        self.config = scoped(self.config, approved)
+
+    def verify_early_zone_clearance(self, env, approval_expires):
+        from early_stack import DEFERRED_ZONE
+        from managed_dns import PARENT_CLEAR_MARGIN_SECONDS, PARENT_NS_TTL_SECONDS, assert_parent_delegation_removed
+
+        endpoint = self.config["deployment"]["endpoint"]
+        if endpoint.get("public_zone_id") != DEFERRED_ZONE:
+            return
+        zone = self.aws_transport(env).dns_zone()
+        if zone is None:
+            return
+        marker = self.private / "managed-zone-clearance.json"
+        hostname = endpoint["hostname"]
+        # Confirm current authoritative removal before starting the cache grace
+        # period. Retain the deadline across retries while the original zone exists.
+        try:
+            assert_parent_delegation_removed(hostname, run, 0)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            marker.unlink(missing_ok=True)
+            raise
+        clearance = read(marker) if marker.is_file() else {}
+        if clearance.get("zone") != zone:
+            clearance = {"zone": zone, "deadline": time.time() + PARENT_NS_TTL_SECONDS + PARENT_CLEAR_MARGIN_SECONDS}
+            write(marker, clearance)
+        deadline = clearance["deadline"]
+        if deadline >= approval_expires:
+            raise ValueError("Managed DNS must remain clear until the delegation safety deadline. Renew the teardown approval.")
+        while time.time() < deadline:
+            time.sleep(min(5, max(0, deadline - time.time())))
+        try:
+            assert_parent_delegation_removed(hostname, run, deadline)
+        except (ValueError, OSError, subprocess.SubprocessError):
+            marker.unlink(missing_ok=True)
             raise
 
     def finish_detached_address(self, env, receipt, manifest):
@@ -1259,10 +1362,16 @@ class Gate:
             mode = parameters.get("RuntimeEndpointMode")
             expected_mode = ("private" if endpoint["mode"] == "private" else
                              "managed" if endpoint.get("managed_public_zone") else "byo")
+            early = self.config.get("early_stack")
+            if early:
+                if (outputs.get("RuntimeSelectionMode") != "plan" or outputs.get("ManagedRuntimeZoneId") != "pending"
+                        or hostname != early["hostname"] or mode is not None):
+                    raise ValueError("CloudFormation could not verify plan-selected runtime settings.")
+                mode = expected_mode
             if (stack["StackId"] != stack_arn or answer.get("NextToken") or stack["StackStatus"] not in {
                     "CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE"}
                     or outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2"
-                    or outputs.get("Installation") != name or not hostname or hostname != endpoint["hostname"]
+                    or outputs.get("Installation") != name or not hostname or (not early and hostname != endpoint["hostname"])
                     or outputs.get("RuntimeHostname") != hostname
                     or not cidr or cidr != deployment["vpc_cidr"] or outputs.get("RuntimeVpcCidr") != cidr
                     or mode != expected_mode
@@ -1271,8 +1380,12 @@ class Gate:
                     or outputs.get("StateBucket") != state["bucket"]
                     or not tracked.get("ManagementVpc") or not tracked.get("ManagementSubnet")):
                 raise ValueError("CloudFormation could not verify the inventory scope for this deployment.")
-            zone = outputs.get("ManagedRuntimeZoneId") if mode == "managed" else parameters.get("PublicZoneId")
-            if mode != "private" and (not zone or zone != endpoint["public_zone_id"] or (
+            if early:
+                zone = endpoint.get("public_zone_id") if mode == "byo" else None
+                hostname = endpoint["hostname"]
+            else:
+                zone = outputs.get("ManagedRuntimeZoneId") if mode == "managed" else parameters.get("PublicZoneId")
+            if not early and mode != "private" and (not zone or zone != endpoint["public_zone_id"] or (
                     mode == "managed" and tracked.get("ManagedRuntimeZone") != ["AWS::Route53::HostedZone", zone])):
                 raise ValueError("CloudFormation could not verify the runtime hosted zone.")
             dns = {"hostname": hostname, "zones": [zone]} if zone else None
@@ -1284,7 +1397,7 @@ class Gate:
             incomplete = None
             try:
                 versions = backend_versions(call, state["bucket"], account, prefix=prefix)
-                inspect_backend(call, state["bucket"], account, name, versions, recorded)
+                inspect_backend(call, state["bucket"], account, name, versions, recorded, early=bool(early))
             except INVENTORY_ERRORS as error:
                 incomplete = str(error) if type(error) is ValueError else "AWS backend versions could not be verified."
             attachments = assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,

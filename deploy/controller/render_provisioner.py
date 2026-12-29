@@ -48,6 +48,7 @@ OWNER = "local-owner-marker"
 AMI = "ami-aabcdef"
 INSTANCE_TYPE = "ppr-instance-type-marker"
 STACK = "ppr-controller-stack-marker"
+DNS_TAGS = ("PprRuntimeHostname", "PprRuntimeZone", "PprManagedDns")
 EC2_READS = ["DescribeAddresses", "DescribeAddressesAttribute", "DescribeAvailabilityZones",
              "DescribeImages", "DescribeInstances",
              "DescribeInstanceAttribute", "DescribeInstanceCreditSpecifications", "DescribeInstanceStatus",
@@ -61,7 +62,7 @@ ELB_READS = ["DescribeCapacityReservation", "DescribeListeners", "DescribeListen
              "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth"]
 FILES = (
     "bootstrap.py", "provisioner_bootstrap.py", "provisioner_enrollment.py", "provisioner_terraform.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py", "guided_backup.py",
-    "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
+    "early_stack.py", "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
     "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
     "backup_cleanup.py", "backup_cleanup_review.py", "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer",
@@ -286,6 +287,36 @@ def with_public_readiness(module_tar):
     return replace_module_files(module_tar, {"host/enroll.sh": [(marker, READINESS_LOCATION + marker)]})
 
 
+def with_deferred_public_zone(module_tar):
+    from early_stack import DEFERRED_ZONE
+
+    marker = b'data "external" "managed_public_zone" {'
+    zone = f'''locals {{
+  create_public_zone = local.public && var.deployment.endpoint.managed_public_zone && var.deployment.endpoint.public_zone_id == "{DEFERRED_ZONE}"
+  public_zone_id = local.create_public_zone ? aws_route53_zone.approved[0].zone_id : var.deployment.endpoint.public_zone_id
+}}
+
+resource "aws_route53_zone" "approved" {{
+  count = local.create_public_zone ? 1 : 0
+  name  = local.hostname
+  tags  = local.tags
+}}
+
+'''.encode()
+    changes = [(marker, zone + marker),
+        (b'count   = var.deployment.endpoint.managed_public_zone ? 1 : 0',
+         b'count   = var.deployment.endpoint.managed_public_zone && !local.create_public_zone ? 1 : 0'),
+        (b'condition = !var.deployment.endpoint.managed_public_zone ? true : (',
+         b'condition = !var.deployment.endpoint.managed_public_zone || local.create_public_zone ? true : (')]
+    for name in (b'validation', b'public'):
+        before = b'resource "aws_route53_record" "' + name + b'" {\n  count   = local.public ? 1 : 0\n  zone_id = '
+        changes.append((before + b'var.deployment.endpoint.public_zone_id', before + b'local.public_zone_id'))
+    return replace_module_files(module_tar, {
+        "endpoint.tf": changes,
+        "outputs.tf": [(b'local.public ? var.deployment.endpoint.public_zone_id :', b'local.public ? local.public_zone_id :')],
+    })
+
+
 def replace_module_files(module_tar, changes):
     result = io.BytesIO()
     with tarfile.open(fileobj=io.BytesIO(module_tar)) as source, tarfile.open(fileobj=result, mode="w") as target:
@@ -347,6 +378,8 @@ def bundle(output, module_tar, pins, pilot, plugin, gateway_ca=None, runtime_cer
         files["gateway-ca.pem"] = gateway_ca
     if runtime_certificate is not None:
         files["runtime-certificate.pem"] = runtime_certificate
+    if pins.get("early_stack") is True:
+        files["early-stack-prices.json"] = (HERE / "early-stack-prices.json").read_bytes()
     with tempfile.TemporaryDirectory() as scratch:
         files.update(vendor_python(Path(scratch)))
     with output.open("wb") as destination, gzip.GzipFile(fileobj=destination, filename="", mode="wb", mtime=0) as archive:
@@ -366,6 +399,7 @@ def installation_name():
 
 def role_policies(runtime_policies, pins):
     private = pins.get("test_private_endpoint")
+    early = pins.get("early_stack") is True
     deployment = pins["deployment"] | {
         "name": NAME, "owner": OWNER, "account_id": ACCOUNT, "region": REGION, "ami_id": AMI,
         "runtime_permissions_boundary_arn": f"arn:aws:iam::{ACCOUNT}:policy/{NAME}-runtime-boundary",
@@ -382,7 +416,7 @@ def role_policies(runtime_policies, pins):
         if not isinstance(value, str):
             return value
         if value == INSTANCE_TYPE:
-            return ref("RuntimeInstanceType")
+            return {"Fn::FindInMap": ["RegionalInstanceTypes", ref("AWS::Region"), "Types"]} if early else ref("RuntimeInstanceType")
         if value == STACK:
             return ref("AWS::StackId")
         replacements = {
@@ -393,10 +427,18 @@ def role_policies(runtime_policies, pins):
         }
         rendered = value
         for sample, variable in replacements.items():
+            if early and sample in (HOST, ZONE):
+                tag = DNS_TAGS[0 if sample == HOST else 1]
+                rendered = rendered.replace(sample, "${aws:PrincipalTag/" + tag + "}")
+                continue
             rendered = rendered.replace(sample, variable)
         if rendered == value:
             return value
+        if not re.search(r"\$\{[A-Z]", rendered):
+            return rendered
         rendered = rendered.replace("${aws:userid}", "${!aws:userid}")
+        if early:
+            rendered = rendered.replace("${aws:PrincipalTag/", "${!aws:PrincipalTag/")
         if not any("${" + name + "}" in rendered for name in ("Installation", "RuntimeAmi", "RuntimePublicZoneId")):
             return sub(rendered)
         names = {
@@ -432,6 +474,11 @@ def role_policies(runtime_policies, pins):
         return re.fullmatch(r"[^:]+:(Get.*|List.*|Describe.*)", action) is not None
 
     rendered = runtime_policies(deployment)
+    if early and deployment["purchase"] != "spot":
+        spot = runtime_policies(deployment | {"purchase": "spot"})
+        for section in ("provisioner", "public_endpoint"):
+            rendered[section]["Statement"] += [statement for statement in spot[section]["Statement"]
+                                               if statement not in rendered[section]["Statement"]]
     runner = rendered["provisioner"]["Statement"] + [
         allow("iam:ListRoleTags", f"arn:aws:iam::{ACCOUNT}:role/{NAME}-runtime"),
         allow("iam:ListInstanceProfileTags", f"arn:aws:iam::{ACCOUNT}:instance-profile/{NAME}-runtime"),
@@ -503,7 +550,7 @@ def role_policies(runtime_policies, pins):
         allow(["cloudformation:DescribeStacks", "cloudformation:ListStackResources"], STACK),
         allow("s3:ListBucketVersions", f"arn:aws:s3:::{BUCKET}", {"StringEquals": {"s3:prefix": state_prefix}}),
         allow("s3:GetObjectVersion", [state_arn, *(f"arn:aws:s3:::{BUCKET}/{state_prefix}controller-{ledger}.json"
-                                                 for ledger in ("launch", "certificate"))]),
+                                                 for ledger in (("launch", "certificate", "zone") if early else ("launch", "certificate")))]),
         allow("acm:ListCertificates", "*", regional_reads),
         allow("acm:DescribeCertificate", f"arn:aws:acm:{REGION}:{ACCOUNT}:certificate/*", regional_reads),
     ]
@@ -521,8 +568,14 @@ def role_policies(runtime_policies, pins):
                               {"StringEquals": {"aws:ResourceTag/PaperplanesDeployment": NAME,
                                                 "aws:ResourceTag/Name": NAME, "aws:ResourceTag/ppr.owner": OWNER}}))
         linked_roles.append(("elasticloadbalancing.amazonaws.com", "AWSServiceRoleForElasticLoadBalancing"))
-    if deployment["purchase"] == "spot":
+    if deployment["purchase"] == "spot" or early:
         linked_roles.append(("spot.amazonaws.com", "AWSServiceRoleForEC2Spot"))
+    if early and not private:
+        zone_arn = f"arn:aws:route53:::hostedzone/{ZONE}"
+        managed = {"StringEquals": {"aws:PrincipalTag/PprManagedDns": "approved"}}
+        apply += [allow("route53:CreateHostedZone", "*", managed | {"Null": {"route53:VPCs": "true"}}),
+                  allow("route53:ChangeTagsForResource", zone_arn, managed)]
+        teardown.append(allow("route53:DeleteHostedZone", zone_arn, managed))
     for service, role_name in linked_roles:
         apply.append(allow("iam:CreateServiceLinkedRole", f"arn:aws:iam::{ACCOUNT}:role/aws-service-role/{service}/{role_name}",
                            {"StringEquals": {"iam:AWSServiceName": service}}))
@@ -683,8 +736,10 @@ def qualified_capacity(pins):
         capacity = {field: candidate[field] for field in CAPACITY_FIELDS.values()}
         if kind in pins["hardware_capacity"] and pins["hardware_capacity"][kind] != capacity:
             raise ValueError(f"{kind} differs from the capacity pinned by the runtime module")
+        hardware_amis = ({"us-east-2": pins["hardware_test_ami"]}
+                         if pins.get("early_stack") else pins["runtime_amis"])
         approved = [
-            region for region, ami in pins["runtime_amis"].items()
+            region for region, ami in hardware_amis.items()
             if any(record.get("purchase") in ("spot", "on-demand")
                    and all(record.get(field) == value for field, value in {
                 **capacity, "instance_type": kind, "virtualization": selected[kind], "region": region, "ami_id": ami,
@@ -704,8 +759,54 @@ def qualified_capacity(pins):
     return regions
 
 
+def regional_capacity(pins, *, acceptance=False):
+    from decimal import Decimal
+    from early_stack import REGIONS
+
+    metadata = pins["early_stack_regions"]
+    receipts = pins.get("regional_setup_acceptance", [])
+    rates = json.loads((HERE / "early-stack-prices.json").read_bytes())["regions"]
+    if not metadata or not set(metadata) <= set(REGIONS):
+        raise ValueError("early setup requires explicitly reviewed AWS regions")
+    catalog = {}
+    for region, entry in sorted(metadata.items()):
+        runtime_ami = pins["runtime_amis"][region]
+        controller_ami = entry["controller_ami"]
+        if any(not re.fullmatch(r"ami-[a-f0-9]{17}", ami) for ami in (runtime_ami, controller_ami)):
+            raise ValueError(f"{region} requires pinned runtime and controller AMIs")
+        types = entry["instance_types"]
+        if not types or not set(types) <= set(offered_instance_types(pins)):
+            raise ValueError(f"{region} has no independently qualified instance types")
+        if not {*types, "t3.small"} <= rates[region]["instances"].keys():
+            raise ValueError(f"{region} requires current prices for each offered size and the manager")
+        if not acceptance and not any(all(receipt.get(key) == value for key, value in {
+                "region": region, "runtime_ami": runtime_ami, "controller_ami": controller_ami,
+                "runtime_commit": pins["deployment"]["runtime"]["commit"], "module_commit": pins["module_commit"],
+                "template_mode": "plan", "pilot_version": pins.get("pilot_artifact", {}).get("version"),
+                "pilot_sha256": pins.get("pilot_artifact", {}).get("sha256"),
+                "manager_enrolled": True, "passkey_approved": True, "sandbox_verified": True,
+                "cleanup_verified": True}.items()) and receipt.get("instance_type") in types for receipt in receipts):
+            raise ValueError(f"{region} requires a passing AWS setup, owner approval, sandbox and teardown receipt")
+        catalog[region] = {}
+        for kind in sorted(types):
+            markets = types[kind]
+            if markets not in (["on-demand"], ["on-demand", "spot"]):
+                raise ValueError(f"{kind} has invalid reviewed purchase options in {region}")
+            catalog[region][kind] = pins["hardware_capacity"][kind] | {
+                "purchase_options": markets, "virtualization": offered_instance_types(pins)[kind],
+            }
+            if "spot" in markets:
+                # On-Demand is a circuit-breaker ceiling. Spot price and
+                # available capacity still have to pass the live AZ checks.
+                regional = Decimal(rates[region]["instances"][kind]["on_demand"])
+                fixed = Decimal(str(pins.get("spot_ceiling_hourly_usd") or regional))
+                pins.setdefault("regional_spot_ceiling", {}).setdefault(region, {})[kind] = float(min(fixed, regional))
+    pins["regional_capacity"] = catalog
+
+
 def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN, *, qualified_regions=None):
     private = pins.get("test_private_endpoint")
+    early = pins.get("early_stack") is True
     url = urlsplit(bundle_url)
     if (url.scheme != "https" or not url.hostname or url.username or url.fragment
             or not re.fullmatch(r"[A-Za-z0-9._~/%?=+&:-]+", bundle_url)
@@ -757,7 +858,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         ]},
         "AssertDescription": "Supply a Route 53 public zone ID only for the BYO endpoint.",
     }]}
-    for index, (kind, regions) in enumerate(sorted((qualified_regions or {}).items())):
+    for index, (kind, regions) in enumerate(sorted(({} if early else qualified_regions or {}).items())):
         result["Rules"][f"QualifiedRuntimeRegion{index}"] = {
             "RuleCondition": {"Fn::Equals": [ref("RuntimeInstanceType"), kind]},
             "Assertions": [{"Assert": {"Fn::Contains": [regions, ref("AWS::Region")]},
@@ -810,13 +911,18 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             logical = phase + "Policy" + str(index)
             resources[logical] = resource("IAM::ManagedPolicy", PolicyDocument=document)
             managed.append(ref(logical))
-        resources[role] = resource("IAM::Role", ManagedPolicyArns=managed,
-                                   AssumeRolePolicyDocument=policy([allow_trust(getatt("ControllerRole", "Arn"))]))
+        trust = allow_trust(getatt("ControllerRole", "Arn"), early and not private)
+        if early and not private:
+            trust["Condition"] = {"ForAllValues:StringEquals": {"aws:TagKeys": list(DNS_TAGS)}}
+        resources[role] = resource("IAM::Role", ManagedPolicyArns=managed, AssumeRolePolicyDocument=policy([trust]))
     # Attach after role creation to avoid a cycle in the trust dependency graph.
     records = [{"Fn::Sub": [f"${{StateBucket.Arn}}/installations/${{Installation}}/controller-{name}.json",
-                           {"Installation": installation}]} for name in ("launch", "certificate")]
+                           {"Installation": installation}]} for name in (("launch", "certificate", "zone") if early else ("launch", "certificate"))]
+    assume = [allow("sts:AssumeRole", role_arns)]
+    if early and not private:
+        assume.append(allow("sts:TagSession", role_arns, {"ForAllValues:StringEquals": {"aws:TagKeys": list(DNS_TAGS)}}))
     resources["ControllerAssume"] = resource("IAM::Policy", PolicyName="AssumeFleetRoles", Roles=[ref("ControllerRole")],
-                                            PolicyDocument=policy([allow("sts:AssumeRole", role_arns),
+                                            PolicyDocument=policy([*assume,
                                                 allow("logs:PutLogEvents", sub("arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ControllerAuditLog}:log-stream:controller")),
                                                 allow("s3:GetObject", records),
                                                 allow("s3:PutObject", records, {"StringEquals": {"s3:if-none-match": "*"}}),
@@ -853,6 +959,11 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "RuntimeVirtualization": {"Fn::FindInMap": ["RuntimeTypes", ref("RuntimeInstanceType"), "Virtualization"]},
         "AmiOwners": {"Fn::Join": [",", ref("AllowedAmiOwners")]},
     }
+    if early:
+        config["selection_mode"] = "plan"
+        for key in ("zone_id", "zones", "endpoint_mode", "instance_type", "virtualization"):
+            del config[key]
+        del substitutions["RuntimePublicZoneId"], substitutions["RuntimeVirtualization"]
     if pins.get("sandbox_backups") is True:
         attach_backups(result, config, substitutions, cleanup_enabled="backup_cleanup_binary_sha256" in pins,
                        cleanup_runtime_tag=pins["deployment"].get("runtime", {}).get("tag"))
@@ -894,7 +1005,25 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             output: {"Value": {"Fn::FindInMap": ["RuntimeTypes", ref("RuntimeInstanceType"), output]}}
             for output in CAPACITY_FIELDS
         })
-    if private:
+    if early:
+        regions = pins["regional_capacity"]
+        result["Parameters"]["ExpectedRegion"] = {"Type": "String", "AllowedValues": sorted(regions)}
+        result["Parameters"]["RuntimeHostname"]["AllowedPattern"] = r"[a-z0-9-]+(?:\.[a-z0-9-]+)+"
+        result["Parameters"]["RuntimeHostname"]["MaxLength"] = 64
+        if private:
+            result["Parameters"]["RuntimeHostname"]["AllowedValues"] = [private["hostname"]]
+        for name in ("RuntimeInstanceType", "RuntimeZones", "RuntimeEndpointMode", "PublicZoneId"):
+            del result["Parameters"][name]
+        del result["Rules"]["Endpoint"], result["Conditions"]["ManagedDns"], resources["ManagedRuntimeZone"]
+        if not result["Conditions"]:
+            del result["Conditions"]
+        del result["Mappings"]["RuntimeTypes"]
+        result["Mappings"]["ControllerImages"] = {region: {"ImageId": pins["early_stack_regions"][region]["controller_ami"]} for region in regions}
+        result["Mappings"]["RegionalInstanceTypes"] = {region: {"Types": sorted(types)} for region, types in regions.items()}
+        for output in {"RuntimeInstanceType", *CAPACITY_FIELDS}:
+            result["Outputs"].pop(output, None)
+        result["Outputs"].update(RuntimeSelectionMode={"Value": "plan"}, ManagedRuntimeZoneId={"Value": "pending"})
+    elif private:
         result["Parameters"]["RuntimeHostname"] = {"Type": "String", "AllowedValues": [private["hostname"]]}
         result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "private", "AllowedValues": ["private"]}
         result["Parameters"]["RuntimeZones"]["AllowedPattern"] = "us-east-2[a-z]"
@@ -909,8 +1038,9 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     return result
 
 
-def allow_trust(principal):
-    return {"Effect": "Allow", "Principal": {"AWS": principal}, "Action": "sts:AssumeRole"}
+def allow_trust(principal, tagged=False):
+    return {"Effect": "Allow", "Principal": {"AWS": principal}, "Action": (
+        ["sts:AssumeRole", "sts:TagSession"] if tagged else "sts:AssumeRole")}
 
 
 def release_signing_keys(paths):
@@ -969,6 +1099,7 @@ def main():
     parser.add_argument("--test-gateway-ca", type=Path)
     parser.add_argument("--test-private-runtime-certificate", type=Path)
     parser.add_argument("--test-run")
+    parser.add_argument("--test-early-stack", action="store_true")
     parser.add_argument("--publish-template", metavar="s3://BUCKET/KEY")
     args = parser.parse_args()
     ca = None
@@ -979,6 +1110,8 @@ def main():
         if len(ca) > 16_384 or not re.fullmatch(rb"(?:-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*)+", ca):
             parser.error("use a PEM bundle containing only CA certificates")
     pins = json.loads(args.release_pins.read_bytes()) | {"module_commit": args.runtime_commit}
+    if args.test_early_stack and (not pins.get("early_stack") or not ca or args.publish_template):
+        parser.error("early-stack acceptance requires a separate gateway CA, origin and unpublished template")
     try:
         pins["release_signing_keys"] = release_signing_keys(args.release_signing_key)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -1022,6 +1155,8 @@ def main():
         module = with_small_profile(module, profile)
     try:
         qualified_regions = qualified_capacity(pins)
+        if pins.get("early_stack") is True:
+            regional_capacity(pins, acceptance=args.test_early_stack)
     except ValueError as error:
         parser.error(str(error))
     runtime_certificate = None
@@ -1031,7 +1166,7 @@ def main():
                 or pins["deployment"]["purchase"] != "on-demand"
                 or pins["deployment"]["instance_type"] not in {"c8i.2xlarge", "c8i.4xlarge"}
                 or "c8i.2xlarge" not in pins.get("instance_types", {"c8i.2xlarge": "nested"})
-                or "us-east-2" not in pins["runtime_amis"]):
+                or not (pins.get("early_stack") or "us-east-2" in pins["runtime_amis"])):
             parser.error("private acceptance needs a run ID, a separate gateway CA, a runtime certificate and Ohio On-Demand pins")
         hostname = f"runtime.{args.test_run}.test"
         subprocess.run(["openssl", "verify", "-CAfile", str(args.test_gateway_ca), "-verify_hostname", hostname,
@@ -1042,6 +1177,8 @@ def main():
         module = with_private_test_endpoint(module, args.test_run)
     else:
         module = with_public_readiness(module)
+        if pins.get("early_stack") is True:
+            module = with_deferred_public_zone(module)
     policies = role_policies(runtime_policies, pins)
     backups = pins.get("sandbox_backups") is True
     if backups:
