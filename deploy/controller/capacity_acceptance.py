@@ -241,7 +241,11 @@ def qualify(args, aws, capacity, cost):
                         change=True)["StackId"]
             result = wait_stack(aws, stack, "create", started + STACK_LIMIT_MINUTES * 60 + 30)
             if result["StackStatus"] != "CREATE_COMPLETE":
-                raise RuntimeError(f"{run} launch failed with {result['StackStatus']}")
+                events = aws("cloudformation", "describe-stack-events", "--stack-name", stack)["StackEvents"]
+                failed = next((row for row in events if row["ResourceStatus"] == "CREATE_FAILED"
+                               and row["LogicalResourceId"] == "Instance"), {})
+                reason = re.sub(r"\b[0-9]{12}\b", "[account]", failed.get("ResourceStatusReason", ""))[:300]
+                raise RuntimeError(f"{run} launch failed with {result['StackStatus']} {reason}".rstrip())
             instance = next(row["OutputValue"] for row in result["Outputs"] if row["OutputKey"] == "Instance")
             workload = console_result(aws, instance, started + ALLOCATION_MINS * 60)
             if workload["sandboxes_verified"] != capacity["max_sandboxes"]:
