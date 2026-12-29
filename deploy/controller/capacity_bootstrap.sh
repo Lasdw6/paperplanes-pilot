@@ -1,16 +1,19 @@
 # Appended by capacity_acceptance.py after the instance shutdown timer.
 set -Eeuo pipefail
-trap 'echo PAPERPLANES_CAPACITY_FAILED >&2' ERR
+stage=packages
+trap 'printf "PAPERPLANES_CAPACITY_FAILED %s:%s\n" "$stage" "$LINENO" >&2' ERR
 work=/opt/ppr-capacity
 install -d -m 0755 "$work"
 cd "$work"
 export DEBIAN_FRONTEND=noninteractive
 timeout 100 apt-get update -qq
 timeout 100 apt-get install -y -qq --no-install-recommends git jq ca-certificates
+stage=kvm
 modprobe kvm_intel
 test -c /dev/kvm
 
 # Only format the separate empty EBS device created with this test instance.
+stage=disk
 root_partition=$(findmnt -n -o SOURCE /)
 root_disk=$(lsblk -n -o PKNAME "$root_partition")
 test -n "$root_disk"
@@ -30,11 +33,13 @@ mkfs.ext4 -q "$disk"
 install -d -m 0755 /var/lib/paperplanes-sandboxes
 mount "$disk" /var/lib/paperplanes-sandboxes
 
+stage=source
 git init -q "$work/runtime"
 git -C "$work/runtime" remote add origin https://github.com/Lasdw6/Paperplanes.git
 timeout 90 git -C "$work/runtime" fetch -q --depth=1 origin "refs/tags/$RUNTIME_TAG"
 test "$(git -C "$work/runtime" rev-parse 'FETCH_HEAD^{commit}')" = "$RUNTIME_COMMIT"
 git -C "$work/runtime" checkout -q --detach "$RUNTIME_COMMIT"
+stage=profile
 install -d -m 0700 "$work/profiles"
 cp "$work/runtime/profiles/"*.json "$work/profiles/"
 jq -e --argjson slots "$SLOTS" '
@@ -56,7 +61,9 @@ Path("/opt/ppr-capacity/token-hashes.json").write_text(json.dumps([
     {"scope": scope, "sha256": hashlib.sha256(token.encode()).hexdigest()} for scope, token in tokens.items()
 ]))
 PY
+stage=install
 timeout 600 bash "$work/runtime/install/install.sh" --release "$RUNTIME_TAG" \
   --release-checksums-sha256 "$RUNTIME_CHECKSUMS" --token-config "$work/token-hashes.json" \
   --max-sandboxes "$SLOTS" --profiles-dir "$work/profiles" --sandbox-dir /var/lib/paperplanes-sandboxes
+stage=workload
 # WORKLOAD

@@ -184,8 +184,9 @@ def console_result(aws, instance, deadline):
         match = re.search(r"PAPERPLANES_CAPACITY_RESULT (\{[^\r\n]+\})", output)
         if match:
             return json.loads(match[1])
-        if "PAPERPLANES_CAPACITY_FAILED" in output:
-            raise RuntimeError("guest bootstrap or sandbox workload failed")
+        failure = re.search(r"PAPERPLANES_CAPACITY_FAILED ([a-z]+:[0-9]+)", output)
+        if failure:
+            raise RuntimeError(f"guest bootstrap or sandbox workload failed at {failure[1]}")
         time.sleep(10)
     raise TimeoutError("instance did not finish the sandbox workload")
 
@@ -231,6 +232,7 @@ def qualify(args, aws, capacity, cost):
                 raise ValueError("sandbox count fell short of the planned maximum")
         finally:
             cleanup = attest_cleanup(aws, run, stack)
+            print(json.dumps({"run": run, "cleanup_inventory": cleanup}), flush=True)
     return {
         "run": run, "completed_at": datetime.now(timezone.utc), "region": REGION, "zone": zone,
         "instance_type": args.instance_type, "ami_id": args.ami_id, "purchase": args.purchase,

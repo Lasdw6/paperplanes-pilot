@@ -20,11 +20,17 @@ def call(method, route, token, status, payload=None, binary=False):
     except HTTPError as error:
         response = error
     with response:
-        if response.code != status:
-            raise RuntimeError(f"{method} {route} returned {response.code}, expected {status}")
         body = response.read(2 * 1024 * 1024)
         if response.headers.get_content_type() == "application/json":
-            return json.loads(body)
+            body = json.loads(body)
+        if response.code != status:
+            error = body.get("error", {}) if isinstance(body, dict) else {}
+            detail = error.get("details")
+            if not isinstance(detail, dict):
+                detail = {}
+            capacity = {key: detail[key] for key in ("scope", "limit", "current", "resource") if key in detail}
+            raise RuntimeError(f"{method} {route} returned {response.code}, expected {status} "
+                               f"({error.get('code', 'no error code')} {json.dumps(capacity)})")
         return body
 
 
@@ -39,7 +45,7 @@ def exercise(limit, tokens):
     else:
         raise RuntimeError("runtime never responded to the health check")
 
-    def create(_):
+    def create():
         return call("POST", "/v0/sandboxes", operate, 201, {"profile_id": "agent"})["id"]
 
     def verify(sandbox):
@@ -58,7 +64,9 @@ def exercise(limit, tokens):
 
     with ThreadPoolExecutor(max_workers=8) as tasks:
         try:
-            guests = list(tasks.map(create, range(limit)))
+            # Keep every guest live and give the warm pool time to create
+            # guests during startup.
+            guests = [create() for _ in range(limit)]
             if len(set(guests)) != limit:
                 raise RuntimeError("runtime did not create the expected distinct sandboxes")
             full = call("POST", "/v0/sandboxes", operate, 409, {"profile_id": "agent"})
@@ -68,7 +76,11 @@ def exercise(limit, tokens):
         finally:
             remaining = call("GET", "/v0/sandboxes", admin, 200)["items"]
             list(tasks.map(delete, (guest["id"] for guest in remaining)))
-            if call("GET", "/v0/sandboxes", admin, 200)["items"]:
+            for _ in range(30):
+                if not call("GET", "/v0/sandboxes", admin, 200)["items"]:
+                    break
+                time.sleep(1)
+            else:
                 raise RuntimeError("runtime still has test sandboxes")
     print("PAPERPLANES_CAPACITY_RESULT " + json.dumps({"sandboxes_verified": limit}), flush=True)
 
