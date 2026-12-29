@@ -1,7 +1,9 @@
 """Qualify candidates on disposable Ohio EC2 infrastructure from Windows."""
 import argparse
 from base64 import b64decode, b64encode
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from copy import copy
 from datetime import datetime, timezone
 from decimal import Decimal
 import json
@@ -12,6 +14,7 @@ import shlex
 import signal
 import subprocess
 import tempfile
+from threading import Event, Lock
 import time
 from uuid import uuid4
 
@@ -53,10 +56,19 @@ class AwsError(ValueError):
         super().__init__(f"{operation}: {self.code}")
 
 
+class SpotUnavailable(RuntimeError):
+    pass
+
+
+class CleanupFailed(RuntimeError):
+    pass
+
+
 class Aws:
     def __init__(self, account):
         self.account = account
         self.lock = Path.home() / ".t3/aws-serial.lock"
+        self.thread_lock = Lock()
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("AWS_")}
         self.env.update(AWS_PAGER="", AWS_MAX_ATTEMPTS="2", AWS_CLI_OUTPUT_ENCODING="UTF-8")
 
@@ -69,7 +81,7 @@ class Aws:
         return json.loads(answer.stdout) if answer.stdout else {}
 
     def __call__(self, *args, change=False):
-        with locked(self.lock):
+        with self.thread_lock, locked(self.lock):
             if change or args == ("sts", "get-caller-identity"):
                 result = self.invoke("sts", "get-caller-identity")
                 if result["Account"] != self.account:
@@ -192,11 +204,13 @@ def attest_cleanup(aws, run, stack):
     return {key: 0 for _, key, _ in operations}
 
 
-def console_result(aws, instance, deadline):
+def console_result(aws, instance, deadline, guest_log):
     while time.monotonic() < deadline:
         output = aws("ec2", "get-console-output", "--instance-id", instance, "--latest").get("Output", "")
         if output and "PAPERPLANES_CAPACITY_RESULT" not in output and re.fullmatch("[A-Za-z0-9+/=\n]+", output):
             output = b64decode(output).decode(errors="replace")
+        if output:
+            guest_log.write_text(output, encoding="utf-8")
         match = re.search(r"PAPERPLANES_CAPACITY_RESULT (\{[^\r\n]+\})", output)
         if match:
             return json.loads(match[1])
@@ -204,12 +218,14 @@ def console_result(aws, instance, deadline):
         if failure:
             errors = re.findall(r"RuntimeError: ([^\r\n]{1,200})", output[:failure.start()])
             detail = f" ({errors[-1]})" if errors else ""
-            raise RuntimeError(f"guest bootstrap or sandbox workload failed at {failure[1]}{detail}")
+            progress = ", ".join(re.findall(r"PAPERPLANES_CAPACITY_PROGRESS ([a-z]+=\d+)", output))
+            raise RuntimeError(f"guest bootstrap or sandbox workload failed at {failure[1]}{detail}"
+                               + (f"; verified {progress}" if progress else ""))
         time.sleep(10)
     raise TimeoutError("instance did not finish the sandbox workload")
 
 
-def qualify(args, aws, capacity, cost):
+def qualify(args, aws, capacity, cost, attempt, guest_log):
     selected, = aws("ec2", "describe-instance-types", "--instance-types", args.instance_type)["InstanceTypes"]
     features = selected["ProcessorInfo"]
     if (("x86_64" not in features["SupportedArchitectures"]) or args.purchase not in selected["SupportedUsageClasses"]
@@ -231,6 +247,7 @@ def qualify(args, aws, capacity, cost):
     if not any(row["Location"] == zone for row in offerings):
         raise ValueError("the selected zone does not offer the candidate")
     run = "ppr-capacity-" + uuid4().hex[:12]
+    attempt.update(run=run, purchase=args.purchase, zone=zone)
     print(f"{run} {args.instance_type} {zone} {args.purchase} maximum estimate USD {cost:.2f}", flush=True)
     started = time.monotonic()
     stack = run
@@ -247,9 +264,16 @@ def qualify(args, aws, capacity, cost):
                 failed = next((row for row in events if row["ResourceStatus"] == "CREATE_FAILED"
                                and row["LogicalResourceId"] == "Instance"), {})
                 reason = re.sub(r"\b[0-9]{12}\b", "[account]", failed.get("ResourceStatusReason", ""))[:300]
-                raise RuntimeError(f"{run} launch failed with {result['StackStatus']} {reason}".rstrip())
+                failure = f"{run} launch failed with {result['StackStatus']} {reason}".rstrip()
+                if args.purchase == "spot" and re.search(
+                    r"InsufficientInstanceCapacity|UnfulfillableCapacity|SpotMaxPriceTooLow|"
+                    r"not enough (?:Spot|capacity)|no Spot capacity|insufficient (?:Spot|capacity)",
+                    reason, re.IGNORECASE,
+                ):
+                    raise SpotUnavailable(failure)
+                raise RuntimeError(failure)
             instance = next(row["OutputValue"] for row in result["Outputs"] if row["OutputKey"] == "Instance")
-            workload = console_result(aws, instance, started + ALLOCATION_MINS * 60)
+            workload = console_result(aws, instance, started + ALLOCATION_MINS * 60, guest_log)
             expected = {"sandbox_creation": args.mode, "filesystem": "xfs", "filesystem_reflink": True,
                         "terraform_module_commit": args.terraform_module_commit, "over_limit_refused": True,
                         "sandboxes_verified": capacity["max_sandboxes"]}
@@ -261,7 +285,11 @@ def qualify(args, aws, capacity, cost):
                 raise ValueError("capacity workload did not verify the pinned configuration and planned limits")
             print(json.dumps({"run": run, **workload}), flush=True)
         finally:
-            cleanup = attest_cleanup(aws, run, stack)
+            try:
+                cleanup = attest_cleanup(aws, run, stack)
+            except Exception as error:
+                raise CleanupFailed(f"{run} teardown could not be verified: {error}") from error
+            attempt["cleanup_inventory"] = cleanup
             print(json.dumps({"run": run, "cleanup_inventory": cleanup}), flush=True)
     return {
         "run": run, "completed_at": datetime.now(timezone.utc), "region": REGION, "zone": zone,
@@ -281,21 +309,67 @@ def maximum_cost(capacity):
             ) * Decimal(ALLOCATION_MINS) / 60 + Decimal("0.15")
 
 
-def run_candidate(args, aws, evidence_path, capacity, cost):
+def launch_options(args, aws):
+    if not args.sweep:
+        return [(args.purchase, args.zone)]
+    result = aws("ec2", "describe-instance-type-offerings", "--location-type", "availability-zone",
+                 "--filters", f"Name=instance-type,Values={args.instance_type}")
+    zones = sorted({row["Location"] for row in result["InstanceTypeOfferings"]})
+    if args.zone in zones:
+        zones.remove(args.zone)
+        zones.insert(0, args.zone)
+    if not zones:
+        raise ValueError(f"No Ohio zones offer {args.instance_type}")
+    if args.purchase == "on-demand":
+        return [("on-demand", zones[0])]
+    return [("spot", zone) for zone in zones] + [("on-demand", zones[0])]
+
+
+def run_candidate(args, aws, evidence_path, capacity, cost, reserve, stop):
     with evidence_path.open("x", encoding="utf-8") as report:
+        attempts = []
         try:
-            evidence = qualify(args, aws, capacity, cost)
+            for index, (purchase, zone) in enumerate(launch_options(args, aws), 1):
+                if stop.is_set():
+                    raise RuntimeError("sweep stopped before launching this attempt")
+                if index > 1 and not reserve(cost):
+                    raise RuntimeError("remaining budget cannot cover another launch attempt")
+                args.purchase, args.zone = purchase, zone
+                attempt = {"maximum_estimated_usd": str(cost)}
+                attempts.append(attempt)
+                guest_log = evidence_path.with_name(f"{evidence_path.stem}-attempt-{index}.guest.log")
+                try:
+                    evidence = qualify(args, aws, capacity, cost, attempt, guest_log)
+                except SpotUnavailable as error:
+                    attempt["failed"] = str(error)
+                    if not args.sweep:
+                        raise
+                    continue
+                break
+            else:
+                raise RuntimeError("no launch option completed")
         except Exception as error:
-            json.dump({"instance_type": args.instance_type, "failed": str(error)}, report)
-            raise
+            if attempts:
+                attempts[-1].setdefault("failed", str(error))
+            json.dump({"instance_type": args.instance_type, "failed": str(error), "attempts": attempts}, report)
+            print(f"{args.instance_type}: {error}", flush=True)
+            if isinstance(error, CleanupFailed) or isinstance(error, AwsError) and error.code in {
+                "ExpiredToken", "ExpiredTokenException", "UnauthorizedSSOToken", "InvalidClientTokenId",
+            }:
+                stop.set()
+            return False
+        evidence["attempts"] = attempts
         print(json.dumps(evidence, default=str), file=report)
         print(json.dumps(evidence, default=str), flush=True)
+        return True
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("instance_type", nargs="?", metavar="INSTANCE_TYPE")
     parser.add_argument("--sweep", action="store_true", help="qualify all nine C8i, M8i and R8i 2xlarge through 8xlarge sizes")
+    parser.add_argument("--probe-xlarge", action="store_true", help="also test c8i.xlarge without offering it")
+    parser.add_argument("--parallel", type=int, choices=(1, 2, 3), default=1, help="concurrent sweep hosts, subject to AWS quotas")
     parser.add_argument("--account", required=True, help="approved AWS account used with pprplanes")
     parser.add_argument("--ami-id", required=True)
     parser.add_argument("--ami-owner", required=True)
@@ -320,10 +394,14 @@ def main():
             parser.error(f"invalid {key}")
     if args.sweep and (args.instance_type or args.mode == "burst"):
         parser.error("--sweep runs both workloads and takes no instance type")
+    if not args.sweep and (args.probe_xlarge or args.parallel != 1):
+        parser.error("--probe-xlarge and --parallel require --sweep")
     if not args.sweep and args.instance_type not in CATALOG:
         parser.error("choose a candidate instance type or specify --sweep")
     args.mode = "sequential_and_burst" if args.sweep else (args.mode or "sequential")
     types = SWEEP_TYPES if args.sweep else (args.instance_type,)
+    if args.probe_xlarge:
+        types += ("c8i.xlarge",)
     costs = {kind: maximum_cost(CATALOG[kind]) for kind in types}
     total = sum(costs.values())
     minimum_budget = total.quantize(Decimal("0.01"), rounding="ROUND_CEILING")
@@ -337,11 +415,45 @@ def main():
     with locked(Path.home() / ".t3/ppr-capacity-run.lock"):
         if args.sweep:
             args.evidence.mkdir()
-        print(f"Maximum estimated total USD {minimum_budget}", flush=True)
-        for kind in types:
-            args.instance_type = kind
-            evidence_path = args.evidence / (kind + ".json") if args.sweep else args.evidence
-            run_candidate(args, aws, evidence_path, CATALOG[kind], costs[kind])
+        parallel = args.parallel
+        if parallel > 1:
+            vpcs = len(aws("ec2", "describe-vpcs")["Vpcs"])
+            vpc_quota = aws("service-quotas", "get-service-quota", "--service-code", "vpc",
+                            "--quota-code", "L-F678F1CE")["Quota"]["Value"]
+            cpu_quotas = [aws("service-quotas", "get-service-quota", "--service-code", "ec2",
+                              "--quota-code", code)["Quota"]["Value"] for code in ("L-34B43A08", "L-1216C47A")]
+            parallel = min(parallel, int(vpc_quota) - vpcs, int(min(cpu_quotas) // max(CATALOG[k]["vcpu"] for k in types)))
+            if parallel < 1:
+                parser.error("AWS quotas leave no room for a sweep host")
+
+        remaining = args.budget_usd - total
+        budget_lock = Lock()
+        stop = Event()
+
+        def reserve(cost):
+            nonlocal remaining
+            with budget_lock:
+                if cost > remaining:
+                    return False
+                remaining -= cost
+                return True
+
+        def run(kind):
+            candidate = copy(args)
+            candidate.instance_type = kind
+            destination = args.evidence / (kind + ".json") if args.sweep else args.evidence
+            return run_candidate(candidate, aws, destination, CATALOG[kind], costs[kind], reserve, stop)
+
+        print(f"Primary attempts maximum estimate USD {minimum_budget}; at most {parallel} hosts", flush=True)
+        with ThreadPoolExecutor(max_workers=parallel) as workers:
+            try:
+                passed = list(workers.map(run, types))
+            except KeyboardInterrupt:
+                stop.set()
+                raise
+        print(f"Maximum estimate for reserved attempts USD {args.budget_usd - remaining:.2f}", flush=True)
+        if not all(passed):
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

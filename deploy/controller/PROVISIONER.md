@@ -1,6 +1,6 @@
 # AWS provisioner controller v2
 
-The deployment stack installs Pilot v0.1.0-alpha.12, Terraform 1.14.3, the pinned
+The deployment stack installs Pilot v0.1.0-alpha.13, Terraform 1.14.3, the pinned
 runtime module and the fleet approval gate. It creates a customer-owned
 SSE-S3 bucket with versioning, public access blocking, a TLS-only policy and
 native S3 state locking. The controller has no inbound access.
@@ -206,7 +206,8 @@ and AWS's SSM Agent on the runtime maintains its service channels using its
 dedicated IAM role. Those managed service calls occur outside the controller.
 During Connect, the Console sends the STS proof and describes the role-only
 stack before a controller or its CloudWatch stream exists. Setup verification
-and launch evidence reads from Console use the separate stack status role.
+and launch evidence reads from Console use the read-only status role. Guided
+one-stack setup creates this role in the manager stack.
 
 The runtime Pilot policy advertises sandbox creation for the pinned profile.
 The hosted controller path checks the locally enrolled host and profile
@@ -432,7 +433,7 @@ bandwidth policy sizes each sandbox's share for four active sandboxes.
 At higher density, provisioned EBS bandwidth and IOPS still bound
 aggregate performance.
 
-For this setup flow, pin Pilot alpha.12 for both the controller and host.
+For this setup flow, pin Pilot alpha.13 for both the controller and host.
 The host installer checks the ceiling Pilot writes and rejects mismatches.
 Publish the updated controller bundle before the Console chooses limits
 that differ from the published defaults. Existing enrolled servers retain
@@ -512,8 +513,9 @@ a release pins JSON document with these fields:
   resource limits. Set `spot_ceiling_hourly_usd` for a Spot release.
 
 The [capacity release pins example](release-pins.capacity.example.json) is
-an overlay for the last reviewed release pins. Fill these fields from
-verified public release assets.
+an overlay for the last reviewed release pins. Its Pilot archive fields are
+filled after publishing the archive. Use its verified public byte count and
+SHA-256, and set the Terraform module commit to the pinned runtime tag commit.
 
 | Field | Source |
 | --- | --- |

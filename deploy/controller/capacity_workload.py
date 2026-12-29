@@ -1,7 +1,11 @@
 """Exercise every advertised slot on the disposable EC2 test host."""
 from concurrent.futures import ThreadPoolExecutor, wait
 import json
+import math
 from pathlib import Path
+import re
+from statistics import median
+import subprocess
 import sys
 from threading import Barrier
 import time
@@ -35,7 +39,7 @@ def call(method, route, token, status, payload=None, binary=False):
         return body
 
 
-def exercise(limit, tokens, *, burst=False):
+def exercise(limit, tokens, *, burst=False, timings=None):
     operate, admin = tokens["operate"], tokens["admin"]
     for _ in range(40):
         try:
@@ -66,7 +70,8 @@ def exercise(limit, tokens, *, burst=False):
     with ThreadPoolExecutor(max_workers=limit if burst else min(limit, 8)) as tasks:
         try:
             if burst:
-                ready = Barrier(limit + 1, timeout=30)
+                burst_start = []
+                ready = Barrier(limit + 1, action=lambda: burst_start.append(time.perf_counter()), timeout=30)
 
                 def burst_create():
                     ready.wait()
@@ -80,6 +85,8 @@ def exercise(limit, tokens, *, burst=False):
                     raise
                 wait(pending)
                 guests = [task.result() for task in pending]
+                if timings is not None:
+                    timings["burst_ms"] = round((time.perf_counter() - burst_start[0]) * 1000, 3)
             else:
                 guests = [create() for _ in range(limit)]
             if len(set(guests)) != limit:
@@ -100,13 +107,41 @@ def exercise(limit, tokens, *, burst=False):
     return limit
 
 
+def benchmark(tokens, profile, phase):
+    operate, admin = tokens["operate"], tokens["admin"]
+    samples = {}
+    for _ in range(24):
+        started = time.perf_counter()
+        guest = call("POST", "/v0/sandboxes", operate, 201, {"profile_id": profile})["id"]
+        samples[guest] = round((time.perf_counter() - started) * 1000, 3)
+        call("DELETE", "/v0/sandboxes/" + guest, admin, 204)
+        if profile == "agent":
+            time.sleep(0.75)
+
+    journal = subprocess.check_output(
+        ["journalctl", "-b", "-u", "paperplanes-node.service", "-o", "cat", "--no-pager"], text=True, timeout=15)
+    phases = re.findall(r'\bsandbox=([0-9a-f-]{36})\s+phase="?([a-z_]+)"?', journal)
+    verified = {guest for guest, name in phases if name == phase}
+    series = sorted(value for guest, value in samples.items() if guest in verified)
+    if len(series) < 20:
+        raise RuntimeError(f"only {len(series)} of {len(samples)} benchmark samples confirmed {phase}")
+    return {"samples": len(series), "attempts": len(samples), "phase": phase,
+            "median_ms": median(series), "p95_ms": series[math.ceil(0.95 * len(series)) - 1],
+            "observations_ms": series}
+
+
 def run(limit, tokens, mode, module_commit):
     result = {"sandbox_creation": mode, "filesystem": "xfs", "filesystem_reflink": True,
               "terraform_module_commit": module_commit}
     if mode in ("sequential", "sequential_and_burst"):
         result["sequential_sandboxes_verified"] = exercise(limit, tokens)
+        print(f"PAPERPLANES_CAPACITY_PROGRESS sequential={limit}", flush=True)
     if mode in ("burst", "sequential_and_burst"):
-        result["burst_sandboxes_verified"] = exercise(limit, tokens, burst=True)
+        result["burst_sandboxes_verified"] = exercise(limit, tokens, burst=True, timings=result)
+        print(f"PAPERPLANES_CAPACITY_PROGRESS burst={limit}", flush=True)
+    if mode == "sequential_and_burst":
+        result["warm_create"] = benchmark(tokens, "agent", "warm_pool_adopt")
+        result["cold_create"] = benchmark(tokens, "agent-cold", "firecracker_boot")
     result.update(sandboxes_verified=limit, over_limit_refused=True)
     print("PAPERPLANES_CAPACITY_RESULT " + json.dumps(result), flush=True)
 

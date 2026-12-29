@@ -57,6 +57,7 @@ jq -e --argjson slots "$SLOTS" '
   else error("the pinned agent profile differs from the capacity catalog")
   end
 ' "$work/runtime/profiles/agent.json" >"$work/profiles/agent.json"
+jq '.id = "agent-cold" | .start = {"mode":"cold"}' "$work/profiles/agent.json" >"$work/profiles/agent-cold.json"
 python3 - <<'PY'
 import hashlib
 import json
