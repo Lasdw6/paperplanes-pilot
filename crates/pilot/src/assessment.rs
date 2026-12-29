@@ -1,4 +1,5 @@
 mod errors;
+mod hardware_labels;
 mod host;
 mod inventory;
 mod names;
@@ -123,17 +124,22 @@ pub(crate) async fn local(hide: bool) -> Value {
     let started = Instant::now();
     let started_at_ms = pilot_proto::unix_ms();
     let mut errors = Errors::default();
-    let system = host::system(&mut errors).await;
-    let cpu = host::cpu(&mut errors);
+    let mut labels = hardware_labels::HardwareLabels::local();
+    let system = host::system(&labels, &mut errors).await;
+    let cpu = host::cpu(&labels, &mut errors);
     let memory = host::memory(&mut errors);
-    let (disks, disk_mib) =
-        match tokio::time::timeout(Duration::from_secs(15), host::disks(&mut errors)).await {
-            Ok(result) => result,
-            Err(_) => {
-                errors.add(ReadArea::Disk.issue(ReadIssue::TimedOut));
-                (Vec::new(), None)
-            }
-        };
+    let (disks, disk_mib) = match tokio::time::timeout(
+        Duration::from_secs(15),
+        host::disks(&mut labels, &mut errors),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => {
+            errors.add(ReadArea::Disk.issue(ReadIssue::TimedOut));
+            (Vec::new(), None)
+        }
+    };
     let network = host::network(&mut errors).await;
     let inventory = match tokio::time::timeout(
         Duration::from_secs(15),
@@ -609,14 +615,14 @@ pub(crate) fn print(report: &Value) {
     println!("Host {}", system["hostname"].as_str().unwrap_or("unknown"));
     println!(
         "OS {} {}, kernel {}, {}",
-        system["os_id"].as_str().unwrap_or("unknown"),
-        system["os_version"].as_str().unwrap_or("unknown"),
-        system["kernel"].as_str().unwrap_or("unknown"),
+        system["os_id"].as_str().unwrap_or("Not reported"),
+        system["os_version"].as_str().unwrap_or("Not reported"),
+        system["kernel"].as_str().unwrap_or("Not reported"),
         system["arch"].as_str().unwrap_or("unknown"),
     );
     println!(
         "CPU {}. {} logical CPUs, {} physical cores, {} NUMA nodes. KVM VM creation {}.",
-        cpu["model"].as_str().unwrap_or("unknown"),
+        cpu["model"].as_str().unwrap_or("Not reported"),
         count(&cpu["logical_cpus"]),
         count(&cpu["physical_cores"]),
         count(&cpu["numa_nodes"]),

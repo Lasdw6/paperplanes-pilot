@@ -1,5 +1,5 @@
 use super::errors::{LocalIssue, ReadArea};
-use super::names::version;
+use super::hardware_labels::HardwareLabels;
 use super::{Errors, GIB, MIB, hostname, read, tool};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -15,7 +15,7 @@ use std::{
     path::Path,
 };
 
-pub(super) async fn system(errors: &mut Errors) -> Value {
+pub(super) async fn system(labels: &HardwareLabels, errors: &mut Errors) -> Value {
     let release = errors
         .read(ReadArea::System, read("/etc/os-release", 16 * 1024))
         .unwrap_or_default();
@@ -34,16 +34,15 @@ pub(super) async fn system(errors: &mut Errors) -> Value {
     }
     json!({
         "hostname": hostname(),
-        "os_id": errors.fact(ReadArea::System, os.get("ID")).map(|id| os_id(id)),
-        "os_version": errors.fact(ReadArea::System, os.get("VERSION_ID")).and_then(|raw| version(raw)),
-        "kernel": errors.read(ReadArea::System, read("/proc/sys/kernel/osrelease", 4096))
-            .as_deref().and_then(kernel_version),
+        "os_id": errors.fact(ReadArea::System, os.get("ID")).and_then(|id| labels.visible(id)),
+        "os_version": errors.fact(ReadArea::System, os.get("VERSION_ID")).and_then(|raw| labels.visible(raw)),
+        "kernel": errors.read(ReadArea::System, labels.read_visible("/proc/sys/kernel/osrelease")).flatten(),
         "arch": std::env::consts::ARCH,
         "systemd": errors.read(ReadArea::System, read("/proc/1/comm", 256)).map(|data| data == "systemd\n"),
         "cgroup_v2": cgroup_v2(errors),
         "virtualized": virtualized,
-        "vendor": dmi("sys_vendor", &["Amazon EC2", "Dell Inc.", "Google", "Lenovo", "Microsoft Corporation", "QEMU", "Supermicro", "VMware, Inc."], errors),
-        "product": dmi("product_name", &["Virtual Machine", "VirtualBox", "VMware Virtual Platform", "Standard PC (Q35 + ICH9, 2009)"], errors),
+        "vendor": dmi("sys_vendor", labels, errors),
+        "product": dmi("product_name", labels, errors),
     })
 }
 
@@ -61,29 +60,6 @@ fn os_release(contents: &str) -> BTreeMap<&str, &str> {
         .collect()
 }
 
-fn os_id(input: &str) -> &'static str {
-    let systems = [
-        "almalinux",
-        "alpine",
-        "amzn",
-        "arch",
-        "centos",
-        "debian",
-        "fedora",
-        "linuxmint",
-        "opensuse-leap",
-        "rhel",
-        "rocky",
-        "sles",
-        "ubuntu",
-    ];
-    approved(input, &systems, "other")
-}
-
-fn kernel_version(raw: &str) -> Option<&str> {
-    version(raw.trim().split('-').next()?)
-}
-
 fn approved<'a>(input: &str, values: &[&'a str], fallback: &'a str) -> &'a str {
     values
         .iter()
@@ -92,11 +68,11 @@ fn approved<'a>(input: &str, values: &[&'a str], fallback: &'a str) -> &'a str {
         .unwrap_or(fallback)
 }
 
-fn dmi<'a>(name: &str, approved_values: &[&'a str], errors: &mut Errors) -> Option<&'a str> {
-    match read(Path::new("/sys/class/dmi/id").join(name), 4096) {
-        Ok(value) => Some(approved(value.trim(), approved_values, "other")),
+fn dmi(name: &str, labels: &HardwareLabels, errors: &mut Errors) -> Option<String> {
+    match labels.read_visible(Path::new("/sys/class/dmi/id").join(name)) {
+        Ok(value) => value,
         Err(error) if error.kind() == io::ErrorKind::NotFound && !cfg!(target_arch = "x86_64") => {
-            Some("none")
+            None
         }
         Err(error) => {
             errors.add(ReadArea::System.io_issue(&error));
@@ -132,7 +108,7 @@ fn required_controllers(controllers: &str, nodes: Option<usize>) -> Option<bool>
     nodes.map(|count| count <= 1)
 }
 
-pub(super) fn cpu(errors: &mut Errors) -> Value {
+pub(super) fn cpu(labels: &HardwareLabels, errors: &mut Errors) -> Value {
     let raw = errors
         .read(ReadArea::Cpu, read("/proc/cpuinfo", 8 * MIB as usize))
         .unwrap_or_default();
@@ -158,7 +134,8 @@ pub(super) fn cpu(errors: &mut Errors) -> Value {
         });
     }
     json!({
-        "model":errors.fact(ReadArea::Cpu, cpu.model), "vendor":errors.fact(ReadArea::Cpu, cpu.vendor),
+        "model":errors.fact(ReadArea::Cpu, cpu.model).and_then(|value| labels.visible(value)),
+        "vendor":errors.fact(ReadArea::Cpu, cpu.vendor).and_then(|value| labels.visible(value)),
         "sockets":errors.fact(ReadArea::Cpu, sockets), "physical_cores":errors.fact(ReadArea::Cpu, physical),
         "logical_cpus":errors.fact(ReadArea::Cpu, logical),
         "smt":errors.fact(ReadArea::Cpu, physical.zip(logical).map(|(physical, logical)| logical > physical)),
@@ -169,15 +146,15 @@ pub(super) fn cpu(errors: &mut Errors) -> Value {
 }
 
 #[derive(Default)]
-struct CpuInfo {
-    model: Option<&'static str>,
-    vendor: Option<&'static str>,
+struct CpuInfo<'a> {
+    model: Option<&'a str>,
+    vendor: Option<&'a str>,
     cores: BTreeSet<(u32, u32)>,
     logical: usize,
     virtualization: Option<&'static str>,
 }
 
-fn cpuinfo(raw: &str) -> CpuInfo {
+fn cpuinfo(raw: &str) -> CpuInfo<'_> {
     let mut info = CpuInfo::default();
     let mut flags_seen = 0;
     let mut vmx = 0;
@@ -198,33 +175,8 @@ fn cpuinfo(raw: &str) -> CpuInfo {
             continue;
         };
         info.logical += 1;
-        info.model = info.model.or_else(|| {
-            fields.get("model name").map(|value| {
-                const FAMILIES: &[&str] = &[
-                    "Intel(R) Xeon(R)",
-                    "Intel(R) Core(TM)",
-                    "AMD EPYC",
-                    "AMD Ryzen",
-                    "ARM",
-                    "Ampere",
-                    "Apple",
-                ];
-                FAMILIES
-                    .iter()
-                    .copied()
-                    .find(|family| value.starts_with(family))
-                    .unwrap_or("other")
-            })
-        });
-        info.vendor = info.vendor.or_else(|| {
-            fields.get("vendor_id").map(|value| {
-                approved(
-                    value,
-                    &["GenuineIntel", "AuthenticAMD", "ARM", "Apple"],
-                    "other",
-                )
-            })
-        });
+        info.model = info.model.or_else(|| fields.get("model name").copied());
+        info.vendor = info.vendor.or_else(|| fields.get("vendor_id").copied());
         let socket = fields.get("physical id").and_then(|v| v.parse().ok());
         let core = fields.get("core id").and_then(|v| v.parse().ok());
         if let Some(pair) = socket.zip(core) {
@@ -413,7 +365,7 @@ fn meminfo_fields(raw: &str) -> BTreeMap<&str, u64> {
         .collect()
 }
 
-const BLOCK_COLUMNS: &str = "KNAME,TYPE,SIZE,ROTA,TRAN,MODEL,FSTYPE,MOUNTPOINTS,FSUSED,RO";
+const BLOCK_COLUMNS: &str = "KNAME,TYPE,SIZE,ROTA,TRAN,MODEL,SERIAL,FSTYPE,MOUNTPOINTS,FSUSED,RO";
 #[derive(Deserialize)]
 struct BlockList {
     blockdevices: Vec<Block>,
@@ -428,6 +380,7 @@ struct Block {
     rota: Option<bool>,
     tran: Option<String>,
     model: Option<String>,
+    serial: Option<String>,
     fstype: Option<String>,
     mountpoints: Option<Vec<Option<String>>>,
     fsused: Option<u64>,
@@ -436,7 +389,10 @@ struct Block {
     children: Vec<Block>,
 }
 
-pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
+pub(super) async fn disks(
+    labels: &mut HardwareLabels,
+    errors: &mut Errors,
+) -> (Vec<Value>, Option<u64>) {
     let result = tool(
         "/usr/bin/lsblk",
         &[
@@ -456,6 +412,11 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
         errors.add(LocalIssue::InvalidBlockInventory);
         return (Vec::new(), None);
     };
+    for block in list.blockdevices.iter().take(128) {
+        if let Some(serial) = &block.serial {
+            labels.remember(serial);
+        }
+    }
     let swaps = errors.read(ReadArea::Disk, active_swaps());
     let mut report = Vec::new();
     let mut best = None;
@@ -597,10 +558,7 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
             _ => "device_unverified",
         };
         report.push(json!({
-            "id": disk_id, "model": block.model.as_deref().map_or("none", |model| approved(model, &[
-                "Amazon Elastic Block Store", "Amazon EC2 NVMe Instance Storage", "QEMU HARDDISK",
-                "Virtual Disk", "VBOX HARDDISK", "VMware Virtual disk",
-            ], "other")),
+            "id": disk_id, "model": block.model.as_deref().and_then(|model| labels.visible(model)),
             "size_gib":errors.fact(ReadArea::Disk, block.size.map(to_gib)),
             "rotational":errors.fact(ReadArea::Disk, block.rota),
             "transport":block.tran.as_deref().map_or("none", |transport| approved(transport, &[
@@ -1256,18 +1214,16 @@ mod tests {
     }
 
     #[test]
-    fn wire_metadata_uses_fixed_hardware_labels_and_numeric_versions() {
-        let token = "private-token-with-host-10-20-30-40";
-        let info = cpuinfo(&format!(
-            "processor: 0\nmodel name: Intel(R) Xeon(R) {token}\nvendor_id: {token}\n"
-        ));
-        assert_eq!(info.model, Some("Intel(R) Xeon(R)"));
-        assert_eq!(info.vendor, Some("other"));
-        assert_eq!(os_id(token), "other");
-        assert_eq!(os_id("ubuntu"), "ubuntu");
-        assert_eq!(kernel_version(&format!("6.8.0-{token}")), Some("6.8.0"));
-        assert_eq!(kernel_version(token), None);
-        assert_eq!(approved(token, &["xfs", "ext4"], "other"), "other");
+    fn cpu_metadata_retains_the_complete_cpu_model_and_vendor() {
+        let info = cpuinfo(
+            "processor: 0\nmodel name: AMD EPYC 9654 96-Core Processor\nvendor_id: AuthenticAMD\n",
+        );
+        let labels = HardwareLabels::default();
+        assert_eq!(
+            labels.visible(info.model.unwrap()),
+            Some("AMD EPYC 9654 96-Core Processor")
+        );
+        assert_eq!(labels.visible(info.vendor.unwrap()), Some("AuthenticAMD"));
     }
 
     #[test]

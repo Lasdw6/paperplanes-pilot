@@ -204,6 +204,31 @@ pub(super) fn image_product(name: &str) -> Option<(&'static str, Option<String>)
 }
 
 #[cfg(test)]
+pub(super) fn generated_addresses(entropy: u64) -> Vec<String> {
+    let bytes = entropy.to_be_bytes();
+    let octets = bytes[..4].iter().map(u8::to_string).collect::<Vec<_>>();
+    let mac = bytes[..6]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<Vec<_>>();
+    let ipv6 =
+        std::net::Ipv6Addr::from((u128::from(entropy) << 64) | u128::from(entropy.rotate_left(17)))
+            .segments()
+            .iter()
+            .map(|part| format!("{part:x}"))
+            .collect::<Vec<_>>();
+    let mut values = Vec::new();
+    for separator in [".", "-", "_", ":", "", " "] {
+        values.extend([
+            octets.join(separator),
+            mac.join(separator),
+            ipv6.join(separator),
+        ]);
+    }
+    values
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -303,27 +328,9 @@ mod tests {
         let mut entropy = 0x95a4_28cd_4afe_2e13_u64;
         for _ in 0..128 {
             entropy = entropy.wrapping_mul(6364136223846793005).wrapping_add(1);
-            let bytes = entropy.to_be_bytes();
-            let addr = bytes[..4].iter().map(u8::to_string).collect::<Vec<_>>();
-            let mac = bytes[..6]
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<Vec<_>>();
-            let ipv6 = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|pair| format!("{:x}", u16::from_be_bytes(*pair)))
-                .collect::<Vec<_>>();
             let token = format!("tok_{entropy:016x}FiXtUrE{entropy:016x}");
-            let mut values = vec![token];
-            for separator in [".", "-", "_", ":", ""] {
-                values.extend([
-                    addr.join(separator),
-                    mac.join(separator),
-                    ipv6.join(separator),
-                ]);
-            }
+            let mut values = generated_addresses(entropy);
+            values.push(token);
             for value in values {
                 let placements = [
                     format!("ubuntu:before{value}after"),
