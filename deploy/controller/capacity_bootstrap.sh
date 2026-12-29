@@ -57,6 +57,7 @@ jq -e --argjson slots "$SLOTS" '
   else error("the pinned agent profile differs from the capacity catalog")
   end
 ' "$work/runtime/profiles/agent.json" >"$work/profiles/agent.json"
+jq '.id = "agent-cold" | .start = {"mode":"cold"}' "$work/profiles/agent.json" >"$work/profiles/agent-cold.json"
 python3 - <<'PY'
 import hashlib
 import json
@@ -70,6 +71,9 @@ Path("/opt/ppr-capacity/token-hashes.json").write_text(json.dumps([
 ]))
 PY
 stage=install
+install -d -m 0755 /etc/systemd/system/paperplanes-node.service.d
+printf '[Service]\nEnvironment=RUST_LOG=info,pp_create=info,pp_exec=warn,pp_http=warn\nEnvironment=NO_COLOR=1\n' \
+  >/etc/systemd/system/paperplanes-node.service.d/capacity-timing.conf
 timeout 600 bash "$work/runtime/install/install.sh" --release "$RUNTIME_TAG" \
   --release-checksums-sha256 "$RUNTIME_CHECKSUMS" --token-config "$work/token-hashes.json" \
   --max-sandboxes "$SLOTS" --profiles-dir "$work/profiles" --sandbox-dir /var/lib/paperplanes-sandboxes

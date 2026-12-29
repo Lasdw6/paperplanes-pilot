@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.1.0-alpha.13
+
+- Guided AWS setup creates one stack containing the manager and the read-only
+  status role. Manager startup overlaps verified Terraform preparation with
+  package installation and retries transient enrollment and AWS identity errors
+  in place.
+- Require a verified AWS capacity receipt for each offered size. Qualification
+  checks sequential and simultaneous sandbox creation on XFS with reflink,
+  including refusal of one request past capacity.
+- Pair the guided setup with runtime v0.1.0-alpha.27 and Firecracker 1.14.1.
+  The runtime fixes warm-spare admission during concurrent creates and repeat
+  idle sleep. Follow the runtime release's upgrade instructions for existing
+  hosts before migrating to database schema 15.
+
 ## v0.1.0-alpha.12
 
 - Report configured sandbox types to Console and relay type changes and restores

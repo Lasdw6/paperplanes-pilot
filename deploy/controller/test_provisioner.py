@@ -1141,6 +1141,76 @@ class ProvisionerTests(unittest.TestCase):
         over_limit.assert_called_once()
         self.assertFalse(live)
 
+    def test_capacity_cleanup_retries_only_busy_deletions(self):
+        import capacity_workload
+
+        busy = capacity_workload.UnexpectedStatus("DELETE", "/v0/sandboxes/test", 503, 204, "lifecycle_busy", {})
+        denied = capacity_workload.UnexpectedStatus("DELETE", "/v0/sandboxes/test", 403, 204, "denied", {})
+        with patch.object(capacity_workload, "call", side_effect=[busy, None, denied]) as request, patch.object(
+            capacity_workload.time, "sleep",
+        ) as sleep:
+            capacity_workload.delete("test", "token")
+            with self.assertRaises(capacity_workload.UnexpectedStatus):
+                capacity_workload.delete("test", "token")
+        self.assertEqual(request.call_count, 3)
+        sleep.assert_called_once_with(0.2)
+
+    def test_capacity_latency_counts_only_traced_warm_spare_adoptions(self):
+        import capacity_workload
+
+        guests = [f"00000000-0000-0000-0000-{index:012x}" for index in range(24)]
+        journal = "\n".join(f'sandbox={guest} phase="warm_pool_adopt"' for guest in guests[:22])
+        responses = [entry for guest in guests for entry in ({"id": guest}, None)]
+        with patch.object(capacity_workload, "call", side_effect=responses), patch.object(
+            capacity_workload.subprocess, "check_output", return_value=journal,
+        ), patch.object(capacity_workload.time, "sleep"), patch.object(
+            capacity_workload.time, "perf_counter", side_effect=[index / 1000 for index in range(48)],
+        ):
+            result = capacity_workload.benchmark({"operate": "test", "admin": "test"}, "agent", "warm_pool_adopt")
+        self.assertEqual((result["samples"], result["attempts"]), (22, 24))
+        self.assertEqual((result["median_ms"], result["p95_ms"]), (1, 1))
+
+    def test_capacity_console_preserves_observations_across_serial_timestamps(self):
+        from capacity_acceptance import workload_result
+
+        serial = ('PAPERPLANES_CAPACITY_OBSERVATIONS warm_create [1[2026-12-29T17:49:15.184525]23.4]\n'
+                  'PAPERPLANES_CAPACITY_RESULT {"warm_create":{"samples":1}}')
+        self.assertEqual(workload_result(serial), {"warm_create": {"samples": 1, "observations_ms": [123.4]}})
+        with self.assertRaisesRegex(ValueError, "Missing observations"):
+            workload_result(serial.splitlines()[-1])
+
+    def test_capacity_sweep_tries_other_spot_zones_before_on_demand(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        from decimal import Decimal
+        from threading import Event
+
+        from capacity_acceptance import SpotUnavailable, run_candidate
+
+        attempts = [("spot", "us-east-2b"), ("spot", "us-east-2c"), ("on-demand", "us-east-2b")]
+        args = Namespace(sweep=True, zone="us-east-2b", purchase="spot", instance_type="r8i.4xlarge")
+        offers = {"InstanceTypeOfferings": [{"Location": zone} for zone in ("us-east-2b", "us-east-2c")]}
+        reserve, refund = Mock(return_value=True), Mock()
+        cost = Decimal("0.64")
+
+        def attempt(options, _aws, _capacity, _cost, receipt, _log):
+            self.assertEqual((options.purchase, options.zone), attempts.pop(0))
+            if options.purchase == "spot":
+                receipt.update(instance_never_launched=True, cleanup_inventory={"Reservations": 0})
+                raise SpotUnavailable("Spot unavailable")
+            return {"passed": True}
+
+        with tempfile.TemporaryDirectory() as folder, patch(
+            "capacity_acceptance.qualify", side_effect=attempt,
+        ), redirect_stdout(io.StringIO()):
+            report = Path(folder) / "qualification.json"
+            self.assertTrue(run_candidate(args, Mock(return_value=offers), report, {}, cost, reserve, refund, Event()))
+            self.assertEqual([row["maximum_estimated_usd"] for row in json.loads(report.read_text())["attempts"]],
+                             ["0", "0", "0.64"])
+        self.assertFalse(attempts)
+        self.assertEqual(reserve.call_args_list, [call(cost), call(cost)])
+        self.assertEqual(refund.call_args_list, [call(cost), call(cost)])
+
     def test_capacity_cleanup_waits_for_the_tagged_spot_request_to_close(self):
         from capacity_acceptance import attest_cleanup
 

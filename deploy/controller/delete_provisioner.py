@@ -368,7 +368,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     pattern = r"arn:aws:cloudformation:(us-east-[12]):([0-9]{12}):stack/(ppr-onboard-[0-9a-f-]{36})/[0-9a-f-]+"
     match = re.fullmatch(pattern, stack_arn)
     if not match:
-        raise ValueError("Select the exact ARN of a v2 connection stack.")
+        raise ValueError("Select the exact ARN of the v2 Paperplanes manager stack.")
     region, account, stack_name = match.groups()
     attempt_id = stack_name.removeprefix("ppr-onboard-")
     name = "ppr-" + attempt_id.replace("-", "")[:16]

@@ -1,18 +1,33 @@
 {
   "pilot_artifact": {
-    "version": "v0.1.0-alpha.12",
-    "bytes": 7998815,
-    "sha256": "cb8fe28d727b7ac2ba6b1b793308edc3c0b0eb770c0719cbdd09b013c40aa8f0"
+    "version": "v0.1.0-alpha.13",
+    "bytes": null,
+    "sha256": null
   },
   "deployment": {
     "pilot": {
-      "tag": "v0.1.0-alpha.12",
-      "archive_sha256": "cb8fe28d727b7ac2ba6b1b793308edc3c0b0eb770c0719cbdd09b013c40aa8f0"
+      "tag": "v0.1.0-alpha.13",
+      "archive_sha256": null
     },
     "runtime": {
-      "tag": "v0.1.0-alpha.24",
-      "commit": "35a87feb5097699672c8fcf1c16f10b0471fbea8",
-      "checksums_sha256": "4da52a0983d21b8ef87e01d11e3847464a833f081c57c3a8dd67f635dc1026ad"
+      "tag": "v0.1.0-alpha.27",
+      "commit": "7eafa71e286301052a61428aa84fc208cb606dfb",
+      "checksums_sha256": "1fd1b679cadf9fe85022250b41bc3feb186269f09c670273edc32b88fac1baee"
     }
+  },
+  "scale_with_hardware": true,
+  "runtime_amis": {
+    "us-east-2": "ami-064e9f551eeaee19a"
+  },
+  "instance_types": {
+    "c8i.2xlarge": "nested",
+    "c8i.4xlarge": "nested",
+    "c8i.8xlarge": "nested",
+    "m8i.2xlarge": "nested",
+    "m8i.4xlarge": "nested",
+    "m8i.8xlarge": "nested",
+    "r8i.2xlarge": "nested",
+    "r8i.4xlarge": "nested",
+    "r8i.8xlarge": "nested"
   }
 }
