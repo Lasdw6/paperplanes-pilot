@@ -478,7 +478,8 @@ a release pins JSON document with these fields:
   The [guided price snapshot](provisioner_summary.py) includes larger nested
   and metal options in Ohio. Allowlist a type after verifying the pinned
   Ubuntu amd64 AMI, the intended Availability Zones, enrollment and removal
-  on that type. Match the Console's `PPR_AWS_SETUP_INSTANCE_TYPES` list to
+  on that type. See [AWS runtime size qualification](#aws-runtime-size-qualification).
+  Match the Console's `PPR_AWS_SETUP_INSTANCE_TYPES` list to
   the immutable template's `RuntimeInstanceType.AllowedValues`.
 - Set `scale_with_hardware` to `true` at the top level of the release pins to
   use the runtime module's per-type limits and provisioned gp3 settings.
@@ -542,6 +543,58 @@ requires versioning and verifies the public Pilot archive and public bundle
 before uploading. The installer verifies the bundle, the inner Pilot
 archive and Terraform against their respective pins. The bundle includes
 the hash-pinned Linux Python wheels' contents for manifest validation.
+
+The manager stack includes the named read-only status role. New attempts can
+omit `ExpectedAccountId` and let the Console discover the account through
+signed controller enrollment. When supplied, the account and region must
+match the stack. Publish this as a new object version and use that exact
+version for `PPR_AWS_SETUP_ONE_STACK_TEMPLATE_URL`. The revision identifier
+stays `pilot-controller-v2`. Existing attempts keep their original template
+URLs and parameters.
+
+### AWS runtime size qualification
+
+The [candidate catalog](runtime-capacity-candidates.json) covers 12 sizes,
+including the two existing C8i choices. Its capacity values are proposed
+limits. The nested entries use Intel C8i, M8i and R8i with EC2 nested
+virtualization enabled. The bare-metal entries use native KVM. Verify the
+nested virtualization feature, amd64 AMI, and offerings in the intended
+Availability Zones with EC2. [AWS nested virtualization documentation](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/amazon-ec2-nested-virtualization.html)
+
+Run one candidate at a time from Windows with the verified `pprplanes`
+profile in `us-east-2`. Select the candidate by its exact EC2 type, pass the
+reviewed Ubuntu AMI and public release pins, and save a fresh evidence file.
+
+```powershell
+python deploy/controller/capacity_acceptance.py c8i.xlarge `
+  --account 123456789012 --ami-id $ReviewedAmi --ami-owner $AmiOwner `
+  --runtime-tag $RuntimeTag --runtime-commit $RuntimeCommit `
+  --runtime-checksums-sha256 $RuntimeChecksumsSha256 `
+  --purchase spot --evidence c8i-xlarge-spot.json
+```
+
+Use Spot where capacity allows it. Run the purchase option you intend to
+offer. Check Standard EC2 vCPU quota before the run, particularly for 64- and
+96-vCPU metal instances. The test creates a dedicated tagged stack, uses
+encrypted root and sandbox volumes, and keeps all test sandboxes live while
+checking the admission limit, guest exec and a file round trip. The instance
+terminates itself after 18 minutes. The runner deletes the stack on exit and
+uses AWS describe calls to check for remaining resources. The cost estimate
+includes the bounded compute, gp3 and IPv4 charges and an allowance for data.
+Record the total budget across runs.
+
+For a newly offered size, use hardware-scaled release pins. Put the completed
+run JSON in the release pins' `runtime_capacity_acceptance` array and add
+the size and virtualization mode to `instance_types`. The renderer checks
+that the test reached the full count and cleaned up, and that the tested
+region, AMI, purchase option, runtime commit, release checksum and disk
+settings match the release. IAM conditions and the manager's guarded transport
+continue to use the one instance type chosen in the stack. The template pins
+the exact slot limit and gp3 size, IOPS and throughput for that choice.
+Carry those values into the Console catalog with the matching regional
+compute and volume prices. [AWS Ohio Linux On-Demand price data](https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/ec2/USD/current/ec2-ondemand-without-sec-sel/US%20East%20%28Ohio%29/Linux/index.json)
+
+### Private end-to-end acceptance
 
 For a disposable acceptance run in the `pprplanes` profile and `us-east-2`,
 use a dedicated tagged `t3.small` for the Console and gateway. Allow inbound

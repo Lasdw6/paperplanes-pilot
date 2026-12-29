@@ -7,12 +7,16 @@ OHIO_PRICE_SOURCE = (
     "https://b0.p.awsstatic.com/pricing/2.0/meteredUnitMaps/ec2/USD/current/"
     "ec2-ondemand-without-sec-sel/US%20East%20%28Ohio%29/Linux/index.json"
 )
-# AWS metered-unit map published 2026-12-24T17:23:08Z.
+# AWS Ohio metered-unit maps published December 24 and December 28, 2026.
 OHIO_ON_DEMAND = {
     "c8i.2xlarge": "0.37484",
     "c8i.4xlarge": "0.74968",
     "c8i.8xlarge": "1.49936",
+    "c8i.xlarge": "0.18742",
+    "m8i.xlarge": "0.21168",
     "m8i.2xlarge": "0.42336",
+    "m8i.4xlarge": "0.84672",
+    "r8i.2xlarge": "0.55568",
     "c5d.metal": "4.608",
     "c7i.metal-24xl": "4.284",
     "m7i.metal-24xl": "4.83840",

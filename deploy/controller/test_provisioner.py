@@ -43,7 +43,8 @@ from managed_dns import assert_parent_delegation_removed, check_delegation, zone
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
 from provisioner_summary import OHIO_ON_DEMAND, add_guided_prices
 import provisioner_bootstrap
-from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, role_policies, template, with_public_readiness
+import provisioner_enrollment
+from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, qualified_capacity, role_policies, template, with_public_readiness
 
 
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
@@ -1008,16 +1009,73 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual(transport.dispatch.call_args.args[3]["x-amz-target"],
                          "ServiceQuotasV20190624.GetServiceQuota")
 
+    def test_enrollment_retries_in_place_while_the_stack_is_pending(self):
+        config = {"origin": "https://example.test"}
+        unavailable = HTTPError(config["origin"] + "/v0/bootstrap/aws", 503, "Stack pending", None, None)
+        with tempfile.TemporaryDirectory() as scratch, patch.multiple(
+            provisioner_enrollment, CONF=Path(scratch), install_identity=Mock(side_effect=[unavailable, None]),
+            milestone=Mock(),
+        ), patch("provisioner_enrollment.time.sleep") as sleep:
+            provisioner_enrollment.enroll_controller(config)
+            self.assertEqual(provisioner_enrollment.install_identity.call_count, 2)
+            for attempt in provisioner_enrollment.install_identity.call_args_list:
+                self.assertEqual(attempt.args, (config,))
+                self.assertEqual(attempt.kwargs["operations"], provisioner_enrollment.OPERATIONS)
+            sleep.assert_called_once_with(5)
+
+    def test_only_capabilities_reuse_capacity_metadata(self):
+        from fleet_diagnostics import vcpu_quota
+
+        host = Mock(gate={}, deployment={"account_id": "123456789012", "region": "us-east-2",
+                                          "instance_type": "c8i.xlarge"})
+        host.instance_type_capacity.return_value = (("on-demand",), 4)
+        host.check_quota.side_effect = lambda instance_capacity=None: (instance_capacity or host.instance_type_capacity)()
+        with patch("fleet_diagnostics.instance_capacity_entry", None), patch("fleet_diagnostics.time.monotonic") as clock:
+            clock.return_value = 100
+            self.assertEqual(vcpu_quota(host, capabilities=True), (("on-demand",), 4))
+            clock.return_value = 101
+            vcpu_quota(host, capabilities=True)
+            self.assertEqual(host.instance_type_capacity.call_count, 1)
+            vcpu_quota(host)
+            self.assertEqual(host.instance_type_capacity.call_count, 2)
+            clock.return_value = 160
+            vcpu_quota(host, capabilities=True)
+            self.assertEqual(host.instance_type_capacity.call_count, 3)
+            self.assertEqual(host.check_quota.call_count, 4)
+
+    def test_new_size_needs_a_matching_capacity_run_and_region(self):
+        capacity = {"max_sandboxes": 3, "sandbox_volume_gib": 57,
+                    "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125}
+        pins = PINS | {
+            "deployment": PINS["deployment"] | {"runtime": {"commit": "a" * 40, "checksums_sha256": "b" * 64}},
+            "instance_types": {"c8i.4xlarge": "nested", "c8i.xlarge": "nested"},
+            "hardware_capacity": {"c8i.4xlarge": capacity | {"max_sandboxes": 16, "sandbox_volume_gib": 161}},
+        }
+        with self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
+            qualified_capacity(pins)
+        evidence = capacity | {"instance_type": "c8i.xlarge", "virtualization": "nested", "region": "us-east-2",
+                               "ami_id": PINS["runtime_amis"]["us-east-2"], "purchase": "on-demand",
+                               "runtime_commit": "a" * 40, "runtime_checksums_sha256": "b" * 64,
+                               "sandboxes_verified": 3, "cleanup_verified": True}
+        with self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
+            qualified_capacity(pins | {"runtime_capacity_acceptance": [evidence | {"sandboxes_verified": 2}]})
+        regions = qualified_capacity(pins | {"runtime_capacity_acceptance": [evidence]})
+        self.assertEqual(regions, {"c8i.xlarge": ["us-east-2"]})
+        document = template(policy_fixture, pins, "https://example.test/release", "a" * 64, 12345,
+                            qualified_regions=regions)
+        self.assertEqual(document["Rules"]["QualifiedRuntimeRegion0"]["Assertions"][0]["Assert"],
+                         {"Fn::Contains": [["us-east-2"], {"Ref": "AWS::Region"}]})
+        self.assertEqual(document["Mappings"]["RuntimeTypes"]["c8i.xlarge"]["RuntimeMaxSandboxes"], "3")
     def test_vcpu_diagnostics_report_required_and_available_slots(self):
         from fleet_diagnostics import check
 
         host = Host.__new__(Host)
         host.deployment = {"instance_type": "c7i.metal-24xl", "purchase": "on-demand"}
-        host.aws = Mock(side_effect=[
-            {"InstanceTypes": [{"SupportedUsageClasses": ["on-demand"], "VCpuInfo": {"DefaultVCpus": 96}}]},
-            {"Reservations": [{"Instances": [{"InstanceType": "t3.small",
-                                             "CpuOptions": {"CoreCount": 1, "ThreadsPerCore": 2}}]}]},
-        ])
+        host.aws = Mock(side_effect=lambda _, operation, *args: {
+            "describe-instance-types": {"InstanceTypes": [{"SupportedUsageClasses": ["on-demand"], "VCpuInfo": {"DefaultVCpus": 96}}]},
+            "describe-instances": {"Reservations": [{"Instances": [{"InstanceType": "t3.small",
+                                                                   "CpuOptions": {"CoreCount": 1, "ThreadsPerCore": 2}}]}]},
+        }[operation])
         result = check("quota:c7i.metal-24xl", lambda: host.check_quota(lambda _: 96), "EC2 vCPU quota", "Free capacity.")
         self.assertFalse(result["ok"])
         self.assertIn("96 vCPUs required, 94 available", result["detail"])
@@ -1589,11 +1647,23 @@ class ProvisionerTests(unittest.TestCase):
         expected_tags = {CONTROLLER_STACK_TAG: {"Ref": "AWS::StackId"},
                          "PaperplanesDeployment": document["Outputs"]["Installation"]["Value"]}
         self.assertEqual(tags, {"volume": expected_tags, "network-interface": expected_tags})
-        script, _ = launch["UserData"]["Fn::Base64"]["Fn::Sub"]
+        self.assertNotIn("UserData", launch)
+        script, _ = result["Controller"]["Properties"]["UserData"]["Fn::Base64"]["Fn::Sub"]
         self.assertEqual(launch["CreditSpecification"]["CpuCredits"], {"Ref": "ControllerCpuCredits"})
         self.assertEqual(document["Parameters"]["ControllerCpuCredits"]["Default"], "unlimited")
         self.assertEqual(document["Parameters"]["ControllerCpuCredits"]["AllowedValues"], ["standard", "unlimited"])
         self.assertIn("a" * 64, script)
+        self.assertIn('"aws_account": "${AWS::AccountId}"', script)
+        self.assertLess(script.index("systemctl start --no-block pilot-controller-enrollment.service"), script.index("dnf install"))
+        self.assertEqual(document["Parameters"]["ExpectedAccountId"],
+                         {"Type": "String", "Default": "", "AllowedPattern": "([0-9]{12})?"})
+        self.assertRegex("signup-" + "x" * 48, "^" + document["Parameters"]["ConsoleAccountId"]["AllowedPattern"] + "$")
+        location = document["Rules"]["ExpectedLocation"]["Assertions"]
+        self.assertEqual(location[0]["Assert"], {"Fn::Or": [
+            {"Fn::Equals": [{"Ref": "ExpectedAccountId"}, ""]},
+            {"Fn::Equals": [{"Ref": "ExpectedAccountId"}, {"Ref": "AWS::AccountId"}]},
+        ]})
+        self.assertEqual(location[1]["Assert"], {"Fn::Equals": [{"Ref": "ExpectedRegion"}, {"Ref": "AWS::Region"}]})
         self.assertIn("--max-filesize 12345", script)
         self.assertLess(len(script) + 8192, 16 * 1024)
         self.assertIn("OnActiveSec=1s\nOnUnitInactiveSec=30s\nAccuracySec=1s", script)

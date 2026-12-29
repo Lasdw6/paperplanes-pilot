@@ -24,6 +24,13 @@ from provisioner_artifact import ARCHIVE, ReleaseRedirects, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
 
 REVISION = "pilot-controller-v2"
+ESTABLISHED_TYPES = {"c8i.2xlarge", "c8i.4xlarge"}
+CAPACITY_FIELDS = {
+    "RuntimeMaxSandboxes": "max_sandboxes",
+    "RuntimeSandboxVolumeGiB": "sandbox_volume_gib",
+    "RuntimeSandboxVolumeIops": "sandbox_volume_iops",
+    "RuntimeSandboxVolumeThroughput": "sandbox_volume_throughput",
+}
 READINESS_LOCATION = b"""    location ^~ /data/v1/fleet-readiness/ {
         alias /run/paperplanes-fleet-readiness/;
         autoindex off;
@@ -53,7 +60,7 @@ ELB_READS = ["DescribeCapacityReservation", "DescribeListeners", "DescribeListen
              "DescribeLoadBalancerAttributes", "DescribeRules", "DescribeSSLPolicies", "DescribeTags",
              "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth"]
 FILES = (
-    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py", "guided_backup.py",
+    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_enrollment.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py", "guided_backup.py",
     "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
     "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
@@ -93,6 +100,10 @@ if [[ ! -f release/verified ]]; then
   mkdir -p release
   tar -xzf release.tar.gz -C release --no-same-owner
   milestone release_unpacked
+  if ! getent passwd pilot >/dev/null; then
+    useradd --system --user-group --home-dir /var/lib/pilot --shell /sbin/nologin pilot
+  fi
+  systemctl start --no-block pilot-controller-enrollment.service
   dnf install -y awscli-2 python3.12 bind-utils openssh-clients iptables-nft ./release/session-manager-plugin.rpm
   milestone packages_installed
   touch release/verified
@@ -101,6 +112,19 @@ python3.12 release/provisioner_bootstrap.py config.json
 milestone bootstrap_finished
 systemctl disable --now pilot-controller-bootstrap.timer
 PILOT_INSTALL
+cat >enrollment.service <<'PILOT_ENROLLMENT'
+[Unit]
+Description=Enroll the Paperplanes fleet provisioner
+Wants=network-online.target
+After=network-online.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=900
+UMask=0077
+WorkingDirectory=/opt/pilot-provisioner
+ExecStart=/usr/bin/python3 release/provisioner_enrollment.py config.json
+PILOT_ENROLLMENT
 cat >bootstrap.timer <<'PILOT_TIMER'
 [Unit]
 Description=Retry provisioner bootstrap
@@ -112,8 +136,9 @@ AccuracySec=1s
 WantedBy=timers.target
 PILOT_TIMER
 install -m 0644 bootstrap.service /etc/systemd/system/pilot-controller-bootstrap.service
+install -m 0644 enrollment.service /etc/systemd/system/pilot-controller-enrollment.service
 install -m 0644 bootstrap.timer /etc/systemd/system/pilot-controller-bootstrap.timer
-for unit in sshd.service amazon-ssm-agent.service; do
+for unit in sshd.service amazon-ssm-agent.service dnf-makecache.timer; do
   if systemctl cat "$unit" >/dev/null 2>&1; then systemctl mask --now "$unit"; fi
 done
 systemctl daemon-reload
@@ -620,7 +645,38 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup
     substitutions["GuidedBackupBucket"] = {"Fn::If": ["BackupsEnabled", bucket, ""]}
 
 
-def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN):
+def qualified_capacity(pins):
+    """Bind new release sizes to matching, completed AWS qualification runs."""
+    selected = pins.get("instance_types", {pins["deployment"]["instance_type"]: pins["deployment"].get("virtualization", "nested")})
+    candidates = json.loads((HERE / "runtime-capacity-candidates.json").read_bytes())
+    results = pins.pop("runtime_capacity_acceptance", [])
+    if not isinstance(results, list) or any(not isinstance(result, dict) for result in results):
+        raise ValueError("runtime_capacity_acceptance must contain completed test reports")
+    regions = {}
+    for kind in selected.keys() - ESTABLISHED_TYPES:
+        candidate = candidates.get(kind)
+        if not candidate or candidate["virtualization"] != selected[kind] or "hardware_capacity" not in pins:
+            raise ValueError(f"{kind} requires a guided hardware capacity profile")
+        capacity = {field: candidate[field] for field in CAPACITY_FIELDS.values()}
+        if kind in pins["hardware_capacity"] and pins["hardware_capacity"][kind] != capacity:
+            raise ValueError(f"{kind} differs from the capacity pinned by the runtime module")
+        approved = [
+            region for region, ami in pins["runtime_amis"].items()
+            if any(all(record.get(field) == value for field, value in {
+                **capacity, "instance_type": kind, "virtualization": selected[kind], "region": region, "ami_id": ami,
+                "purchase": pins["deployment"]["purchase"], "sandboxes_verified": capacity["max_sandboxes"],
+                "runtime_commit": pins["deployment"]["runtime"]["commit"],
+                "runtime_checksums_sha256": pins["deployment"]["runtime"]["checksums_sha256"], "cleanup_verified": True,
+            }.items()) for record in results)
+        ]
+        if not approved:
+            raise ValueError(f"{kind} requires a passing AWS capacity test for the pinned AMI, runtime and purchase option")
+        pins["hardware_capacity"][kind] = capacity
+        regions[kind] = approved
+    return regions
+
+
+def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN, *, qualified_regions=None):
     private = pins.get("test_private_endpoint")
     url = urlsplit(bundle_url)
     if (url.scheme != "https" or not url.hostname or url.username or url.fragment
@@ -631,6 +687,12 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     if not re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?", origin):
         raise ValueError("use an HTTPS gateway origin with no path or user info")
     result = render()
+    # A verified enrollment can discover the account when the caller omitted it.
+    result["Parameters"]["ExpectedAccountId"].update(Default="", AllowedPattern="([0-9]{12})?")
+    result["Rules"]["ExpectedLocation"]["Assertions"][0]["Assert"] = {"Fn::Or": [
+        {"Fn::Equals": [ref("ExpectedAccountId"), ""]},
+        {"Fn::Equals": [ref("ExpectedAccountId"), ref("AWS::AccountId")]},
+    ]}
     result["Description"] = "Paperplanes Pilot controller v2 with a customer-owned fleet provisioner"
     params = {
         "ApprovalPasskey": "[A-Za-z0-9+/=]{32,4096}", "HostedTrust": "[A-Za-z0-9+/=]{32,4096}",
@@ -640,7 +702,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     result["Parameters"].update({name: {"Type": "String", "AllowedPattern": rule} for name, rule in params.items()})
     baseline = pins["deployment"]["instance_type"]
     default_types = {baseline: pins["deployment"].get("virtualization", "nested")}
-    if baseline in {"c8i.2xlarge", "c8i.4xlarge"} and pins["deployment"]["purchase"] == "on-demand":
+    if baseline in ESTABLISHED_TYPES and pins["deployment"]["purchase"] == "on-demand":
         default_types.update({"c8i.2xlarge": "nested", "c8i.4xlarge": "nested"})
     instance_types = pins.get("instance_types", default_types)
     if baseline not in instance_types or any(not supported_instance(kind, mode) for kind, mode in instance_types.items()):
@@ -670,20 +732,20 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         ]},
         "AssertDescription": "Supply a Route 53 public zone ID only for the BYO endpoint.",
     }]}
+    for index, (kind, regions) in enumerate(sorted((qualified_regions or {}).items())):
+        result["Rules"][f"QualifiedRuntimeRegion{index}"] = {
+            "RuleCondition": {"Fn::Equals": [ref("RuntimeInstanceType"), kind]},
+            "Assertions": [{"Assert": {"Fn::Contains": [regions, ref("AWS::Region")]},
+                            "AssertDescription": f"{kind} is qualified only in the listed AWS regions."}],
+        }
     result["Mappings"]["RuntimeImages"] = {region: {"ImageId": ami} for region, ami in pins["runtime_amis"].items()}
     result["Mappings"]["RuntimeTypes"] = {kind: {"Virtualization": mode} for kind, mode in instance_types.items()}
-    capacity_fields = {
-        "RuntimeMaxSandboxes": "max_sandboxes",
-        "RuntimeSandboxVolumeGiB": "sandbox_volume_gib",
-        "RuntimeSandboxVolumeIops": "sandbox_volume_iops",
-        "RuntimeSandboxVolumeThroughput": "sandbox_volume_throughput",
-    }
     if hardware := pins.get("hardware_capacity"):
         if not set(instance_types) <= set(hardware):
             raise ValueError("each guided instance type needs an immutable hardware capacity entry")
         for kind in instance_types:
             result["Mappings"]["RuntimeTypes"][kind].update({
-                output: str(hardware[kind][field]) for output, field in capacity_fields.items()
+                output: str(hardware[kind][field]) for output, field in CAPACITY_FIELDS.items()
             })
     resources = result["Resources"]
     resources["ControllerAuditLog"] = resource("Logs::LogGroup", LogGroupName=sub("/paperplanes/${AWS::StackName}/audit"),
@@ -783,8 +845,11 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     launch["TagSpecifications"] = [{"ResourceType": kind, "Tags": tags}
                                    for kind in ("volume", "network-interface")]
     launch["BlockDeviceMappings"][0]["Ebs"]["VolumeSize"] = 16
-    launch["UserData"] = {"Fn::Base64": {"Fn::Sub": [script, substitutions]}}
-    resources["Controller"]["DependsOn"] += ["ControllerAssume", "StateBucketPolicy", "RuntimeBoundary", "TeardownApproval", "ControllerAuditStream"]
+    # Keep the launch template independent of installation resources such as the
+    # state bucket and fleet roles. EC2 uses the instance-level override at launch.
+    del launch["UserData"]
+    resources["Controller"]["Properties"]["UserData"] = {"Fn::Base64": {"Fn::Sub": [script, substitutions]}}
+    resources["Controller"]["DependsOn"] += ["ControllerAssume", "StateBucketPolicy", "ControllerAuditStream"]
     result["Outputs"].update({
         "ControllerBootstrapRevision": {"Value": REVISION}, "StateBucket": {"Value": ref("StateBucket")},
         "Installation": {"Value": installation}, "TeardownApprovalParameter": {"Value": ref("TeardownApproval")},
@@ -799,7 +864,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     if hardware:
         result["Outputs"].update({
             output: {"Value": {"Fn::FindInMap": ["RuntimeTypes", ref("RuntimeInstanceType"), output]}}
-            for output in capacity_fields
+            for output in CAPACITY_FIELDS
         })
     if private:
         result["Parameters"]["RuntimeHostname"] = {"Type": "String", "AllowedValues": [private["hostname"]]}
@@ -812,7 +877,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             del result["Conditions"]
         del result["Outputs"]["ManagedRuntimeZoneId"]
         status_policy[:] = [statement for statement in status_policy if statement["Action"] != "route53:GetHostedZone"]
-        substitutions = launch["UserData"]["Fn::Base64"]["Fn::Sub"][1]
+        substitutions = resources["Controller"]["Properties"]["UserData"]["Fn::Base64"]["Fn::Sub"][1]
         substitutions["RuntimePublicZoneId"] = ""
     return result
 
@@ -928,6 +993,10 @@ def main():
             pins["hardware_capacity"] = json.load(archive.extractfile("deploy/terraform/aws/guided-capacity-v1.json"))
     else:
         module = with_small_profile(module, profile)
+    try:
+        qualified_regions = qualified_capacity(pins)
+    except ValueError as error:
+        parser.error(str(error))
     runtime_certificate = None
     if args.test_private_runtime_certificate or args.test_run:
         if (ca is None or not args.test_private_runtime_certificate or not args.test_run
@@ -964,7 +1033,8 @@ def main():
     pins["aws_transport"] = transport_operations(policies, backups)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate, cleanup_binary)
-    manifest = template(runtime_policies, pins, args.bundle_url, sha256(payload).hexdigest(), len(payload), args.test_origin)
+    manifest = template(runtime_policies, pins, args.bundle_url, sha256(payload).hexdigest(), len(payload), args.test_origin,
+                        qualified_regions=qualified_regions)
     output = args.output_dir / "controller.json"
     output.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")
     if args.publish_template:

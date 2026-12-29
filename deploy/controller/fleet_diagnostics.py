@@ -34,6 +34,9 @@ DIAGNOSTICS_TIMEOUT = 15
 CAPABILITIES_TIMEOUT = 11
 SOCKET_REPLY_RESERVE = 1
 QUOTA_REPLY_RESERVE = 0.25
+INSTANCE_CAPACITY_TTL = 60
+instance_capacity_lock = Lock()
+instance_capacity_entry = None
 network_check_pool = ThreadPoolExecutor(max_workers=2 * len(NETWORK_QUOTAS) + 3)
 diagnostics_pool = ThreadPoolExecutor(max_workers=11)
 NETWORK_CHECK_ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError, AttributeError, StopIteration,
@@ -98,7 +101,8 @@ def candidate_for(deployment):
 
 
 def terraform():
-    metadata = json.loads(run("terraform", "version", "-json", timeout=5))
+    metadata = json.loads(run("terraform", "version", "-json", timeout=5,
+                              env={**os.environ, "CHECKPOINT_DISABLE": "1"}))
     if metadata["terraform_version"] != TERRAFORM_VERSION:
         raise ValueError("incorrect Terraform version")
     return "Terraform " + TERRAFORM_VERSION
@@ -343,11 +347,28 @@ def service_quota_limit(transport, service, code, *, allow_default=True):
     raise ValueError("quota unavailable")
 
 
-def vcpu_quota(host):
+def instance_type_capacity(host):
+    global instance_capacity_entry
+    deployment = host.deployment
+    key = tuple(deployment[field] for field in ("account_id", "region", "instance_type"))
+    with instance_capacity_lock:
+        entry = instance_capacity_entry
+        if entry and entry[0] == key and time.monotonic() < entry[1]:
+            return entry[2]
+    capacity = host.instance_type_capacity()
+    with instance_capacity_lock:
+        instance_capacity_entry = (key, time.monotonic() + INSTANCE_CAPACITY_TTL, capacity)
+    return capacity
+
+
+def vcpu_quota(host, *, capabilities=False):
+    # Only cache per-type metadata for repeated capability polling. The applied
+    # quota, current usage, permission probes, trust, and preflight stay fresh.
+    options = {"instance_capacity": lambda: instance_type_capacity(host)} if capabilities else {}
     if not host.gate.get("aws_transport"):
-        return host.check_quota()
+        return host.check_quota(**options)
     transport = network_transport(host)
-    return host.check_quota(lambda code: service_quota_limit(transport, "ec2", code, allow_default=False)[0])
+    return host.check_quota(lambda code: service_quota_limit(transport, "ec2", code, allow_default=False)[0], **options)
 
 
 def network_state_request(transport, deployment, method, *, list_lock=False):
@@ -524,12 +545,13 @@ def checks(config, host_config, candidate=None, *, deadline=None):
 
     kind = config["deployment"]["instance_type"]
     pending = [
-        ("iam_permissions", gate.check_iam, "Provisioning permissions", "Restore the roles defined by the connection stack."),
+        ("iam_permissions", gate.check_iam, "Provisioning permissions", "Restore the roles defined by the manager stack."),
         ("state_backend", lambda: state_backend(make_host), "Terraform state backend", "Restore the state bucket policy and the exact state key."),
         ("terraform", terraform, "Terraform installation", "Restore the checksum-pinned Terraform installation."),
         ("approval_gate", approval_gate, "Local approval gate", "Check the approval gate service on the controller."),
         ("trust", lambda: trust(gate, make_host()), "Customer trust", "Verify the owner passkey and hosted data trust enrolled in this stack."),
-        ("quota:" + kind, lambda: vcpu_quota(make_host()), "EC2 regional vCPU quota", "Request the required EC2 quota or free capacity."),
+        ("quota:" + kind, lambda: vcpu_quota(make_host(), capabilities=candidate is None),
+         "EC2 regional vCPU quota", "Request the required EC2 quota or free capacity."),
     ]
     endpoint = config["deployment"].get("endpoint", {})
     def managed_zone():
