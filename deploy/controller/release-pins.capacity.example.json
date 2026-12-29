@@ -14,5 +14,20 @@
       "commit": "7eafa71e286301052a61428aa84fc208cb606dfb",
       "checksums_sha256": "1fd1b679cadf9fe85022250b41bc3feb186269f09c670273edc32b88fac1baee"
     }
+  },
+  "scale_with_hardware": true,
+  "runtime_amis": {
+    "us-east-2": "ami-064e9f551eeaee19a"
+  },
+  "instance_types": {
+    "c8i.2xlarge": "nested",
+    "c8i.4xlarge": "nested",
+    "c8i.8xlarge": "nested",
+    "m8i.2xlarge": "nested",
+    "m8i.4xlarge": "nested",
+    "m8i.8xlarge": "nested",
+    "r8i.2xlarge": "nested",
+    "r8i.4xlarge": "nested",
+    "r8i.8xlarge": "nested"
   }
 }
