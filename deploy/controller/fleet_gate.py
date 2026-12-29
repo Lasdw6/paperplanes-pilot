@@ -891,6 +891,8 @@ class Gate:
             self.publish_internet_work(work)
 
     def prepare(self, frame, operation):
+        if not getattr(self, "config", {}).get("early_stack"):
+            return self.prepare_plan(frame, operation)
         previous = self.config
         try:
             return self.prepare_plan(frame, operation)
@@ -1092,6 +1094,8 @@ class Gate:
     def execute(self, frame, operation):
         from early_stack import active
 
+        if not getattr(self, "config", {}).get("early_stack"):
+            return self.execute_plan(frame, operation)
         previous = self.config
         try:
             return self.execute_plan(frame, operation)
@@ -1119,7 +1123,8 @@ class Gate:
         receipt = operation / "receipt.json"
         tfvars = operation / "deployment.tfvars.json"
         action = manifest["action"]
-        early = self.config.get("early_stack") and action == "apply"
+        early_mode = getattr(self, "config", {}).get("early_stack")
+        early = early_mode and action == "apply"
         if early:
             self.bind_early_plan(operation, manifest)
         if action == "apply":
@@ -1150,7 +1155,7 @@ class Gate:
                 state_version = self.state_version(env)
             if state_version != (manifest["state_lineage"], manifest["state_serial"]):
                 raise ValueError("state changed after the saved plan was prepared")
-            if action == "teardown" and self.config.get("early_stack"):
+            if action == "teardown" and early_mode:
                 self.verify_early_zone_clearance(env, manifest["expires_at_ms"] / 1000)
             if action == "apply" and self.config.get("bundled_module"):
                 env = self.approved_apply_environment(env, operation, exact)

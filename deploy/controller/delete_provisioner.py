@@ -470,6 +470,16 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     if managed_hostname and not shutil.which("dig"):
         raise ValueError("Install dig (dnsutils or bind-utils) before cleaning up managed DNS.")
     byo_dns = byo_dns_evidence(parameters)
+    if outputs.get("RuntimeSelectionMode") == "plan" and (reviewed or {}).get("byo_dns") is not None:
+        saved_dns = reviewed["byo_dns"]
+        if (not isinstance(saved_dns, dict) or set(saved_dns) != {"hostname", "zones"}
+                or not isinstance(saved_dns["hostname"], str)
+                or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", saved_dns["hostname"])
+                or not isinstance(saved_dns["zones"], list) or len(saved_dns["zones"]) != 1
+                or not isinstance(saved_dns["zones"][0], str)
+                or not re.fullmatch(r"Z[A-Z0-9]{1,31}", saved_dns["zones"][0])):
+            raise ValueError("The cleanup journal has an invalid customer hosted zone.")
+        byo_dns = saved_dns
     hostname = parameters.get("RuntimeHostname")
     cidr = parameters.get("RuntimeVpcCidr")
     if not hostname or hostname != outputs.get("RuntimeHostname", hostname):
@@ -508,7 +518,10 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
                                                    early=outputs.get("RuntimeSelectionMode") == "plan")
             zone = current.get(f"installations/{name}/controller-zone.json", {})
             if zone.get("existing_zone"):
-                byo_dns = {"hostname": zone["hostname"], "zones": [zone["existing_zone"]]}
+                verified_dns = {"hostname": zone["hostname"], "zones": [zone["existing_zone"]]}
+                if byo_dns is not None and byo_dns != verified_dns:
+                    raise ValueError("The customer hosted zone differs from the one reviewed before cleanup.")
+                byo_dns = verified_dns
             if expected_fingerprint is not None and fingerprint != expected_fingerprint:
                 raise ValueError("The backend versions differ from those reviewed before cleanup.")
         except INVENTORY_ERRORS as error:
@@ -595,6 +608,8 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         if purge_versions is not None:
             document["purge_versions"] = purge_versions
             document["backend_purge_started"] = backend_purge_started
+        if outputs.get("RuntimeSelectionMode") == "plan" and byo_dns:
+            document["byo_dns"] = byo_dns
         document["evidence_sha256"] = journal_digest(document)
         if len(encoded(document).encode()) > JOURNAL_LIMIT:
             raise ValueError("Manual review required. The cleanup checkpoint exceeds the journal size limit. "
@@ -616,7 +631,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             allowed_data = journal_identities(manifest, "Versions", required=True)
             allowed_markers = journal_identities(manifest, "DeleteMarkers", required=True)
             page = stopped_backend()
-            state_key, ledger_keys = backend_keys(name)
+            state_key, ledger_keys = backend_keys(name, early=outputs.get("RuntimeSelectionMode") == "plan")
             if not {state_key, *ledger_keys} <= {row[0] for row in allowed_data}:
                 raise ValueError("Manual review required. The purge checkpoint has incomplete reviewed versions.")
             # Retrying DeleteObject after a lost response can leave multiple

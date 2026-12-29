@@ -494,9 +494,10 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
     return sorted(remaining), sorted(unavailable), attached
 
 
-def backend_keys(name):
+def backend_keys(name, *, early=False):
     prefix = f"installations/{name}/"
-    return prefix + "terraform.tfstate", {prefix + f"controller-{record}.json": record for record in (*CONTROL_DEFAULTS, "zone")}
+    controls = (*CONTROL_DEFAULTS, "zone") if early else CONTROL_DEFAULTS
+    return prefix + "terraform.tfstate", {prefix + f"controller-{record}.json": record for record in controls}
 
 
 def backend_versions(call, bucket, account, *, prefix=None):
@@ -555,7 +556,7 @@ def read_backend_version(path, key, state_key, records, identities):
 
 
 def inspect_backend(call, bucket, account, name, page, identities, *, read_session=None, early=False):
-    state_key, records = backend_keys(name)
+    state_key, records = backend_keys(name, early=early)
     lock_key = state_key + ".tflock"
     evidence_keys = {state_key} | records.keys()
     allowed = evidence_keys | {lock_key}
@@ -591,7 +592,7 @@ def inspect_backend(call, bucket, account, name, page, identities, *, read_sessi
                     continue
                 if latest:
                     current[key] = document
-    if not ({state_key} | {key for key, record in records.items() if record != "zone" or early}) <= current.keys():
+    if not ({state_key} | records.keys()) <= current.keys():
         errors.append("The current Terraform state or controller ledgers are missing from S3.")
     if lock_key in current:
         errors.append("The state bucket still has a lockfile.")

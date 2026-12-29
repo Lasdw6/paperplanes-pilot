@@ -466,7 +466,7 @@ class GuardedTransport:
             query = parameters["query"]
             valid_keys = {state["key"], state["key"] + ".tflock"}
             if operation == "GetObjectVersion":
-                _, records = backend_keys(self.deployment["name"])
+                _, records = backend_keys(self.deployment["name"], early=bool(self.config.get("early_stack")))
                 valid_keys = {state["key"], *records}
             if (parameters["bucket"] != state["bucket"] or (key and key not in valid_keys)
                     or (operation in {"GetObject", "GetObjectVersion", "PutObject", "DeleteObject", "HeadObject"} and not key)):

@@ -119,6 +119,10 @@ class EarlyStackTests(unittest.TestCase):
             reserve({})
             record(201, b"<CreateHostedZoneResponse><HostedZone><Id>/hostedzone/Z1</Id><Name>runtime.example.test.</Name></HostedZone></CreateHostedZoneResponse>")
             runner.write_control.assert_called_with("zone", {"hostname": "runtime.example.test", "caller_reference": "fixture", "id": "Z1"}, "pending")
+            runner.phase = "teardown"
+            runner.read_control = Mock(return_value=({"hostname": "runtime.example.test", "id": "Z1"}, "created"))
+            with self.assertRaisesRegex(GuardDenied, "delegation clearance"):
+                runner.authorize_early_dns("DeleteHostedZone", path + "/Z1", b"")
 
     def test_catalog_uses_real_account_offerings_and_two_eligible_azs(self):
         aws = Mock(side_effect=[

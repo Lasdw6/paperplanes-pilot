@@ -168,6 +168,10 @@ class Host:
         if len(set(zones)) != len(zones) or set(zones) != {row['ZoneName'] for row in available}:
             raise ValueError('the reviewed zones are not distinct and available')
         if not set(zones).issubset(row['Location'] for row in offering):
+            if self.gate.get("early_stack"):
+                from early_stack import CandidateError
+
+                raise CandidateError("instance_type_unavailable", "The server type is no longer offered in a selected zone.")
             raise ValueError('reviewed instance type unavailable in a selected zone')
         market = self.deployment['purchase']
         if market == 'spot':

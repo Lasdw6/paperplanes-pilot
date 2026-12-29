@@ -67,6 +67,9 @@ def check(check_id, action, detail, remediation):
         return {"id": check_id, "ok": False, "detail": detail + " check timed out", "remediation": remediation}
     except VcpuQuotaExceeded as error:
         return {"id": check_id, "ok": False, "detail": str(error), "remediation": remediation}
+    except CandidateError as error:
+        return {"id": "candidate", "ok": False, "detail": str(error), "remediation": remediation,
+                "candidate_error": error.code}
     except (OSError, HTTPException, KeyError, TypeError, ValueError, ElementTree.ParseError, subprocess.SubprocessError):
         return {"id": check_id, "ok": False, "detail": detail + " check failed", "remediation": remediation}
     finally:
@@ -91,7 +94,7 @@ def supported(config, regional_types=None):
         "network_modes": [NETWORK_MODE.replace("-", "_")],
         **({"sandbox_internet": True} if config.get("sandbox_internet") is True else {}),
         **({"sandbox_internet_toggle": True} if config.get("sandbox_internet_toggle") is True else {}),
-        "purchase_options": (sorted({market for row in regional_types.values() for market in row["purchase_options"]})
+        "purchase_options": (sorted({market for row in config["early_stack"]["types"].values() for market in row["purchase_options"]})
                              if regional_types is not None else [deployment["purchase"]]),
         "instance_types": sorted(regional_types) if regional_types is not None else [deployment["instance_type"]],
         **({"size_in_plan": {"capability": CAPABILITY, "region": deployment["region"], "types": regional_types}}
@@ -694,7 +697,9 @@ def checks(config, host_config, candidate=None, *, deadline=None):
                               "remediation": "The manager repeats this check by itself." + (
                                   " Delete what it lists as still in AWS." if last["code"] == "remaining" else "")})
     if candidate is not None:
-        return {"ready": all(entry["ok"] for entry in readiness), "readiness": readiness}
+        error = next((entry.pop("candidate_error") for entry in readiness if "candidate_error" in entry), None)
+        return {"ready": all(entry["ok"] for entry in readiness), "readiness": readiness,
+                **({"candidate_error": error} if error else {})}
     regional_types = None
     if early:
         regional_types = (fleet_types.result() if fleet_types not in overdue and fleet_types.exception() is None else {})
