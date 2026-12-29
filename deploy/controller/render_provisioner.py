@@ -660,14 +660,14 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup
 
 
 def qualified_capacity(pins):
-    """Bind new release sizes to matching, completed AWS qualification runs."""
+    """Bind every offered size to completed AWS qualification for these pins."""
     selected = pins.get("instance_types", {pins["deployment"]["instance_type"]: pins["deployment"].get("virtualization", "nested")})
     candidates = json.loads((HERE / "runtime-capacity-candidates.json").read_bytes())
     results = pins.pop("runtime_capacity_acceptance", [])
     if not isinstance(results, list) or any(not isinstance(result, dict) for result in results):
         raise ValueError("runtime_capacity_acceptance must contain completed test reports")
     regions = {}
-    for kind in selected.keys() - ESTABLISHED_TYPES:
+    for kind in sorted(selected):
         candidate = candidates.get(kind)
         if not candidate or candidate["virtualization"] != selected[kind] or "hardware_capacity" not in pins:
             raise ValueError(f"{kind} requires a guided hardware capacity profile")
@@ -679,13 +679,17 @@ def qualified_capacity(pins):
             if any(record.get("purchase") in ("spot", "on-demand")
                    and all(record.get(field) == value for field, value in {
                 **capacity, "instance_type": kind, "virtualization": selected[kind], "region": region, "ami_id": ami,
+                "sandbox_creation": "sequential_and_burst", "over_limit_refused": True,
                 "sandboxes_verified": capacity["max_sandboxes"],
+                "sequential_sandboxes_verified": capacity["max_sandboxes"],
+                "burst_sandboxes_verified": capacity["max_sandboxes"],
+                "filesystem": "xfs", "filesystem_reflink": True, "terraform_module_commit": pins["module_commit"],
                 "runtime_commit": pins["deployment"]["runtime"]["commit"],
                 "runtime_checksums_sha256": pins["deployment"]["runtime"]["checksums_sha256"], "cleanup_verified": True,
             }.items()) for record in results)
         ]
         if not approved:
-            raise ValueError(f"{kind} requires a passing AWS capacity test for the pinned region, AMI and runtime")
+            raise ValueError(f"{kind} requires a passing AWS capacity test for the pinned region, AMI, runtime and Terraform module")
         pins["hardware_capacity"][kind] = capacity
         regions[kind] = approved
     return regions
@@ -767,7 +771,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
                                                 RetentionInDays=ref("AuditRetentionDays"))
     resources["ControllerAuditStream"] = resource("Logs::LogStream", LogGroupName=ref("ControllerAuditLog"), LogStreamName="controller")
     for name in ("ControllerAuditLog", "ControllerAuditStream"):
-        resources[name].update(DeletionPolicy="Retain", UpdateReplacePolicy="Retain")
+        resources[name].update(DeletionPolicy="RetainExceptOnCreate", UpdateReplacePolicy="Retain")
     host_commands = Path(__file__).with_name("fleet_host_bootstrap.sh").read_text()
     resources["RuntimeHostDocument"] = resource("SSM::Document", Name=sub("${AWS::StackName}-runtime-host"),
         DocumentType="Command", DocumentFormat="JSON", Content={
@@ -863,10 +867,10 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     launch["TagSpecifications"] = [{"ResourceType": kind, "Tags": tags}
                                    for kind in ("volume", "network-interface")]
     launch["BlockDeviceMappings"][0]["Ebs"]["VolumeSize"] = 16
-    # Keep the launch template independent of installation resources such as the
-    # state bucket and fleet roles. EC2 uses the instance-level override at launch.
-    del launch["UserData"]
-    resources["Controller"]["Properties"]["UserData"] = {"Fn::Base64": {"Fn::Sub": [script, substitutions]}}
+    # User data changes must produce a new launch template version and replace
+    # the manager. Updating instance-level user data only restarts cloud-init's
+    # existing instance without applying the new bootstrap configuration.
+    launch["UserData"] = {"Fn::Base64": {"Fn::Sub": [script, substitutions]}}
     resources["Controller"]["DependsOn"] += ["ControllerAssume", "StateBucketPolicy", "ControllerAuditStream"]
     result["Outputs"].update({
         "ControllerBootstrapRevision": {"Value": REVISION}, "StateBucket": {"Value": ref("StateBucket")},
@@ -895,7 +899,6 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             del result["Conditions"]
         del result["Outputs"]["ManagedRuntimeZoneId"]
         status_policy[:] = [statement for statement in status_policy if statement["Action"] != "route53:GetHostedZone"]
-        substitutions = resources["Controller"]["Properties"]["UserData"]["Fn::Base64"]["Fn::Sub"][1]
         substitutions["RuntimePublicZoneId"] = ""
     return result
 

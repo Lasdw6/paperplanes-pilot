@@ -1,4 +1,4 @@
-"""Qualify one candidate on disposable Ohio EC2 infrastructure from Windows."""
+"""Qualify candidates on disposable Ohio EC2 infrastructure from Windows."""
 import argparse
 from base64 import b64decode, b64encode
 from contextlib import contextmanager
@@ -22,6 +22,7 @@ REGION = "us-east-2"
 STACK_LIMIT_MINUTES = 8
 INSTANCE_LIMIT_MINUTES = 18
 ALLOCATION_MINS = STACK_LIMIT_MINUTES + INSTANCE_LIMIT_MINUTES
+SWEEP_TYPES = tuple(f"{family}.{size}xlarge" for family in ("c8i", "m8i", "r8i") for size in (2, 4, 8))
 
 
 @contextmanager
@@ -82,10 +83,11 @@ def userdata(args, capacity):
     return ("#!/bin/bash\nset -euo pipefail\numask 077\n"
             f"shutdown -P +{INSTANCE_LIMIT_MINUTES}\n" +
             f"export RUNTIME_TAG={shlex.quote(args.runtime_tag)} RUNTIME_COMMIT={args.runtime_commit} "
+            f"TERRAFORM_MODULE_COMMIT={args.terraform_module_commit} "
             f"RUNTIME_CHECKSUMS={args.runtime_checksums_sha256} SLOTS={capacity['max_sandboxes']} "
-            f"DISK_GIB={capacity['sandbox_volume_gib']} CREATE_MODE={'burst' if args.burst else 'sequential'}\n" +
+            f"DISK_GIB={capacity['sandbox_volume_gib']} CREATE_MODE={args.mode}\n" +
             (HERE / "capacity_bootstrap.sh").read_text() +
-            "\npython3 /root/ppr-capacity-workload.py \"$SLOTS\" /root/ppr-capacity-tokens.json \"$CREATE_MODE\"\n").replace(
+            '\npython3 /root/ppr-capacity-workload.py "$SLOTS" /root/ppr-capacity-tokens.json "$CREATE_MODE" "$TERRAFORM_MODULE_COMMIT"\n').replace(
                 "# WORKLOAD", "cat >/root/ppr-capacity-workload.py <<'PY_WORKLOAD'\n" +
                 (HERE / "capacity_workload.py").read_text() + "PY_WORKLOAD").encode()
 
@@ -248,8 +250,15 @@ def qualify(args, aws, capacity, cost):
                 raise RuntimeError(f"{run} launch failed with {result['StackStatus']} {reason}".rstrip())
             instance = next(row["OutputValue"] for row in result["Outputs"] if row["OutputKey"] == "Instance")
             workload = console_result(aws, instance, started + ALLOCATION_MINS * 60)
-            if workload["sandboxes_verified"] != capacity["max_sandboxes"]:
-                raise ValueError("sandbox count fell short of the planned maximum")
+            expected = {"sandbox_creation": args.mode, "filesystem": "xfs", "filesystem_reflink": True,
+                        "terraform_module_commit": args.terraform_module_commit, "over_limit_refused": True,
+                        "sandboxes_verified": capacity["max_sandboxes"]}
+            if args.mode in ("sequential", "sequential_and_burst"):
+                expected["sequential_sandboxes_verified"] = capacity["max_sandboxes"]
+            if args.mode in ("burst", "sequential_and_burst"):
+                expected["burst_sandboxes_verified"] = capacity["max_sandboxes"]
+            if any(workload.get(key) != value for key, value in expected.items()):
+                raise ValueError("capacity workload did not verify the pinned configuration and planned limits")
             print(json.dumps({"run": run, **workload}), flush=True)
         finally:
             cleanup = attest_cleanup(aws, run, stack)
@@ -257,48 +266,23 @@ def qualify(args, aws, capacity, cost):
     return {
         "run": run, "completed_at": datetime.now(timezone.utc), "region": REGION, "zone": zone,
         "instance_type": args.instance_type, "ami_id": args.ami_id, "purchase": args.purchase,
-        "sandbox_creation": "burst" if args.burst else "sequential",
         "runtime_commit": args.runtime_commit, "runtime_checksums_sha256": args.runtime_checksums_sha256,
         **capacity, **workload, "cleanup_verified": True, "cleanup_inventory": cleanup,
         "maximum_estimated_usd": str(cost), "elapsed_seconds": round(time.monotonic() - started),
     }
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("instance_type", choices=CATALOG)
-    parser.add_argument("--account", required=True, help="approved AWS account used with pprplanes")
-    parser.add_argument("--ami-id", required=True)
-    parser.add_argument("--ami-owner", required=True)
-    parser.add_argument("--runtime-tag", required=True)
-    parser.add_argument("--runtime-commit", required=True)
-    parser.add_argument("--runtime-checksums-sha256", required=True)
-    parser.add_argument("--zone", choices=tuple(f"{REGION}{letter}" for letter in "abcdef"))
-    parser.add_argument("--purchase", choices=("spot", "on-demand"), default="spot")
-    parser.add_argument("--burst", action="store_true", help="submit concurrent sandbox creates")
-    parser.add_argument("--budget-usd", type=Decimal, default=Decimal("3.50"))
-    parser.add_argument("--evidence", required=True, type=Path)
-    args = parser.parse_args()
-    for key, pattern in {"account": "[0-9]{12}", "ami_owner": "[0-9]{12}", "ami_id": "ami-[a-f0-9]{17}",
-                         "runtime_tag": "v[0-9][A-Za-z0-9.-]{0,78}", "runtime_commit": "[a-f0-9]{40}",
-                         "runtime_checksums_sha256": "[a-f0-9]{64}"}.items():
-        if not re.fullmatch(pattern, getattr(args, key)):
-            parser.error(f"invalid {key}")
-    if os.name != "nt":
-        parser.error("run from Windows to share the AWS CLI lock")
-    capacity = CATALOG[args.instance_type]
+def maximum_cost(capacity):
     # Includes gp3, IPv4, and an allowance for data and AWS rounding.
-    cost = (Decimal(capacity["ohio_on_demand"]) + Decimal("0.005")
+    return (Decimal(capacity["ohio_on_demand"]) + Decimal("0.005")
             + Decimal(capacity["sandbox_volume_gib"] + 20) * Decimal("0.08") / 730
             + Decimal(max(0, capacity["sandbox_volume_iops"] - 3000)) * Decimal("0.005") / 730
             + Decimal(max(0, capacity["sandbox_volume_throughput"] - 125)) * Decimal("0.04") / 730
             ) * Decimal(ALLOCATION_MINS) / 60 + Decimal("0.15")
-    if not args.budget_usd.is_finite() or not cost <= args.budget_usd <= Decimal("15"):
-        parser.error(f"the bounded run needs a budget of at least USD {cost:.2f} and at most USD 15")
-    signal.signal(signal.SIGBREAK, signal.default_int_handler)
-    aws = Aws(args.account)
-    aws("sts", "get-caller-identity")
-    with locked(Path.home() / ".t3/ppr-capacity-run.lock"), args.evidence.open("x", encoding="utf-8") as report:
+
+
+def run_candidate(args, aws, evidence_path, capacity, cost):
+    with evidence_path.open("x", encoding="utf-8") as report:
         try:
             evidence = qualify(args, aws, capacity, cost)
         except Exception as error:
@@ -306,6 +290,58 @@ def main():
             raise
         print(json.dumps(evidence, default=str), file=report)
         print(json.dumps(evidence, default=str), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("instance_type", nargs="?", metavar="INSTANCE_TYPE")
+    parser.add_argument("--sweep", action="store_true", help="qualify all nine C8i, M8i and R8i 2xlarge through 8xlarge sizes")
+    parser.add_argument("--account", required=True, help="approved AWS account used with pprplanes")
+    parser.add_argument("--ami-id", required=True)
+    parser.add_argument("--ami-owner", required=True)
+    parser.add_argument("--runtime-tag", required=True)
+    parser.add_argument("--runtime-commit", required=True)
+    parser.add_argument("--runtime-checksums-sha256", required=True)
+    parser.add_argument("--terraform-module-commit", required=True)
+    parser.add_argument("--zone", choices=tuple(f"{REGION}{letter}" for letter in "abcdef"))
+    parser.add_argument("--purchase", choices=("spot", "on-demand"), default="spot")
+    workload = parser.add_mutually_exclusive_group()
+    workload.add_argument("--burst", dest="mode", action="store_const", const="burst", help="diagnostic burst only")
+    workload.add_argument("--both", dest="mode", action="store_const", const="sequential_and_burst",
+                          help="run sequential and all-at-once qualification on the same host")
+    parser.add_argument("--budget-usd", type=Decimal, default=Decimal("3.50"))
+    parser.add_argument("--evidence", required=True, type=Path, help="new JSON file, or a new directory for --sweep")
+    args = parser.parse_args()
+    for key, pattern in {"account": "[0-9]{12}", "ami_owner": "[0-9]{12}", "ami_id": "ami-[a-f0-9]{17}",
+                         "runtime_tag": "v[0-9][A-Za-z0-9.-]{0,78}", "runtime_commit": "[a-f0-9]{40}",
+                         "terraform_module_commit": "[a-f0-9]{40}",
+                         "runtime_checksums_sha256": "[a-f0-9]{64}"}.items():
+        if not re.fullmatch(pattern, getattr(args, key)):
+            parser.error(f"invalid {key}")
+    if args.sweep and (args.instance_type or args.mode == "burst"):
+        parser.error("--sweep runs both workloads and takes no instance type")
+    if not args.sweep and args.instance_type not in CATALOG:
+        parser.error("choose a candidate instance type or specify --sweep")
+    args.mode = "sequential_and_burst" if args.sweep else (args.mode or "sequential")
+    types = SWEEP_TYPES if args.sweep else (args.instance_type,)
+    costs = {kind: maximum_cost(CATALOG[kind]) for kind in types}
+    total = sum(costs.values())
+    minimum_budget = total.quantize(Decimal("0.01"), rounding="ROUND_CEILING")
+    if not args.budget_usd.is_finite() or not total <= args.budget_usd <= Decimal("15"):
+        parser.error(f"the bounded run needs a budget of at least USD {minimum_budget} and at most USD 15")
+    if os.name != "nt":
+        parser.error("run from Windows to share the AWS CLI lock")
+    signal.signal(signal.SIGBREAK, signal.default_int_handler)
+    aws = Aws(args.account)
+    aws("sts", "get-caller-identity")
+    with locked(Path.home() / ".t3/ppr-capacity-run.lock"):
+        if args.sweep:
+            args.evidence.mkdir()
+        print(f"Maximum estimated total USD {minimum_budget}", flush=True)
+        for kind in types:
+            args.instance_type = kind
+            evidence_path = args.evidence / (kind + ".json") if args.sweep else args.evidence
+            run_candidate(args, aws, evidence_path, CATALOG[kind], costs[kind])
 
 
 if __name__ == "__main__":

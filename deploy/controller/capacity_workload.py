@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 import json
 from pathlib import Path
 import sys
+from threading import Barrier
 import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -62,10 +63,21 @@ def exercise(limit, tokens, *, burst=False):
     def delete(sandbox):
         call("DELETE", "/v0/sandboxes/" + sandbox, admin, 204)
 
-    with ThreadPoolExecutor(max_workers=8) as tasks:
+    with ThreadPoolExecutor(max_workers=limit if burst else min(limit, 8)) as tasks:
         try:
             if burst:
-                pending = [tasks.submit(create) for _ in range(limit)]
+                ready = Barrier(limit + 1, timeout=30)
+
+                def burst_create():
+                    ready.wait()
+                    return create()
+
+                try:
+                    pending = [tasks.submit(burst_create) for _ in range(limit)]
+                    ready.wait()
+                except BaseException:
+                    ready.abort()
+                    raise
                 wait(pending)
                 guests = [task.result() for task in pending]
             else:
@@ -85,8 +97,19 @@ def exercise(limit, tokens, *, burst=False):
                 time.sleep(1)
             else:
                 raise RuntimeError("runtime still has test sandboxes")
-    print("PAPERPLANES_CAPACITY_RESULT " + json.dumps({"sandboxes_verified": limit}), flush=True)
+    return limit
+
+
+def run(limit, tokens, mode, module_commit):
+    result = {"sandbox_creation": mode, "filesystem": "xfs", "filesystem_reflink": True,
+              "terraform_module_commit": module_commit}
+    if mode in ("sequential", "sequential_and_burst"):
+        result["sequential_sandboxes_verified"] = exercise(limit, tokens)
+    if mode in ("burst", "sequential_and_burst"):
+        result["burst_sandboxes_verified"] = exercise(limit, tokens, burst=True)
+    result.update(sandboxes_verified=limit, over_limit_refused=True)
+    print("PAPERPLANES_CAPACITY_RESULT " + json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":
-    exercise(int(sys.argv[1]), json.loads(Path(sys.argv[2]).read_bytes()), burst=sys.argv[3] == "burst")
+    run(int(sys.argv[1]), json.loads(Path(sys.argv[2]).read_bytes()), sys.argv[3], sys.argv[4])

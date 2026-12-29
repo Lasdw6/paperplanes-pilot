@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
-from threading import Event, Thread, Timer
+from threading import Barrier, Event, Thread, Timer, get_ident
 import time
 import unittest
 from unittest.mock import Mock, call, patch
@@ -1012,17 +1012,40 @@ class ProvisionerTests(unittest.TestCase):
 
     def test_enrollment_retries_in_place_while_the_stack_is_pending(self):
         config = {"origin": "https://example.test"}
-        unavailable = HTTPError(config["origin"] + "/v0/bootstrap/aws", 503, "Stack pending", None, None)
+        csr = b"existing CSR"
+        url = config["origin"] + "/v0/bootstrap/aws"
+        errors = [HTTPError(url, code, "Pending", None, None) for code in (409, 429, 500, 503, 599)]
+        errors.extend([
+            HTTPError(provisioner_enrollment.IMDS + "/meta-data/iam", 404, "Pending", None, None),
+            provisioner_enrollment.InstanceCredentialsPending(), OSError(),
+        ])
+        response = {"certificate": "issued"}
         with tempfile.TemporaryDirectory() as scratch, patch.multiple(
-            provisioner_enrollment, CONF=Path(scratch), install_identity=Mock(side_effect=[unavailable, None]),
-            milestone=Mock(),
+            provisioner_enrollment, CONF=Path(scratch), install_identity=Mock(),
+            milestone=Mock(), enroll=Mock(side_effect=[*errors, response]),
         ), patch("provisioner_enrollment.time.sleep") as sleep:
+            install = provisioner_enrollment.install_identity
+
+            def install_once(config, **kwargs):
+                self.assertEqual(kwargs["operations"], provisioner_enrollment.OPERATIONS)
+                self.assertEqual(kwargs["enroller"](config, csr), response)
+
+            install.side_effect = install_once
             provisioner_enrollment.enroll_controller(config)
-            self.assertEqual(provisioner_enrollment.install_identity.call_count, 2)
-            for attempt in provisioner_enrollment.install_identity.call_args_list:
-                self.assertEqual(attempt.args, (config,))
-                self.assertEqual(attempt.kwargs["operations"], provisioner_enrollment.OPERATIONS)
-            sleep.assert_called_once_with(5)
+            install.assert_called_once()
+            self.assertEqual(provisioner_enrollment.enroll.call_args_list,
+                             [call(config, csr, exchange_state={})] * (len(errors) + 1))
+            self.assertEqual(sleep.call_args_list, [call(5)] * len(errors))
+
+    def test_enrollment_surfaces_permanent_console_failure(self):
+        error = HTTPError("https://example.test/v0/bootstrap/aws", 404, "Missing", None, None)
+        with patch.object(provisioner_enrollment, "enroll", side_effect=error) as enroll, patch.object(
+            provisioner_enrollment, "milestone",
+        ), patch("provisioner_enrollment.time.sleep") as sleep:
+            with self.assertRaises(HTTPError):
+                provisioner_enrollment.enroll_with_retry({}, b"existing CSR")
+        enroll.assert_called_once()
+        sleep.assert_not_called()
 
     def test_only_capabilities_reuse_capacity_metadata(self):
         from fleet_diagnostics import vcpu_quota
@@ -1044,29 +1067,74 @@ class ProvisionerTests(unittest.TestCase):
             self.assertEqual(host.instance_type_capacity.call_count, 3)
             self.assertEqual(host.check_quota.call_count, 4)
 
-    def test_new_size_needs_a_matching_capacity_run_and_region(self):
-        capacity = {"max_sandboxes": 3, "sandbox_volume_gib": 57,
-                    "sandbox_volume_iops": 3000, "sandbox_volume_throughput": 125}
+    def test_every_size_needs_both_matching_capacity_workloads(self):
+        from capacity_acceptance import CATALOG
+
+        sizes = {"c8i.2xlarge": "nested", "c8i.4xlarge": "nested", "c8i.xlarge": "nested"}
         pins = PINS | {
+            "module_commit": "c" * 40,
             "deployment": PINS["deployment"] | {"runtime": {"commit": "a" * 40, "checksums_sha256": "b" * 64}},
-            "instance_types": {"c8i.4xlarge": "nested", "c8i.xlarge": "nested"},
-            "hardware_capacity": {"c8i.4xlarge": capacity | {"max_sandboxes": 16, "sandbox_volume_gib": 161}},
+            "instance_types": sizes,
+            "hardware_capacity": {},
         }
-        with self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
-            qualified_capacity(pins)
-        evidence = capacity | {"instance_type": "c8i.xlarge", "virtualization": "nested", "region": "us-east-2",
-                               "ami_id": PINS["runtime_amis"]["us-east-2"], "purchase": "spot",
-                               "runtime_commit": "a" * 40, "runtime_checksums_sha256": "b" * 64,
-                               "sandboxes_verified": 3, "cleanup_verified": True}
-        with self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
-            qualified_capacity(pins | {"runtime_capacity_acceptance": [evidence | {"sandboxes_verified": 2}]})
-        regions = qualified_capacity(pins | {"runtime_capacity_acceptance": [evidence]})
-        self.assertEqual(regions, {"c8i.xlarge": ["us-east-2"]})
+        evidence = [CATALOG[kind] | {
+            "instance_type": kind, "region": "us-east-2", "ami_id": pins["runtime_amis"]["us-east-2"], "purchase": "spot",
+            "runtime_commit": "a" * 40, "runtime_checksums_sha256": "b" * 64, "terraform_module_commit": "c" * 40,
+            "sandbox_creation": "sequential_and_burst", "filesystem": "xfs", "filesystem_reflink": True,
+            "sandboxes_verified": CATALOG[kind]["max_sandboxes"], "sequential_sandboxes_verified": CATALOG[kind]["max_sandboxes"],
+            "burst_sandboxes_verified": CATALOG[kind]["max_sandboxes"], "over_limit_refused": True, "cleanup_verified": True,
+        } for kind in sizes]
+        for kind in sizes:
+            with self.subTest(missing=kind), self.assertRaisesRegex(ValueError, rf"{kind} requires a passing AWS capacity test"):
+                qualified_capacity(pins | {"runtime_capacity_acceptance": [row for row in evidence if row["instance_type"] != kind]})
+        for wrong in ({"sandboxes_verified": 2}, {"sandbox_creation": "sequential"}, {"burst_sandboxes_verified": 2},
+                      {"sequential_sandboxes_verified": 2}, {"over_limit_refused": False},
+                      {"filesystem": "ext4"}, {"filesystem_reflink": False}, {"terraform_module_commit": "d" * 40}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
+                qualified_capacity(pins | {"runtime_capacity_acceptance": [*evidence[:-1], evidence[-1] | wrong]})
+        regions = qualified_capacity(pins | {"runtime_capacity_acceptance": evidence})
+        self.assertEqual(regions, {kind: ["us-east-2"] for kind in sizes})
         document = template(policy_fixture, pins, "https://example.test/release", "a" * 64, 12345,
                             qualified_regions=regions)
         self.assertEqual(document["Rules"]["QualifiedRuntimeRegion0"]["Assertions"][0]["Assert"],
                          {"Fn::Contains": [["us-east-2"], {"Ref": "AWS::Region"}]})
         self.assertEqual(document["Mappings"]["RuntimeTypes"]["c8i.xlarge"]["RuntimeMaxSandboxes"], "3")
+
+    def test_capacity_burst_submits_the_full_limit_before_any_create_finishes(self):
+        import capacity_workload
+
+        limit = 10
+        requests = Barrier(limit, timeout=5)
+        live = {}
+        over_limit = Mock(return_value={"error": {"code": "capacity_exceeded"}})
+
+        def api(method, path, token, status, payload=None, binary=False):
+            if (method, path, status) == ("POST", "/v0/sandboxes", 201):
+                sandbox = str(get_ident())
+                requests.wait()
+                live[sandbox] = None
+                return {"id": sandbox}
+            if (method, path, status) == ("POST", "/v0/sandboxes", 409):
+                self.assertEqual(len(live), limit)
+                return over_limit()
+            if path == "/v0/sandboxes":
+                return {"items": [{"id": sandbox} for sandbox in live]}
+            if path.endswith("/exec"):
+                return {"exit_code": 0, "stdout": "Linux\n"}
+            if path == "/v0/healthz":
+                return {}
+            sandbox = path.split("/")[3]
+            if method == "PUT":
+                live[sandbox] = payload
+                return None
+            if method == "DELETE":
+                return live.pop(sandbox)
+            return live[sandbox]
+
+        with patch.object(capacity_workload, "call", side_effect=api):
+            self.assertEqual(capacity_workload.exercise(limit, {"operate": "test", "admin": "test"}, burst=True), limit)
+        over_limit.assert_called_once()
+        self.assertFalse(live)
 
     def test_capacity_cleanup_waits_for_the_tagged_spot_request_to_close(self):
         from capacity_acceptance import attest_cleanup
@@ -1651,7 +1719,7 @@ class ProvisionerTests(unittest.TestCase):
         self.assertTrue(audit["Resource"]["Fn::Sub"].endswith(":log-stream:controller"))
         self.assertEqual(result["ControllerAuditLog"]["Properties"]["RetentionInDays"], {"Ref": "AuditRetentionDays"})
         for logical in ("ControllerAuditLog", "ControllerAuditStream"):
-            self.assertEqual(result[logical]["DeletionPolicy"], "Retain")
+            self.assertEqual(result[logical]["DeletionPolicy"], "RetainExceptOnCreate")
             self.assertEqual(result[logical]["UpdateReplacePolicy"], "Retain")
         def statements(role):
             return [item for logical, policy in result.items() if logical.startswith(role + "Policy")
@@ -1698,8 +1766,13 @@ class ProvisionerTests(unittest.TestCase):
         expected_tags = {CONTROLLER_STACK_TAG: {"Ref": "AWS::StackId"},
                          "PaperplanesDeployment": document["Outputs"]["Installation"]["Value"]}
         self.assertEqual(tags, {"volume": expected_tags, "network-interface": expected_tags})
-        self.assertNotIn("UserData", launch)
-        script, _ = result["Controller"]["Properties"]["UserData"]["Fn::Base64"]["Fn::Sub"]
+        instance = result["Controller"]["Properties"]
+        self.assertNotIn("UserData", instance)
+        self.assertEqual(instance["LaunchTemplate"], {
+            "LaunchTemplateId": {"Ref": "ControllerLaunch"}, "Version": {"Fn::GetAtt": ["ControllerLaunch", "LatestVersionNumber"]},
+        })
+        script, _ = launch["UserData"]["Fn::Base64"]["Fn::Sub"]
+        self.assertIn('"applies_per_hour": "${MaxAppliesPerHour}"', script)
         self.assertEqual(launch["CreditSpecification"]["CpuCredits"], {"Ref": "ControllerCpuCredits"})
         self.assertEqual(document["Parameters"]["ControllerCpuCredits"]["Default"], "unlimited")
         self.assertEqual(document["Parameters"]["ControllerCpuCredits"]["AllowedValues"], ["standard", "unlimited"])

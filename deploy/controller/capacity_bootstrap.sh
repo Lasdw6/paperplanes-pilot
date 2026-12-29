@@ -7,7 +7,7 @@ install -d -m 0755 "$work"
 cd "$work"
 export DEBIAN_FRONTEND=noninteractive
 timeout 100 apt-get update -qq
-timeout 100 apt-get install -y -qq --no-install-recommends git jq ca-certificates
+timeout 100 apt-get install -y -qq --no-install-recommends git jq ca-certificates xfsprogs
 stage=kvm
 modprobe kvm_intel
 test -c /dev/kvm
@@ -29,15 +29,23 @@ for attempt in {1..30}; do
 done
 test -b "$disk"
 test -z "$(wipefs --noheadings --output TYPE "$disk")"
-mkfs.ext4 -q "$disk"
+mkfs.xfs -q -m reflink=1 "$disk"
 install -d -m 0755 /var/lib/paperplanes-sandboxes
-mount "$disk" /var/lib/paperplanes-sandboxes
+mount -t xfs "$disk" /var/lib/paperplanes-sandboxes
+test "$(findmnt -n -o FSTYPE --mountpoint /var/lib/paperplanes-sandboxes)" = xfs
+xfs_info /var/lib/paperplanes-sandboxes | grep -Eq '(^|[[:space:]])reflink=1([[:space:]]|$)'
 
 stage=source
 git init -q "$work/runtime"
 git -C "$work/runtime" remote add origin https://github.com/Lasdw6/Paperplanes.git
 timeout 90 git -C "$work/runtime" fetch -q --depth=1 origin "refs/tags/$RUNTIME_TAG"
 test "$(git -C "$work/runtime" rev-parse 'FETCH_HEAD^{commit}')" = "$RUNTIME_COMMIT"
+if [[ "$TERRAFORM_MODULE_COMMIT" != "$RUNTIME_COMMIT" ]]; then
+  timeout 90 git -C "$work/runtime" fetch -q --depth=1 origin "$TERRAFORM_MODULE_COMMIT"
+  test "$(git -C "$work/runtime" rev-parse 'FETCH_HEAD^{commit}')" = "$TERRAFORM_MODULE_COMMIT"
+fi
+git -C "$work/runtime" show "$TERRAFORM_MODULE_COMMIT:deploy/terraform/aws/host/bootstrap.sh" >"$work/host-bootstrap.sh"
+grep -Fq 'mkfs.xfs -m reflink=1 "$disk"' "$work/host-bootstrap.sh"
 git -C "$work/runtime" checkout -q --detach "$RUNTIME_COMMIT"
 stage=profile
 install -d -m 0700 "$work/profiles"
