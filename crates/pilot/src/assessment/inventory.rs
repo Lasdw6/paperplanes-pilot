@@ -1,5 +1,6 @@
 use super::errors::{Issue, LocalIssue, RuntimeArea, RuntimeIssue};
-use super::{Errors, GIB, MIB, TOOL_BYTES, label, read, tool, tool_prefix};
+use super::names::{image_product, version, visible_image_name};
+use super::{Errors, GIB, MIB, TOOL_BYTES, read, tool, tool_prefix};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -162,8 +163,8 @@ pub(super) async fn collect(hide: bool, errors: &mut Errors) -> Inventory {
     let deadline = recheck_deadline.min(tokio::time::Instant::now() + Duration::from_secs(3));
     let _ = tokio::time::timeout_at(deadline, async {
         tokio::join!(
-            recheck_engine(DOCKER, &mut docker, &groups),
-            recheck_engine(PODMAN, &mut podman, &groups),
+            recheck_engine(RuntimeArea::Docker, DOCKER, &mut docker, &groups),
+            recheck_engine(RuntimeArea::Podman, PODMAN, &mut podman, &groups),
             recheck_containerd(&mut containerd, &groups),
         )
     })
@@ -358,14 +359,6 @@ fn needs_recheck(container: &Container, groups: &BTreeMap<String, PathBuf>) -> b
     needs_cgroup(&container.state) && cgroup_path(groups, &container.id).is_none()
 }
 
-fn rechecked_state(container: &mut Container, state: Option<&str>, partial: bool) {
-    if let Some(state) = state {
-        container.state = state.to_owned();
-    } else if !partial {
-        container.state = "STOPPED".to_owned();
-    }
-}
-
 pub(crate) fn machine_id() -> Option<String> {
     let data = read("/etc/machine-id", 128).ok()?;
     let content = data.strip_suffix('\n').unwrap_or(&data);
@@ -376,28 +369,6 @@ pub(crate) fn machine_id() -> Option<String> {
     .then(|| content.to_owned())
 }
 
-fn visible_image_name(name: &str) -> Option<String> {
-    if name.is_empty()
-        || name.len() > 256
-        || !name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/:-@[]".contains(&b))
-    {
-        return None;
-    }
-    // The colon before the tag can otherwise merge its first address
-    // component with a hexadecimal suffix on the repository name.
-    let reference = name.split('@').next()?;
-    if let Some((_, tag)) = reference
-        .rsplit('/')
-        .next()
-        .and_then(|leaf| leaf.split_once(':'))
-    {
-        label(tag)?;
-    }
-    label(name)
-}
-
 fn image_alias(name: &str, key: &str) -> String {
     let mut hash = Sha256::new();
     hash.update(b"paperplanes.image-label.v1\0");
@@ -405,30 +376,6 @@ fn image_alias(name: &str, key: &str) -> String {
     hash.update(b"\0");
     hash.update(name.as_bytes());
     format!("image-{}", hex::encode(&hash.finalize()[..12]))
-}
-
-fn image_product(image: &str) -> Option<(&'static str, Option<String>)> {
-    if image.len() > 256 {
-        return None;
-    }
-    let normalized = image.strip_prefix("docker.io/").unwrap_or(image);
-    let name = normalized.split('@').next()?;
-    let (repo, tag) = name
-        .rsplit_once(':')
-        .filter(|(_, tag)| !tag.contains('/'))
-        .unwrap_or((name, ""));
-    let kind = match repo {
-        "us-docker.pkg.dev/e2b-artifacts/embed/node-e2b"
-        | "us-docker.pkg.dev/e2b-artifacts/embed/tools"
-        | "us-docker.pkg.dev/e2b-artifacts/api/api"
-        | "us-docker.pkg.dev/e2b-artifacts/client-proxy/client-proxy" => "e2b",
-        "daytonaio/daytona-api" | "daytonaio/daytona-runner" | "daytonaio/daytona-proxy" => {
-            "daytona"
-        }
-        _ => return None,
-    };
-    let tag = (tag != "latest").then(|| label(tag)).flatten();
-    Some((kind, tag))
 }
 
 async fn socket_bytes(
@@ -531,8 +478,10 @@ fn reported_version(
     area: RuntimeArea,
     issues: &mut BTreeSet<Issue>,
 ) -> Option<String> {
-    let version = raw.and_then(|value| label(value.trim()));
-    if version.is_none() {
+    let version = raw
+        .and_then(|value| version(value.trim()))
+        .map(str::to_owned);
+    if raw.is_none_or(|value| value.trim().is_empty()) {
         issues.insert(area.issue(RuntimeIssue::VersionUnavailable));
     }
     version
@@ -812,6 +761,7 @@ async fn containerd() -> RuntimeResult {
 }
 
 async fn recheck_engine(
+    area: RuntimeArea,
     socket: &str,
     probe: &mut RuntimeProbe,
     groups: &BTreeMap<String, PathBuf>,
@@ -836,14 +786,7 @@ async fn recheck_engine(
         .iter()
         .map(|row| (row.id.as_str(), row.state.as_str()))
         .collect();
-    for row in list
-        .containers
-        .iter_mut()
-        .filter(|row| needs_recheck(row, groups))
-    {
-        let state = states.get(row.id.as_str()).copied();
-        rechecked_state(row, state, partial);
-    }
+    apply_recheck(list, area, None, &states, partial, groups);
 }
 
 async fn recheck_containerd(probe: &mut RuntimeProbe, groups: &BTreeMap<String, PathBuf>) {
@@ -868,13 +811,54 @@ async fn recheck_containerd(probe: &mut RuntimeProbe, groups: &BTreeMap<String, 
         if unknown {
             record_unknown_task(&mut list.partial, &mut list.issues);
         }
-        for row in list.containers.iter_mut().filter(|row| {
-            row.namespace.as_deref() == Some(namespace.as_str()) && needs_recheck(row, groups)
-        }) {
-            let state = tasks.get(row.id.as_str()).copied();
-            rechecked_state(row, state, truncated);
-        }
+        apply_recheck(
+            list,
+            RuntimeArea::Containerd,
+            Some(&namespace),
+            &tasks,
+            truncated,
+            groups,
+        );
     }
+}
+
+fn apply_recheck(
+    list: &mut RuntimeList,
+    area: RuntimeArea,
+    namespace: Option<&str>,
+    states: &BTreeMap<&str, &str>,
+    truncated: bool,
+    groups: &BTreeMap<String, PathBuf>,
+) {
+    let in_scope = |row: &Container| row.namespace.as_deref() == namespace;
+    let known: BTreeSet<_> = list
+        .containers
+        .iter()
+        .filter(|row| in_scope(row))
+        .map(|row| row.id.as_str())
+        .collect();
+    if states
+        .iter()
+        .any(|(id, state)| running(state) && !known.contains(id))
+    {
+        list.partial = true;
+        list.issues
+            .insert(area.issue(RuntimeIssue::InventoryChanged));
+    }
+    list.containers.retain_mut(|row| {
+        if !in_scope(row) {
+            return true;
+        }
+        if let Some(state) = states.get(row.id.as_str()) {
+            if needs_recheck(row, groups) {
+                row.state = (*state).to_owned();
+            }
+            return true;
+        }
+        // A containerd task list sees live tasks but not installed,
+        // stopped containers. Preserve previously observed stopped rows.
+        truncated || (namespace.is_some() && !running(&row.state))
+    });
 }
 
 fn limited_namespaces(raw: &str) -> (Vec<&str>, bool) {
@@ -917,6 +901,11 @@ fn parse_ctr_rows<'a>(text: &'a str, unknown: &mut bool) -> io::Result<BTreeMap<
             Ok((id, state))
         })
         .collect()
+}
+
+fn package_version(raw: &str) -> Option<String> {
+    let version_text = raw.split_once(':').map_or(raw, |(_, version)| version);
+    version(version_text.split('-').next()?).map(str::to_owned)
 }
 
 fn packages(text: &str) -> BTreeMap<&str, &str> {
@@ -1021,7 +1010,7 @@ async fn local_evidence(seen: &mut Observed, errors: &mut Errors) {
                 if let Some(version) = records.get(package) {
                     let entry = seen.entry(kind).or_default();
                     entry.observe("package", true);
-                    entry.version = entry.version.take().or_else(|| label(version));
+                    entry.version = entry.version.take().or_else(|| package_version(version));
                 }
             }
         } else {
@@ -1245,8 +1234,8 @@ mod tests {
                 })
                 .collect(),
             images: vec![Image {
-                id: "example/sandbox:current".into(),
-                repo_tags: Some(vec!["example/sandbox:current".into()]),
+                id: "ubuntu:latest".into(),
+                repo_tags: Some(vec!["ubuntu:latest".into()]),
                 size: image_size,
             }],
             partial: false,
@@ -1324,7 +1313,7 @@ mod tests {
 
     #[test]
     fn restarting_container_does_not_require_cgroup() {
-        let mut docker = runtime(&[("workload", "example/sandbox:current")], None)
+        let mut docker = runtime(&[("workload", "ubuntu:latest")], None)
             .unwrap()
             .unwrap();
         docker.containers[0].state = "restarting".into();
@@ -1350,16 +1339,29 @@ mod tests {
 
     #[test]
     fn missing_cgroup_uses_one_fresh_container_state() {
-        let mut docker = runtime(&[("workload", "example/sandbox:current")], None)
+        let mut docker = runtime(&[("workload", "ubuntu:latest")], None)
             .unwrap()
             .unwrap();
         let groups = BTreeMap::new();
-        let row = &mut docker.containers[0];
-        assert!(needs_recheck(row, &groups));
-        rechecked_state(row, None, true);
-        assert!(needs_recheck(row, &groups));
-        rechecked_state(row, Some("exited"), false);
-        assert!(!needs_recheck(row, &groups));
+        assert!(needs_recheck(&docker.containers[0], &groups));
+        apply_recheck(
+            &mut docker,
+            RuntimeArea::Docker,
+            None,
+            &BTreeMap::new(),
+            true,
+            &groups,
+        );
+        assert!(needs_recheck(&docker.containers[0], &groups));
+        apply_recheck(
+            &mut docker,
+            RuntimeArea::Docker,
+            None,
+            &BTreeMap::from([("workload", "exited")]),
+            false,
+            &groups,
+        );
+        assert!(!needs_recheck(&docker.containers[0], &groups));
         let mut errors = Errors::default();
         let inventory = assemble_inventory(
             Observed::new(),
@@ -1376,6 +1378,54 @@ mod tests {
         assert_eq!(inventory.existing[0]["running"], 0);
         assert_eq!(inventory.existing[0]["stopped"], 1);
         assert!(errors.0.is_empty());
+    }
+
+    #[test]
+    fn recheck_marks_a_new_active_id_as_partial() {
+        for (area, namespace, state) in [
+            (RuntimeArea::Docker, None, "running"),
+            (RuntimeArea::Containerd, Some("fixture"), "CREATED"),
+        ] {
+            let mut list = runtime(&[("old", "ubuntu")], None).unwrap().unwrap();
+            list.containers[0].namespace = namespace.map(str::to_owned);
+            apply_recheck(
+                &mut list,
+                area,
+                namespace,
+                &BTreeMap::from([("old", state), ("new", state)]),
+                false,
+                &BTreeMap::new(),
+            );
+            assert!(list.partial);
+            assert_eq!(
+                list.issues,
+                BTreeSet::from([area.issue(RuntimeIssue::InventoryChanged)])
+            );
+        }
+    }
+
+    #[test]
+    fn recheck_drops_vanished_active_ids_and_preserves_installed_stopped_tasks() {
+        for (area, namespace) in [
+            (RuntimeArea::Docker, None),
+            (RuntimeArea::Containerd, Some("fixture")),
+        ] {
+            let mut list = runtime(&[("vanished", "ubuntu"), ("installed", "ubuntu")], None)
+                .unwrap()
+                .unwrap();
+            for row in &mut list.containers {
+                row.namespace = namespace.map(str::to_owned);
+            }
+            list.containers[1].state = "STOPPED".to_owned();
+            let states = if namespace.is_some() {
+                BTreeMap::new()
+            } else {
+                BTreeMap::from([("installed", "exited")])
+            };
+            apply_recheck(&mut list, area, namespace, &states, false, &BTreeMap::new());
+            assert_eq!(list.containers.len(), 1);
+            assert_eq!(list.containers[0].id, "installed");
+        }
     }
 
     #[tokio::test]
@@ -1459,7 +1509,7 @@ mod tests {
                 "workload",
                 "us-docker.pkg.dev/e2b-artifacts/embed/node-e2b:latest",
             )][..],
-            &[("workload", "example/sandbox:current")][..],
+            &[("workload", "ubuntu:latest")][..],
         ] {
             let inventory = assemble_inventory(
                 seen.clone(),
@@ -1536,10 +1586,7 @@ mod tests {
         fs::write(cgroup.path().join("memory.max"), "invalid\n").unwrap();
         let groups = BTreeMap::from([("workload".into(), cgroup.path().to_path_buf())]);
         let mut list = runtime(
-            &[
-                ("workload", "example/sandbox:current"),
-                ("missing", "example/sandbox:current"),
-            ],
+            &[("workload", "ubuntu:latest"), ("missing", "ubuntu:latest")],
             None,
         )
         .unwrap()
@@ -1648,7 +1695,7 @@ mod tests {
         read_key: impl Fn() -> Option<String>,
         errors: &mut Errors,
     ) -> Inventory {
-        let mut docker = runtime(&[("workload", "example/sandbox:current")], Some(2 * MIB))
+        let mut docker = runtime(&[("workload", "ubuntu:latest")], Some(2 * MIB))
             .unwrap()
             .unwrap();
         docker.containers[0].state = "exited".into();
@@ -1706,21 +1753,20 @@ mod tests {
     #[test]
     fn normal_image_name_does_not_need_the_alias_key() {
         let mut errors = Errors::default();
-        let literal = "image-0123456789abcdef01234567";
         let inventory = inventory_with_image_names(
-            &["example/image:stable", literal],
+            &["ubuntu:stable", "docker.io/library/nginx"],
             false,
             || panic!("safe names should not read the key"),
             &mut errors,
         );
-        assert_eq!(inventory.images[0]["name"], "example/image:stable");
-        assert_eq!(inventory.images[1]["name"], literal);
+        assert_eq!(inventory.images[0]["name"], "ubuntu:stable");
+        assert_eq!(inventory.images[1]["name"], "docker.io/library/nginx");
         assert!(errors.0.is_empty());
     }
 
     #[test]
     fn missing_alias_key_omits_only_rows_that_require_aliases() {
-        let names = ["example/image:stable", "example/image:192.0.2.10"];
+        let names = ["ubuntu:stable", "private.invalid/image:192.0.2.10"];
         for hide in [false, true] {
             let mut errors = Errors::default();
             let inventory = inventory_with_image_names(&names, hide, || None, &mut errors);

@@ -346,6 +346,11 @@ impl Config {
 
 impl Policy {
     fn validate_settings(&self) -> Result<(), ConfigError> {
+        if self.allowed_ops.contains(&Op::HostAssess) {
+            return Err(ConfigError::Invalid(
+                "pilot.host.assess requires read-only assessment mode",
+            ));
+        }
         if !(1..=60_000).contains(&self.requests_per_minute) {
             return Err(ConfigError::Invalid(
                 "requests_per_minute must be 1 through 60000",
@@ -778,6 +783,23 @@ impl Guard {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn normal_config_rejects_assessment_operation() {
+        let mut config: super::Config =
+            toml::from_str(include_str!("../../../examples/pilot.toml")).unwrap();
+        assert!(config.validate().is_ok());
+        config
+            .policy
+            .allowed_ops
+            .insert(pilot_proto::Op::HostAssess);
+        assert!(matches!(
+            config.validate(),
+            Err(super::ConfigError::Invalid(
+                "pilot.host.assess requires read-only assessment mode",
+            ))
+        ));
+    }
+
     use super::*;
 
     #[test]

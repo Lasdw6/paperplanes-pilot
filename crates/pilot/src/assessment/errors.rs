@@ -77,6 +77,7 @@ wire_values!(RuntimeIssue, &'static str, {
     ContainerListTruncated => "container_list_truncated",
     ImageListUnavailable => "image_list_unavailable",
     ImageListTruncated => "image_list_truncated",
+    InventoryChanged => "inventory_changed_during_read",
     ContainerCgroupUnavailable => "container_cgroup_unavailable",
     CpuLimitUnavailable => "cpu_limit_unavailable",
     MemoryLimitUnavailable => "memory_limit_unavailable",

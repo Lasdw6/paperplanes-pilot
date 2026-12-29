@@ -1,5 +1,6 @@
 use super::errors::{LocalIssue, ReadArea};
-use super::{Errors, GIB, MIB, hostname, label, read, tool};
+use super::names::version;
+use super::{Errors, GIB, MIB, hostname, read, tool};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -32,16 +33,17 @@ pub(super) async fn system(errors: &mut Errors) -> Value {
         errors.add(LocalIssue::VirtualizationUnknown);
     }
     json!({
-        "hostname": errors.fact(ReadArea::System, hostname()),
-        "os_id": errors.fact(ReadArea::System, os.get("ID").and_then(|value| label(value))),
-        "os_version": errors.fact(ReadArea::System, os.get("VERSION_ID").and_then(|value| label(value))),
-        "kernel": errors.fact(ReadArea::System, read("/proc/sys/kernel/osrelease", 4096).ok().and_then(|data| label(data.trim_end()))),
+        "hostname": hostname(),
+        "os_id": errors.fact(ReadArea::System, os.get("ID")).map(|id| os_id(id)),
+        "os_version": errors.fact(ReadArea::System, os.get("VERSION_ID")).and_then(|raw| version(raw)),
+        "kernel": errors.read(ReadArea::System, read("/proc/sys/kernel/osrelease", 4096))
+            .as_deref().and_then(kernel_version),
         "arch": std::env::consts::ARCH,
         "systemd": errors.read(ReadArea::System, read("/proc/1/comm", 256)).map(|data| data == "systemd\n"),
         "cgroup_v2": cgroup_v2(errors),
         "virtualized": virtualized,
-        "vendor": dmi("sys_vendor", errors),
-        "product": dmi("product_name", errors),
+        "vendor": dmi("sys_vendor", &["Amazon EC2", "Dell Inc.", "Google", "Lenovo", "Microsoft Corporation", "QEMU", "Supermicro", "VMware, Inc."], errors),
+        "product": dmi("product_name", &["Virtual Machine", "VirtualBox", "VMware Virtual Platform", "Standard PC (Q35 + ICH9, 2009)"], errors),
     })
 }
 
@@ -59,13 +61,47 @@ fn os_release(contents: &str) -> BTreeMap<&str, &str> {
         .collect()
 }
 
-fn dmi(name: &str, errors: &mut Errors) -> Option<String> {
+fn os_id(input: &str) -> &'static str {
+    let systems = [
+        "almalinux",
+        "alpine",
+        "amzn",
+        "arch",
+        "centos",
+        "debian",
+        "fedora",
+        "linuxmint",
+        "opensuse-leap",
+        "rhel",
+        "rocky",
+        "sles",
+        "ubuntu",
+    ];
+    approved(input, &systems, "other")
+}
+
+fn kernel_version(raw: &str) -> Option<&str> {
+    version(raw.trim().split('-').next()?)
+}
+
+fn approved<'a>(input: &str, values: &[&'a str], fallback: &'a str) -> &'a str {
+    values
+        .iter()
+        .copied()
+        .find(|value| *value == input)
+        .unwrap_or(fallback)
+}
+
+fn dmi<'a>(name: &str, approved_values: &[&'a str], errors: &mut Errors) -> Option<&'a str> {
     match read(Path::new("/sys/class/dmi/id").join(name), 4096) {
-        Ok(value) => errors.fact(ReadArea::System, label(value.trim_end_matches('\n'))),
+        Ok(value) => Some(approved(value.trim(), approved_values, "other")),
         Err(error) if error.kind() == io::ErrorKind::NotFound && !cfg!(target_arch = "x86_64") => {
-            Some("none".to_owned())
+            Some("none")
         }
-        Err(error) => errors.read(ReadArea::System, Err(error)),
+        Err(error) => {
+            errors.add(ReadArea::System.io_issue(&error));
+            None
+        }
     }
 }
 
@@ -134,8 +170,8 @@ pub(super) fn cpu(errors: &mut Errors) -> Value {
 
 #[derive(Default)]
 struct CpuInfo {
-    model: Option<String>,
-    vendor: Option<String>,
+    model: Option<&'static str>,
+    vendor: Option<&'static str>,
     cores: BTreeSet<(u32, u32)>,
     logical: usize,
     virtualization: Option<&'static str>,
@@ -162,12 +198,33 @@ fn cpuinfo(raw: &str) -> CpuInfo {
             continue;
         };
         info.logical += 1;
-        info.model = info
-            .model
-            .or_else(|| fields.get("model name").and_then(|v| label(v)));
-        info.vendor = info
-            .vendor
-            .or_else(|| fields.get("vendor_id").and_then(|v| label(v)));
+        info.model = info.model.or_else(|| {
+            fields.get("model name").map(|value| {
+                const FAMILIES: &[&str] = &[
+                    "Intel(R) Xeon(R)",
+                    "Intel(R) Core(TM)",
+                    "AMD EPYC",
+                    "AMD Ryzen",
+                    "ARM",
+                    "Ampere",
+                    "Apple",
+                ];
+                FAMILIES
+                    .iter()
+                    .copied()
+                    .find(|family| value.starts_with(family))
+                    .unwrap_or("other")
+            })
+        });
+        info.vendor = info.vendor.or_else(|| {
+            fields.get("vendor_id").map(|value| {
+                approved(
+                    value,
+                    &["GenuineIntel", "AuthenticAMD", "ARM", "Apple"],
+                    "other",
+                )
+            })
+        });
         let socket = fields.get("physical id").and_then(|v| v.parse().ok());
         let core = fields.get("core id").and_then(|v| v.parse().ok());
         if let Some(pair) = socket.zip(core) {
@@ -464,7 +521,28 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
                 fit = "partition";
                 available = available.max(size / MIB);
             }
-            let filesystem = fs.map_or_else(|| Some("none".to_owned()), label);
+            let filesystem = fs.map_or("none", |fs| {
+                approved(
+                    fs,
+                    &[
+                        "btrfs",
+                        "crypto_LUKS",
+                        "exfat",
+                        "ext2",
+                        "ext3",
+                        "ext4",
+                        "f2fs",
+                        "linux_raid_member",
+                        "LVM2_member",
+                        "ntfs",
+                        "swap",
+                        "vfat",
+                        "xfs",
+                        "zfs_member",
+                    ],
+                    "other",
+                )
+            });
             let used_gib = if mounted(part) && !part_swap {
                 errors.fact(ReadArea::Disk, part.fsused.map(to_gib))
             } else {
@@ -473,7 +551,7 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
             partitions.push(json!({
                 "id":device_label(&part.kname),
                 "size_gib":errors.fact(ReadArea::Disk, part.size.map(to_gib)),
-                "filesystem":errors.fact(ReadArea::Disk, filesystem),
+                "filesystem":filesystem,
                 "mounted_at_kind":mount_kind(part),
                 "used_gib":used_gib,
                 "layers":part_layers,
@@ -519,18 +597,19 @@ pub(super) async fn disks(errors: &mut Errors) -> (Vec<Value>, Option<u64>) {
             _ => "device_unverified",
         };
         report.push(json!({
-            "id": disk_id, "model": label_opt(block.model.as_deref()),
+            "id": disk_id, "model": block.model.as_deref().map_or("none", |model| approved(model, &[
+                "Amazon Elastic Block Store", "Amazon EC2 NVMe Instance Storage", "QEMU HARDDISK",
+                "Virtual Disk", "VBOX HARDDISK", "VMware Virtual disk",
+            ], "other")),
             "size_gib":errors.fact(ReadArea::Disk, block.size.map(to_gib)),
             "rotational":errors.fact(ReadArea::Disk, block.rota),
-            "transport":label_opt(block.tran.as_deref()),
+            "transport":block.tran.as_deref().map_or("none", |transport| approved(transport, &[
+                "ata", "fc", "iscsi", "nvme", "sas", "sata", "scsi", "usb", "virtio",
+            ], "other")),
             "role":roles, "partitions":partitions, "fit":fit, "reason":reason,
         }));
     }
     (report, best)
-}
-
-fn label_opt(value: Option<&str>) -> Option<String> {
-    value.map_or_else(|| Some("none".to_owned()), label)
 }
 
 fn to_gib(bytes: u64) -> f64 {
@@ -1036,13 +1115,6 @@ mod tests {
         assert_eq!(interface_label(&a).as_deref(), Some("interface-3"));
         assert_eq!(interface_label(&a), interface_label(&b));
         assert!(interface_label(&json!({"ifname":"eth0","ifindex":0})).is_none());
-        for value in [
-            "enx001122334455",
-            "test-wlx005566778899.example",
-            "example/enx001122334455:tool",
-        ] {
-            assert!(label(value).is_none(), "{value}");
-        }
     }
 
     #[test]
@@ -1181,6 +1253,21 @@ mod tests {
             root.path(),
             &mut Errors::default()
         ));
+    }
+
+    #[test]
+    fn wire_metadata_uses_fixed_hardware_labels_and_numeric_versions() {
+        let token = "private-token-with-host-10-20-30-40";
+        let info = cpuinfo(&format!(
+            "processor: 0\nmodel name: Intel(R) Xeon(R) {token}\nvendor_id: {token}\n"
+        ));
+        assert_eq!(info.model, Some("Intel(R) Xeon(R)"));
+        assert_eq!(info.vendor, Some("other"));
+        assert_eq!(os_id(token), "other");
+        assert_eq!(os_id("ubuntu"), "ubuntu");
+        assert_eq!(kernel_version(&format!("6.8.0-{token}")), Some("6.8.0"));
+        assert_eq!(kernel_version(token), None);
+        assert_eq!(approved(token, &["xfs", "ext4"], "other"), "other");
     }
 
     #[test]

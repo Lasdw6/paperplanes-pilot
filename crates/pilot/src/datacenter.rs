@@ -317,14 +317,13 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
         .await
         .map_err(|_| Error::Message("Local assessment timed out."))?;
         let report = unprivileged_probe(local, &options.console, ca.as_deref()).await?;
-        let hostname = assessment::hostname()
-            .ok_or(Error::Message("Set a readable hostname before connecting."))?;
+        let hostname = assessment::hostname();
         let machine_key = assessment::machine_id().as_deref().map(machine_key);
         let value: Value = serde_json::from_str(report.get()).map_err(|_| invalid())?;
         assessment::print(&value);
         println!("Paperplanes can repeat this same check until you disconnect.");
         println!(
-            "The claim sends the pairing code, this host name ({hostname}), the Pilot version ({VERSION}), a machine label if available, and a certificate request containing the public key."
+            "The claim sends the pairing code, this server label ({hostname}), the Pilot version ({VERSION}), a machine label if available, and a certificate request containing the public key."
         );
         println!("This is the assessment that will be sent.");
         println!("{}", report.get());

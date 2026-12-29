@@ -1,6 +1,7 @@
 mod errors;
 mod host;
 mod inventory;
+mod names;
 pub(crate) use inventory::machine_id;
 
 use errors::{Issue, LocalIssue, ReadArea, ReadIssue};
@@ -63,48 +64,6 @@ pub(super) fn read(path: impl AsRef<Path>, max: usize) -> io::Result<String> {
     String::from_utf8(bytes).map_err(io::Error::other)
 }
 
-pub(super) fn label(value: &str) -> Option<String> {
-    // Refuse control characters, terminal escapes, private network identifiers
-    // and strings that cannot be shown intact within the wire limit.
-    let value = value.trim_matches(' ');
-    if value.is_empty() || value.len() > 256 || !value.bytes().all(|b| (b' '..=b'~').contains(&b)) {
-        return None;
-    }
-    let has_v4 = value
-        .split(|c: char| !c.is_ascii_digit() && c != '.')
-        .any(|part| {
-            let octets: Vec<_> = part.trim_matches('.').split('.').collect();
-            octets
-                .windows(4)
-                .any(|candidate| candidate.iter().all(|octet| octet.parse::<u8>().is_ok()))
-        });
-    let private = has_v4
-        || value
-            .split(|c: char| !(c.is_ascii_hexdigit() || c == ':'))
-            .any(|part| {
-                part.parse::<std::net::Ipv6Addr>().is_ok() || {
-                    let parts: Vec<_> = part.split(':').collect();
-                    parts.len() == 6 && parts.iter().all(|p| p.len() == 2)
-                }
-            })
-        || value
-            .split(|c: char| !(c.is_ascii_hexdigit() || c == '-' || c == '.'))
-            .any(|part| {
-                let parts: Vec<_> = part.split('-').collect();
-                parts.len() == 6 && parts.iter().all(|p| p.len() == 2)
-            });
-    let embedded_mac = value
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| {
-            part.get(..3).is_some_and(|prefix| {
-                prefix.eq_ignore_ascii_case("enx") || prefix.eq_ignore_ascii_case("wlx")
-            }) && part
-                .get(3..15)
-                .is_some_and(|hex| hex.bytes().all(|b| b.is_ascii_hexdigit()))
-        });
-    (!(private || embedded_mac)).then(|| value.to_owned())
-}
-
 pub(super) async fn tool(path: &str, args: &[&str]) -> io::Result<(bool, Vec<u8>)> {
     let (ok, output, partial) = tool_prefix(path, args).await?;
     if partial {
@@ -143,11 +102,20 @@ pub(super) async fn tool_prefix(path: &str, args: &[&str]) -> io::Result<(bool, 
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
-pub(crate) fn hostname() -> Option<String> {
-    label(
-        read("/proc/sys/kernel/hostname", 1024)
-            .ok()?
-            .trim_end_matches('\n'),
+pub(crate) fn hostname() -> String {
+    host_label(machine_id().as_deref())
+}
+
+fn host_label(machine_id: Option<&str>) -> String {
+    use sha2::{Digest, Sha256};
+    machine_id.map_or_else(
+        || "server".to_owned(),
+        |id| {
+            let mut hash = Sha256::new();
+            hash.update(b"paperplanes.host-label.v1\0");
+            hash.update(id.as_bytes());
+            format!("host-{}", hex::encode(&hash.finalize()[..12]))
+        },
     )
 }
 
@@ -1021,18 +989,15 @@ mod tests {
     }
 
     #[test]
-    fn labels_reject_hostile_data() {
-        for input in [
-            "a\nb",
-            "\u{1b}[0m",
-            "registry.192.0.2.1",
-            "[2001:db8::1]:443",
-            "aa:bb:cc:dd:ee:ff",
-        ] {
-            assert_eq!(label(input), None, "{input:?}");
-        }
-        assert!(label(&"x".repeat(1024 * 1024)).is_none());
-        assert_eq!(label("ubuntu:24.04").as_deref(), Some("ubuntu:24.04"));
+    fn host_labels_use_only_stable_aliases() {
+        let id = "09b0f89ee18540d39fc47143e83a05b1";
+        let alias = host_label(Some(id));
+        assert!(alias.starts_with("host-"));
+        assert_eq!(alias.len(), 29);
+        assert!(!alias.contains(id));
+        assert_eq!(alias, host_label(Some(id)));
+        assert_ne!(alias, host_label(Some("1c324154b66d480ab6e5522e53f7bfa1")));
+        assert_eq!(host_label(None), "server");
     }
 
     #[tokio::test]
