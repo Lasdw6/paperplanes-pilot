@@ -281,9 +281,14 @@ def qualify(args, aws, capacity, cost, attempt, guest_log):
                 failure = f"{run} launch failed with {result['StackStatus']} {reason}".rstrip()
                 if args.purchase == "spot" and re.search(
                     r"InsufficientInstanceCapacity|UnfulfillableCapacity|SpotMaxPriceTooLow|"
-                    r"not enough (?:Spot|capacity)|no Spot capacity|insufficient (?:Spot|capacity)",
+                    r"not enough (?:Spot|capacity)|no Spot capacity|insufficient (?:Spot|capacity)|"
+                    r"do not have sufficient [\w. -]+ capacity",
                     reason, re.IGNORECASE,
                 ):
+                    attempt["instance_never_launched"] = not any(
+                        re.fullmatch(r"i-[a-f0-9]+", row.get("PhysicalResourceId", ""))
+                        for row in events if row["LogicalResourceId"] == "Instance"
+                    )
                     raise SpotUnavailable(failure)
                 raise RuntimeError(failure)
             instance = next(row["OutputValue"] for row in result["Outputs"] if row["OutputKey"] == "Instance")
@@ -339,7 +344,7 @@ def launch_options(args, aws):
     return [("spot", zone) for zone in zones] + [("on-demand", zones[0])]
 
 
-def run_candidate(args, aws, evidence_path, capacity, cost, reserve, stop):
+def run_candidate(args, aws, evidence_path, capacity, cost, reserve, refund, stop):
     with evidence_path.open("x", encoding="utf-8") as report:
         attempts = []
         try:
@@ -356,6 +361,12 @@ def run_candidate(args, aws, evidence_path, capacity, cost, reserve, stop):
                     evidence = qualify(args, aws, capacity, cost, attempt, guest_log)
                 except SpotUnavailable as error:
                     attempt["failed"] = str(error)
+                    if attempt.get("instance_never_launched"):
+                        # These stacks use VPC networking without any billed
+                        # resources until EC2 allocates the instance and EBS.
+                        assert attempt["cleanup_inventory"]
+                        attempt["maximum_estimated_usd"] = "0"
+                        refund(cost)
                     if not args.sweep:
                         raise
                     continue
@@ -453,11 +464,16 @@ def main():
                 remaining -= cost
                 return True
 
+        def refund(cost):
+            nonlocal remaining
+            with budget_lock:
+                remaining += cost
+
         def run(kind):
             candidate = copy(args)
             candidate.instance_type = kind
             destination = args.evidence / (kind + ".json") if args.sweep else args.evidence
-            return run_candidate(candidate, aws, destination, CATALOG[kind], costs[kind], reserve, stop)
+            return run_candidate(candidate, aws, destination, CATALOG[kind], costs[kind], reserve, refund, stop)
 
         print(f"Primary attempts maximum estimate USD {minimum_budget}; at most {parallel} hosts", flush=True)
         with ThreadPoolExecutor(max_workers=parallel) as workers:

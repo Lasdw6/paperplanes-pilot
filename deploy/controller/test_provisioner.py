@@ -1179,6 +1179,38 @@ class ProvisionerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing observations"):
             workload_result(serial.splitlines()[-1])
 
+    def test_capacity_sweep_tries_other_spot_zones_before_on_demand(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        from decimal import Decimal
+        from threading import Event
+
+        from capacity_acceptance import SpotUnavailable, run_candidate
+
+        attempts = [("spot", "us-east-2b"), ("spot", "us-east-2c"), ("on-demand", "us-east-2b")]
+        args = Namespace(sweep=True, zone="us-east-2b", purchase="spot", instance_type="r8i.4xlarge")
+        offers = {"InstanceTypeOfferings": [{"Location": zone} for zone in ("us-east-2b", "us-east-2c")]}
+        reserve, refund = Mock(return_value=True), Mock()
+        cost = Decimal("0.64")
+
+        def attempt(options, _aws, _capacity, _cost, receipt, _log):
+            self.assertEqual((options.purchase, options.zone), attempts.pop(0))
+            if options.purchase == "spot":
+                receipt.update(instance_never_launched=True, cleanup_inventory={"Reservations": 0})
+                raise SpotUnavailable("Spot unavailable")
+            return {"passed": True}
+
+        with tempfile.TemporaryDirectory() as folder, patch(
+            "capacity_acceptance.qualify", side_effect=attempt,
+        ), redirect_stdout(io.StringIO()):
+            report = Path(folder) / "qualification.json"
+            self.assertTrue(run_candidate(args, Mock(return_value=offers), report, {}, cost, reserve, refund, Event()))
+            self.assertEqual([row["maximum_estimated_usd"] for row in json.loads(report.read_text())["attempts"]],
+                             ["0", "0", "0.64"])
+        self.assertFalse(attempts)
+        self.assertEqual(reserve.call_args_list, [call(cost), call(cost)])
+        self.assertEqual(refund.call_args_list, [call(cost), call(cost)])
+
     def test_capacity_cleanup_waits_for_the_tagged_spot_request_to_close(self):
         from capacity_acceptance import attest_cleanup
 

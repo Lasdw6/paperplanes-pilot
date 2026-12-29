@@ -517,6 +517,12 @@ an overlay for the last reviewed release pins. Its Pilot archive fields are
 filled after publishing the archive. Use its verified public byte count and
 SHA-256, and set the Terraform module commit to the pinned runtime tag commit.
 
+For the alpha.27 Ohio qualification, copy the `qualified` array from the
+[AWS receipts](runtime-capacity.alpha27-ohio.json) into
+`runtime_capacity_acceptance` in the release pins. Use the instance types
+listed in the overlay and the Ohio AMI from those receipts. The diagnostic
+and failed attempts are retained for review.
+
 | Field | Source |
 | --- | --- |
 | `pilot_artifact.bytes` | Exact byte count of `pilot-linux-x86_64.tar.gz` in the selected Pilot release |
