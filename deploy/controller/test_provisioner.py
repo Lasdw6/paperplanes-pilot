@@ -1170,6 +1170,15 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual((result["samples"], result["attempts"]), (22, 24))
         self.assertEqual((result["median_ms"], result["p95_ms"]), (1, 1))
 
+    def test_capacity_console_preserves_observations_across_serial_timestamps(self):
+        from capacity_acceptance import workload_result
+
+        serial = ('PAPERPLANES_CAPACITY_OBSERVATIONS warm_create [1[2026-12-29T17:49:15.184525]23.4]\n'
+                  'PAPERPLANES_CAPACITY_RESULT {"warm_create":{"samples":1}}')
+        self.assertEqual(workload_result(serial), {"warm_create": {"samples": 1, "observations_ms": [123.4]}})
+        with self.assertRaisesRegex(ValueError, "Missing observations"):
+            workload_result(serial.splitlines()[-1])
+
     def test_capacity_cleanup_waits_for_the_tagged_spot_request_to_close(self):
         from capacity_acceptance import attest_cleanup
 

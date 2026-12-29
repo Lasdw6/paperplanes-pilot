@@ -155,8 +155,12 @@ def run(limit, tokens, mode, module_commit):
     if mode == "sequential_and_burst":
         result["warm_create"] = benchmark(tokens, "agent", "warm_pool_adopt")
         result["cold_create"] = benchmark(tokens, "agent-cold", "firecracker_boot")
+        # Keep each payload short enough for the EC2 serial console.
+        for field in ("warm_create", "cold_create"):
+            observations = result[field].pop("observations_ms")
+            print(f"PAPERPLANES_CAPACITY_OBSERVATIONS {field} " + json.dumps(observations, separators=(",", ":")), flush=True)
     result.update(sandboxes_verified=limit, over_limit_refused=True)
-    print("PAPERPLANES_CAPACITY_RESULT " + json.dumps(result), flush=True)
+    print("PAPERPLANES_CAPACITY_RESULT " + json.dumps(result, separators=(",", ":")), flush=True)
 
 
 if __name__ == "__main__":

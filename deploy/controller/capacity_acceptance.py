@@ -204,6 +204,21 @@ def attest_cleanup(aws, run, stack):
     return {key: 0 for _, key, _ in operations}
 
 
+def workload_result(output):
+    # The Nitro serial stream can insert a timestamp in the middle of a line.
+    output = re.sub(r"\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+\]", "", output)
+    match = re.search(r"PAPERPLANES_CAPACITY_RESULT (\{[^\r\n]+\})", output)
+    if not match:
+        return None
+    result = json.loads(match[1])
+    for field, observations in re.findall(r"PAPERPLANES_CAPACITY_OBSERVATIONS (warm_create|cold_create) (\[[^\r\n]+\])", output):
+        result[field]["observations_ms"] = json.loads(observations)
+    for field in ("warm_create", "cold_create"):
+        if field in result and len(result[field].get("observations_ms", [])) != result[field]["samples"]:
+            raise ValueError(f"Missing observations for {field}")
+    return result
+
+
 def console_result(aws, instance, deadline, guest_log):
     while time.monotonic() < deadline:
         output = aws("ec2", "get-console-output", "--instance-id", instance, "--latest").get("Output", "")
@@ -211,9 +226,8 @@ def console_result(aws, instance, deadline, guest_log):
             output = b64decode(output).decode(errors="replace")
         if output:
             guest_log.write_text(output, encoding="utf-8")
-        match = re.search(r"PAPERPLANES_CAPACITY_RESULT (\{[^\r\n]+\})", output)
-        if match:
-            return json.loads(match[1])
+        if (result := workload_result(output)) is not None:
+            return result
         failure = re.search(r"PAPERPLANES_CAPACITY_FAILED ([a-z]+:[0-9]+)", output)
         if failure:
             errors = re.findall(r"(?:RuntimeError|UnexpectedStatus): ([^\r\n]{1,200})", output[:failure.start()])
