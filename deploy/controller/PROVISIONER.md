@@ -667,8 +667,9 @@ SecureString at `/paperplanes/acceptance/<run>/tls-key`. The controller's
 scoped HostRole reads the key through the guarded transport, and the runtime
 uses local name resolution inside its VPC. From an SSM session on that host,
 exercise sandbox create, exec, files and delete with the test CA. The private
-test template grants no Route 53 or ACM permissions. Public HTTPS and managed
-DNS are outside this run's scope.
+test runners have no Route 53 or ACM permissions. A plan-selected acceptance
+stack still owns its managed zone. The private runtime does not use that
+zone or publish a public address.
 
 Record timings from Connect to the first sandbox. Tag test resources
 `ppr.test=<run>`. The 12 On-Demand vCPU limit covers the staging `t3.small`,
@@ -689,11 +690,12 @@ settings from the release's hardware table. Older stacks continue using their
 stack-selected size and endpoint.
 
 The early template's `RuntimeSelectionMode` output is `plan`.
-`ManagedRuntimeZoneId` is `pending`. For a managed address Terraform creates
-the dedicated public hosted zone during the approved apply. The controller
-reports the actual zone ID and name servers in `fleet.capabilities.v1` so the
-Console can verify and delegate it while ACM validates the certificate. AWS
-STS tags scope the DNS permissions to the selected hostname and zone.
+`ManagedRuntimeZoneId` is the public hosted zone created by CloudFormation.
+The controller reports the zone ID and name servers in `fleet.capabilities.v1`
+so the Console can verify and delegate the managed address while the owner
+chooses a server. An approved own-domain plan uses its selected customer
+zone. CloudFormation owns the managed zone until stack teardown. AWS STS
+tags scope the runtime's record permissions to the selected hostname and zone.
 
 The [early-stack pins](release-pins.early-stack.example.json) contain reviewed
 AMI and instance availability metadata for Ohio, N. Virginia, Oregon and

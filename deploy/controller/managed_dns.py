@@ -11,9 +11,9 @@ MANAGED_PARENTS = ("run.paperplanes.sh", "test.run.paperplanes.sh")
 MANAGED_PARENT = MANAGED_PARENTS[0]
 
 
-def zone_report(host, zone_id=None):
+def zone_report(host):
     endpoint = host.deployment["endpoint"]
-    zone_id = zone_id or endpoint["public_zone_id"]
+    zone_id = endpoint["public_zone_id"]
     result = host.aws("route53", "get-hosted-zone", "--id", zone_id)
     zone = result["HostedZone"]
     servers = {server.lower().rstrip(".") for server in result["DelegationSet"]["NameServers"]}

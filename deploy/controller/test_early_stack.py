@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 from aws_guard import GuardDenied
 from aws_transport import GuardedTransport
+from delete_provisioner import managed_dns_identity
 from early_stack import CAPACITY, REGIONS, CandidateError, active, enrollment_bytes, plan_candidate, scoped, select
 from fleet_diagnostics import account_types
 from fleet_gate import deployment_for, write
@@ -40,7 +41,8 @@ class EarlyStackTests(unittest.TestCase):
         self.pins = pins()
         regional_capacity(self.pins, acceptance=True)
         self.config = {
-            "early_stack": {"hostname": "runtime.example.test", "types": self.pins["regional_capacity"][REGION]},
+            "early_stack": {"hostname": "runtime.example.test", "managed_zone_id": "ZSTACK123",
+                            "types": self.pins["regional_capacity"][REGION]},
             "aws_guard": {"instance_types": list(self.pins["instance_types"])},
             "stack_arn": "fixture",
             "profile_ref": "agent",
@@ -98,31 +100,33 @@ class EarlyStackTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "already bound"):
                 deployment_for(self.revision, approved)
 
-    def test_managed_zone_requires_approved_apply_and_exact_hostname(self):
+    def test_managed_zone_preexists_and_runtime_cannot_create_or_delete_it(self):
         selected = deployment_for(self.revision, self.config)["deployment"]
-        path = "/2013-04-01/hostedzone"
-        body = b"<CreateHostedZoneRequest><Name>runtime.example.test</Name><CallerReference>fixture</CallerReference></CreateHostedZoneRequest>"
+        self.assertEqual(selected["endpoint"]["public_zone_id"], "ZSTACK123")
+        path = "/2013-04-01/hostedzone/ZSTACK123"
         with tempfile.TemporaryDirectory() as directory:
-            runner = GuardedTransport(scoped(self.config, selected), Path(directory), "plan", "controller", "a" * 64)
+            unselected = self.config | {"deployment": self.config["deployment"] | {"endpoint": selected["endpoint"]}}
+            runner = GuardedTransport(unselected, Path(directory), "host", "controller", "a" * 64)
+            self.assertEqual(runner.dns_tags(), {"PprRuntimeHostname": "runtime.example.test", "PprRuntimeZone": "ZSTACK123"})
+            self.assertIsNone(runner.authorize_early_dns("GetHostedZone", path, b""))
+            runner = GuardedTransport(scoped(self.config, selected), Path(directory), "apply", "controller", "a" * 64)
             with self.assertRaises(GuardDenied):
-                runner.authorize_early_dns("CreateHostedZone", path, body)
-            runner.phase = "apply"
-            runner.launch_approval = {"plan_sha256": "b" * 64, "host_count": 1, "expires_at_ms": 9_999_999_999_999}
-            with self.assertRaises(GuardDenied):
-                runner.authorize_early_dns("CreateHostedZone", path, body.replace(b"runtime.example.test", b"foreign.example"))
-            runner.consume_mutation = Mock()
-            runner.read_control = Mock(side_effect=[
-                ({"id": None}, "initial"), ({"id": None, "hostname": "runtime.example.test", "caller_reference": "fixture"}, "pending"),
-            ])
-            runner.write_control = Mock()
-            reserve, record = runner.authorize_early_dns("CreateHostedZone", path, body)
-            reserve({})
-            record(201, b"<CreateHostedZoneResponse><HostedZone><Id>/hostedzone/Z1</Id><Name>runtime.example.test.</Name></HostedZone></CreateHostedZoneResponse>")
-            runner.write_control.assert_called_with("zone", {"hostname": "runtime.example.test", "caller_reference": "fixture", "id": "Z1"}, "pending")
+                runner.authorize_early_dns("CreateHostedZone", "/2013-04-01/hostedzone", b"")
             runner.phase = "teardown"
-            runner.read_control = Mock(return_value=({"hostname": "runtime.example.test", "id": "Z1"}, "created"))
-            with self.assertRaisesRegex(GuardDenied, "delegation clearance"):
-                runner.authorize_early_dns("DeleteHostedZone", path + "/Z1", b"")
+            with self.assertRaises(GuardDenied):
+                runner.authorize_early_dns("DeleteHostedZone", path, b"")
+
+    def test_own_domain_uses_its_zone_and_stack_cleanup_keeps_managed_identity(self):
+        byo = self.revision["endpoint"] | {"domain": "sandbox.customer.test", "publicZoneId": "ZCUSTOMER123"}
+        selected = deployment_for(self.revision | {"endpoint": byo}, self.config)["deployment"]["endpoint"]
+        self.assertEqual((selected["hostname"], selected["public_zone_id"]), ("sandbox.customer.test", "ZCUSTOMER123"))
+        self.assertNotIn("managed_public_zone", selected)
+        values = {"RuntimeHostname": "runtime.example.test", "SetupAttemptId": "attempt"}
+        outputs = values | {"RuntimeSelectionMode": "plan", "ManagedRuntimeZoneId": "ZSTACK123"}
+        tracked = {"ManagedRuntimeZone": ["AWS::Route53::HostedZone", "ZSTACK123"]}
+        self.assertEqual(managed_dns_identity(values, outputs, tracked, "attempt"), values["RuntimeHostname"])
+        with self.assertRaises(ValueError):
+            managed_dns_identity(values, outputs | {"ManagedRuntimeZoneId": "ZOTHER"}, tracked, "attempt")
 
     def test_catalog_uses_real_account_offerings_and_two_eligible_azs(self):
         aws = Mock(side_effect=[
@@ -142,8 +146,14 @@ class EarlyStackTests(unittest.TestCase):
             self.assertNotIn(key, rendered["Parameters"])
         self.assertIn("RuntimeVpcCidr", rendered["Parameters"])
         self.assertIn("RuntimeVpcCidr", rendered["Outputs"])
-        self.assertNotIn("ManagedRuntimeZone", rendered["Resources"])
-        self.assertEqual(rendered["Outputs"]["ManagedRuntimeZoneId"]["Value"], "pending")
+        zone = rendered["Resources"]["ManagedRuntimeZone"]
+        self.assertEqual(zone["Type"], "AWS::Route53::HostedZone")
+        self.assertNotIn("Condition", zone)
+        self.assertEqual(rendered["Outputs"]["ManagedRuntimeZoneId"], {"Value": {"Ref": "ManagedRuntimeZone"}})
+        policy_resources = [resource["Properties"]["PolicyDocument"] for resource in rendered["Resources"].values()
+                            if resource["Type"] == "AWS::IAM::ManagedPolicy"]
+        for action in ("route53:CreateHostedZone", "route53:DeleteHostedZone", "route53:ChangeTagsForResource"):
+            self.assertNotIn(action, json.dumps(policy_resources))
         self.assertEqual(rendered["Outputs"]["RuntimeSelectionMode"]["Value"], "plan")
         for region in REGIONS:
             self.assertEqual(rendered["Mappings"]["RegionalInstanceTypes"][region]["Types"],

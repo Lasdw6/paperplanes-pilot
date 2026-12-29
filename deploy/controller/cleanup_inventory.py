@@ -546,10 +546,8 @@ def read_backend_version(path, key, state_key, records, identities):
             if (document["id"] is not None or not re.fullmatch(r"Z[A-Z0-9]{1,31}", document["existing_zone"])
                     or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", document["hostname"])):
                 raise ValueError("The hosted zone ledger contains an invalid customer zone.")
-        elif set(document) not in ({"id"}, {"id", "caller_reference", "hostname"}):
-            raise ValueError("The S3 hosted zone ledger contains an invalid reservation.")
-        if document["id"]:
-            identities.add(("aws_route53_zone", document["id"]))
+        elif document != {"id": None}:
+            raise ValueError("The S3 hosted zone ledger contains an invalid endpoint.")
     elif document["arn"]:
         identities.add(("aws_acm_certificate", document["arn"]))
     return document
@@ -604,8 +602,6 @@ def inspect_backend(call, bucket, account, name, page, identities, *, read_sessi
             errors.append("The controller has an unresolved EC2 launch reservation.")
         if record == "certificate" and "requesting" in document:
             errors.append("The controller has an unresolved ACM certificate request.")
-        if record == "zone" and document["id"] is None and "caller_reference" in document:
-            errors.append("The controller has an unresolved Route 53 hosted zone request.")
     if errors:
         raise ValueError(" ".join(sorted(set(errors))))
     return current, sha256(json.dumps(sorted(fingerprint)).encode()).hexdigest()

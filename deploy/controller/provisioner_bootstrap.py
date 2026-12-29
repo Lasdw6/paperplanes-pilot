@@ -155,12 +155,13 @@ def configure_installation(config, bundle, pins, aws_home):
     }
     private = pins.get("test_private_endpoint")
     if config.get("endpoint_mode") == "private" or early and private:
-        if not private or private["hostname"] != config["hostname"] or config.get("zone_id") or not config.get("gateway_ca"):
+        if (not private or private["hostname"] != config["hostname"] or (not early and config.get("zone_id"))
+                or not config.get("gateway_ca")):
             raise ValueError("private acceptance endpoint does not match the release bundle")
         deployment["endpoint"] = {"mode": "private", "hostname": config["hostname"], "certificate_mode": "customer-tls"}
     if "release_signing_keys" in pins and not pins["release_signing_keys"]:
         raise ValueError("guided setup requires release signing keys")
-    managed_dns = config.get("endpoint_mode") == "managed" and not early
+    managed_dns = (early and not private) or config.get("endpoint_mode") == "managed"
     if managed_dns:
         deployment["endpoint"]["managed_public_zone"] = True
     if early:
@@ -183,7 +184,7 @@ def configure_installation(config, bundle, pins, aws_home):
                    "aws_account": config["aws_account"]}
         backup["cleanup_manager"] = True
     document = {
-        **({"early_stack": {"hostname": config["hostname"], "types": types,
+        **({"early_stack": {"hostname": config["hostname"], "managed_zone_id": config["zone_id"], "types": types,
                            "spot_ceiling": pins.get("regional_spot_ceiling", {}).get(region, {})}} if early else {}),
         **({"backup_cleanup": cleanup} if cleanup else {}),
         **({"release_signing_keys": pins["release_signing_keys"]} if "release_signing_keys" in pins else {}),

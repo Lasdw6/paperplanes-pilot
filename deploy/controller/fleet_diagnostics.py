@@ -16,7 +16,7 @@ from fleet_host import HOST_CONFIG, Host, VcpuQuotaExceeded, protected
 from managed_dns import check_delegation, zone_report
 from aws_guard import GuardDenied, remaining_request_time, request_deadline
 from aws_transport import AUTHORIZATION_CODES, aws_error_code
-from early_stack import CAPABILITY, DEFERRED_ZONE, CandidateError, active, scoped, select
+from early_stack import CAPABILITY, CandidateError, active, scoped, select
 
 
 TERRAFORM_VERSION = "1.14.3"
@@ -611,16 +611,12 @@ def checks(config, host_config, candidate=None, *, deadline=None):
     endpoint = config["deployment"].get("endpoint", {})
     def managed_zone():
         try:
-            selected = make_host()
-            if endpoint.get("public_zone_id") == DEFERRED_ZONE:
-                zone_id = selected.audit_guard.transport(selected.config["profile"]).dns_zone()
-                return zone_report(selected, zone_id) if zone_id else None
-            return zone_report(selected)
+            return zone_report(make_host())
         except (OSError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
             return None
 
     zone = None
-    if endpoint.get("managed_public_zone") and (endpoint.get("public_zone_id") != DEFERRED_ZONE or config.get("early_active")):
+    if endpoint.get("managed_public_zone"):
         zone = diagnostics_pool.submit(within_deadline, deadline, managed_zone)
         def delegation():
             report = zone.result(timeout=remaining_request_time())

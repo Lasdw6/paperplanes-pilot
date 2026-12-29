@@ -127,10 +127,7 @@ class Host:
             reviewed.pop('managed_guest_egress')
         if reviewed != self.deployment:
             raise ValueError('preflight does not match independently pinned deployment')
-        from early_stack import DEFERRED_ZONE
-
-        if (self.deployment["endpoint"].get("managed_public_zone")
-                and self.deployment["endpoint"].get("public_zone_id") != DEFERRED_ZONE):
+        if self.deployment["endpoint"].get("managed_public_zone"):
             check_delegation(zone_report(self), run)
         elif self.gate.get("early_stack") and self.deployment["endpoint"]["mode"] == "public":
             self.check_public_zone()
@@ -142,12 +139,8 @@ class Host:
             quota.result()
 
     def check_public_zone(self):
-        from early_stack import DEFERRED_ZONE
-
         endpoint = self.deployment["endpoint"]
         zone_id = endpoint["public_zone_id"]
-        if zone_id == DEFERRED_ZONE:
-            return
         result = self.aws("route53", "get-hosted-zone", "--id", zone_id)
         zone = result["HostedZone"]
         apex = zone["Name"].lower().rstrip(".")

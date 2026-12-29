@@ -48,7 +48,7 @@ OWNER = "local-owner-marker"
 AMI = "ami-aabcdef"
 INSTANCE_TYPE = "ppr-instance-type-marker"
 STACK = "ppr-controller-stack-marker"
-DNS_TAGS = ("PprRuntimeHostname", "PprRuntimeZone", "PprManagedDns")
+DNS_TAGS = ("PprRuntimeHostname", "PprRuntimeZone")
 EC2_READS = ["DescribeAddresses", "DescribeAddressesAttribute", "DescribeAvailabilityZones",
              "DescribeImages", "DescribeInstances",
              "DescribeInstanceAttribute", "DescribeInstanceCreditSpecifications", "DescribeInstanceStatus",
@@ -285,36 +285,6 @@ def with_private_test_endpoint(module_tar, run):
 def with_public_readiness(module_tar):
     marker = b"    location /data/v1/ {\n"
     return replace_module_files(module_tar, {"host/enroll.sh": [(marker, READINESS_LOCATION + marker)]})
-
-
-def with_deferred_public_zone(module_tar):
-    from early_stack import DEFERRED_ZONE
-
-    marker = b'data "external" "managed_public_zone" {'
-    zone = f'''locals {{
-  create_public_zone = local.public && var.deployment.endpoint.managed_public_zone && var.deployment.endpoint.public_zone_id == "{DEFERRED_ZONE}"
-  public_zone_id = local.create_public_zone ? aws_route53_zone.approved[0].zone_id : var.deployment.endpoint.public_zone_id
-}}
-
-resource "aws_route53_zone" "approved" {{
-  count = local.create_public_zone ? 1 : 0
-  name  = local.hostname
-  tags  = local.tags
-}}
-
-'''.encode()
-    changes = [(marker, zone + marker),
-        (b'count   = var.deployment.endpoint.managed_public_zone ? 1 : 0',
-         b'count   = var.deployment.endpoint.managed_public_zone && !local.create_public_zone ? 1 : 0'),
-        (b'condition = !var.deployment.endpoint.managed_public_zone ? true : (',
-         b'condition = !var.deployment.endpoint.managed_public_zone || local.create_public_zone ? true : (')]
-    for name in (b'validation', b'public'):
-        before = b'resource "aws_route53_record" "' + name + b'" {\n  count   = local.public ? 1 : 0\n  zone_id = '
-        changes.append((before + b'var.deployment.endpoint.public_zone_id', before + b'local.public_zone_id'))
-    return replace_module_files(module_tar, {
-        "endpoint.tf": changes,
-        "outputs.tf": [(b'local.public ? var.deployment.endpoint.public_zone_id :', b'local.public ? local.public_zone_id :')],
-    })
 
 
 def replace_module_files(module_tar, changes):
@@ -570,12 +540,6 @@ def role_policies(runtime_policies, pins):
         linked_roles.append(("elasticloadbalancing.amazonaws.com", "AWSServiceRoleForElasticLoadBalancing"))
     if deployment["purchase"] == "spot" or early:
         linked_roles.append(("spot.amazonaws.com", "AWSServiceRoleForEC2Spot"))
-    if early and not private:
-        zone_arn = f"arn:aws:route53:::hostedzone/{ZONE}"
-        managed = {"StringEquals": {"aws:PrincipalTag/PprManagedDns": "approved"}}
-        apply += [allow("route53:CreateHostedZone", "*", managed | {"Null": {"route53:VPCs": "true"}}),
-                  allow("route53:ChangeTagsForResource", zone_arn, managed)]
-        teardown.append(allow("route53:DeleteHostedZone", zone_arn, managed))
     for service, role_name in linked_roles:
         apply.append(allow("iam:CreateServiceLinkedRole", f"arn:aws:iam::{ACCOUNT}:role/aws-service-role/{service}/{role_name}",
                            {"StringEquals": {"iam:AWSServiceName": service}}))
@@ -961,9 +925,10 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     }
     if early:
         config["selection_mode"] = "plan"
-        for key in ("zone_id", "zones", "endpoint_mode", "instance_type", "virtualization"):
+        for key in ("zones", "endpoint_mode", "instance_type", "virtualization"):
             del config[key]
-        del substitutions["RuntimePublicZoneId"], substitutions["RuntimeVirtualization"]
+        substitutions["RuntimePublicZoneId"] = ref("ManagedRuntimeZone")
+        del substitutions["RuntimeVirtualization"]
     if pins.get("sandbox_backups") is True:
         attach_backups(result, config, substitutions, cleanup_enabled="backup_cleanup_binary_sha256" in pins,
                        cleanup_runtime_tag=pins["deployment"].get("runtime", {}).get("tag"))
@@ -1014,7 +979,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             result["Parameters"]["RuntimeHostname"]["AllowedValues"] = [private["hostname"]]
         for name in ("RuntimeInstanceType", "RuntimeZones", "RuntimeEndpointMode", "PublicZoneId"):
             del result["Parameters"][name]
-        del result["Rules"]["Endpoint"], result["Conditions"]["ManagedDns"], resources["ManagedRuntimeZone"]
+        del result["Rules"]["Endpoint"], result["Conditions"]["ManagedDns"], resources["ManagedRuntimeZone"]["Condition"]
         if not result["Conditions"]:
             del result["Conditions"]
         del result["Mappings"]["RuntimeTypes"]
@@ -1022,7 +987,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         result["Mappings"]["RegionalInstanceTypes"] = {region: {"Types": sorted(types)} for region, types in regions.items()}
         for output in {"RuntimeInstanceType", *CAPACITY_FIELDS}:
             result["Outputs"].pop(output, None)
-        result["Outputs"].update(RuntimeSelectionMode={"Value": "plan"}, ManagedRuntimeZoneId={"Value": "pending"})
+        result["Outputs"].update(RuntimeSelectionMode={"Value": "plan"}, ManagedRuntimeZoneId={"Value": ref("ManagedRuntimeZone")})
     elif private:
         result["Parameters"]["RuntimeHostname"] = {"Type": "String", "AllowedValues": [private["hostname"]]}
         result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "private", "AllowedValues": ["private"]}
@@ -1177,8 +1142,6 @@ def main():
         module = with_private_test_endpoint(module, args.test_run)
     else:
         module = with_public_readiness(module)
-        if pins.get("early_stack") is True:
-            module = with_deferred_public_zone(module)
     policies = role_policies(runtime_policies, pins)
     backups = pins.get("sandbox_backups") is True
     if backups:

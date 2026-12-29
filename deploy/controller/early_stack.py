@@ -6,7 +6,6 @@ import re
 CAPABILITY = "fleet.size-in-plan.v1"
 REGIONS = ("us-east-2", "us-east-1", "us-west-2", "eu-west-1")
 CAPACITY = ("max_sandboxes", "sandbox_volume_gib", "sandbox_volume_iops", "sandbox_volume_throughput")
-DEFERRED_ZONE = "ZPENDING"
 ACTIVE = "approved-deployment.json"
 
 
@@ -44,12 +43,14 @@ def select(config, candidate):
     if not isinstance(endpoint, dict) or set(endpoint) != {"mode", "hostname", "public_zone_id"}:
         raise ValueError("select an endpoint for the early stack")
     mode, domain, zone = (endpoint[key] for key in ("mode", "hostname", "public_zone_id"))
-    if mode == "managed" and domain == config["early_stack"]["hostname"] and zone is None:
+    managed_zone = config["early_stack"].get("managed_zone_id")
+    if (mode == "managed" and domain == config["early_stack"]["hostname"] and zone is None
+            and managed_zone and re.fullmatch(r"Z[A-Z0-9]{1,31}", managed_zone)):
         public = {"mode": "public", "hostname": domain, "certificate_mode": "acm-dns",
-                  "public_zone_id": DEFERRED_ZONE, "managed_public_zone": True}
+                  "public_zone_id": managed_zone, "managed_public_zone": True}
     elif (mode == "byo" and isinstance(domain, str) and len(domain) <= 64
           and re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", domain)
-          and isinstance(zone, str) and re.fullmatch(r"Z[A-Z0-9]{1,31}", zone) and zone != DEFERRED_ZONE):
+          and isinstance(zone, str) and re.fullmatch(r"Z[A-Z0-9]{1,31}", zone) and zone != managed_zone):
         public = {"mode": "public", "hostname": domain, "certificate_mode": "acm-dns", "public_zone_id": zone}
     elif config.get("test_runtime_key_parameter") and mode == "private" and domain == config["early_stack"]["hostname"] and zone is None:
         public = {"mode": "private", "hostname": domain, "certificate_mode": "customer-tls"}

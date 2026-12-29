@@ -1123,8 +1123,7 @@ class Gate:
         receipt = operation / "receipt.json"
         tfvars = operation / "deployment.tfvars.json"
         action = manifest["action"]
-        early_mode = getattr(self, "config", {}).get("early_stack")
-        early = early_mode and action == "apply"
+        early = getattr(self, "config", {}).get("early_stack") and action == "apply"
         if early:
             self.bind_early_plan(operation, manifest)
         if action == "apply":
@@ -1155,8 +1154,6 @@ class Gate:
                 state_version = self.state_version(env)
             if state_version != (manifest["state_lineage"], manifest["state_serial"]):
                 raise ValueError("state changed after the saved plan was prepared")
-            if action == "teardown" and early_mode:
-                self.verify_early_zone_clearance(env, manifest["expires_at_ms"] / 1000)
             if action == "apply" and self.config.get("bundled_module"):
                 env = self.approved_apply_environment(env, operation, exact)
             if action == "apply" and self.config.get("aws_guard"):
@@ -1216,40 +1213,6 @@ class Gate:
         if self.config.get("early_active") and approved != self.config["deployment"]:
             raise ValueError("this manager has already bound an approved deployment")
         self.config = scoped(self.config, approved)
-
-    def verify_early_zone_clearance(self, env, approval_expires):
-        from early_stack import DEFERRED_ZONE
-        from managed_dns import PARENT_CLEAR_MARGIN_SECONDS, PARENT_NS_TTL_SECONDS, assert_parent_delegation_removed
-
-        endpoint = self.config["deployment"]["endpoint"]
-        if endpoint.get("public_zone_id") != DEFERRED_ZONE:
-            return
-        zone = self.aws_transport(env).dns_zone()
-        if zone is None:
-            return
-        marker = self.private / "managed-zone-clearance.json"
-        hostname = endpoint["hostname"]
-        # Confirm current authoritative removal before starting the cache grace
-        # period. Retain the deadline across retries while the original zone exists.
-        try:
-            assert_parent_delegation_removed(hostname, run, 0)
-        except (ValueError, OSError, subprocess.SubprocessError):
-            marker.unlink(missing_ok=True)
-            raise
-        clearance = read(marker) if marker.is_file() else {}
-        if clearance.get("zone") != zone:
-            clearance = {"zone": zone, "deadline": time.time() + PARENT_NS_TTL_SECONDS + PARENT_CLEAR_MARGIN_SECONDS}
-            write(marker, clearance)
-        deadline = clearance["deadline"]
-        if deadline >= approval_expires:
-            raise ValueError("Managed DNS must remain clear until the delegation safety deadline. Renew the teardown approval.")
-        while time.time() < deadline:
-            time.sleep(min(5, max(0, deadline - time.time())))
-        try:
-            assert_parent_delegation_removed(hostname, run, deadline)
-        except (ValueError, OSError, subprocess.SubprocessError):
-            marker.unlink(missing_ok=True)
-            raise
 
     def finish_detached_address(self, env, receipt, manifest):
         """Recover an approved NAT address after the rest of Terraform destroy completed."""
@@ -1369,7 +1332,9 @@ class Gate:
                              "managed" if endpoint.get("managed_public_zone") else "byo")
             early = self.config.get("early_stack")
             if early:
-                if (outputs.get("RuntimeSelectionMode") != "plan" or outputs.get("ManagedRuntimeZoneId") != "pending"
+                managed_zone = outputs.get("ManagedRuntimeZoneId")
+                if (outputs.get("RuntimeSelectionMode") != "plan" or managed_zone != early["managed_zone_id"]
+                        or tracked.get("ManagedRuntimeZone") != ["AWS::Route53::HostedZone", managed_zone]
                         or hostname != early["hostname"] or mode is not None):
                     raise ValueError("CloudFormation could not verify plan-selected runtime settings.")
                 mode = expected_mode
@@ -1386,11 +1351,11 @@ class Gate:
                     or not tracked.get("ManagementVpc") or not tracked.get("ManagementSubnet")):
                 raise ValueError("CloudFormation could not verify the inventory scope for this deployment.")
             if early:
-                zone = endpoint.get("public_zone_id") if mode == "byo" else None
+                zone = endpoint.get("public_zone_id")
                 hostname = endpoint["hostname"]
             else:
                 zone = outputs.get("ManagedRuntimeZoneId") if mode == "managed" else parameters.get("PublicZoneId")
-            if not early and mode != "private" and (not zone or zone != endpoint["public_zone_id"] or (
+            if mode != "private" and (not zone or zone != endpoint["public_zone_id"] or (
                     mode == "managed" and tracked.get("ManagedRuntimeZone") != ["AWS::Route53::HostedZone", zone])):
                 raise ValueError("CloudFormation could not verify the runtime hosted zone.")
             dns = {"hostname": hostname, "zones": [zone]} if zone else None

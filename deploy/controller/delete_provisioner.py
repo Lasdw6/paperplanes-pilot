@@ -339,13 +339,11 @@ def managed_dns_identity(parameters, outputs, tracked, attempt_id):
     zone = tracked.get("ManagedRuntimeZone")
     output_zone = outputs.get("ManagedRuntimeZoneId")
     if outputs.get("RuntimeSelectionMode") == "plan":
-        if (mode is not None or zone or output_zone != "pending" or not parameters.get("RuntimeHostname")
-                or parameters["RuntimeHostname"] != outputs.get("RuntimeHostname")
-                or parameters.get("SetupAttemptId") != attempt_id or outputs.get("SetupAttemptId") != attempt_id):
+        if (mode is not None or not re.fullmatch(r"Z[A-Z0-9]{1,31}", output_zone or "")
+                or outputs.get("RuntimeHostname") != parameters.get("RuntimeHostname")
+                or outputs.get("SetupAttemptId") != attempt_id):
             raise ValueError("CloudFormation could not verify the plan-selected endpoint settings.")
-        # Any created zone is owned by the runtime deployment. Backend inventory
-        # requires that zone to be removed before this manager stack is deleted.
-        return None
+        mode = "managed"
     if mode in {"byo", "private"} and not zone and not output_zone:
         return None
     hostname = parameters.get("RuntimeHostname")
