@@ -601,6 +601,11 @@ def network_checks(make_host, deployment):
             for (resource, label, _, _), rows, quota in zip(NETWORK_QUOTAS, inventory, limits)]
 
 
+def left_without_server(finding):
+    """Whether a removal's finished check lists what is left, and no server is on that list."""
+    return "Still in AWS: " in finding and " server i-" not in finding and "did not finish" not in finding
+
+
 def checks(config, host_config, candidate=None, *, deadline=None):
     if deadline is None:
         deadline = time.monotonic() + DIAGNOSTICS_TIMEOUT
@@ -706,12 +711,14 @@ def checks(config, host_config, candidate=None, *, deadline=None):
                              for resource, label, _, _ in NETWORK_QUOTAS)
         else:
             readiness.extend(network.result())
+    server_gone = False
     denial = STATE / "private/aws-guard-denial.json"
     if candidate is None and config.get("aws_guard") and denial.exists():
         last = read(denial)
         if (gate.current and gate.current.get("phase") != "empty" and gate.current["operation_id"] == last.get("operation_id")
                 and last.get("until", float("inf")) > time.time()):
             detail = f"{last['action']}: {last['message']}" if last.get("action") else last["message"]
+            server_gone = last.get("removal") is True and left_without_server(detail)
             readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": detail,
                               "remediation": "Review the stack limits and the customer CloudWatch audit log."})
     if (candidate is None and config.get("aws_transport") and gate.current
@@ -758,6 +765,7 @@ def checks(config, host_config, candidate=None, *, deadline=None):
         except FileNotFoundError:  # The gate removes it as soon as a check passes.
             last = {}
         if last.get("detail"):
+            server_gone = server_gone or left_without_server(last["detail"])
             checked, following = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last[key])) for key in ("checked", "after"))
             advice = "The manager repeats this check by itself." + (
                 " Delete what it lists as still in AWS." if last["code"] == "remaining" and "Delete" not in last["detail"] else "")
@@ -767,6 +775,8 @@ def checks(config, host_config, candidate=None, *, deadline=None):
             if config.get("aws_transport"):
                 readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": f"{last['detail'][:880]} {advice}",
                                   "remediation": advice})
+    if server_gone:
+        readiness[:] = [entry for entry in readiness if entry["id"] != "runtime_launch"]  # It says the server may still run.
     if candidate is not None:
         error = next((entry.pop("candidate_error") for entry in readiness if "candidate_error" in entry), None)
         return {"ready": all(entry["ok"] for entry in readiness), "readiness": readiness,

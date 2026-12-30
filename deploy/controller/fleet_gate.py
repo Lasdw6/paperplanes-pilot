@@ -1027,7 +1027,8 @@ class Gate:
             left = getattr(error, "remaining", None)
             message = "The check for anything left behind did not finish. Retry."
             if left:
-                message = still_in_aws(left, error.owners) + " Then retry."
+                message = still_in_aws(left, error.owners) + (
+                    " Some checks for anything left behind did not finish." if error.unavailable else "") + " Then retry."
             raise GuardDenied("recovery_identity", message) from error
         finally:
             self.config = selected
@@ -1204,6 +1205,12 @@ class Gate:
                                ("\nuse_path_style = true\n" if self.config.get("aws_transport") else ""))
             self.clear_terraform_lock(env)
             self.init_backend(env, backend, tfvars, reuse=action == "apply")
+            original = self.approved_teardown(operation) if action == "teardown" and recovery else None
+            if original and self.config.get("aws_transport") and self.finish_detached_address(
+                    {**self.environment("teardown"), "PPR_TF_LOCK_OWNER": operation.name}, receipt, original):
+                # The approved removal was cut off with only its address left, or with nothing.
+                if (complete := self.complete_approved_teardown(frame, operation)) is not None:
+                    return complete
             lineage, serial = self.state_version(env)
             if action == "apply":
                 self.verify_relaunch(env, version=(lineage, serial), planning=True, bound=bound)
@@ -1215,7 +1222,6 @@ class Gate:
                          "-var-file=" + str(tfvars),
                          "-out=" + str(saved)]
             if action == "teardown":
-                original = self.approved_teardown(operation) if recovery else None
                 plan_receipt = operation / "plan-receipt.json" if original else receipt
                 if interrupted:
                     prior_receipt = read(receipt) if original else None
@@ -1543,43 +1549,63 @@ class Gate:
         self.config = scoped(self.config, approved)
 
     def finish_detached_address(self, env, receipt, manifest):
-        """Recover an approved NAT address after the rest of Terraform destroy completed."""
+        """Release the approved NAT address after its gateway is gone, and tell if Terraform then tracks nothing.
+
+        The teardown role can't detach an address, so Terraform stops at one that it still saw attached."""
+        try:
+            kept = self.release_detached_address(env, receipt, manifest)
+        except INVENTORY_ERRORS as error:
+            kept = type(error).__name__
+        if kept:
+            print(encoded({"operation_id": receipt.parent.name, "command": "release-address", "failure": kept}), flush=True)
+        return not kept
+
+    def release_detached_address(self, env, receipt, manifest):
+        """The name of the check that stopped this step, or None once Terraform tracks nothing."""
         if digest(receipt.read_bytes()) != manifest["receipt_sha256"]:
-            return False
+            return "receipt_changed"
         state = json.loads(self.terraform(env, "state", "pull"))
         version = (state["lineage"], state["serial"])
-        if state["lineage"] != manifest["state_lineage"] or state["serial"] <= manifest["state_serial"]:
-            return False
-        resources = [item for item in state["resources"] if item["mode"] == "managed"]
+        if state["lineage"] != manifest["state_lineage"]:
+            return "state_lineage"
+        if state["serial"] <= manifest["state_serial"]:
+            return "state_serial"
+        # A failed launch leaves empty entries for resources that Terraform never created.
+        resources = [(item["type"], instance) for item in state["resources"] if item["mode"] == "managed" for instance in item["instances"]]
         if not resources:
-            return True
-        if len(resources) != 1 or resources[0]["type"] != "aws_eip" or len(resources[0]["instances"]) != 1:
-            return False
-        allocation = resources[0]["instances"][0]["attributes"]["id"]
-        addresses = self.terraform(env, "state", "list").splitlines()
-        if (not re.fullmatch(r"eipalloc-[a-f0-9]{8,17}", allocation) or len(addresses) != 1
-                or {"address": addresses[0], "id": allocation} not in manifest["delete_targets"]
+            return None
+        allocations = [instance["attributes"]["id"] for kind, instance in resources if kind == "aws_eip"]
+        if len(allocations) != 1:
+            return f"{len(allocations)}_addresses_in_state"
+        allocation, alone = allocations[0], len(resources) == 1
+        listed = self.terraform(env, "state", "list").splitlines()
+        approved = [target["address"] for target in manifest["delete_targets"] if target["id"] == allocation and target["address"] in listed]
+        if (not re.fullmatch(r"eipalloc-[a-f0-9]{8,17}", allocation) or len(approved) != 1
                 or allocation not in read(receipt)["ids"].get("aws_eip", [])):
-            return False
+            return "address_not_approved"
         deployment = self.config["deployment"]
         expected = {"Name": deployment["name"], "PaperplanesDeployment": deployment["name"], "ppr.owner": deployment["owner"]}
-        for _ in range(6):
+        for attempt in range(6):
             address = self.describe_address(env, allocation)
             if address is None:
                 break
             tags = {entry["Key"]: entry["Value"] for entry in address["Tags"]}
             if any(tags.get(key) != value for key, value in expected.items()):
-                return False
+                return "address_tags"
             if not address.get("AssociationId"):
                 with self.guarded_env(env) as scoped:
                     run(*self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", manifest["region"],
                                              "ec2", "release-address", "--allocation-id", allocation), env=scoped, timeout=30)
                 break
+            if not alone or attempt == 5:
+                return "address_still_attached"
             time.sleep(5)
-        if self.describe_address(env, allocation) is not None or self.state_version(env) != version:
-            return False
-        self.terraform(env, "state", "rm", "-lock-timeout=2m", addresses[0])
-        return True
+        if self.describe_address(env, allocation) is not None:
+            return "address_still_in_aws"
+        if self.state_version(env) != version:
+            return "state_changed"
+        self.terraform(env, "state", "rm", "-lock-timeout=2m", approved[0])
+        return None if alone else "other_resources_left"
 
     def describe_address(self, env, allocation):
         response = self.aws(env, "ec2", "describe-addresses", "--allocation-ids", allocation, "--output", "json", timeout=30)
@@ -2088,7 +2114,7 @@ class Gate:
                     if (error.code in {"recovery_identity", "terraform_lock"}
                             or previous.get("operation_id") != frame["operation_id"] or not previous.get("action")):
                         write(denial, {"code": error.code, "message": str(error),
-                                       "operation_id": frame["operation_id"]})
+                                       "operation_id": frame["operation_id"], "removal": command.get("action") == "teardown"})
             detail = str(error) if getattr(error, "code", None) in {"recovery_identity", "terraform_lock"} else None
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
                            "failure": type(error).__name__, "tool": tool} | ({"detail": detail} if detail else {})), flush=True)

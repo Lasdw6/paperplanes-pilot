@@ -968,34 +968,56 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(installed.read_text(), document['pilot_toml'])
                 self.assertEqual((root / 'client.key').read_text(), 'test key')
 
-    def test_teardown_recovers_only_the_approved_detached_nat_allocation(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            receipt = Path(scratch) / 'receipt.json'
-            allocation = 'eipalloc-0123456789abcdef0'
-            address = 'module.host.aws_eip.nat[0]'
-            write(receipt, {'ids': {'aws_eip': [allocation]}})
-            manifest = {'receipt_sha256': digest(receipt.read_bytes()), 'state_lineage': 'fleet-lineage', 'state_serial': 1,
-                        'delete_targets': [{'address': address, 'id': allocation}], 'region': 'us-east-2'}
-            state = {'lineage': 'fleet-lineage', 'serial': 2, 'resources': [
-                {'mode': 'managed', 'type': 'aws_eip', 'instances': [{'attributes': {'id': allocation}}]}]}
-            gate = Gate.__new__(Gate)
-            gate.config = {'deployment': {'name': 'fleet', 'owner': 'operator'}}
-            gate.terraform = Mock(side_effect=[encoded(state), address, ''])
-            gate.state_version = Mock(return_value=('fleet-lineage', 2))
-            env = {'AWS_PROFILE': 'teardown'}
-            gate.describe_address = Mock(return_value={'Tags': [{'Key': 'Name', 'Value': 'foreign'}]})
-            with patch('fleet_gate.run') as run:
-                self.assertFalse(gate.finish_detached_address(env, receipt, manifest))
-                run.assert_not_called()
-                self.assertEqual(gate.terraform.call_count, 2)
-                gate.terraform.side_effect = [encoded(state), address, '']
-                gate.describe_address.side_effect = [
-                    {'Tags': [{'Key': key, 'Value': value} for key, value in
-                              {'Name': 'fleet', 'PaperplanesDeployment': 'fleet', 'ppr.owner': 'operator'}.items()]}, None]
-                self.assertTrue(gate.finish_detached_address(env, receipt, manifest))
-                run.assert_called_once_with('aws', '--profile', 'teardown', '--region', 'us-east-2', 'ec2', 'release-address',
-                                            '--allocation-id', allocation, env=env, timeout=30)
-                gate.terraform.assert_called_with(env, 'state', 'rm', '-lock-timeout=2m', address)
+    def test_teardown_releases_only_the_approved_detached_nat_address(self):
+        allocation, address = "eipalloc-0123456789abcdef0", "module.host.aws_eip.nat[0]"
+        ours = [{"Key": key, "Value": value} for key, value in
+                {"Name": "fleet", "PaperplanesDeployment": "fleet", "ppr.owner": "operator"}.items()]
+        eip = {"mode": "managed", "type": "aws_eip", "instances": [{"attributes": {"id": allocation}}]}
+        # Terraform keeps these after a launch that failed, for resources with a count of zero.
+        empty = [{"mode": "managed", "type": "aws_route53_record", "instances": []}, {"mode": "data", "type": "aws_vpc", "instances": []}]
+        vpc = {"mode": "managed", "type": "aws_vpc", "instances": [{"attributes": {"id": "vpc-1"}}]}
+        free, held = {"Tags": ours}, {"Tags": ours, "AssociationId": "eipassoc-1"}
+
+        def attempt(resources=(eip,), described=(free, None), serial=2, lineage="fleet-lineage", after=2, target=address, ids=(allocation,)):
+            with tempfile.TemporaryDirectory() as scratch, patch("fleet_gate.run") as run, patch("fleet_gate.time.sleep"), \
+                    patch("builtins.print") as log:
+                receipt = Path(scratch) / "receipt.json"
+                write(receipt, {"ids": {"aws_eip": list(ids)}})
+                manifest = {"receipt_sha256": digest(receipt.read_bytes()), "state_lineage": "fleet-lineage", "state_serial": 1,
+                            "delete_targets": [{"address": target, "id": allocation}], "region": "us-east-2"}
+                gate = Gate.__new__(Gate)
+                gate.config = {"deployment": {"name": "fleet", "owner": "operator"}}
+                gate.terraform = Mock(side_effect=lambda env, *args: {
+                    ("state", "pull"): encoded({"lineage": lineage, "serial": serial, "resources": list(resources)}),
+                    ("state", "list"): address}.get(args[:2], ""))
+                gate.state_version = Mock(return_value=("fleet-lineage", after))
+                gate.describe_address = Mock(side_effect=described)
+                finished = gate.finish_detached_address({"AWS_PROFILE": "teardown"}, receipt, manifest)
+                forgot = [call.args[1:] for call in gate.terraform.call_args_list if call.args[2] == "rm"]
+                self.assertIn(forgot, ([], [("state", "rm", "-lock-timeout=2m", address)]))
+                for call in run.call_args_list:
+                    self.assertEqual(call.args, ("aws", "--profile", "teardown", "--region", "us-east-2", "ec2", "release-address",
+                                                 "--allocation-id", allocation))
+                kept = [json.loads(call.args[0])["failure"] for call in log.call_args_list]
+                self.assertEqual(finished, not kept)
+                return run.call_count, len(forgot), *kept
+
+        self.assertEqual(attempt(), (1, 1))
+        self.assertEqual(attempt([eip, *empty]), (1, 1))
+        self.assertEqual(attempt(empty), (0, 0))
+        self.assertEqual(attempt(described=[held, held, free, None]), (1, 1))
+        self.assertEqual(attempt(described=[None, None]), (0, 1))
+        self.assertEqual(attempt([eip, vpc]), (1, 1, "other_resources_left"))
+        for options, reason in (
+                ({"resources": [vpc]}, "0_addresses_in_state"), ({"resources": [eip, eip]}, "2_addresses_in_state"),
+                ({"resources": [eip, vpc], "described": [held]}, "address_still_attached"),
+                ({"described": [held] * 6}, "address_still_attached"), ({"described": [{"Tags": [{"Key": "Name", "Value": "other"}]}]}, "address_tags"),
+                ({"described": subprocess.TimeoutExpired("aws", 30)}, "TimeoutExpired"), ({"lineage": "other"}, "state_lineage"),
+                ({"serial": 1}, "state_serial"), ({"target": "module.other"}, "address_not_approved"), ({"ids": ()}, "address_not_approved")):
+            with self.subTest(reason=reason, options=options):
+                self.assertEqual(attempt(**options), (0, 0, reason))
+        self.assertEqual(attempt(described=[free, free]), (1, 0, "address_still_in_aws"))
+        self.assertEqual(attempt(after=3), (1, 0, "state_changed"))
 
     def test_seeded_empty_terraform_state_has_no_lineage(self):
         gate = Gate.__new__(Gate)
@@ -1606,6 +1628,7 @@ class GateTests(unittest.TestCase):
                 gate.controller_instance_gone = Mock(return_value=True)
                 gate.managed_state = Mock(return_value=({}, tracked))
                 gate.complete_approved_teardown = Mock(return_value=True)
+                gate.finish_detached_address = Mock(return_value=False)
                 gate.runtime = Mock(return_value=encoded({"delete_targets": []}))
                 gate.terraform = Mock(return_value="{}")
                 revision = encoded({"estimates": {}})
@@ -1616,6 +1639,14 @@ class GateTests(unittest.TestCase):
                 applies = [call for call in gate.terraform.call_args_list if call.args[1] == "apply"]
                 self.assertEqual([call.args[1:] for call in applies], [("apply", "-input=false", str(operation / "plan.tfplan"))] * applied)
                 self.assertEqual(gate.complete_approved_teardown.call_count, applied)
+                # Cut off with only the approved address left: the approval already covers it.
+                gate.finish_detached_address.return_value = True
+                gate.terraform.reset_mock()
+                with patch("fleet_gate.deployment_for", return_value={"deployment": {}}):
+                    self.assertIs(gate.prepare_plan(frame, operation), True)
+                gate.terraform.assert_not_called()
+                self.assertEqual(gate.finish_detached_address.call_args.args,
+                                 ({"PPR_TF_LOCK_OWNER": operation.name}, operation / "receipt.json", {"action": "teardown"}))
 
     def test_a_launch_above_the_reviewed_price_says_so(self):
         self.assertEqual(self.prepare_guarded("apply")["action"], "apply")

@@ -392,6 +392,14 @@ class GuardedTransportTests(unittest.TestCase):
         self.upstream.return_value = (200, {}, b"<DeleteVpcResponse/>")
         self.assertEqual(send("DeleteVpc", 170), (200, False))
 
+    def test_the_expected_address_refusal_is_not_shown_as_a_permission_problem(self):
+        for action, shown in (("DisassociateAddress", False), ("DeleteSnapshot", True)):
+            with self.assertRaises(GuardDenied):
+                self.transport.dispatch("ec2", "POST", "/", {}, f"Action={action}".encode())
+            self.assertEqual((self.private / "aws-guard-denial.json").exists(), shown)
+        self.assertEqual([call.args[:2] for call in self.transport.guard.audit.call_args_list],
+                         [("ec2:DisassociateAddress", "deny"), ("ec2:DeleteSnapshot", "deny")])
+
     def test_dry_run_cannot_exempt_an_acm_delete_or_another_ec2_action(self):
         transport = self.transport
         transport.phase = "teardown"

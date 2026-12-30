@@ -245,7 +245,8 @@ def console_teardown(origin, access_key, attempt_id, installation):
 
 def assert_terraform_empty(name, current):
     state_key, records = backend_keys(name)
-    if current[state_key] is not None and current[state_key]["resources"]:
+    # A failed launch can leave empty entries for resources that Terraform never created.
+    if current[state_key] is not None and any(row["instances"] for row in current[state_key]["resources"]):
         raise ValueError("Terraform still records runtime resources. Complete fleet teardown first.")
     for key, record in records.items():
         if record == "launch" and current[key]["active"] is not None:

@@ -1452,6 +1452,13 @@ class ProvisionerTests(unittest.TestCase):
                                                            "detail": "Still in AWS: nat-1."})
                 (row, detail), = found()
                 self.assertEqual(row, "aws_guard:remaining")
+                gate.interrupted_launch.return_value = (launch, {}, "a" * 64)
+                self.assertEqual([row for row, _ in found()], ["aws_guard:remaining"], "the server is not on the finished list")
+                for unknown in ("server i-0123456789abcdef0. Delete it.", "nat-1. Some checks for anything left behind did not finish: tags."):
+                    write(launch / "verify-empty-retry.json", {"attempts": 1, "after": 0, "checked": 0, "code": "remaining",
+                                                               "detail": "Still in AWS: " + unknown})
+                    self.assertEqual([row for row, _ in found()], ["runtime_launch", "aws_guard:remaining"])
+                gate.interrupted_launch.return_value = None
                 self.assertRegex(detail, r"^Still in AWS: nat-1\. .*Delete what it lists as still in AWS\.$")
                 write(launch / "verify-empty-retry.json", {"attempts": 1, "after": 0, "checked": 0, "code": "remaining",
                                                            "detail": "Still in AWS: vpc-1. Delete vpc-1 on the Your VPCs page."})
@@ -2365,7 +2372,9 @@ except KeyboardInterrupt:
             with self.assertRaisesRegex(ValueError, "Terraform still records"):
                 self.run_cleanup(fixture, output, abandoned=False)
             self.assertNotIn("stop-instances", fixture.actions())
-            fixture.snapshots[fixture.state_key].pop("2")
+            # A failed launch leaves these for resources that Terraform never created.
+            fixture.snapshots[fixture.state_key]["2"]["resources"] = [
+                {"mode": "managed", "type": "aws_lb", "instances": []}, {"mode": "data", "type": "aws_vpc", "instances": []}]
             fixture.tagged.add("arn:aws:ec2:us-east-2:123456789012:vpc/vpc-live")
             with self.assertRaisesRegex(ValueError, "still carries the installation tag"):
                 self.run_cleanup(fixture, output)

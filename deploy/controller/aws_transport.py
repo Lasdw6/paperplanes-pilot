@@ -982,7 +982,8 @@ class GuardedTransport:
         return response
 
     def deny(self, service, operation, error, resources=()):
-        if self.guard.caller != "controller":
+        # Refused by design: the gate releases the address itself once the NAT gateway is gone.
+        if self.guard.caller != "controller" and operation != "DisassociateAddress":
             self.save_denial(service, operation, error.code, str(error))
         self.guard.audit(f"{service}:{operation}", "deny", resources=resources, error=error.code)
 
