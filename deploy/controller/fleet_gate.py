@@ -2045,7 +2045,9 @@ class Gate:
                            "failure": "saved_apply_unavailable"}), flush=True)
             return True
         if kind == "prepare":
-            if not recovery_prepare and operation.exists():
+            if (not recovery_prepare and operation.exists()
+                    and (prior and prior["operation_id"] == frame["operation_id"] or any(operation.iterdir()))):
+                # Console repeats this request until it sees progress. An empty folder is left by a crash before that.
                 return True
             if not recovery_prepare and self.busy_for_prepare(prior, frame):
                 self.report_busy(prior)
