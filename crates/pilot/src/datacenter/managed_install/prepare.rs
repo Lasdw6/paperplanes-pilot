@@ -90,7 +90,8 @@ pub(super) async fn collect(
     let hardware_cap = report["capacity"]["agent"]["fits"]
         .as_u64()
         .filter(|count| *count > 0)
-        .ok_or(ErrorCode::RuntimeConflict)?
+        .ok_or(ErrorCode::RuntimeConflict)
+        .map_err(same("capacity"))?
         .min(65_535);
     let reserve = catalog
         .runtime_reserve_bytes
@@ -98,7 +99,7 @@ pub(super) async fn collect(
         .map_err(|_| ErrorCode::InvalidParams)?;
     disk_limits(&mut disks, hardware_cap, reserve)?;
     if disks.is_empty() {
-        return Err(ErrorCode::RuntimeConflict);
+        return Err(same("no usable disk")(ErrorCode::RuntimeConflict));
     }
     let packages = package_plan().await.map_err(same("package plan"))?;
     let (keys, csr, authority, managed_spki) = pending_keys()?;

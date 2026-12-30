@@ -633,7 +633,22 @@ fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
         save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
         return Ok(operation.prep);
     }
-    let mut operation = previous.ok_or(ErrorCode::NotFound)?;
+    let mut operation = match previous {
+        // Preparation can fail before anything is saved. The owner can still cancel it.
+        previous
+            if verb == "cancel"
+                && previous.as_ref().is_none_or(|existing| {
+                    matches!(existing.phase, Phase::Cancelled | Phase::Removed)
+                        && input["operation_id"] != existing.operation_id
+                }) =>
+        {
+            Operation {
+                operation_id: super::text(&input["operation_id"])?.to_owned(),
+                ..Operation::default()
+            }
+        }
+        previous => previous.ok_or(ErrorCode::NotFound)?,
+    };
     if input["operation_id"] != operation.operation_id {
         return Err(ErrorCode::NotFound);
     }
@@ -948,6 +963,10 @@ mod tests {
         assert!(!prepared.cancel());
         assert_eq!(prepared.seq, 2);
         assert!(!operation(Phase::Accepted).cancel());
+        // A preparation that failed before it was saved starts at zero.
+        let mut unsaved = Operation::default();
+        assert!(unsaved.cancel());
+        assert_eq!(unsaved.seq, 1);
     }
 
     #[test]

@@ -117,10 +117,12 @@ pub(super) async fn eligible(report: &Value, key: &LabelKey) -> io::Result<Vec<V
                 .iter()
                 .find(|disk| disk["id"] == alias && disk["fit"] == "whole_disk")
         });
-        if let Some(reported) = reported
-            && let Ok((evidence, _)) = inspect(item, &alias, &reported["model"], key, false).await
-        {
-            eligible.push(evidence);
+        let Some(reported) = reported else {
+            continue;
+        };
+        match inspect(item, &alias, &reported["model"], key, false).await {
+            Ok((evidence, _)) => eligible.push(evidence),
+            Err(error) => tracing::info!(disk = alias, %error, "disk not offered"),
         }
     }
     if eligible.len() > 64 {
@@ -416,7 +418,8 @@ fn directory_empty(path: &Path) -> io::Result<bool> {
 
 fn has_partition(path: &Path) -> io::Result<bool> {
     for entry in fs::read_dir(path)? {
-        if entry?.path().join("partition").try_exists()? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && entry.path().join("partition").try_exists()? {
             return Ok(true);
         }
     }
@@ -551,6 +554,17 @@ async fn probe(program: &str, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partitions_are_found_among_plain_sysfs_files() {
+        let sysfs = tempfile::tempdir().unwrap();
+        fs::write(sysfs.path().join("uevent"), "").unwrap();
+        fs::create_dir(sysfs.path().join("queue")).unwrap();
+        assert!(!has_partition(sysfs.path()).unwrap());
+        fs::create_dir(sysfs.path().join("nvme0n1p1")).unwrap();
+        fs::write(sysfs.path().join("nvme0n1p1/partition"), "1").unwrap();
+        assert!(has_partition(sysfs.path()).unwrap());
+    }
 
     #[test]
     fn sample_distinguishes_residue_and_rejects_backup_gpt() {
