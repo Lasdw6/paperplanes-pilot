@@ -180,6 +180,23 @@ pub(super) async fn step(
     pending: &Pending,
 ) -> Result<(Phase, Step), Failure> {
     let plan = plan(operation)?;
+    // A restart can resume here before the server has mounted the disk.
+    if matches!(
+        operation.step,
+        Step::InstallRuntime
+            | Step::ConfigureGuard
+            | Step::ConfigureHttps
+            | Step::RunCanary
+            | Step::EnrollManaged
+    ) {
+        run(
+            "/usr/bin/systemctl",
+            &["start", UNITS[0]],
+            Duration::from_secs(120),
+        )
+        .await
+        .map_err(fail("disk_mount_failed"))?;
+    }
     Ok(match operation.step {
         Step::Accept => (Phase::Staging, Step::StageArtifacts),
         Step::StageArtifacts => {
