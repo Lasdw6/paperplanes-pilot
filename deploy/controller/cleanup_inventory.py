@@ -251,10 +251,12 @@ class RemainingResources(ValueError):
 
     `unattributed` holds resources in a network that uses the runtime's address
     range when nothing shows whether this installation created that network.
+    `owners` names what each interface or volume disappears with: a server, or "AWS" for one that AWS manages.
     """
 
-    def __init__(self, message, remaining=(), unavailable=(), unattributed=()):
+    def __init__(self, message, remaining=(), unavailable=(), unattributed=(), owners=None):
         super().__init__(message)
+        self.owners = owners or {}
         self.remaining, self.unavailable, self.unattributed = list(remaining), list(unavailable), list(unattributed)
 
 
@@ -633,10 +635,21 @@ def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_
     range. The guard never creates one without this installation's tags.
     """
     completed = set()
+    owners = {}
 
     def observe(reads, service, operation, *args):
         response = call(service, operation, *args)
         reads.add((service, operation))
+        if operation == "describe-network-interfaces":
+            for row in response.get("NetworkInterfaces") or []:
+                attachment = row.get("Attachment") or {}
+                if row.get("RequesterManaged") is True:
+                    owners[row["NetworkInterfaceId"]] = "AWS"
+                elif attachment.get("DeleteOnTermination") is True:
+                    owners[row["NetworkInterfaceId"]] = attachment.get("InstanceId")
+        elif operation == "describe-volumes":
+            owners.update((row["VolumeId"], attachment.get("InstanceId")) for row in response.get("Volumes") or []
+                          for attachment in row.get("Attachments") or [] if attachment.get("DeleteOnTermination") is True)
         return response
 
     def defer_observed(operation, *args):
@@ -677,8 +690,8 @@ def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_
             detail.append("Required live AWS reads did not complete: " + ", ".join(missing_reads))
         raise RemainingResources("Cannot certify zero remaining resources without complete AWS evidence. " + "\n".join(detail),
                                  owned, unavailable or ["installation records in S3" if incomplete else "required AWS lookups"],
-                                 unattributed)
+                                 unattributed, owners)
     if remaining:
         raise RemainingResources("Review these resources before cleanup:\n" + "\n".join(remaining),
-                                 owned, unattributed=unattributed)
+                                 owned, unattributed=unattributed, owners=owners)
     return attachments

@@ -376,6 +376,22 @@ class GuardedTransportTests(unittest.TestCase):
         self.assertEqual(event["error_code"], "DryRunOperation")
         self.assertNotIn("private details", json.dumps(event))
 
+    def test_a_network_that_stays_in_use_stops_the_removal_after_a_minute(self):
+        self.transport.authorize = Mock(return_value=None)
+        used = (400, {}, b"<Response><Errors><Error><Code>DependencyViolation</Code></Error></Errors></Response>")
+
+        def send(action, seconds):
+            with patch("aws_transport.time.monotonic", return_value=1000 + seconds):
+                status, _, body = self.transport.dispatch("ec2", "POST", "/", {}, f"Action={action}".encode())
+            return status, b"PaperplanesVpcStillInUse" in body
+
+        self.upstream.return_value = used
+        self.assertEqual([send("DeleteSubnet", 0), send("DeleteVpc", 100), send("DeleteVpc", 159), send("DeleteSubnet", 500)],
+                         [(400, False)] * 4)
+        self.assertEqual(send("DeleteVpc", 160), (400, True))  # Terraform repeats only DependencyViolation.
+        self.upstream.return_value = (200, {}, b"<DeleteVpcResponse/>")
+        self.assertEqual(send("DeleteVpc", 170), (200, False))
+
     def test_dry_run_cannot_exempt_an_acm_delete_or_another_ec2_action(self):
         transport = self.transport
         transport.phase = "teardown"

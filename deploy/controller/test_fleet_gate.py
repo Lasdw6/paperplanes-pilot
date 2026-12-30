@@ -18,7 +18,7 @@ import zipfile
 
 from bootstrap import request
 from cleanup_inventory import RemainingResources
-from fleet_gate import LIMIT, PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, teardown_finding, write
+from fleet_gate import LIMIT, PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, still_in_aws, teardown_finding, write
 from fleet_host import Host
 import fleet_host_remote
 from provisioner_terraform import TF_SHA256, TF_URL
@@ -1587,6 +1587,36 @@ class GateTests(unittest.TestCase):
                          (None, 0, [{"address": "recovery.aws_instance.host", "id": "i-0123456789abcdef0"}]))
         self.assertIn("did not find a reviewable removal plan", self.prepare_guarded("teardown", lineage=None)["message"])
 
+    def test_an_approved_removal_whose_resources_are_all_gone_updates_the_state_and_checks_again(self):
+        for tracked, applied in ((True, 1), (False, 0)):
+            with self.subTest(tracked=tracked), tempfile.TemporaryDirectory() as scratch:
+                base = Path(scratch)
+                operation = base / "private" / str(uuid.uuid4())
+                operation.mkdir(parents=True)
+                (base / "inbox").mkdir()
+                write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
+                config = {"deployment": {}, "module_commit": "a" * 40, "host_id": "host", "aws_transport": {"on": 1}}
+                gate = Gate(config, base, verify_paths=False)
+                for name in ("pin_module", "init_backend", "clear_terraform_lock", "sync_teardown_fence", "hook", "release_teardown_fence"):
+                    setattr(gate, name, Mock())
+                gate.environment, gate.state_version = Mock(return_value={}), Mock(return_value=("l", 3))
+                gate.interrupted_launch = Mock(return_value=None)
+                gate.approved_teardown = Mock(return_value={"action": "teardown"})
+                gate.ordinary_receipt = Mock(return_value={"instance_id": "i-0123456789abcdef0"})
+                gate.controller_instance_gone = Mock(return_value=True)
+                gate.managed_state = Mock(return_value=({}, tracked))
+                gate.complete_approved_teardown = Mock(return_value=True)
+                gate.runtime = Mock(return_value=encoded({"delete_targets": []}))
+                gate.terraform = Mock(return_value="{}")
+                revision = encoded({"estimates": {}})
+                frame = {"operation_id": operation.name, "revision_sha256": digest(revision), "command": {
+                    "kind": "prepare", "action": "teardown", "revision": 1, "revision_json": revision, "recovery": True}}
+                with patch("fleet_gate.deployment_for", return_value={"deployment": {}}):
+                    self.assertIs(gate.prepare_plan(frame, operation), tracked)
+                applies = [call for call in gate.terraform.call_args_list if call.args[1] == "apply"]
+                self.assertEqual([call.args[1:] for call in applies], [("apply", "-input=false", str(operation / "plan.tfplan"))] * applied)
+                self.assertEqual(gate.complete_approved_teardown.call_count, applied)
+
     def test_a_launch_above_the_reviewed_price_says_so(self):
         self.assertEqual(self.prepare_guarded("apply")["action"], "apply")
         refused = self.prepare_guarded("apply", high=40)
@@ -1746,7 +1776,7 @@ class GateTests(unittest.TestCase):
                     saved = read(retry)
                     self.assertEqual((saved["code"], saved["checked"], saved["check"]), ("remaining", moment, check))
                     self.assertNotIn("deleted every resource", saved["detail"])
-                    self.assertIn(f"Still in AWS: {gateway}.", saved["detail"])
+                    self.assertIn(f"Still in AWS: NAT gateway {gateway}. Delete it.", saved["detail"])
                 gate.prepare.assert_not_called()
                 gate.emit.assert_called_once_with({key: frame[key] for key in ("operation_id", "revision_sha256")},
                                                   "recovery_required", reason="verify_empty_inconclusive")
@@ -1760,7 +1790,10 @@ class GateTests(unittest.TestCase):
         left = RemainingResources("left", ["vpc-1", *[f"eni-{n}" for n in range(9)]])
         code, detail = teardown_finding(left, True)
         self.assertEqual(code, "remaining")
-        self.assertEqual(detail, "AWS deleted every resource in the plan. Still in AWS: vpc-1, eni-0, eni-1, eni-2, eni-3 and 5 more.")
+        self.assertEqual(detail, "AWS deleted every resource in the plan. Still in AWS: "
+                         + ", ".join(f"network interface eni-{n}" for n in range(9)) + ", VPC vpc-1. Delete them in this order, and wait "
+                         "for each to finish. Delete the VPC on the Your VPCs page of the Amazon VPC console, which also deletes its "
+                         "subnets, route tables, security groups and internet gateway.")
         code, detail = teardown_finding(RemainingResources("unread", [], ["deployment tags"]), True)
         self.assertEqual(code, "unverified")
         self.assertIn("did not finish: deployment tags.", detail)
@@ -1770,6 +1803,38 @@ class GateTests(unittest.TestCase):
             self.assertEqual(code, "unverified")
             self.assertIn("The check for anything left behind did not finish.", detail)
             self.assertNotIn(str(error), detail)
+
+    def test_what_is_left_is_a_short_list_in_the_order_that_works(self):
+        ec2, iam, elb = "arn:aws:ec2:us-east-2:123456789012:", "arn:aws:iam::123456789012:", "arn:aws:elasticloadbalancing:us-east-2:1:"
+        vpc = (" Delete the VPC on the Your VPCs page of the Amazon VPC console, which also deletes its subnets, route tables, "
+               "security groups and internet gateway.")
+        order = " Delete them in this order, and wait for each to finish."
+        # The manager was cut off while AWS created the NAT gateway, and Terraform had saved nothing.
+        interrupted = [f"{iam}instance-profile/ppr-1-runtime", f"{iam}role/ppr-1-runtime", "eipalloc-1", "eni-1", "igw-1", "nat-1",
+                       "rtb-1", "rtb-2", "sg-1", "sgr-1", "sgr-2", "subnet-1", "subnet-2", "vpc-1",
+                       "eni-1 (in vpc-1, which matches the stack runtime CIDR)", "vpc-1 (matches the stack runtime CIDR)"]
+        self.assertEqual(still_in_aws(interrupted, {"eni-1": "AWS"}),
+                         "Still in AWS: NAT gateway nat-1, VPC vpc-1, Elastic IP eipalloc-1, instance profile ppr-1-runtime, "
+                         "role ppr-1-runtime." + order + vpc)
+        for items, owners, text in (
+                (["key-1"], {}, "key pair key-1. Delete it."),
+                (["vpc-1", "subnet-1"], {}, "VPC vpc-1." + vpc),
+                (["subnet-1", "sg-1"], {}, "subnet subnet-1, security group sg-1." + order),
+                (["eni-1"], {"eni-1": "AWS"}, "network interface eni-1. Delete it."),
+                (["eni-1", "eni-2", "vol-1", "vol-2", f"{ec2}instance/i-1", "i-1"], {"eni-1": "i-1", "vol-1": "i-1", "vol-2": "i-gone"},
+                 "server i-1, network interface eni-2, volume vol-2." + order),
+                ([f"{elb}targetgroup/data/22", f"{elb}listener/app/data/11/33", f"{elb}loadbalancer/app/data/11", "ppr-1-runtime",
+                  "ppr-1-runtime inline", f"{iam}role/ppr-1-runtime", "Route 53 Z1 A box.test"], {},
+                 "load balancer data, target group data, role ppr-1-runtime, Route 53 Z1 A box.test." + order)):
+            with self.subTest(items=items):
+                self.assertEqual(still_in_aws(items, owners), "Still in AWS: " + text)
+        many = [*interrupted, *(f"vol-{n:017x}" for n in range(60))]
+        unread = [f"a long name for one of the checks {n}" for n in range(9)]
+        for deleted in (True, False):
+            _, detail = teardown_finding(RemainingResources("left", many, unread, owners={"eni-1": "AWS"}), deleted)
+            self.assertLessEqual(len(detail), 880)  # The report adds two times and advice.
+            self.assertRegex(detail, r"AWS: NAT gateway nat-1, VPC vpc-1, Elastic IP eipalloc-1, volume .* and \d+ more\. Delete them")
+            self.assertIn("did not finish: a long name", detail)
 
     def test_stale_pending_fence_reacquires_for_the_same_operation_and_preserves_started_fence(self):
         for already_started in (False, True):

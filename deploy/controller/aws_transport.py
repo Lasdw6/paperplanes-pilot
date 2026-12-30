@@ -285,6 +285,13 @@ def read_operation(service, method, url, headers, body):
     raise GuardDenied("operation", "This AWS API operation is outside the guarded transport.")
 
 
+# Terraform deletes the VPC last, after everything it tracks, so in a normal removal the first request succeeds.
+# It would otherwise retry in silence for minutes when something it does not track is still in the network.
+VPC_BLOCKED_SECONDS = 60
+VPC_BLOCKED = (b"<Response><Errors><Error><Code>PaperplanesVpcStillInUse</Code><Message>The network still contains resources "
+               b"that this removal does not track.</Message></Error></Errors></Response>")
+
+
 class GuardedTransport:
     def __init__(self, config, private, phase, caller, session, *, launch_approval=None,
                  upstream=http_aws, credential_source=instance_credentials, lock_owner=None, lock_scope=None):
@@ -301,6 +308,7 @@ class GuardedTransport:
         self.launch_approval = launch_approval
         self.lock_owner = lock_owner
         self.lock_scope = lock_scope
+        self.vpc_blocked_since = None
         self.ssm_session = None
         self.ssm_commands = {}
 
@@ -962,6 +970,10 @@ class GuardedTransport:
                 if self.guard.caller != "controller":
                     self.save_denial(service, operation, "aws_access_denied",
                                      f"AWS denied this request ({code or 'HTTP 403'}). Review the role and account policies.")
+            if operation == "DeleteVpc" and code == "DependencyViolation":
+                self.vpc_blocked_since = self.vpc_blocked_since or time.monotonic()
+                if time.monotonic() - self.vpc_blocked_since >= VPC_BLOCKED_SECONDS:
+                    return 400, {"content-type": "text/xml"}, VPC_BLOCKED
         if complete:
             complete(response[0], response[2])
         if service == "ssm" and operation == "SendCommand" and response[0] == 200:

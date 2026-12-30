@@ -1453,6 +1453,9 @@ class ProvisionerTests(unittest.TestCase):
                 (row, detail), = found()
                 self.assertEqual(row, "aws_guard:remaining")
                 self.assertRegex(detail, r"^Still in AWS: nat-1\. .*Delete what it lists as still in AWS\.$")
+                write(launch / "verify-empty-retry.json", {"attempts": 1, "after": 0, "checked": 0, "code": "remaining",
+                                                           "detail": "Still in AWS: vpc-1. Delete vpc-1 on the Your VPCs page."})
+                self.assertRegex(found()[0][1], r"The manager repeats this check by itself\.$")
                 gate.current["phase"] = "verified"
                 for until, shown in ((time.time() + 60, 1), (time.time() - 60, 0)):
                     write(base / "private/aws-guard-denial.json", {"code": "busy", "message": "Wait.", "operation_id": operation, "until": until})
@@ -2975,7 +2978,7 @@ except KeyboardInterrupt:
             ("describe-vpcs", f"Name=cidr,Values={fixture.cidr}"): [{"VpcId": vpc}],
             ("describe-nat-gateways", scope): [{"NatGatewayId": gateway, "State": "available",
                                                 "NatGatewayAddresses": [{"AllocationId": address}]}],
-            ("describe-network-interfaces", scope): [{"NetworkInterfaceId": interface}],
+            ("describe-network-interfaces", scope): [{"NetworkInterfaceId": interface, "RequesterManaged": True}],
         })
         return [address, interface, gateway, vpc]
 
@@ -3079,6 +3082,7 @@ except KeyboardInterrupt:
                 self.verify_empty(fixture, **options)
             self.assertEqual(error.exception.remaining, billable)
             self.assertEqual(error.exception.unattributed, [])
+            self.assertEqual(error.exception.owners, {billable[1]: "AWS"})  # It disappears with the NAT gateway.
 
     def test_ec2_tag_index_matches_require_live_identity_checks(self):
         gateway = "nat-0123456789abcdef0"

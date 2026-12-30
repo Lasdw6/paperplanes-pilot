@@ -212,7 +212,7 @@ class InterruptedLaunchTests(unittest.TestCase):
                 self.relaunch(**case, planning=True)
 
     def test_relaunch_names_leftovers_without_claiming_a_running_server(self):
-        for finding, detail in ((RemainingResources("left", ["nat-1", "vpc-1"], ["tags"]), "Still in AWS: nat-1, vpc-1. Delete"),
+        for finding, detail in ((RemainingResources("left", ["nat-1", "vpc-1"], ["tags"]), "Still in AWS: NAT gateway nat-1, VPC vpc-1. Delete"),
                                 (RemainingResources("unread", [], ["tags"]), "did not finish"), (OSError("socket"), "did not finish")):
             with self.subTest(detail), self.assertRaises(GuardDenied) as error:
                 self.relaunch(finding=finding)

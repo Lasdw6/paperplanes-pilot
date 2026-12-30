@@ -43,16 +43,54 @@ def listed(items, limit=5):
     return ", ".join(items[:limit]) + (f" and {len(items) - limit} more" if len(items) > limit else "")
 
 
+# What an owner deletes by hand, in the order that AWS accepts.
+REMOVAL_ORDER = [(label, re.compile(pattern if ":" in pattern else rf"(?:arn:aws[\w-]*:ec2:\S*/)?({pattern}-\w+)")) for label, pattern in (
+    ("server", "i"), ("load balancer", r"arn:\S+:loadbalancer/\w+/([^/\s]+)"), ("target group", r"arn:\S+:targetgroup/([^/\s]+)"),
+    ("NAT gateway", "nat"), ("VPC endpoint", "vpce"), ("network interface", "eni"), ("VPC", "vpc"),
+    ("subnet", "subnet"), ("route table", "rtb"), ("security group", "sg"), ("internet gateway", "igw"),
+    ("Elastic IP", "eipalloc"), ("volume", "vol"), ("instance profile", r"arn:\S+:instance-profile/(\S+)"),
+    ("role", r"arn:\S+:role/(\S+)"), ("certificate", r"arn:\S+:certificate/(\S+)"), ("launch template", "lt"), ("key pair", "key"))]
+# https://docs.aws.amazon.com/vpc/latest/userguide/delete-vpc.html
+DELETED_WITH_VPC = re.compile(r"(?:arn:aws[\w-]*:ec2:\S*/)?(?:subnet|rtb|rtbassoc|sg|sgr|igw|acl)-")
+
+
+def still_in_aws(items, owners=None, limit=870):
+    """A short to-do for the owner: what is left, in the order to delete it, without what goes away with the rest."""
+    found = {}
+    for item in sorted(map(str, items)):
+        rank, label, name = next(((rank, label + " ", match[1]) for rank, (label, pattern) in enumerate(REMOVAL_ORDER)
+                                  if (match := pattern.match(item))), (len(REMOVAL_ORDER), "", item.split(" (")[0]))
+        found.setdefault((rank, label, name[:140]), item)
+    labels, names = {label.strip() for _, label, _ in found}, {name for _, label, name in found if label}
+    rows = []
+    for (_, label, name), item in sorted(found.items()):
+        owner = (owners or {}).get(name)
+        if not (owner in names or owner == "AWS" and len(found) > 1
+                or "VPC" in labels and DELETED_WITH_VPC.match(item)
+                or "load balancer" in labels and re.match(r"arn:\S+:listener(?:-rule)?/", item)
+                or not label and name.split(" ")[0] in names):  # Terraform records a role or its policy by name only.
+            rows.append(label + name)
+    step = "" if rows and all(row.startswith("VPC ") for row in rows) else (
+        " Delete it." if len(rows) == 1 else " Delete them in this order, and wait for each to finish.")
+    if "VPC" in labels:
+        step += (" Delete the VPC on the Your VPCs page of the Amazon VPC console, which also deletes its subnets, route tables, "
+                 "security groups and internet gateway.")
+    count = len(rows)
+    while count > 1 and len(listed(rows, count)) > limit - len(step) - 16:
+        count -= 1
+    return f"Still in AWS: {listed(rows, count)}.{step}"
+
+
 def teardown_finding(error, deleted):
     """Say what a teardown check found, for the diagnostics that Console shows the owner."""
     if not deleted and not isinstance(error, RemainingResources):
         return "unverified", "The check that AWS deleted every resource in the plan did not finish."
     detail = "AWS deleted every resource in the plan." if deleted else "The removal in AWS is not complete."
     remaining, unavailable = (error.remaining, error.unavailable) if isinstance(error, RemainingResources) else ((), ())
+    unfinished = f" Some checks for anything left behind did not finish: {listed(unavailable)}." if unavailable else ""
     if remaining:
-        detail += f" Still in AWS: {listed(remaining)}."
-    if unavailable:
-        detail += f" Some checks for anything left behind did not finish: {listed(unavailable)}."
+        detail += " " + still_in_aws(remaining, error.owners, max(400, 870 - len(detail) - len(unfinished)))
+    detail += unfinished
     if not remaining and not unavailable:
         detail += " The check for anything left behind did not finish."
     return "remaining" if remaining else "unverified", detail
@@ -987,8 +1025,10 @@ class Gate:
             self.verify_teardown_inventory(self.environment("teardown"), {"instance_id": None})
         except INVENTORY_ERRORS as error:
             left = getattr(error, "remaining", None)
-            raise GuardDenied("recovery_identity", f"Still in AWS: {listed(left)}. Delete what is listed in AWS, then retry." if left
-                              else "The check for anything left behind did not finish. Retry.") from error
+            message = "The check for anything left behind did not finish. Retry."
+            if left:
+                message = still_in_aws(left, error.owners) + " Then retry."
+            raise GuardDenied("recovery_identity", message) from error
         finally:
             self.config = selected
 
@@ -1203,6 +1243,15 @@ class Gate:
             changes = [{"address": row["address"], "action": row["change"]["actions"][0]}
                        for row in saved_plan.get("resource_changes", [])
                        if row["mode"] == "managed" and row["change"]["actions"] in (["create"], ["update"])]
+            if (action == "teardown" and original and not targets and not changes and self.config.get("aws_transport")
+                    and self.managed_state(env)[1]):
+                # Everything the approved removal tracked is gone, for example because the customer deleted it by hand.
+                # This saved plan deletes nothing. Applying it only records that in the state.
+                self.terraform({**self.environment("teardown"), "PPR_TF_LOCK_OWNER": operation.name},
+                               "apply", "-input=false", str(saved))
+                if fence_acquired:
+                    self.release_teardown_fence(operation)
+                return bool(self.complete_approved_teardown(frame, operation))
             if action == "teardown" and launch_recovery:
                 from interrupted_launch import reviewed_targets
 

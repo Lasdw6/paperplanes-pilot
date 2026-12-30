@@ -760,7 +760,7 @@ def checks(config, host_config, candidate=None, *, deadline=None):
         if last.get("detail"):
             checked, following = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last[key])) for key in ("checked", "after"))
             advice = "The manager repeats this check by itself." + (
-                " Delete what it lists as still in AWS." if last["code"] == "remaining" else "")
+                " Delete what it lists as still in AWS." if last["code"] == "remaining" and "Delete" not in last["detail"] else "")
             readiness.append({"id": ":".join(filter(None, ("teardown_check", last["code"], gate.current["operation_id"], last.get("check")))), "ok": False,
                               "detail": f"{last['detail'][:880]} Last checked at {checked}. Next check after {following}.",
                               "remediation": advice})
