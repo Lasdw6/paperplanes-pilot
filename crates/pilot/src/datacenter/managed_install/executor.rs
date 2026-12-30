@@ -315,6 +315,10 @@ async fn stage_artifacts(plan: &Value) -> Result<(), Failure> {
             .split_once("  ")
             .filter(|(digest, name)| super::is_sha256(digest) && plain_name(name))
             .ok_or_else(|| denied("release_mismatch", "unexpected SHA256SUMS line"))?;
+        // Only upgrades of a running host use this archive.
+        if name.starts_with("paperplanes-host-upgrade-") {
+            continue;
+        }
         download(&format!("{base}/{name}"), &cache.join(name), digest).await?;
     }
     if !source.try_exists().map_err(fail("release_mismatch"))? {
