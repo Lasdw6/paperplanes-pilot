@@ -1,9 +1,11 @@
 import copy
 import hashlib
+import io
 import json
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 import unittest
@@ -15,7 +17,9 @@ from delete_provisioner import managed_dns_identity
 from early_stack import CAPACITY, REGIONS, CandidateError, active, enrollment_bytes, plan_candidate, scoped, select
 from fleet_diagnostics import NETWORK_QUOTAS, account_types, checks, network_quota
 from fleet_gate import FORMAT, Gate, deployment_for, digest, encoded, write
-from render_provisioner import ACCOUNT, regional_capacity, require_regional_setup_receipts, template
+from render_provisioner import (
+    ACCOUNT, archive_files, bundle, bundle_receipt, enabled_setup_regions, regional_capacity, require_regional_setup_receipts, template,
+)
 from test_provisioner import policy_fixture
 
 
@@ -26,7 +30,7 @@ MANAGEMENT_ZONES = {"us-east-2": "use2-az1", "us-east-1": "use1-az1", "us-west-2
 def pins():
     types = {"c8i.2xlarge": "nested", "c8i.4xlarge": "nested"}
     return {
-        "early_stack": True, "module_commit": "a" * 40,
+        "early_stack": True, "enabled_setup_regions": [REGION], "module_commit": "a" * 40,
         "deployment": {"instance_type": "c8i.2xlarge", "purchase": "on-demand", "runtime": {"commit": "b" * 40}},
         "pilot_artifact": {"version": "v0.1.0-test", "sha256": "c" * 64},
         "runtime_amis": {region: "ami-123456789abcdef01" for region in REGIONS},
@@ -334,7 +338,7 @@ transport.dispatch.assert_called_once()
 
     def test_regional_template_and_legacy_template(self):
         rendered = template(policy_fixture, self.pins, "https://example.test/bundle", "a" * 64, 1)
-        self.assertEqual(rendered["Parameters"]["ExpectedRegion"]["AllowedValues"], sorted(REGIONS))
+        self.assertEqual(rendered["Parameters"]["ExpectedRegion"]["AllowedValues"], [REGION])
         for key in ("RuntimeInstanceType", "RuntimeZones", "RuntimeEndpointMode", "PublicZoneId"):
             self.assertNotIn(key, rendered["Parameters"])
         self.assertIn("RuntimeVpcCidr", rendered["Parameters"])
@@ -361,25 +365,117 @@ transport.dispatch.assert_called_once()
         self.assertNotIn("RuntimeSelectionMode", legacy["Outputs"])
         self.assertNotIn('AvailabilityZoneId', legacy['Resources']['ManagementSubnet']['Properties'])
 
-    def test_regional_metadata_alone_cannot_publish(self):
-        with self.assertRaisesRegex(ValueError, "passing AWS setup"):
-            require_regional_setup_receipts(self.pins, 'f' * 64)
+    @staticmethod
+    def receipt_archive(files):
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode="w") as archive:
+            for name, body in sorted(files.items()):
+                entry = tarfile.TarInfo(name)
+                entry.size = len(body)
+                archive.addfile(entry, io.BytesIO(body))
+        return data.getvalue()
 
-    def test_only_receipts_for_the_exact_controller_bundle_count(self):
-        self.pins['regional_setup_acceptance'] = [{
+    def fixture_bundle(self, manager=b"def manager(): return True\n", extra=None, private=False):
+        module = {"deploy/terraform/aws/endpoint.tf": b"private" if private else b"public",
+                  "deploy/terraform/aws/compute.tf": b"engine"}
+        release = {"aws_transport": {"host": ["ssm:GetParameter" if private else "route53:GetHostedZone"]},
+                   "some_pin": "same"}
+        files = {"fleet_gate.py": manager, "fleet_host.py": b"host",
+                 "runtime-module.tar": self.receipt_archive(module)}
+        if private:
+            files["gateway-ca.pem"] = b"private test CA"
+            files["runtime-certificate.pem"] = b"private endpoint certificate"
+            release["test_private_endpoint"] = {"hostname": "runtime.ppr-accept-abcdef01.test"}
+        files["release.json"] = json.dumps(release).encode()
+        return self.receipt_archive(files | (extra or {}))
+
+    def passing_receipt(self, region, endpoint, payload):
+        return {
             'region': region, 'runtime_ami': self.pins['runtime_amis'][region],
             'controller_ami': self.pins['early_stack_regions'][region]['controller_ami'],
             'runtime_commit': 'b' * 40, 'module_commit': 'a' * 40, 'template_mode': 'plan',
-            'pilot_version': 'v0.1.0-test', 'pilot_sha256': 'c' * 64, 'instance_type': 'c8i.2xlarge',
-            'manager_enrolled': True, 'passkey_approved': True, 'sandbox_verified': True, 'cleanup_verified': True,
-        } for region in REGIONS]
-        with self.assertRaisesRegex(ValueError, 'this controller bundle'):
-            require_regional_setup_receipts(self.pins, 'f' * 64)
-        for receipt in self.pins['regional_setup_acceptance']:
-            receipt['controller_bundle_sha256'] = 'e' * 64
-        require_regional_setup_receipts(self.pins, 'e' * 64)
-        with self.assertRaisesRegex(ValueError, 'this controller bundle'):
-            require_regional_setup_receipts(self.pins, 'f' * 64)
+            'test_endpoint': endpoint, 'pilot_version': 'v0.1.0-test', 'pilot_sha256': 'c' * 64,
+            'instance_type': 'c8i.2xlarge', 'manager_enrolled': True, 'passkey_approved': True,
+            'sandbox_verified': True, 'cleanup_verified': True, **bundle_receipt(payload),
+            **({'managed_dns_verified': True, 'public_tls_verified': True, 'parent_ns_cleanup_verified': True}
+               if endpoint == 'public-managed' else {}),
+        }
+
+    @staticmethod
+    def production_receipt(payload):
+        return bundle_receipt(payload, {"host": ["ssm:GetParameter"]})
+
+    def test_regional_metadata_alone_cannot_publish(self):
+        with self.assertRaisesRegex(ValueError, "passing private AWS setup"):
+            require_regional_setup_receipts(self.pins, bundle_receipt(self.fixture_bundle()))
+
+    def test_ohio_qualification_keeps_the_other_regions_pinned(self):
+        prod = self.fixture_bundle()
+        private = self.fixture_bundle(private=True)
+        self.pins['regional_setup_acceptance'] = [self.passing_receipt(REGION, 'private', private)]
+        with self.assertRaisesRegex(ValueError, 'public-managed AWS setup'):
+            require_regional_setup_receipts(self.pins, self.production_receipt(prod))
+        public = self.passing_receipt(REGION, 'public-managed', prod)
+        self.pins['regional_setup_acceptance'].append({**public, 'parent_ns_cleanup_verified': False})
+        with self.assertRaisesRegex(ValueError, 'public-managed AWS setup'):
+            require_regional_setup_receipts(self.pins, self.production_receipt(prod))
+        self.pins['regional_setup_acceptance'][-1] = public
+        checked = require_regional_setup_receipts(self.pins, self.production_receipt(prod))
+        self.assertEqual(checked[0]['allowed_bundle_differences'], [
+            'gateway-ca.pem', 'release.json (private endpoint and its exact transport actions)', 'runtime-certificate.pem',
+            'runtime-module.tar:deploy/terraform/aws/endpoint.tf',
+        ])
+        self.assertEqual(checked[1]['allowed_bundle_differences'], [])
+        rendered = template(policy_fixture, self.pins, "https://example.test/bundle", "a" * 64, 1)
+        self.assertEqual(rendered["Parameters"]["ExpectedRegion"]["AllowedValues"], [REGION])
+        self.assertEqual(set(rendered["Mappings"]["RegionalInstanceTypes"]), set(REGIONS))
+        self.assertEqual(rendered["Rules"]["EnabledSetupRegion"]["Assertions"][0]["Assert"],
+                         {"Fn::Contains": [[REGION], {"Ref": "AWS::Region"}]})
+        self.pins['enabled_setup_regions'].append('us-west-2')
+        with self.assertRaisesRegex(ValueError, 'us-west-2 requires a passing private'):
+            require_regional_setup_receipts(self.pins, self.production_receipt(prod))
+        self.pins['regional_setup_acceptance'].append(self.passing_receipt('us-west-2', 'private', private))
+        self.assertEqual(len(require_regional_setup_receipts(self.pins, self.production_receipt(prod))), 3)
+
+    def test_empty_unknown_and_duplicate_enabled_regions_fail(self):
+        for invalid in ([], ['us-west-1'], [REGION, REGION], 'us-east-2', [None]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, 'enabled_setup_regions'):
+                enabled_setup_regions({**self.pins, 'enabled_setup_regions': invalid})
+
+    def test_receipts_and_enabled_regions_do_not_change_bundle_bytes(self):
+        with tempfile.TemporaryDirectory() as work, patch('render_provisioner.vendor_python', return_value={}):
+            directory = Path(work)
+            plugin = directory/'plugin'
+            plugin.write_bytes(b"plugin")
+            runtime = self.receipt_archive({"deploy/terraform/aws/endpoint.tf": b"runtime"})
+            baseline = bundle(directory/'before.tar.gz', runtime, self.pins, b"pilot", plugin)
+            added = {**self.pins, 'enabled_setup_regions': [REGION, 'us-west-2'],
+                     'regional_setup_acceptance': [{'receipt': 'fixture'}]}
+            self.assertEqual(bundle(directory/'after.tar.gz', runtime, added, b"pilot", plugin), baseline)
+
+    def test_publication_refuses_unapproved_file_differences(self):
+        prod = self.fixture_bundle()
+        missing = archive_files(self.fixture_bundle(private=True))
+        missing.pop('fleet_host.py')
+        forged_release = archive_files(self.fixture_bundle(private=True))
+        pins = json.loads(forged_release['release.json'])
+        pins['aws_transport']['host'].append('ec2:RunInstances')
+        forged_release['release.json'] = json.dumps(pins).encode()
+        cases = {
+            'missing file': (self.receipt_archive(missing), 'fleet_host.py'),
+            'unexpected transport': (self.receipt_archive(forged_release), 'release.json'),
+            'old manager': (self.fixture_bundle(manager=b"def old_manager(): return False\n", private=True), 'fleet_gate.py'),
+            'changed byte': (self.fixture_bundle(manager=b"def manager(): return true\n", private=True), 'fleet_gate.py'),
+            'extra file': (self.fixture_bundle(extra={'unexpected.py': b'old'}, private=True), 'unexpected.py'),
+        }
+        for label, (test_payload, rejected) in cases.items():
+            with self.subTest(label=label):
+                self.pins['regional_setup_acceptance'] = [
+                    self.passing_receipt(REGION, 'private', test_payload),
+                    self.passing_receipt(REGION, 'public-managed', prod),
+                ]
+                with self.assertRaisesRegex(ValueError, rejected):
+                    require_regional_setup_receipts(self.pins, self.production_receipt(prod))
 
 
 if __name__ == "__main__":

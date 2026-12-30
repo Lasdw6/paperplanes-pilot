@@ -341,7 +341,8 @@ def bundle(output, module_tar, pins, pilot, plugin, gateway_ca=None, runtime_cer
         b"/usr/bin/python3 ", b"/usr/bin/python3.12 ").replace(
             b"[Unit]\n", b"[Unit]\nRequires=pilot-controller-imds.service\nAfter=pilot-controller-imds.service\n", 1)
     # Receipts attest to the bundle bytes, so they cannot themselves be part of the bundle.
-    release = {key: value for key, value in pins.items() if key != "regional_setup_acceptance"}
+    release = {key: value for key, value in pins.items()
+               if key not in {"enabled_setup_regions", "regional_setup_acceptance"}}
     files.update({"runtime-module.tar": module_tar, "release.json": json.dumps(release, sort_keys=True).encode(),
                   ARCHIVE: pilot, "session-manager-plugin.rpm": plugin.read_bytes()})
     if cleanup_binary is not None:
@@ -766,24 +767,129 @@ def regional_capacity(pins):
     pins["regional_capacity"] = catalog
 
 
-def require_regional_setup_receipts(pins, controller_bundle_sha256):
-    if not re.fullmatch(r"[a-f0-9]{64}", controller_bundle_sha256):
-        raise ValueError("a controller bundle checksum is required for regional acceptance")
+def enabled_setup_regions(pins):
+    enabled = pins.get("enabled_setup_regions")
+    if (not isinstance(enabled, list) or not enabled or
+            any(not isinstance(region, str) or region not in pins["regional_capacity"] for region in enabled) or
+            len(enabled) != len(set(enabled))):
+        raise ValueError("enabled_setup_regions must list distinct qualified AWS regions")
+    return sorted(enabled)
+
+
+# Only these runtime module files are changed by the isolated private endpoint.
+PRIVATE_MODULE_DIFFS = frozenset(
+    "deploy/terraform/aws/" + name
+    for name in ("compute.tf", "deployment.py", "endpoint.tf", "network.tf", "outputs.tf")
+)
+BUNDLE_HASH = re.compile(r"[a-f0-9]{64}")
+
+
+def archive_files(payload):
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
+        for member in archive:
+            if member.isdir():
+                continue
+            if (not member.isfile() or member.name in files or "\\" in member.name or
+                    any(part in {"", ".", ".."} for part in member.name.split("/"))):
+                raise ValueError("controller archive has an unsupported or duplicate member")
+            files[member.name] = archive.extractfile(member).read()
+    return files
+
+
+def bundle_receipt(payload, expected_private_transport=None):
+    files = archive_files(payload)
+    runtime = archive_files(files["runtime-module.tar"])
+    release = json.loads(files["release.json"])
+    release.pop("test_private_endpoint", None)
+    comparable = {
+        "controller_bundle_sha256": sha256(payload).hexdigest(),
+        "controller_bundle_files": {name: sha256(value).hexdigest() for name, value in sorted(files.items())},
+        "runtime_module_files": {name: sha256(value).hexdigest() for name, value in sorted(runtime.items())},
+        "comparable_release_sha256": sha256(json.dumps(release, sort_keys=True).encode()).hexdigest(),
+    }
+    if expected_private_transport is not None:
+        expected = {**release, "aws_transport": expected_private_transport}
+        comparable["expected_private_release_sha256"] = sha256(
+            json.dumps(expected, sort_keys=True).encode()
+        ).hexdigest()
+    return comparable
+
+
+def receipt_differences(production, receipt, endpoint):
+    checksum = receipt.get("controller_bundle_sha256")
+    files = receipt.get("controller_bundle_files")
+    runtime = receipt.get("runtime_module_files")
+    if not (isinstance(checksum, str) and BUNDLE_HASH.fullmatch(checksum)
+            and all(isinstance(values, dict) and values and all(
+                isinstance(key, str) and isinstance(value, str) and BUNDLE_HASH.fullmatch(value)
+                for key, value in values.items()) for values in (files, runtime))):
+        raise ValueError("receipt is missing the controller bundle checksum or individual file digests")
+    expected = production["controller_bundle_files"]
+    expected_runtime = production["runtime_module_files"]
+    allowed_extra = {"gateway-ca.pem"}
+    if endpoint == "private":
+        allowed_extra.add("runtime-certificate.pem")
+    differences = set()
+    for name in sorted(expected.keys() | files.keys()):
+        if expected.get(name) == files.get(name):
+            continue
+        if name in allowed_extra and name in files and name not in expected:
+            differences.add(name)
+        elif (endpoint == "private" and name == "release.json" and name in files and
+                production.get("expected_private_release_sha256") and
+                receipt.get("comparable_release_sha256") == production["expected_private_release_sha256"]):
+            differences.add("release.json (private endpoint and its exact transport actions)")
+        elif not (endpoint == "private" and name == "runtime-module.tar" and name in files):
+            raise ValueError(f"receipt differs from the production controller bundle at {name}")
+    if expected_runtime.keys() != runtime.keys():
+        raise ValueError("receipt includes missing or extra runtime module files")
+    for name in sorted(expected_runtime):
+        if expected_runtime[name] == runtime[name]:
+            continue
+        if endpoint != "private" or name not in PRIVATE_MODULE_DIFFS:
+            raise ValueError(f"receipt differs from the production runtime module at {name}")
+        differences.add("runtime-module.tar:" + name)
+    if (expected["runtime-module.tar"] != files.get("runtime-module.tar")) != any(
+            name.startswith("runtime-module.tar:") for name in differences):
+        raise ValueError("receipt module archive checksum and file differences are inconsistent")
+    if (checksum == production["controller_bundle_sha256"]) != (not differences):
+        raise ValueError("receipt controller checksum and file differences are inconsistent")
+    return sorted(differences)
+
+
+def require_regional_setup_receipts(pins, production):
     receipts = pins.get("regional_setup_acceptance", [])
-    for region, types in pins["regional_capacity"].items():
+    enabled = enabled_setup_regions(pins)
+    checks = [(region, "private") for region in enabled] + [("us-east-2", "public-managed")]
+    validated = []
+    for region, endpoint in checks:
         required = {
             "region": region, "runtime_ami": pins["runtime_amis"][region],
             "controller_ami": pins["early_stack_regions"][region]["controller_ami"],
-            "controller_bundle_sha256": controller_bundle_sha256,
             "runtime_commit": pins["deployment"]["runtime"]["commit"], "module_commit": pins["module_commit"],
-            "template_mode": "plan", "pilot_version": pins["pilot_artifact"]["version"],
-            "pilot_sha256": pins["pilot_artifact"]["sha256"],
-            "manager_enrolled": True, "passkey_approved": True, "sandbox_verified": True,
-            "cleanup_verified": True,
+            "template_mode": "plan", "test_endpoint": endpoint, "pilot_version": pins["pilot_artifact"]["version"],
+            "pilot_sha256": pins["pilot_artifact"]["sha256"], "manager_enrolled": True, "passkey_approved": True,
+            "sandbox_verified": True, "cleanup_verified": True,
         }
-        if not any(all(receipt.get(key) == value for key, value in required.items())
-                   and receipt.get("instance_type") in types for receipt in receipts):
-            raise ValueError(f"{region} requires a passing AWS setup, approval, sandbox and teardown receipt for this controller bundle")
+        if endpoint == "public-managed":
+            required.update(managed_dns_verified=True, public_tls_verified=True, parent_ns_cleanup_verified=True)
+        errors = []
+        for receipt in receipts:
+            if not (all(receipt.get(key) == value for key, value in required.items()) and
+                    receipt.get("instance_type") in pins["regional_capacity"][region]):
+                continue
+            try:
+                differences = receipt_differences(production, receipt, endpoint)
+            except ValueError as error:
+                errors.append(str(error))
+                continue
+            validated.append({"region": region, "test_endpoint": endpoint, "allowed_bundle_differences": differences})
+            break
+        else:
+            reason = f". {errors[0]}" if errors else ""
+            raise ValueError(f"{region} requires a passing {endpoint} AWS setup, approval, sandbox and teardown receipt for this controller bundle{reason}")
+    return validated
 
 
 def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN, *, qualified_regions=None):
@@ -992,7 +1098,12 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         })
     if early:
         regions = pins["regional_capacity"]
-        result["Parameters"]["ExpectedRegion"] = {"Type": "String", "AllowedValues": sorted(regions)}
+        enabled = enabled_setup_regions(pins)
+        result["Parameters"]["ExpectedRegion"] = {"Type": "String", "AllowedValues": enabled}
+        result["Rules"]["EnabledSetupRegion"] = {"Assertions": [{
+            "Assert": {"Fn::Contains": [enabled, ref("AWS::Region")]},
+            "AssertDescription": "This AWS region has not been enabled for guided setup.",
+        }]}
         result["Parameters"]["RuntimeHostname"]["AllowedPattern"] = r"[a-z0-9-]+(?:\.[a-z0-9-]+)+"
         result["Parameters"]["RuntimeHostname"]["MaxLength"] = 64
         if private:
@@ -1147,6 +1258,7 @@ def main():
         qualified_regions = qualified_capacity(pins)
         if pins.get("early_stack") is True:
             regional_capacity(pins)
+            enabled_setup_regions(pins)
     except ValueError as error:
         parser.error(str(error))
     runtime_certificate = None
@@ -1165,8 +1277,7 @@ def main():
         pins["test_private_endpoint"] = {"hostname": hostname, "key_parameter": f"/paperplanes/acceptance/{args.test_run}/tls-key",
                                          "tag": args.test_run}
         module = with_private_test_endpoint(module, args.test_run)
-    else:
-        module = with_public_readiness(module)
+    module = with_public_readiness(module)
     policies = role_policies(runtime_policies, pins)
     backups = pins.get("sandbox_backups") is True
     if backups:
@@ -1186,11 +1297,27 @@ def main():
     args.output_dir.mkdir(parents=True, exist_ok=True)
     payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate, cleanup_binary)
     bundle_sha256 = sha256(payload).hexdigest()
-    if pins.get("early_stack") and not args.test_early_stack:
-        try:
-            require_regional_setup_receipts(pins, bundle_sha256)
-        except ValueError as error:
-            parser.error(str(error))
+    if pins.get("early_stack"):
+        private_transport = None
+        if not pins.get("test_private_endpoint"):
+            # The test parameter is scoped in CloudFormation. Only the API
+            # action names derived from the reviewed private policies go here.
+            private_pins = {**pins, "test_private_endpoint": {"key_parameter": "/paperplanes/acceptance/reference/tls-key"}}
+            private_transport = transport_operations(role_policies(runtime_policies, private_pins), backups)
+        fingerprints = bundle_receipt(payload, private_transport)
+        if args.test_early_stack:
+            (args.output_dir / "bundle-file-digests.json").write_text(
+                json.dumps(fingerprints, indent=2) + "\n", encoding="utf-8", newline="\n")
+        else:
+            try:
+                receipt_checks = require_regional_setup_receipts(pins, fingerprints)
+            except ValueError as error:
+                parser.error(str(error))
+            for check in receipt_checks:
+                print(json.dumps(check, sort_keys=True))
+        (args.output_dir / "console-settings.json").write_text(
+            json.dumps({"PPR_AWS_SETUP_REGIONS": ",".join(enabled_setup_regions(pins))}, indent=2) + "\n",
+            encoding="utf-8", newline="\n")
     manifest = template(runtime_policies, pins, args.bundle_url, bundle_sha256, len(payload), args.test_origin,
                         qualified_regions=qualified_regions)
     output = args.output_dir / "controller.json"

@@ -1,5 +1,6 @@
 {
   "early_stack": true,
+  "enabled_setup_regions": ["us-east-2"],
   "hardware_test_ami": "ami-064e9f551eeaee19a",
   "runtime_amis": {
     "us-east-2": "ami-064e9f551eeaee19a",

@@ -525,12 +525,31 @@ another public zone and hostname in the same account. The manager's signed
 plan, zone ownership check and AWS request guard enforce the approved values.
 Bootstrap sessions do not use these tags.
 
-Each regional setup receipt includes `controller_bundle_sha256` for the
-controller bundle tested in AWS. To qualify a release, render a local early
-candidate with `--test-early-stack` using the release's bundle inputs. Record
-the exact checksum after launch, a verified sandbox and verified removal in
-each region. A bundle with test certificates or other test-only inputs has a
-separate checksum. Publication requires receipts matching the release bundle.
+Use `enabled_setup_regions` to choose which qualified regions this template
+offers. Start with Ohio, and add other regions as they pass. The four-region
+capacity catalog stays in the controller bundle. The enabled list and receipts
+stay outside it, so adding a region preserves the bundle checksum. The generated
+`console-settings.json` contains the matching `PPR_AWS_SETUP_REGIONS` setting.
+
+Publication requires a passing private acceptance receipt for each enabled
+region and a passing public managed-address receipt from Ohio. Render candidates
+with `--test-early-stack` and copy `bundle-file-digests.json` into each receipt.
+Record `test_endpoint` as `private` or `public-managed`. Record the pinned
+instance and AMIs, manager enrollment, owner approval, sandbox check, and
+complete cleanup. The public run uses the production runtime module, including
+public setup, certificate validation and DNS removal. Record
+`managed_dns_verified`, `public_tls_verified` and
+`parent_ns_cleanup_verified` for the public receipt.
+
+The publisher checks the test bundle checksum and every file digest, including
+files inside its runtime Terraform archive. A test gateway CA can differ. The
+private run can also include a test runtime certificate, the private endpoint
+setting and the exact transport actions derived from the private endpoint policy in `release.json`, and the reviewed
+private endpoint changes in `compute.tf`, `deployment.py`, `endpoint.tf`,
+`network.tf` and `outputs.tf` inside the runtime module. The test Console
+address is a CloudFormation setting. The publisher prints the actual permitted
+differences for each receipt and rejects any change to the bundled manager
+source or Pilot archive.
 
 The [capacity release pins example](release-pins.capacity.example.json) is
 an overlay for the last reviewed release pins. Its Pilot archive fields are
