@@ -405,6 +405,8 @@ class Gate:
             # The following progress write syncs the checkpoint's final name too.
             publish_progress_attachment(self.base / "preparing.json", progress, self.group)
         self.remember_verified_apply(progress)
+        if prior and prior["operation_id"] != frame["operation_id"] and (self.private / prior["operation_id"]).is_dir():
+            write(self.private / prior["operation_id"] / "superseded.json", frame["operation_id"])
         self.save_progress(progress)
         if pending and phase == "empty":
             # Preserve per-check proof even when a later check advances progress.
@@ -1038,10 +1040,12 @@ class Gate:
             receipt.update(instance_id=None, lineage=lineage, serial=serial, ids={})
         tracked = receipt["instance_id"]
         reserved = (active or {}).get("instance_id")
-        # S3 records enrollment before it starts. Older reservations don't, but only
-        # a finished apply saves the handoff output that enrollment needs.
+        # S3 records enrollment before it starts. Older reservations don't. For those, only the
+        # matching local record of an apply that never finished proves that enrollment never started.
         stage = (active or {}).get("enrollment")
-        drain = (active is None or stage == "requested" or stage is None and "handoff" in state.get("outputs", {})
+        unfinished = ("operation_id" in manifest and not (launch / "apply-complete.json").exists()
+                      and "handoff" not in state.get("outputs", {}))
+        drain = (active is None or stage == "requested" or stage is None and not unfinished
                  or enrollment_may_have_started(launch, tracked or reserved))
         if original and "interrupted_launch" not in original or not original and drain and tracked and (
                 active is None or tracked == reserved):
@@ -1209,14 +1213,16 @@ class Gate:
                 return False
             if action == "apply" and targets:
                 raise ValueError("saved apply plan has unexpected deletes")
-            if action == "teardown" and (not targets or lineage is None):
+            orphan = action == "teardown" and launch_recovery and launch_recovery["orphan"]
+            if action == "teardown" and (not targets or lineage is None and not orphan):
                 raise GuardDenied("recovery_identity", "Terraform did not find a reviewable removal plan. "
                                   "Check the AWS inventory before requesting another launch.")
             cents = round(revision["estimates"]["selected"]["high"] * 100)
             market = deployment["deployment"]["purchase"].replace("-", "_")
             estimate = summary["monthly_base_estimate_usd"][market]
             if action == "apply" and (estimate is None or round(estimate * 100) > cents):
-                raise ValueError("saved plan exceeds the reviewed estimate")
+                raise GuardDenied("estimate", "The AWS cost estimate for this server is missing or higher than the price "
+                                  "you reviewed. Review the price and prepare the launch again.")
             manifest = encoded({
                 "format": FORMAT, "account_id": frame["account_id"], "pilot_id": frame["pilot_id"],
                 "aws_account_id": summary["account_id"], "region": summary["region"], "stack_arn": self.config["stack_arn"],
@@ -1886,6 +1892,10 @@ class Gate:
         self.emit(frame, "verifying", reconcile_manifest=exact)
         self.verify_host(frame, handoff, "verify-enrollment")
 
+    def superseded(self, operation):
+        """Whether this operation was already current here. A folder alone can be left by a crash before that."""
+        return any((operation / name).exists() for name in ("superseded.json", "dispatch.json", "original-teardown.json"))
+
     def reviewed_after(self, prior, revision):
         try:
             return json.loads(read(self.private / prior["operation_id"] / "prepared.json")).get("revision", 0) > revision
@@ -1967,9 +1977,9 @@ class Gate:
                 return True
             if recovery_prepare and command["action"] == "teardown" and prior and (
                     prior["phase"] == "empty" if prior["operation_id"] == frame["operation_id"]
-                    else operation.exists() or self.reviewed_after(prior, command["revision"])):
-                # A queued retry must not replace a newer operation's progress.
-                # Without either proof, this disk was restored or lost the removal.
+                    else self.superseded(operation) or self.reviewed_after(prior, command["revision"])):
+                # A queued retry must not replace a newer operation's progress. Without either proof,
+                # this disk was restored, lost the removal, or stopped before it recorded the removal.
                 return True
             if not operation.exists():
                 operation.mkdir(mode=0o700)

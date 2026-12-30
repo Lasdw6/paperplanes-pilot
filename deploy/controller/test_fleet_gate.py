@@ -1520,17 +1520,19 @@ class GateTests(unittest.TestCase):
 
     def test_removal_retry_is_ignored_only_with_proof_that_it_is_old(self):
         for saved, current, same, phase, ignored in (
-                (True, None, False, "prepared", True), (False, 8, False, "prepared", True),
-                (False, 6, False, "prepared", False), (False, None, False, "recovery_required", False),
-                (True, None, True, "empty", True), (True, None, True, "recovery_required", False),
-                (False, None, False, None, False)):
+                ("superseded.json", None, False, "prepared", True), ("dispatch.json", None, False, "verified", True),
+                ("deployment.json", None, False, "verified", False), ("prepared.json", None, False, "verified", False),
+                (None, 8, False, "prepared", True), (None, 6, False, "prepared", False),
+                (None, None, False, "recovery_required", False), (None, None, True, "empty", True),
+                (None, None, True, "recovery_required", False), (None, None, False, None, False)):
             with self.subTest(saved=saved, current=current, same=same, phase=phase), tempfile.TemporaryDirectory() as scratch:
                 gate = Gate.__new__(Gate)
                 gate.private = Path(scratch)
                 removal, other = str(uuid.uuid4()), str(uuid.uuid4())
                 (gate.private / other).mkdir()
+                (gate.private / removal).mkdir()
                 if saved:
-                    (gate.private / removal).mkdir()
+                    write(gate.private / removal / saved, "{}")
                 if current:
                     write(gate.private / other / "prepared.json", encoded({"revision": current}))
                 gate.current = phase and {"operation_id": removal if same else other, "phase": phase}
@@ -1538,6 +1540,58 @@ class GateTests(unittest.TestCase):
                 self.assertTrue(gate.step({"operation_id": removal, "command": {
                     "kind": "prepare", "action": "teardown", "recovery": True, "revision": 7}}))
                 self.assertEqual(gate.complete_approved_teardown.called, not ignored)
+
+    def test_a_newer_operation_marks_the_earlier_one_as_superseded(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base, first, second = Path(scratch), str(uuid.uuid4()), str(uuid.uuid4())
+            for directory in ("inbox", f"private/{first}", f"private/{second}"):
+                (base / directory).mkdir(parents=True)
+            gate = Gate({"account_id": "tenant", "pilot_id": first, "module_commit": "a" * 40, "host_id": "host"}, base,
+                        verify_paths=False)
+            for operation in (first, first, second):
+                gate.emit({"operation_id": operation, "revision_sha256": "b" * 64}, "recovery_required")
+            self.assertEqual([gate.superseded(gate.private / operation) for operation in (first, second)], [True, False])
+
+    def prepare_guarded(self, action, *, lineage="l", orphan=None, high=100):
+        """The manifest or the customer's message for one plan on a guarded stack."""
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+            config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40, "host_id": "host",
+                      "stack_arn": "stack", "deployment": {"region": "us-east-1"}, "aws_guard": {"on": 1}, "aws_transport": {"on": 1}}
+            gate = Gate(config, base, verify_paths=False)
+            for name in ("pin_module", "hook", "init_backend", "clear_terraform_lock", "verify_relaunch", "sync_teardown_fence"):
+                setattr(gate, name, Mock())
+            gate.environment, gate.state_version = Mock(return_value={}), Mock(return_value=(lineage, 3 if lineage else 0))
+            gate.interrupted_launch = Mock(return_value=("launch", {}, "approval"))
+            gate.recovery_receipt = Mock(return_value={"instance_id": "i-0123456789abcdef0", "interrupted_launch": {
+                "instance_id": "i-0123456789abcdef0", "orphan": orphan, "drain_required": False, "attachments": {}}})
+            gate.terraform = Mock(return_value="{}")
+            gate.runtime = Mock(return_value=encoded({
+                "delete_targets": [], "monthly_base_estimate_usd": {"on_demand": 50}, "account_id": "123456789012",
+                "region": "us-east-1", "deployment": "fixture", "plan_sha256": "b" * 64, "deployment_sha256": "c" * 64,
+                "data_origin": "https://fixture.example"}))
+            revision = encoded({"estimates": {"selected": {"high": high}}})
+            with patch("fleet_gate.deployment_for", return_value={"deployment": {"purchase": "on-demand"}}):
+                gate.step({"operation_id": str(uuid.uuid4()), "revision_sha256": digest(revision), "account_id": "tenant",
+                           "pilot_id": config["pilot_id"], "command": {"kind": "prepare", "action": action, "revision": 1,
+                                                                       "revision_json": revision}})
+            if gate.current["phase"] == "prepared":
+                return json.loads(gate.current["manifest"])
+            return read(gate.private / "aws-guard-denial.json")
+
+    def test_a_known_server_without_terraform_state_can_be_reviewed(self):
+        found = self.prepare_guarded("teardown", lineage=None, orphan=True)
+        self.assertEqual((found["state_lineage"], found["state_serial"], found["delete_targets"]),
+                         (None, 0, [{"address": "recovery.aws_instance.host", "id": "i-0123456789abcdef0"}]))
+        self.assertIn("did not find a reviewable removal plan", self.prepare_guarded("teardown", lineage=None)["message"])
+
+    def test_a_launch_above_the_reviewed_price_says_so(self):
+        self.assertEqual(self.prepare_guarded("apply")["action"], "apply")
+        refused = self.prepare_guarded("apply", high=40)
+        self.assertEqual(refused["code"], "estimate")
+        self.assertIn("higher than the price you reviewed", refused["message"])
 
     def test_recovery_retries_revocation_after_terraform_finished_without_preparing_an_empty_plan(self):
         with tempfile.TemporaryDirectory() as scratch:

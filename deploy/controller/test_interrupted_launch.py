@@ -99,7 +99,7 @@ class InterruptedLaunchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 source(private, active | {"operation_id": "../elsewhere"})
 
-    def recovery(self, scratch, *, active, tracked=INSTANCE, outputs=(), live=True, local=(), original=None):
+    def recovery(self, scratch, *, active, tracked=INSTANCE, outputs=(), live=True, local=(), original=None, matched=True):
         """The receipt for removing a launch whose folder holds only the `local` files."""
         gate = Gate.__new__(Gate)
         gate.config, gate.private = self.gate().config | {"aws_transport": True}, Path(scratch)
@@ -123,7 +123,8 @@ class InterruptedLaunchTests(unittest.TestCase):
         gate.verify_nothing_left = Mock()
         tfvars = gate.private / "tfvars.json"
         write(tfvars, {"deployment": gate.config["deployment"] | {"region": "us-east-2"}})
-        return gate.recovery_receipt({}, tfvars, ("l", 3), (launch, {"plan_sha256": PLAN}, APPROVAL), original)
+        return gate.recovery_receipt({}, tfvars, ("l", 3), (launch, {"plan_sha256": PLAN} | ({"operation_id": LOCK_ID} if matched else {}),
+                                                         APPROVAL), original)
 
     def test_enrolled_server_gets_the_ordinary_drained_removal(self):
         ledger = {"instance_id": INSTANCE}
@@ -131,6 +132,8 @@ class InterruptedLaunchTests(unittest.TestCase):
             "disk lost after enrollment": {"active": ledger | {"enrollment": "requested"}},
             "disk lost, reservation from an older manager": {"active": ledger, "outputs": ["handoff"]},
             "older manager with a saved handoff": {"active": ledger, "local": ["handoff.json"]},
+            "older manager with a finished apply and no handoff": {"active": ledger, "local": ["apply-complete.json"]},
+            "older manager without the matching launch record": {"active": ledger, "matched": False},
             "local record contradicts the reservation": {
                 "active": ledger | {"enrollment": "unrequested"}, "local": ["enrollment-response.json"]},
             "no reservation": {"active": None},
