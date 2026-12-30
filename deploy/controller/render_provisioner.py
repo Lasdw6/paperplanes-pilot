@@ -48,6 +48,7 @@ OWNER = "local-owner-marker"
 AMI = "ami-aabcdef"
 INSTANCE_TYPE = "ppr-instance-type-marker"
 STACK = "ppr-controller-stack-marker"
+DNS_TAGS = ("PprRuntimeHostname", "PprRuntimeZone")
 EC2_READS = ["DescribeAddresses", "DescribeAddressesAttribute", "DescribeAvailabilityZones",
              "DescribeImages", "DescribeInstances",
              "DescribeInstanceAttribute", "DescribeInstanceCreditSpecifications", "DescribeInstanceStatus",
@@ -60,8 +61,8 @@ ELB_READS = ["DescribeCapacityReservation", "DescribeListeners", "DescribeListen
              "DescribeLoadBalancerAttributes", "DescribeRules", "DescribeSSLPolicies", "DescribeTags",
              "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth"]
 FILES = (
-    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_enrollment.py", "provisioner_terraform.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py", "guided_backup.py",
-    "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
+    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_enrollment.py", "provisioner_terraform.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py", "interrupted_launch.py", "guided_backup.py",
+    "early_stack.py", "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
     "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
     "backup_cleanup.py", "backup_cleanup_review.py", "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer",
@@ -339,7 +340,10 @@ def bundle(output, module_tar, pins, pilot, plugin, gateway_ca=None, runtime_cer
     files["pilot-fleet-gate.service"] = files["pilot-fleet-gate.service"].replace(
         b"/usr/bin/python3 ", b"/usr/bin/python3.12 ").replace(
             b"[Unit]\n", b"[Unit]\nRequires=pilot-controller-imds.service\nAfter=pilot-controller-imds.service\n", 1)
-    files.update({"runtime-module.tar": module_tar, "release.json": json.dumps(pins, sort_keys=True).encode(),
+    # Receipts attest to the bundle bytes, so they cannot themselves be part of the bundle.
+    release = {key: value for key, value in pins.items()
+               if key not in {"enabled_setup_regions", "regional_setup_acceptance"}}
+    files.update({"runtime-module.tar": module_tar, "release.json": json.dumps(release, sort_keys=True).encode(),
                   ARCHIVE: pilot, "session-manager-plugin.rpm": plugin.read_bytes()})
     if cleanup_binary is not None:
         files["paperplanes-backup-cleanup"] = cleanup_binary
@@ -347,6 +351,8 @@ def bundle(output, module_tar, pins, pilot, plugin, gateway_ca=None, runtime_cer
         files["gateway-ca.pem"] = gateway_ca
     if runtime_certificate is not None:
         files["runtime-certificate.pem"] = runtime_certificate
+    if pins.get("early_stack") is True:
+        files["early-stack-prices.json"] = (HERE / "early-stack-prices.json").read_bytes()
     with tempfile.TemporaryDirectory() as scratch:
         files.update(vendor_python(Path(scratch)))
     with output.open("wb") as destination, gzip.GzipFile(fileobj=destination, filename="", mode="wb", mtime=0) as archive:
@@ -366,6 +372,7 @@ def installation_name():
 
 def role_policies(runtime_policies, pins):
     private = pins.get("test_private_endpoint")
+    early = pins.get("early_stack") is True
     deployment = pins["deployment"] | {
         "name": NAME, "owner": OWNER, "account_id": ACCOUNT, "region": REGION, "ami_id": AMI,
         "runtime_permissions_boundary_arn": f"arn:aws:iam::{ACCOUNT}:policy/{NAME}-runtime-boundary",
@@ -382,7 +389,7 @@ def role_policies(runtime_policies, pins):
         if not isinstance(value, str):
             return value
         if value == INSTANCE_TYPE:
-            return ref("RuntimeInstanceType")
+            return {"Fn::FindInMap": ["RegionalInstanceTypes", ref("AWS::Region"), "Types"]} if early else ref("RuntimeInstanceType")
         if value == STACK:
             return ref("AWS::StackId")
         replacements = {
@@ -393,10 +400,18 @@ def role_policies(runtime_policies, pins):
         }
         rendered = value
         for sample, variable in replacements.items():
+            if early and sample in (HOST, ZONE):
+                tag = DNS_TAGS[0 if sample == HOST else 1]
+                rendered = rendered.replace(sample, "${aws:PrincipalTag/" + tag + "}")
+                continue
             rendered = rendered.replace(sample, variable)
         if rendered == value:
             return value
+        if not re.search(r"\$\{[A-Z]", rendered):
+            return rendered
         rendered = rendered.replace("${aws:userid}", "${!aws:userid}")
+        if early:
+            rendered = rendered.replace("${aws:PrincipalTag/", "${!aws:PrincipalTag/")
         if not any("${" + name + "}" in rendered for name in ("Installation", "RuntimeAmi", "RuntimePublicZoneId")):
             return sub(rendered)
         names = {
@@ -432,6 +447,11 @@ def role_policies(runtime_policies, pins):
         return re.fullmatch(r"[^:]+:(Get.*|List.*|Describe.*)", action) is not None
 
     rendered = runtime_policies(deployment)
+    if early and deployment["purchase"] != "spot":
+        spot = runtime_policies(deployment | {"purchase": "spot"})
+        for section in ("provisioner", "public_endpoint"):
+            rendered[section]["Statement"] += [statement for statement in spot[section]["Statement"]
+                                               if statement not in rendered[section]["Statement"]]
     runner = rendered["provisioner"]["Statement"] + [
         allow("iam:ListRoleTags", f"arn:aws:iam::{ACCOUNT}:role/{NAME}-runtime"),
         allow("iam:ListInstanceProfileTags", f"arn:aws:iam::{ACCOUNT}:instance-profile/{NAME}-runtime"),
@@ -503,7 +523,7 @@ def role_policies(runtime_policies, pins):
         allow(["cloudformation:DescribeStacks", "cloudformation:ListStackResources"], STACK),
         allow("s3:ListBucketVersions", f"arn:aws:s3:::{BUCKET}", {"StringEquals": {"s3:prefix": state_prefix}}),
         allow("s3:GetObjectVersion", [state_arn, *(f"arn:aws:s3:::{BUCKET}/{state_prefix}controller-{ledger}.json"
-                                                 for ledger in ("launch", "certificate"))]),
+                                                 for ledger in (("launch", "certificate", "zone") if early else ("launch", "certificate")))]),
         allow("acm:ListCertificates", "*", regional_reads),
         allow("acm:DescribeCertificate", f"arn:aws:acm:{REGION}:{ACCOUNT}:certificate/*", regional_reads),
     ]
@@ -521,7 +541,7 @@ def role_policies(runtime_policies, pins):
                               {"StringEquals": {"aws:ResourceTag/PaperplanesDeployment": NAME,
                                                 "aws:ResourceTag/Name": NAME, "aws:ResourceTag/ppr.owner": OWNER}}))
         linked_roles.append(("elasticloadbalancing.amazonaws.com", "AWSServiceRoleForElasticLoadBalancing"))
-    if deployment["purchase"] == "spot":
+    if deployment["purchase"] == "spot" or early:
         linked_roles.append(("spot.amazonaws.com", "AWSServiceRoleForEC2Spot"))
     for service, role_name in linked_roles:
         apply.append(allow("iam:CreateServiceLinkedRole", f"arn:aws:iam::{ACCOUNT}:role/aws-service-role/{service}/{role_name}",
@@ -683,8 +703,10 @@ def qualified_capacity(pins):
         capacity = {field: candidate[field] for field in CAPACITY_FIELDS.values()}
         if kind in pins["hardware_capacity"] and pins["hardware_capacity"][kind] != capacity:
             raise ValueError(f"{kind} differs from the capacity pinned by the runtime module")
+        hardware_amis = ({"us-east-2": pins["hardware_test_ami"]}
+                         if pins.get("early_stack") else pins["runtime_amis"])
         approved = [
-            region for region, ami in pins["runtime_amis"].items()
+            region for region, ami in hardware_amis.items()
             if any(record.get("purchase") in ("spot", "on-demand")
                    and all(record.get(field) == value for field, value in {
                 **capacity, "instance_type": kind, "virtualization": selected[kind], "region": region, "ami_id": ami,
@@ -704,8 +726,175 @@ def qualified_capacity(pins):
     return regions
 
 
+def regional_capacity(pins):
+    from decimal import Decimal
+    from early_stack import REGIONS
+
+    metadata = pins["early_stack_regions"]
+    rates = json.loads((HERE / "early-stack-prices.json").read_bytes())["regions"]
+    if not metadata or not set(metadata) <= set(REGIONS):
+        raise ValueError("early setup requires explicitly reviewed AWS regions")
+    zone_prefixes = {"us-east-2": "use2", "us-east-1": "use1", "us-west-2": "usw2", "eu-west-1": "euw1"}
+    catalog = {}
+    for region, entry in sorted(metadata.items()):
+        runtime_ami = pins["runtime_amis"][region]
+        controller_ami = entry["controller_ami"]
+        if any(not re.fullmatch(r"ami-[a-f0-9]{17}", ami) for ami in (runtime_ami, controller_ami)):
+            raise ValueError(f"{region} requires pinned runtime and controller AMIs")
+        if not re.fullmatch(zone_prefixes[region] + r"-az[1-9][0-9]?", entry.get("manager_zone_id", "")):
+            raise ValueError(f"{region} requires a verified t3.small management zone ID")
+        types = entry["instance_types"]
+        if not types or not set(types) <= set(offered_instance_types(pins)):
+            raise ValueError(f"{region} has no independently qualified instance types")
+        if not {*types, "t3.small"} <= rates[region]["instances"].keys():
+            raise ValueError(f"{region} requires current prices for each offered size and the manager")
+        catalog[region] = {}
+        for kind in sorted(types):
+            markets = types[kind]
+            if markets not in (["on-demand"], ["on-demand", "spot"]):
+                raise ValueError(f"{kind} has invalid reviewed purchase options in {region}")
+            catalog[region][kind] = pins["hardware_capacity"][kind] | {
+                "purchase_options": markets, "virtualization": offered_instance_types(pins)[kind],
+            }
+            if "spot" in markets:
+                # On-Demand is a circuit-breaker ceiling. Spot price and
+                # available capacity still have to pass the live AZ checks.
+                prices = rates[region]["instances"][kind]
+                regional = Decimal(prices["on_demand"])
+                if Decimal(prices.get("spot", "0")) != regional:
+                    raise ValueError(f"{kind} in {region} requires its On-Demand rate as the Spot ceiling")
+                pins.setdefault("regional_spot_ceiling", {}).setdefault(region, {})[kind] = float(regional)
+    pins["regional_capacity"] = catalog
+
+
+def enabled_setup_regions(pins):
+    enabled = pins.get("enabled_setup_regions")
+    if (not isinstance(enabled, list) or not enabled or
+            any(not isinstance(region, str) or region not in pins["regional_capacity"] for region in enabled) or
+            len(enabled) != len(set(enabled))):
+        raise ValueError("enabled_setup_regions must list distinct qualified AWS regions")
+    return sorted(enabled)
+
+
+# Only these runtime module files are changed by the isolated private endpoint.
+PRIVATE_MODULE_DIFFS = frozenset(
+    "deploy/terraform/aws/" + name
+    for name in ("compute.tf", "deployment.py", "endpoint.tf", "network.tf", "outputs.tf")
+)
+BUNDLE_HASH = re.compile(r"[a-f0-9]{64}")
+
+
+def archive_files(payload):
+    files = {}
+    with tarfile.open(fileobj=io.BytesIO(payload)) as archive:
+        for member in archive:
+            if member.isdir():
+                continue
+            if (not member.isfile() or member.name in files or "\\" in member.name or
+                    any(part in {"", ".", ".."} for part in member.name.split("/"))):
+                raise ValueError("controller archive has an unsupported or duplicate member")
+            files[member.name] = archive.extractfile(member).read()
+    return files
+
+
+def bundle_receipt(payload, expected_private_transport=None):
+    files = archive_files(payload)
+    runtime = archive_files(files["runtime-module.tar"])
+    release = json.loads(files["release.json"])
+    release.pop("test_private_endpoint", None)
+    comparable = {
+        "controller_bundle_sha256": sha256(payload).hexdigest(),
+        "controller_bundle_files": {name: sha256(value).hexdigest() for name, value in sorted(files.items())},
+        "runtime_module_files": {name: sha256(value).hexdigest() for name, value in sorted(runtime.items())},
+        "comparable_release_sha256": sha256(json.dumps(release, sort_keys=True).encode()).hexdigest(),
+    }
+    if expected_private_transport is not None:
+        expected = {**release, "aws_transport": expected_private_transport}
+        comparable["expected_private_release_sha256"] = sha256(
+            json.dumps(expected, sort_keys=True).encode()
+        ).hexdigest()
+    return comparable
+
+
+def receipt_differences(production, receipt, endpoint):
+    checksum = receipt.get("controller_bundle_sha256")
+    files = receipt.get("controller_bundle_files")
+    runtime = receipt.get("runtime_module_files")
+    if not (isinstance(checksum, str) and BUNDLE_HASH.fullmatch(checksum)
+            and all(isinstance(values, dict) and values and all(
+                isinstance(key, str) and isinstance(value, str) and BUNDLE_HASH.fullmatch(value)
+                for key, value in values.items()) for values in (files, runtime))):
+        raise ValueError("receipt is missing the controller bundle checksum or individual file digests")
+    expected = production["controller_bundle_files"]
+    expected_runtime = production["runtime_module_files"]
+    allowed_extra = {"gateway-ca.pem"}
+    if endpoint == "private":
+        allowed_extra.add("runtime-certificate.pem")
+    differences = set()
+    for name in sorted(expected.keys() | files.keys()):
+        if expected.get(name) == files.get(name):
+            continue
+        if name in allowed_extra and name in files and name not in expected:
+            differences.add(name)
+        elif (endpoint == "private" and name == "release.json" and name in files and
+                production.get("expected_private_release_sha256") and
+                receipt.get("comparable_release_sha256") == production["expected_private_release_sha256"]):
+            differences.add("release.json (private endpoint and its exact transport actions)")
+        elif not (endpoint == "private" and name == "runtime-module.tar" and name in files):
+            raise ValueError(f"receipt differs from the production controller bundle at {name}")
+    if expected_runtime.keys() != runtime.keys():
+        raise ValueError("receipt includes missing or extra runtime module files")
+    for name in sorted(expected_runtime):
+        if expected_runtime[name] == runtime[name]:
+            continue
+        if endpoint != "private" or name not in PRIVATE_MODULE_DIFFS:
+            raise ValueError(f"receipt differs from the production runtime module at {name}")
+        differences.add("runtime-module.tar:" + name)
+    if (expected["runtime-module.tar"] != files.get("runtime-module.tar")) != any(
+            name.startswith("runtime-module.tar:") for name in differences):
+        raise ValueError("receipt module archive checksum and file differences are inconsistent")
+    if (checksum == production["controller_bundle_sha256"]) != (not differences):
+        raise ValueError("receipt controller checksum and file differences are inconsistent")
+    return sorted(differences)
+
+
+def require_regional_setup_receipts(pins, production):
+    receipts = pins.get("regional_setup_acceptance", [])
+    enabled = enabled_setup_regions(pins)
+    checks = [(region, "private") for region in enabled] + [("us-east-2", "public-managed")]
+    validated = []
+    for region, endpoint in checks:
+        required = {
+            "region": region, "runtime_ami": pins["runtime_amis"][region],
+            "controller_ami": pins["early_stack_regions"][region]["controller_ami"],
+            "runtime_commit": pins["deployment"]["runtime"]["commit"], "module_commit": pins["module_commit"],
+            "template_mode": "plan", "test_endpoint": endpoint, "pilot_version": pins["pilot_artifact"]["version"],
+            "pilot_sha256": pins["pilot_artifact"]["sha256"], "manager_enrolled": True, "passkey_approved": True,
+            "sandbox_verified": True, "cleanup_verified": True,
+        }
+        if endpoint == "public-managed":
+            required.update(managed_dns_verified=True, public_tls_verified=True, parent_ns_cleanup_verified=True)
+        errors = []
+        for receipt in receipts:
+            if not (all(receipt.get(key) == value for key, value in required.items()) and
+                    receipt.get("instance_type") in pins["regional_capacity"][region]):
+                continue
+            try:
+                differences = receipt_differences(production, receipt, endpoint)
+            except ValueError as error:
+                errors.append(str(error))
+                continue
+            validated.append({"region": region, "test_endpoint": endpoint, "allowed_bundle_differences": differences})
+            break
+        else:
+            reason = f". {errors[0]}" if errors else ""
+            raise ValueError(f"{region} requires a passing {endpoint} AWS setup, approval, sandbox and teardown receipt for this controller bundle{reason}")
+    return validated
+
+
 def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin=ORIGIN, *, qualified_regions=None):
     private = pins.get("test_private_endpoint")
+    early = pins.get("early_stack") is True
     url = urlsplit(bundle_url)
     if (url.scheme != "https" or not url.hostname or url.username or url.fragment
             or not re.fullmatch(r"[A-Za-z0-9._~/%?=+&:-]+", bundle_url)
@@ -757,7 +946,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         ]},
         "AssertDescription": "Supply a Route 53 public zone ID only for the BYO endpoint.",
     }]}
-    for index, (kind, regions) in enumerate(sorted((qualified_regions or {}).items())):
+    for index, (kind, regions) in enumerate(sorted(({} if early else qualified_regions or {}).items())):
         result["Rules"][f"QualifiedRuntimeRegion{index}"] = {
             "RuleCondition": {"Fn::Equals": [ref("RuntimeInstanceType"), kind]},
             "Assertions": [{"Assert": {"Fn::Contains": [regions, ref("AWS::Region")]},
@@ -801,7 +990,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     installation = installation_name()
     resources["RuntimeBoundary"] = resource("IAM::ManagedPolicy", ManagedPolicyName={"Fn::Join": ["", [installation, "-runtime-boundary"]]},
                                            PolicyDocument=policies.pop("Boundary"))
-    role_arns = []
+    role_arns, tagged_role_arns = [], []
     for phase, documents in policies.items():
         role = phase + "Role"
         role_arns.append(getatt(role, "Arn"))
@@ -810,13 +999,20 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             logical = phase + "Policy" + str(index)
             resources[logical] = resource("IAM::ManagedPolicy", PolicyDocument=document)
             managed.append(ref(logical))
-        resources[role] = resource("IAM::Role", ManagedPolicyArns=managed,
-                                   AssumeRolePolicyDocument=policy([allow_trust(getatt("ControllerRole", "Arn"))]))
+        needs_dns_tags = early and not private and phase != "Bootstrap"
+        trust = allow_trust(getatt("ControllerRole", "Arn"), needs_dns_tags)
+        if needs_dns_tags:
+            tagged_role_arns.append(getatt(role, "Arn"))
+            trust["Condition"] = {"ForAllValues:StringEquals": {"aws:TagKeys": list(DNS_TAGS)}}
+        resources[role] = resource("IAM::Role", ManagedPolicyArns=managed, AssumeRolePolicyDocument=policy([trust]))
     # Attach after role creation to avoid a cycle in the trust dependency graph.
     records = [{"Fn::Sub": [f"${{StateBucket.Arn}}/installations/${{Installation}}/controller-{name}.json",
-                           {"Installation": installation}]} for name in ("launch", "certificate")]
+                           {"Installation": installation}]} for name in (("launch", "certificate", "zone") if early else ("launch", "certificate"))]
+    assume = [allow("sts:AssumeRole", role_arns)]
+    if tagged_role_arns:
+        assume.append(allow("sts:TagSession", tagged_role_arns, {"ForAllValues:StringEquals": {"aws:TagKeys": list(DNS_TAGS)}}))
     resources["ControllerAssume"] = resource("IAM::Policy", PolicyName="AssumeFleetRoles", Roles=[ref("ControllerRole")],
-                                            PolicyDocument=policy([allow("sts:AssumeRole", role_arns),
+                                            PolicyDocument=policy([*assume,
                                                 allow("logs:PutLogEvents", sub("arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:${ControllerAuditLog}:log-stream:controller")),
                                                 allow("s3:GetObject", records),
                                                 allow("s3:PutObject", records, {"StringEquals": {"s3:if-none-match": "*"}}),
@@ -853,6 +1049,12 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "RuntimeVirtualization": {"Fn::FindInMap": ["RuntimeTypes", ref("RuntimeInstanceType"), "Virtualization"]},
         "AmiOwners": {"Fn::Join": [",", ref("AllowedAmiOwners")]},
     }
+    if early:
+        config["selection_mode"] = "plan"
+        for key in ("zones", "endpoint_mode", "instance_type", "virtualization"):
+            del config[key]
+        substitutions["RuntimePublicZoneId"] = ref("ManagedRuntimeZone")
+        del substitutions["RuntimeVirtualization"]
     if pins.get("sandbox_backups") is True:
         attach_backups(result, config, substitutions, cleanup_enabled="backup_cleanup_binary_sha256" in pins,
                        cleanup_runtime_tag=pins["deployment"].get("runtime", {}).get("tag"))
@@ -894,7 +1096,35 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             output: {"Value": {"Fn::FindInMap": ["RuntimeTypes", ref("RuntimeInstanceType"), output]}}
             for output in CAPACITY_FIELDS
         })
-    if private:
+    if early:
+        regions = pins["regional_capacity"]
+        enabled = enabled_setup_regions(pins)
+        result["Parameters"]["ExpectedRegion"] = {"Type": "String", "AllowedValues": enabled}
+        result["Rules"]["EnabledSetupRegion"] = {"Assertions": [{
+            "Assert": {"Fn::Contains": [enabled, ref("AWS::Region")]},
+            "AssertDescription": "This AWS region has not been enabled for guided setup.",
+        }]}
+        result["Parameters"]["RuntimeHostname"]["AllowedPattern"] = r"[a-z0-9-]+(?:\.[a-z0-9-]+)+"
+        result["Parameters"]["RuntimeHostname"]["MaxLength"] = 64
+        if private:
+            result["Parameters"]["RuntimeHostname"]["AllowedValues"] = [private["hostname"]]
+        for name in ("RuntimeInstanceType", "RuntimeZones", "RuntimeEndpointMode", "PublicZoneId"):
+            del result["Parameters"][name]
+        del result["Rules"]["Endpoint"], result["Conditions"]["ManagedDns"], resources["ManagedRuntimeZone"]["Condition"]
+        if not result["Conditions"]:
+            del result["Conditions"]
+        del result["Mappings"]["RuntimeTypes"]
+        result["Mappings"]["ControllerImages"] = {
+            region: {"ImageId": pins["early_stack_regions"][region]["controller_ami"],
+                     "ZoneId": pins["early_stack_regions"][region]["manager_zone_id"]} for region in regions
+        }
+        resources["ManagementSubnet"]["Properties"]["AvailabilityZoneId"] = {
+            "Fn::FindInMap": ["ControllerImages", ref("AWS::Region"), "ZoneId"]}
+        result["Mappings"]["RegionalInstanceTypes"] = {region: {"Types": sorted(types)} for region, types in regions.items()}
+        for output in {"RuntimeInstanceType", *CAPACITY_FIELDS}:
+            result["Outputs"].pop(output, None)
+        result["Outputs"].update(RuntimeSelectionMode={"Value": "plan"}, ManagedRuntimeZoneId={"Value": ref("ManagedRuntimeZone")})
+    elif private:
         result["Parameters"]["RuntimeHostname"] = {"Type": "String", "AllowedValues": [private["hostname"]]}
         result["Parameters"]["RuntimeEndpointMode"] = {"Type": "String", "Default": "private", "AllowedValues": ["private"]}
         result["Parameters"]["RuntimeZones"]["AllowedPattern"] = "us-east-2[a-z]"
@@ -909,8 +1139,9 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     return result
 
 
-def allow_trust(principal):
-    return {"Effect": "Allow", "Principal": {"AWS": principal}, "Action": "sts:AssumeRole"}
+def allow_trust(principal, tagged=False):
+    return {"Effect": "Allow", "Principal": {"AWS": principal}, "Action": (
+        ["sts:AssumeRole", "sts:TagSession"] if tagged else "sts:AssumeRole")}
 
 
 def release_signing_keys(paths):
@@ -969,6 +1200,7 @@ def main():
     parser.add_argument("--test-gateway-ca", type=Path)
     parser.add_argument("--test-private-runtime-certificate", type=Path)
     parser.add_argument("--test-run")
+    parser.add_argument("--test-early-stack", action="store_true", help="render an unpublished early qualification candidate")
     parser.add_argument("--publish-template", metavar="s3://BUCKET/KEY")
     args = parser.parse_args()
     ca = None
@@ -979,6 +1211,8 @@ def main():
         if len(ca) > 16_384 or not re.fullmatch(rb"(?:-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*)+", ca):
             parser.error("use a PEM bundle containing only CA certificates")
     pins = json.loads(args.release_pins.read_bytes()) | {"module_commit": args.runtime_commit}
+    if args.test_early_stack and (not pins.get("early_stack") or args.publish_template):
+        parser.error("early-stack qualification requires early-stack pins and an unpublished template")
     try:
         pins["release_signing_keys"] = release_signing_keys(args.release_signing_key)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
@@ -1022,6 +1256,9 @@ def main():
         module = with_small_profile(module, profile)
     try:
         qualified_regions = qualified_capacity(pins)
+        if pins.get("early_stack") is True:
+            regional_capacity(pins)
+            enabled_setup_regions(pins)
     except ValueError as error:
         parser.error(str(error))
     runtime_certificate = None
@@ -1031,7 +1268,7 @@ def main():
                 or pins["deployment"]["purchase"] != "on-demand"
                 or pins["deployment"]["instance_type"] not in {"c8i.2xlarge", "c8i.4xlarge"}
                 or "c8i.2xlarge" not in pins.get("instance_types", {"c8i.2xlarge": "nested"})
-                or "us-east-2" not in pins["runtime_amis"]):
+                or not (pins.get("early_stack") or "us-east-2" in pins["runtime_amis"])):
             parser.error("private acceptance needs a run ID, a separate gateway CA, a runtime certificate and Ohio On-Demand pins")
         hostname = f"runtime.{args.test_run}.test"
         subprocess.run(["openssl", "verify", "-CAfile", str(args.test_gateway_ca), "-verify_hostname", hostname,
@@ -1040,8 +1277,7 @@ def main():
         pins["test_private_endpoint"] = {"hostname": hostname, "key_parameter": f"/paperplanes/acceptance/{args.test_run}/tls-key",
                                          "tag": args.test_run}
         module = with_private_test_endpoint(module, args.test_run)
-    else:
-        module = with_public_readiness(module)
+    module = with_public_readiness(module)
     policies = role_policies(runtime_policies, pins)
     backups = pins.get("sandbox_backups") is True
     if backups:
@@ -1060,7 +1296,29 @@ def main():
     pins["aws_transport"] = transport_operations(policies, backups)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     payload = bundle(args.output_dir / (REVISION + ".tar.gz"), module, pins, pilot, args.session_plugin_rpm, ca, runtime_certificate, cleanup_binary)
-    manifest = template(runtime_policies, pins, args.bundle_url, sha256(payload).hexdigest(), len(payload), args.test_origin,
+    bundle_sha256 = sha256(payload).hexdigest()
+    if pins.get("early_stack"):
+        private_transport = None
+        if not pins.get("test_private_endpoint"):
+            # The test parameter is scoped in CloudFormation. Only the API
+            # action names derived from the reviewed private policies go here.
+            private_pins = {**pins, "test_private_endpoint": {"key_parameter": "/paperplanes/acceptance/reference/tls-key"}}
+            private_transport = transport_operations(role_policies(runtime_policies, private_pins), backups)
+        fingerprints = bundle_receipt(payload, private_transport)
+        if args.test_early_stack:
+            (args.output_dir / "bundle-file-digests.json").write_text(
+                json.dumps(fingerprints, indent=2) + "\n", encoding="utf-8", newline="\n")
+        else:
+            try:
+                receipt_checks = require_regional_setup_receipts(pins, fingerprints)
+            except ValueError as error:
+                parser.error(str(error))
+            for check in receipt_checks:
+                print(json.dumps(check, sort_keys=True))
+        (args.output_dir / "console-settings.json").write_text(
+            json.dumps({"PPR_AWS_SETUP_REGIONS": ",".join(enabled_setup_regions(pins))}, indent=2) + "\n",
+            encoding="utf-8", newline="\n")
+    manifest = template(runtime_policies, pins, args.bundle_url, bundle_sha256, len(payload), args.test_origin,
                         qualified_regions=qualified_regions)
     output = args.output_dir / "controller.json"
     output.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8", newline="\n")

@@ -43,24 +43,55 @@ def listed(items, limit=5):
     return ", ".join(items[:limit]) + (f" and {len(items) - limit} more" if len(items) > limit else "")
 
 
+# What an owner deletes by hand, in the order that AWS accepts.
+REMOVAL_ORDER = [(label, re.compile(pattern if ":" in pattern else rf"(?:arn:aws[\w-]*:ec2:\S*/)?({pattern}-\w+)")) for label, pattern in (
+    ("server", "i"), ("load balancer", r"arn:\S+:loadbalancer/\w+/([^/\s]+)"), ("target group", r"arn:\S+:targetgroup/([^/\s]+)"),
+    ("NAT gateway", "nat"), ("VPC endpoint", "vpce"), ("network interface", "eni"), ("VPC", "vpc"),
+    ("subnet", "subnet"), ("route table", "rtb"), ("security group", "sg"), ("internet gateway", "igw"),
+    ("Elastic IP", "eipalloc"), ("volume", "vol"), ("instance profile", r"arn:\S+:instance-profile/(\S+)"),
+    ("role", r"arn:\S+:role/(\S+)"), ("certificate", r"arn:\S+:certificate/(\S+)"), ("launch template", "lt"), ("key pair", "key"))]
+# https://docs.aws.amazon.com/vpc/latest/userguide/delete-vpc.html
+DELETED_WITH_VPC = re.compile(r"(?:arn:aws[\w-]*:ec2:\S*/)?(?:subnet|rtb|rtbassoc|sg|sgr|igw|acl)-")
+
+
+def still_in_aws(items, owners=None, limit=870):
+    """A short to-do for the owner: what is left, in the order to delete it, without what goes away with the rest."""
+    found = {}
+    for item in sorted(map(str, items)):
+        rank, label, name = next(((rank, label + " ", match[1]) for rank, (label, pattern) in enumerate(REMOVAL_ORDER)
+                                  if (match := pattern.match(item))), (len(REMOVAL_ORDER), "", item.split(" (")[0]))
+        found.setdefault((rank, label, name[:140]), item)
+    labels, names = {label.strip() for _, label, _ in found}, {name for _, label, name in found if label}
+    rows = []
+    for (_, label, name), item in sorted(found.items()):
+        owner = (owners or {}).get(name)
+        if not (owner in names or owner == "AWS" and len(found) > 1
+                or "VPC" in labels and DELETED_WITH_VPC.match(item)
+                or "load balancer" in labels and re.match(r"arn:\S+:listener(?:-rule)?/", item)
+                or not label and name.split(" ")[0] in names):  # Terraform records a role or its policy by name only.
+            rows.append(label + name)
+    step = "" if rows and all(row.startswith("VPC ") for row in rows) else (
+        " Delete it." if len(rows) == 1 else " Delete them in this order, and wait for each to finish.")
+    if "VPC" in labels:
+        step += (" Delete the VPC on the Your VPCs page of the Amazon VPC console, which also deletes its subnets, route tables, "
+                 "security groups and internet gateway.")
+    count = len(rows)
+    while count > 1 and len(listed(rows, count)) > limit - len(step) - 16:
+        count -= 1
+    return f"Still in AWS: {listed(rows, count)}.{step}"
+
+
 def teardown_finding(error, deleted):
     """Say what a teardown check found, for the diagnostics that Console shows the owner."""
     if not deleted and not isinstance(error, RemainingResources):
         return "unverified", "The check that AWS deleted every resource in the plan did not finish."
     detail = "AWS deleted every resource in the plan." if deleted else "The removal in AWS is not complete."
-    remaining, unavailable, unattributed = (error.remaining, error.unavailable, error.unattributed) if isinstance(
-        error, RemainingResources) else ((), (), ())
-    # Put the network and what to do about it first. Long lists get cut.
-    unattributed = sorted(unattributed, key=lambda item: not item.startswith("vpc-"))
-    if unattributed:
-        detail += (f" Might be from this server: {listed(unattributed)}. This network uses the server's address range, and the "
-                   "server's records don't show who created it. Check it in AWS before deleting anything. If it belongs to "
-                   "something else, contact Paperplanes support.")
+    remaining, unavailable = (error.remaining, error.unavailable) if isinstance(error, RemainingResources) else ((), ())
+    unfinished = f" Some checks for anything left behind did not finish: {listed(unavailable)}." if unavailable else ""
     if remaining:
-        detail += f" Still in AWS: {listed(remaining)}."
-    if unavailable:
-        detail += f" Some checks for anything left behind did not finish: {listed(unavailable)}."
-    if not remaining and not unavailable and not unattributed:
+        detail += " " + still_in_aws(remaining, error.owners, max(400, 870 - len(detail) - len(unfinished)))
+    detail += unfinished
+    if not remaining and not unavailable:
         detail += " The check for anything left behind did not finish."
     return "remaining" if remaining else "unverified", detail
 
@@ -79,13 +110,13 @@ def strict_object(items):
 
 
 def read(path, *, limit=LIMIT):
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as file:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
             raise ValueError("expected a regular file")
         data = file.read(limit + 1)
-    if len(data.encode()) > limit:
+    if len(data) > limit:
         raise ValueError("document too large")
-    return json.loads(data, object_pairs_hook=strict_object)
+    return json.loads(data.decode("utf-8"), object_pairs_hook=strict_object)
 
 
 def write(path, value, mode=0o600, group=None):
@@ -145,16 +176,45 @@ def terraform_apply_failure(stderr):
         return "connection_error"
     if "plugin did not respond" in diagnostic or "plugin crashed" in diagnostic:
         return "provider_unavailable"
+    if any(code in diagnostic for code in ("vcpulimitexceeded", "instancelimitexceeded", "natgatewaylimitexceeded",
+                                           "addresslimitexceeded", "servicequotaexceeded", "limitexceeded")):
+        return "quota"
+    if any(code in diagnostic for code in ("insufficientinstancecapacity", "insufficientcapacity")):
+        return "capacity"
+    if any(code in diagnostic for code in ("unauthorizedoperation", "accessdenied", "access denied")):
+        return "permissions"
     return "apply_failed"
 
 
 def read_request(path, config):
-    frame = read(path)
+    return validate_request(path, config, read(path))
+
+
+def validate_request(path, config, frame):
+    if not isinstance(frame, dict) or not isinstance(frame.get("operation_id"), str):
+        raise ValueError("invalid fleet request")
     operation = str(uuid.UUID(frame["operation_id"]))
     command = frame["command"]
+    if not isinstance(command, dict) or command.get("kind") not in ("prepare", "execute", "reconcile"):
+        raise ValueError("invalid fleet command")
     suffix = command["kind"]
-    if suffix == "reconcile":
-        suffix += "-" + str(uuid.UUID(str(command["check_id"])))
+    if suffix == "prepare":
+        revision = command.get("revision_json")
+        if (command.get("action") not in ("apply", "teardown") or type(command.get("revision")) is not int
+                or command["revision"] <= 0 or type(command.get("recovery", False)) is not bool
+                or not isinstance(revision, str) or digest(revision) != frame["revision_sha256"]
+                or not isinstance(json.loads(revision), dict)):
+            raise ValueError("invalid fleet preparation request")
+    elif suffix == "execute":
+        if (not isinstance(command.get("assertion"), dict) or not isinstance(command.get("manifest"), str)
+                or not isinstance(json.loads(command["manifest"]), dict)):
+            raise ValueError("invalid fleet execution request")
+    else:
+        check = command.get("check_id")
+        if not isinstance(check, str) or any(type(command.get(field, False)) is not bool
+                                             for field in ("durable_result", "backup_recheck")):
+            raise ValueError("invalid fleet reconciliation request")
+        suffix += "-" + str(uuid.UUID(check))
     if (frame["type"] != "fleet.operation.request" or frame["account_id"] != config["account_id"]
             or frame["operation_id"] != operation
             or frame["pilot_id"] != config["pilot_id"]
@@ -166,6 +226,7 @@ def read_request(path, config):
 
 def deployment_for(revision, config):
     from guided_backup import review_backup
+    from early_stack import CAPACITY, plan_candidate, select
 
     backup = review_backup(config.get("sandbox_backup"))
     if (revision.get("sandbox_backups") != backup
@@ -173,6 +234,22 @@ def deployment_for(revision, config):
         raise ValueError("reviewed backup storage differs from the locally pinned deployment")
     host, endpoint, network = (revision[key] for key in ("host", "endpoint", "network"))
     local = config["deployment"]
+    if config.get("early_stack"):
+        if type(host["count"]) is not int or host["count"] != 1:
+            raise ValueError("an early stack approves exactly one runtime host")
+        if any(type(mapping["peak"]) is not int or mapping["peak"] <= 0 for mapping in revision["mappings"]):
+            raise ValueError("requested sandbox slots must be positive integers")
+        candidate = plan_candidate(host, endpoint)
+        for field in CAPACITY:
+            if field in host:
+                candidate[field] = host[field]
+            if field in revision and revision[field] != config["early_stack"]["types"].get(host["instance"], {}).get(field):
+                raise ValueError("reviewed capacity differs from the manager's pinned hardware table")
+        selected = select(config, candidate)
+        if config.get("early_active") and any(
+                selected[key] != local[key] for key in ("instance_type", "purchase", "availability_zones", "endpoint")):
+            raise ValueError("this manager has already bound an approved deployment")
+        local = selected
     aws = revision["aws"]
     purchase = {"on-demand": "on-demand", "spot": "spot"}.get(host["market"])
     expected = (aws["aws_account_id"], host["region"], host["instance"], purchase, host["count"],
@@ -237,7 +314,10 @@ def internet_apply_source(private, progress):
 
 class Gate:
     def __init__(self, config, base=STATE, *, verify_paths=True, caller=None):
-        self.config = config
+        from early_stack import active
+
+        self.installed = config
+        self.config = active(config, base / "private")
         self.caller = caller
         self.base = base
         self.private = base / "private"
@@ -363,6 +443,8 @@ class Gate:
             # The following progress write syncs the checkpoint's final name too.
             publish_progress_attachment(self.base / "preparing.json", progress, self.group)
         self.remember_verified_apply(progress)
+        if prior and prior["operation_id"] != frame["operation_id"] and (self.private / prior["operation_id"]).is_dir():
+            write(self.private / prior["operation_id"] / "superseded.json", frame["operation_id"])
         self.save_progress(progress)
         if pending and phase == "empty":
             # Preserve per-check proof even when a later check advances progress.
@@ -431,12 +513,12 @@ class Gate:
             return subprocess.run(self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region",
                                   self.config["deployment"]["region"], *args), env=scoped, capture_output=True, text=True, **options)
 
-    def scoped_command(self, *command):
+    def scoped_command(self, *command, scope=None):
         if not self.config.get("aws_transport"):
             return list(command)
         from aws_transport import isolated_command
 
-        return isolated_command(command)
+        return isolated_command(command, scope)
 
     def runner_identity(self, env):
         if self.config.get("aws_transport"):
@@ -469,24 +551,47 @@ class Gate:
             raise ValueError("IAM did not authorize the deployment-tagged EC2 dry run")
         return "Scoped runner roles and EC2 VPC creation authorization verified"
 
+    def run_terraform_command(self, env, *args, **options):
+        scope = f"ppr-aws-{uuid.uuid4().hex}.scope" if env.get("PPR_TF_LOCK_OWNER") else None
+        if scope:
+            env = {**env, "PPR_TF_LOCK_SCOPE": scope}
+        with self.guarded_env(env) as scoped:
+            command = self.scoped_command(*args, scope=scope) if scope else self.scoped_command(*args)
+            try:
+                return run(*command, cwd=self.root, env=scoped, **options)
+            except subprocess.TimeoutExpired:
+                if scope:
+                    # subprocess only kills the systemd-run client on timeout.
+                    try:
+                        subprocess.run(["systemctl", "stop", scope], timeout=30, check=False,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                raise
+
     def runtime(self, env, *args):
         output = {"stderr": subprocess.PIPE} if args[0] in {"apply-approved", "verify-empty"} else {}
         metal_apply = args[0] == "apply-approved" and self.config["deployment"]["virtualization"] == "metal"
         script = Path(__file__).with_name("provisioner_summary.py") if (
             self.config.get("aws_guard") and args[0] == "summary") else "../deployment.py"
-        with self.guarded_env(env) as scoped:
-            try:
-                return run(*self.scoped_command(self.config.get("python", "python3"), script, "--profile", env["AWS_PROFILE"], *map(str, args)),
-                           cwd=self.root, env=scoped, timeout=2700 if metal_apply else 1800, **output)
-            except subprocess.CalledProcessError as error:
-                if args[0] == "apply-approved":
-                    print(encoded({"operation_id": self.current["operation_id"],
-                                   "terraform_failure": terraform_apply_failure(error.stderr)}), flush=True)
-                raise
+        try:
+            return self.run_terraform_command(env, self.config.get("python", "python3"), script,
+                                              "--profile", env["AWS_PROFILE"], *map(str, args),
+                                              timeout=2700 if metal_apply else 1800, **output)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            if args[0] == "apply-approved":
+                failure = "request_timeout" if isinstance(error, subprocess.TimeoutExpired) else terraform_apply_failure(error.stderr)
+                identifier = self.current["operation_id"]
+                if self.config.get("aws_transport"):
+                    try:
+                        write(self.private / identifier / "apply-failure.json", failure)
+                    except OSError:
+                        pass  # Preserve the original failure if its diagnostic cannot be saved.
+                print(encoded({"operation_id": identifier, "terraform_failure": failure}), flush=True)
+            raise
 
     def terraform(self, env, *args):
-        with self.guarded_env(env) as scoped:
-            return run(*self.scoped_command("terraform", *args), cwd=self.root, env=scoped)
+        return self.run_terraform_command(env, "terraform", *args)
 
     def state_version(self, env):
         raw = self.terraform(env, "state", "pull").strip()
@@ -872,6 +977,174 @@ class Gate:
             self.publish_internet_work(work)
 
     def prepare(self, frame, operation):
+        from early_stack import active
+
+        if not getattr(self, "config", {}).get("early_stack"):
+            return self.prepare_plan(frame, operation)
+        try:
+            return self.prepare_plan(frame, operation)
+        finally:
+            self.config = active(self.installed, self.private)
+
+    def launch_ledger(self, env=None):
+        ledger, _ = self.aws_transport(env or {"AWS_PROFILE": "plan"}).read_control("launch")
+        return ledger
+
+    def latest_unfinished_apply(self):
+        from interrupted_launch import dispatch_record
+
+        checkpoint = self.base / "applying.json"
+        if checkpoint.exists():
+            operation = self.private / read(checkpoint)["operation_id"]
+            record = dispatch_record(operation)
+            if record and not ((operation / "apply-complete.json").exists() and (operation / "handoff.json").exists()
+                               or (operation / "interrupted-launch-removed.json").exists()):
+                return record
+        return None
+
+    def interrupted_launch(self):
+        if not getattr(self, "config", {}).get("aws_transport"):
+            return None
+        from interrupted_launch import source
+
+        return source(self.private, self.launch_ledger()["active"]) or self.latest_unfinished_apply()
+
+    def clear_terraform_lock(self, env):
+        if self.config.get("aws_transport"):
+            from interrupted_launch import clear_lock
+
+            clear_lock(self, env)
+
+    def verify_nothing_left(self, bound=None):
+        from aws_guard import GuardDenied
+
+        selected = self.config
+        try:
+            # Look for the earlier server under its own hostname and zone.
+            self.config = bound or selected
+            self.verify_teardown_inventory(self.environment("teardown"), {"instance_id": None})
+        except INVENTORY_ERRORS as error:
+            left = getattr(error, "remaining", None)
+            message = "The check for anything left behind did not finish. Retry."
+            if left:
+                message = still_in_aws(left, error.owners) + (
+                    " Some checks for anything left behind did not finish." if error.unavailable else "") + " Then retry."
+            raise GuardDenied("recovery_identity", message) from error
+        finally:
+            self.config = selected
+
+    def ordinary_receipt(self, env, tfvars, original):
+        if not original and self.config.get("aws_transport") and not self.managed_state(env)[1]:
+            self.report_empty()  # For example, the manager stopped between the approval and Terraform.
+        return json.loads(self.runtime(env, "receipt", tfvars))
+
+    def report_empty(self):
+        from aws_guard import GuardDenied
+
+        self.verify_nothing_left()
+        raise GuardDenied("recovery_identity", "AWS inventory is empty. Prepare a new launch.")
+
+    def verify_relaunch(self, env, *, version, planning=False, bound=None):
+        """Refuse a launch over an earlier one. Planning leaves the full AWS check to dispatch unless a launch
+        stopped partway or the customer chose another server than the `bound` one."""
+        if not getattr(self, "config", {}).get("aws_transport"):
+            return
+        from aws_guard import GuardDenied
+
+        ledger, unfinished = self.launch_ledger(env), self.latest_unfinished_apply()
+        if ledger["active"] or version != (None, 0) and self.managed_state(env)[1]:
+            raise GuardDenied("recovery_identity", "The approved server may be running and incurring AWS charges. "
+                              "Review removal before launching again.")
+        if unfinished or bound or not planning and (version != (None, 0) or ledger.get("approvals")):
+            self.verify_nothing_left(bound)
+
+    def managed_state(self, env):
+        raw = self.terraform(env, "state", "pull").strip()
+        state = json.loads(raw) if raw else {"lineage": None, "serial": 0, "resources": []}
+        return state, any(row["mode"] == "managed" and row["instances"] for row in state["resources"])
+
+    def recovery_receipt(self, env, tfvars, version, source, original):
+        from interrupted_launch import attachments, discover, enrollment_may_have_started
+        from aws_guard import GuardDenied
+
+        launch, manifest, approval = source
+        current = read(tfvars)["deployment"]
+        lineage, serial = version
+        state, managed = self.managed_state(env)
+        active = self.launch_ledger(env)["active"]
+        if managed:
+            receipt = json.loads(self.runtime(env, "receipt", tfvars))
+        elif active is None and not original:
+            self.report_empty()
+        else:
+            receipt = {key: current[key] for key in ("account_id", "region", "name")}
+            receipt.update(instance_id=None, lineage=lineage, serial=serial, ids={})
+        tracked = receipt["instance_id"]
+        reserved = (active or {}).get("instance_id")
+        # S3 records enrollment before it starts. Older reservations don't. For those, only the
+        # matching local record of an apply that never finished proves that enrollment never started.
+        stage = (active or {}).get("enrollment")
+        unfinished = ("operation_id" in manifest and not (launch / "apply-complete.json").exists()
+                      and "handoff" not in state.get("outputs", {}))
+        drain = (active is None or stage == "requested" or stage is None and not unfinished
+                 or enrollment_may_have_started(launch, tracked or reserved))
+        if original and "interrupted_launch" not in original or not original and drain and tracked and (
+                active is None or tracked == reserved):
+            return receipt  # Terraform tracks this server, so the ordinary drained removal covers it.
+        if (launch / "deployment.json").exists():
+            pinned = read(launch / "deployment.json")["deployment"]
+            if any(pinned.get(key) != current.get(key) for key in
+                   ("name", "owner", "account_id", "region", "state", "endpoint", "instance_type", "purchase", "availability_zones")):
+                raise ValueError("removal does not match the interrupted launch deployment")
+        active, live = discover(self, env, approval, manifest["plan_sha256"])
+        if original:
+            recovery = original["interrupted_launch"]
+            self.check_interrupted_instance(recovery, active, live)
+            if tracked and (tracked != recovery["instance_id"] or recovery["orphan"]):
+                raise ValueError("Terraform's tracked instance changed after removal approval")
+        else:
+            identifier = live["InstanceId"] if live else reserved or tracked
+            if tracked and tracked != identifier:
+                raise ValueError("Terraform's tracked instance does not match the interrupted launch")
+            recovery = {"operation_id": launch.name, "approval": approval, "plan": manifest["plan_sha256"],
+                        "reservation": active, "instance_id": identifier, "orphan": bool(identifier and not tracked),
+                        "attachments": attachments(live), "drain_required": bool(identifier and (
+                            drain or enrollment_may_have_started(launch, identifier)))}
+        return {**receipt, "instance_id": recovery["instance_id"], "interrupted_launch": recovery}
+
+    def check_interrupted_instance(self, recovery, active, live, *, released=False):
+        from interrupted_launch import attachments
+        from aws_guard import GuardDenied
+
+        identifier = live["InstanceId"] if live else None
+        if ((active != recovery["reservation"] and not (released and active is None))
+                or identifier and identifier != recovery["instance_id"]
+                or live and live["State"]["Name"] != "shutting-down" and attachments(live) != recovery["attachments"]):
+            raise GuardDenied("recovery_identity", f"The interrupted launch inventory changed after review ({identifier or 'reservation'}).")
+
+    def terminate_interrupted_instance(self, env, recovery, live):
+        from interrupted_launch import LIVE
+        from aws_guard import GuardDenied
+
+        if not recovery["orphan"] or live is None:
+            return
+        identifier = recovery["instance_id"]
+        if live["State"]["Name"] != "shutting-down":
+            self.aws(env, "ec2", "terminate-instances", "--instance-ids", identifier, timeout=45, check=True)
+        deadline = time.monotonic() + 240
+        while time.monotonic() < deadline:
+            result = self.aws(env, "ec2", "describe-instances", "--filters", f"Name=instance-id,Values={identifier}",
+                              "Name=instance-state-name,Values=" + LIVE, "--output", "json", timeout=30, check=True)
+            inventory = json.loads(result.stdout)
+            if not inventory.get("NextToken") and not any(row["Instances"] for row in inventory["Reservations"]):
+                return
+            time.sleep(5)
+        raise GuardDenied("recovery_identity", f"AWS has not confirmed termination of {identifier}.")
+
+    def prepare_plan(self, frame, operation):
+        from early_stack import ACTIVE as BOUND, scoped
+        from aws_guard import GuardDenied
+
         command = frame["command"]
         recovery = command.get("recovery") is True
         revision_json = command["revision_json"]
@@ -895,7 +1168,18 @@ class Gate:
             if action != "apply" or recovery:
                 raise ValueError("settings require a fresh apply plan")
             return self.internet_plan(frame, operation, revision)
-        deployment = deployment_for(revision, self.config)
+        early, bound = self.config.get("early_stack"), None
+        try:
+            deployment = deployment_for(revision, self.installed if early and action == "apply" else self.config)
+        except (KeyError, TypeError, ValueError) as error:
+            if action == "teardown":
+                raise
+            raise GuardDenied("approval", "This launch does not match a server that this stack offers. "
+                              "Choose an offered server and approve it again.") from error
+        if early:
+            if action == "apply" and self.config.get("early_active") and self.config["deployment"] != deployment["deployment"]:
+                bound = self.config
+            self.config = scoped(self.config, deployment["deployment"])
         if self.config.get("aws_guard"):
             (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
         fence_acquired = False
@@ -919,44 +1203,81 @@ class Gate:
             backend = operation / "backend.hcl"
             backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner") +
                                ("\nuse_path_style = true\n" if self.config.get("aws_transport") else ""))
+            self.clear_terraform_lock(env)
             self.init_backend(env, backend, tfvars, reuse=action == "apply")
+            original = self.approved_teardown(operation) if action == "teardown" and recovery else None
+            if original and self.config.get("aws_transport") and self.finish_detached_address(
+                    {**self.environment("teardown"), "PPR_TF_LOCK_OWNER": operation.name}, receipt, original):
+                # The approved removal was cut off with only its address left, or with nothing.
+                if (complete := self.complete_approved_teardown(frame, operation)) is not None:
+                    return complete
             lineage, serial = self.state_version(env)
+            if action == "apply":
+                self.verify_relaunch(env, version=(lineage, serial), planning=True, bound=bound)
+                if bound:
+                    (self.private / BOUND).unlink()  # Nothing of the earlier server is left.
+            interrupted = self.interrupted_launch() if action == "teardown" else None
 
             plan_args = ["plan", "-input=false", "-lock-timeout=5m",
                          "-var-file=" + str(tfvars),
                          "-out=" + str(saved)]
             if action == "teardown":
-                original = self.approved_teardown(operation) if recovery else None
-                plan_receipt = operation / "plan-receipt.json" if recovery and receipt.exists() else receipt
-                write(plan_receipt, json.loads(self.runtime(env, "receipt", tfvars)))
+                plan_receipt = operation / "plan-receipt.json" if original else receipt
+                if interrupted:
+                    prior_receipt = read(receipt) if original else None
+                    reviewed_receipt = self.recovery_receipt(env, tfvars, (lineage, serial), interrupted, prior_receipt)
+                    write(plan_receipt, reviewed_receipt)
+                    launch_recovery = reviewed_receipt.get("interrupted_launch")
+                else:
+                    write(plan_receipt, self.ordinary_receipt(env, tfvars, original))
+                    launch_recovery = None
                 host_instance_id = read(receipt)["instance_id"]
                 fence_state = operation / "teardown-fence.json"
                 started = fence_state.exists() and read(fence_state).get("destroy_started") is True
-                host_gone = self.controller_instance_gone(receipt)
+                host_gone = (launch_recovery and not launch_recovery["drain_required"]) or self.controller_instance_gone(receipt)
                 if not started and not host_gone:
                     self.sync_teardown_fence(operation)
                     if not (fence_state.exists() and read(fence_state).get("destroy_started") is True):
                         self.hook("drain-check", receipt)
                     fence_acquired = True
                 plan_args.append("-destroy")
-            self.terraform(env, *plan_args)
+            plan_env = {**env, "PPR_TF_LOCK_OWNER": operation.name} if self.config.get("aws_transport") else env
+            self.terraform(plan_env, *plan_args)
             summary = json.loads(self.runtime(env, "summary", saved))
             targets = summary["delete_targets"]
             saved_plan = json.loads(self.terraform(env, "show", "-json", str(saved)))
             changes = [{"address": row["address"], "action": row["change"]["actions"][0]}
                        for row in saved_plan.get("resource_changes", [])
                        if row["mode"] == "managed" and row["change"]["actions"] in (["create"], ["update"])]
-            if action == "teardown" and not targets and recovery and original:
+            if (action == "teardown" and original and not targets and not changes and self.config.get("aws_transport")
+                    and self.managed_state(env)[1]):
+                # Everything the approved removal tracked is gone, for example because the customer deleted it by hand.
+                # This saved plan deletes nothing. Applying it only records that in the state.
+                self.terraform({**self.environment("teardown"), "PPR_TF_LOCK_OWNER": operation.name},
+                               "apply", "-input=false", str(saved))
+                if fence_acquired:
+                    self.release_teardown_fence(operation)
+                return bool(self.complete_approved_teardown(frame, operation))
+            if action == "teardown" and launch_recovery:
+                from interrupted_launch import reviewed_targets
+
+                targets += reviewed_targets(launch_recovery)
+            if action == "teardown" and not targets and recovery and original and not launch_recovery:
                 if fence_acquired:
                     self.release_teardown_fence(operation)
                 return False
-            if (action == "apply" and targets) or (action == "teardown" and not targets):
-                raise ValueError("saved plan has unexpected deletes")
+            if action == "apply" and targets:
+                raise ValueError("saved apply plan has unexpected deletes")
+            orphan = action == "teardown" and launch_recovery and launch_recovery["orphan"]
+            if action == "teardown" and (not targets or lineage is None and not orphan):
+                raise GuardDenied("recovery_identity", "Terraform did not find a reviewable removal plan. "
+                                  "Check the AWS inventory before requesting another launch.")
             cents = round(revision["estimates"]["selected"]["high"] * 100)
             market = deployment["deployment"]["purchase"].replace("-", "_")
             estimate = summary["monthly_base_estimate_usd"][market]
             if action == "apply" and (estimate is None or round(estimate * 100) > cents):
-                raise ValueError("saved plan exceeds the reviewed estimate")
+                raise GuardDenied("estimate", "The AWS cost estimate for this server is missing or higher than the price "
+                                  "you reviewed. Review the price and prepare the launch again.")
             manifest = encoded({
                 "format": FORMAT, "account_id": frame["account_id"], "pilot_id": frame["pilot_id"],
                 "aws_account_id": summary["account_id"], "region": summary["region"], "stack_arn": self.config["stack_arn"],
@@ -1004,15 +1325,48 @@ class Gate:
         saved = operation / "plan.tfplan"
         receipt = operation / "receipt.json"
         plan_receipt = receipt if digest(receipt.read_bytes()) == manifest["receipt_sha256"] else operation / "plan-receipt.json"
-        try:
-            self.runtime_with_fence_renew(
-                operation,
-                env, "destroy", saved, "--sha256", manifest["plan_sha256"],
-                "--receipt", plan_receipt, "--receipt-sha256", manifest["receipt_sha256"], host_gone=host_gone,
-            )
-        except subprocess.CalledProcessError:
-            if not self.finish_detached_address(env, plan_receipt, manifest):
-                raise
+        recovery = read(plan_receipt).get("interrupted_launch")
+        run_destroy = True
+        if recovery:
+            from interrupted_launch import discover, enrollment_may_have_started, reviewed_targets
+            from aws_guard import GuardDenied
+
+            exact = read(operation / "prepared.json")
+            if (read(operation / "dispatch.json") != digest(exact) or digest(saved.read_bytes()) != manifest["plan_sha256"]
+                    or digest(plan_receipt.read_bytes()) != manifest["receipt_sha256"]):
+                raise ValueError("interrupted teardown did not match its approval")
+            active, live = discover(self, env, recovery["approval"], recovery["plan"])
+            self.check_interrupted_instance(recovery, active, live)
+            if not recovery["drain_required"] and enrollment_may_have_started(
+                    self.private / recovery["operation_id"], recovery["instance_id"]):
+                raise GuardDenied("recovery_identity", "The host enrollment changed after the removal review.")
+            supplemental = reviewed_targets(recovery)
+            if any(target not in manifest["delete_targets"] for target in supplemental):
+                raise ValueError("the recovery resources were not reviewed")
+            original = read(operation / "original-teardown.json")
+            write(operation / "interrupted-teardown-dispatched.json", digest(original))
+            self.terminate_interrupted_instance(env, recovery, live)
+            run_destroy = any(target not in supplemental for target in manifest["delete_targets"])
+        if run_destroy:
+            try:
+                self.runtime_with_fence_renew(
+                    operation,
+                    env, "destroy", saved, "--sha256", manifest["plan_sha256"],
+                    "--receipt", plan_receipt, "--receipt-sha256", manifest["receipt_sha256"], host_gone=host_gone,
+                )
+            except subprocess.CalledProcessError:
+                if not self.finish_detached_address(env, plan_receipt, manifest):
+                    if self.config.get("aws_transport"):
+                        # An out-of-state dependency can prevent Terraform from
+                        # ever reaching its own empty-inventory check.
+                        try:
+                            self.verify_teardown_inventory(env, receipt)
+                        except RemainingResources as finding:
+                            self.defer_completion(frame, operation, "verify-empty", finding, "verify_empty_inconclusive",
+                                                  teardown_finding(finding, False), self.newest_waiting_check(frame, operation))
+                        except INVENTORY_ERRORS:
+                            pass  # Preserve the original destroy failure.
+                    raise
         if not self.complete_approved_teardown(frame, operation, env):
             # The destroy plan already ran. Only the completion path may retry.
             self.emit(frame, "recovery_required")
@@ -1060,6 +1414,19 @@ class Gate:
         return read(fence_state).get("destroy_started") is True
 
     def execute(self, frame, operation):
+        from early_stack import active, scoped
+
+        if not getattr(self, "config", {}).get("early_stack"):
+            return self.execute_plan(frame, operation)
+        previous = self.config
+        try:
+            if not previous.get("early_active") and json.loads(read(operation / "prepared.json"))["action"] == "teardown":
+                self.config = scoped(previous, read(operation / "deployment.json")["deployment"])
+            return self.execute_plan(frame, operation)
+        finally:
+            self.config = active(previous, self.private)
+
+    def execute_plan(self, frame, operation):
         command = frame["command"]
         exact = read(operation / "prepared.json")
         manifest = json.loads(exact)
@@ -1080,9 +1447,15 @@ class Gate:
         receipt = operation / "receipt.json"
         tfvars = operation / "deployment.tfvars.json"
         action = manifest["action"]
+        early = getattr(self, "config", {}).get("early_stack") and action == "apply"
+        if early:
+            self.bind_early_plan(operation, manifest)
         if action == "apply":
             self.onboarding_time(frame, "execute_started")
-        host_gone = action == "teardown" and self.controller_instance_gone(receipt)
+        guarded = getattr(self, "config", {}).get("aws_transport")
+        launch_recovery = read(receipt).get("interrupted_launch") if action == "teardown" and guarded and receipt.exists() else None
+        host_gone = action == "teardown" and ((launch_recovery and not launch_recovery["drain_required"])
+                                              or self.controller_instance_gone(receipt))
         resuming = fence.exists()
         if resuming and not self.teardown_destroy_can_resume(operation, frame, exact, manifest, host_gone):
             self.emit(frame, "recovery_required")
@@ -1099,6 +1472,8 @@ class Gate:
                 elif digest(receipt.read_bytes()) != manifest["receipt_sha256"]:
                     raise ValueError("original teardown receipt did not match its approval")
             env = self.environment(action)
+            if action == "teardown" and resuming and guarded:
+                self.clear_terraform_lock(env)
             if action == "apply":
                 with ThreadPoolExecutor(max_workers=1) as tasks:
                     preflight = tasks.submit(self.hook, "preflight", operation / "deployment.json")
@@ -1108,6 +1483,8 @@ class Gate:
                 state_version = self.state_version(env)
             if state_version != (manifest["state_lineage"], manifest["state_serial"]):
                 raise ValueError("state changed after the saved plan was prepared")
+            if action == "apply":
+                self.verify_relaunch(env, version=state_version)
             if action == "apply" and self.config.get("bundled_module"):
                 env = self.approved_apply_environment(env, operation, exact)
             if action == "apply" and self.config.get("aws_guard"):
@@ -1123,9 +1500,18 @@ class Gate:
                 raise ValueError("approval expired during verification")
             if action == "teardown" and not original:
                 write(operation / "original-teardown.json", exact)
+            if early:
+                self.aws_transport(env).record_customer_zone()
             if not resuming:
                 write(fence, digest(exact))
+            if early:
+                from early_stack import ACTIVE
+
+                write(self.private / ACTIVE, self.config["deployment"])
+                self.config["early_active"] = True
             self.emit(frame, "destroying" if action == "teardown" else "applying")
+            if guarded:
+                env = {**env, "PPR_TF_LOCK_OWNER": operation.name}
             if action == "teardown":
                 if not started and not host_gone:
                     self.hook("teardown-fence-begin", fence_state)
@@ -1143,44 +1529,83 @@ class Gate:
                 self.release_teardown_fence(operation)
             raise
 
+    def bind_early_plan(self, operation, manifest):
+        from early_stack import CAPACITY, scoped
+
+        approved = read(operation / "deployment.json")["deployment"]
+        plan = operation / "plan.tfplan"
+        if digest(plan.read_bytes()) != manifest["plan_sha256"]:
+            raise ValueError("the saved plan differs from the approval")
+        shown = json.loads(self.terraform(self.environment("plan"), "show", "-json", str(plan)))
+        deployment = shown["variables"]["deployment"]["value"]
+        canonical = json.dumps(deployment, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        keys = (*CAPACITY, "instance_type", "virtualization", "purchase", "availability_zones", "region", "host_count")
+        if (digest(canonical) != manifest["deployment_sha256"]
+                or any(approved[key] != deployment[key] for key in keys)
+                or any(deployment["endpoint"].get(key) != value for key, value in approved["endpoint"].items())):
+            raise ValueError("the deployment selection differs from the approved saved plan")
+        if self.config.get("early_active") and approved != self.config["deployment"]:
+            raise ValueError("this manager has already bound an approved deployment")
+        self.config = scoped(self.config, approved)
+
     def finish_detached_address(self, env, receipt, manifest):
-        """Recover an approved NAT address after the rest of Terraform destroy completed."""
+        """Release the approved NAT address after its gateway is gone, and tell if Terraform then tracks nothing.
+
+        The teardown role can't detach an address, so Terraform stops at one that it still saw attached."""
+        try:
+            kept = self.release_detached_address(env, receipt, manifest)
+        except INVENTORY_ERRORS as error:
+            kept = type(error).__name__
+        if kept:
+            print(encoded({"operation_id": receipt.parent.name, "command": "release-address", "failure": kept}), flush=True)
+        return not kept
+
+    def release_detached_address(self, env, receipt, manifest):
+        """The name of the check that stopped this step, or None once Terraform tracks nothing."""
         if digest(receipt.read_bytes()) != manifest["receipt_sha256"]:
-            return False
+            return "receipt_changed"
         state = json.loads(self.terraform(env, "state", "pull"))
         version = (state["lineage"], state["serial"])
-        if state["lineage"] != manifest["state_lineage"] or state["serial"] <= manifest["state_serial"]:
-            return False
-        resources = [item for item in state["resources"] if item["mode"] == "managed"]
+        if state["lineage"] != manifest["state_lineage"]:
+            return "state_lineage"
+        if state["serial"] <= manifest["state_serial"]:
+            return "state_serial"
+        # A failed launch leaves empty entries for resources that Terraform never created.
+        resources = [(item["type"], instance) for item in state["resources"] if item["mode"] == "managed" for instance in item["instances"]]
         if not resources:
-            return True
-        if len(resources) != 1 or resources[0]["type"] != "aws_eip" or len(resources[0]["instances"]) != 1:
-            return False
-        allocation = resources[0]["instances"][0]["attributes"]["id"]
-        addresses = self.terraform(env, "state", "list").splitlines()
-        if (not re.fullmatch(r"eipalloc-[a-f0-9]{8,17}", allocation) or len(addresses) != 1
-                or {"address": addresses[0], "id": allocation} not in manifest["delete_targets"]
+            return None
+        allocations = [instance["attributes"]["id"] for kind, instance in resources if kind == "aws_eip"]
+        if len(allocations) != 1:
+            return f"{len(allocations)}_addresses_in_state"
+        allocation, alone = allocations[0], len(resources) == 1
+        listed = self.terraform(env, "state", "list").splitlines()
+        approved = [target["address"] for target in manifest["delete_targets"] if target["id"] == allocation and target["address"] in listed]
+        if (not re.fullmatch(r"eipalloc-[a-f0-9]{8,17}", allocation) or len(approved) != 1
                 or allocation not in read(receipt)["ids"].get("aws_eip", [])):
-            return False
+            return "address_not_approved"
         deployment = self.config["deployment"]
         expected = {"Name": deployment["name"], "PaperplanesDeployment": deployment["name"], "ppr.owner": deployment["owner"]}
-        for _ in range(6):
+        for attempt in range(6):
             address = self.describe_address(env, allocation)
             if address is None:
                 break
             tags = {entry["Key"]: entry["Value"] for entry in address["Tags"]}
             if any(tags.get(key) != value for key, value in expected.items()):
-                return False
+                return "address_tags"
             if not address.get("AssociationId"):
                 with self.guarded_env(env) as scoped:
                     run(*self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", manifest["region"],
                                              "ec2", "release-address", "--allocation-id", allocation), env=scoped, timeout=30)
                 break
+            if not alone or attempt == 5:
+                return "address_still_attached"
             time.sleep(5)
-        if self.describe_address(env, allocation) is not None or self.state_version(env) != version:
-            return False
-        self.terraform(env, "state", "rm", "-lock-timeout=2m", addresses[0])
-        return True
+        if self.describe_address(env, allocation) is not None:
+            return "address_still_in_aws"
+        if self.state_version(env) != version:
+            return "state_changed"
+        self.terraform(env, "state", "rm", "-lock-timeout=2m", approved[0])
+        return None if alone else "other_resources_left"
 
     def describe_address(self, env, allocation):
         response = self.aws(env, "ec2", "describe-addresses", "--allocation-ids", allocation, "--output", "json", timeout=30)
@@ -1206,6 +1631,9 @@ class Gate:
             if (network.get("guest_egress", "runtime-profile") != approved
                     or bool(network.get("managed_guest_egress")) != bool(prepared.get("managed_guest_egress"))):
                 raise SandboxInternetCheckError("Host egress did not match the approved AWS plan.")
+            enrollment = operation / "enrollment-stage.json"
+            if self.config.get("aws_transport") and not enrollment.exists():
+                write(enrollment, "not_requested")
             write(handoff, {**output,
                             "pilot_host_id": self.config["host_id"], "operation_id": operation.name,
                             "manifest_sha256": digest(exact),
@@ -1259,10 +1687,18 @@ class Gate:
             mode = parameters.get("RuntimeEndpointMode")
             expected_mode = ("private" if endpoint["mode"] == "private" else
                              "managed" if endpoint.get("managed_public_zone") else "byo")
+            early = self.config.get("early_stack")
+            if early:
+                managed_zone = outputs.get("ManagedRuntimeZoneId")
+                if (outputs.get("RuntimeSelectionMode") != "plan" or managed_zone != early["managed_zone_id"]
+                        or tracked.get("ManagedRuntimeZone") != ["AWS::Route53::HostedZone", managed_zone]
+                        or hostname != early["hostname"] or mode is not None):
+                    raise ValueError("CloudFormation could not verify plan-selected runtime settings.")
+                mode = expected_mode
             if (stack["StackId"] != stack_arn or answer.get("NextToken") or stack["StackStatus"] not in {
                     "CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE"}
                     or outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2"
-                    or outputs.get("Installation") != name or not hostname or hostname != endpoint["hostname"]
+                    or outputs.get("Installation") != name or not hostname or (not early and hostname != endpoint["hostname"])
                     or outputs.get("RuntimeHostname") != hostname
                     or not cidr or cidr != deployment["vpc_cidr"] or outputs.get("RuntimeVpcCidr") != cidr
                     or mode != expected_mode
@@ -1271,43 +1707,37 @@ class Gate:
                     or outputs.get("StateBucket") != state["bucket"]
                     or not tracked.get("ManagementVpc") or not tracked.get("ManagementSubnet")):
                 raise ValueError("CloudFormation could not verify the inventory scope for this deployment.")
-            zone = outputs.get("ManagedRuntimeZoneId") if mode == "managed" else parameters.get("PublicZoneId")
+            if early:
+                zone = endpoint.get("public_zone_id")
+                hostname = endpoint["hostname"]
+            else:
+                zone = outputs.get("ManagedRuntimeZoneId") if mode == "managed" else parameters.get("PublicZoneId")
             if mode != "private" and (not zone or zone != endpoint["public_zone_id"] or (
                     mode == "managed" and tracked.get("ManagedRuntimeZone") != ["AWS::Route53::HostedZone", zone])):
                 raise ValueError("CloudFormation could not verify the runtime hosted zone.")
             dns = {"hostname": hostname, "zones": [zone]} if zone else None
             recorded = set()
-            instance_id = read(receipt)["instance_id"]
+            document = receipt if isinstance(receipt, dict) else read(receipt)
+            instance_id = document["instance_id"]
+            recovery = document.get("interrupted_launch")
             if instance_id is not None:
                 recorded.add(("aws_instance", instance_id))
+            if recovery:
+                recorded.update((kind, identifier) for kind, ids in recovery["attachments"].items() for identifier in ids)
             prefix = state["key"].rsplit("/", 1)[0] + "/"
             incomplete = None
             try:
                 versions = backend_versions(call, state["bucket"], account, prefix=prefix)
-                inspect_backend(call, state["bucket"], account, name, versions, recorded)
+                inspect_backend(call, state["bucket"], account, name, versions, recorded, early=bool(early),
+                                reviewed_launch=recovery["reservation"] if recovery else None)
             except INVENTORY_ERRORS as error:
                 incomplete = str(error) if type(error) is ValueError else "AWS backend versions could not be verified."
             attachments = assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,
                                                  stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete,
-                                                 creation_finished=self.every_apply_finished())
+                                                 same_range_blocks=False)
             if backend_versions(call, state["bucket"], account, prefix=prefix) != versions:
                 raise ValueError("The S3 backend changed during live fleet inventory.")
             return attachments
-
-    def every_apply_finished(self):
-        """Whether the records here prove that no apply stopped partway, so state names all that was created.
-
-        A handoff is no proof. Reconciling can write one from whatever state an interrupted apply saved.
-        """
-        finished = False
-        for dispatch in self.private.glob("*/dispatch.json"):
-            complete = dispatch.with_name("apply-complete.json")
-            if json.loads(read(dispatch.with_name("prepared.json")))["action"] != "apply":
-                continue
-            if not complete.exists() or read(complete) != read(dispatch):
-                return False
-            finished = True
-        return finished
 
     def newest_waiting_check(self, frame, operation):
         """The latest owner request that a check starting now will answer. An older request can run it first."""
@@ -1317,7 +1747,7 @@ class Gate:
                            key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True):
             try:
                 request = read_request(path, self.config)
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
                 continue  # The inbox loop rejects it.
             check = request["command"]["check_id"]
             answered = [operation / f"checked-{check}", operation / f"ack-{check}"]
@@ -1344,14 +1774,47 @@ class Gate:
                                          teardown_finding(error, deleted), asked)
 
         receipt = operation / "receipt.json"
+        recovery = read(receipt).get("interrupted_launch") if self.config.get("aws_transport") else None
+        if recovery:
+            dispatched = operation / "interrupted-teardown-dispatched.json"
+            if not dispatched.exists():
+                return None
+            if read(dispatched) != digest(read(operation / "original-teardown.json")):
+                raise ValueError("the interrupted teardown dispatch did not match its original approval")
         runtime_attachments = set()
+        rechecking = env is None
         try:
-            if env is None:
+            if rechecking:
                 env = self.environment("teardown")
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return inconclusive(error)
+        if rechecking and self.config.get("aws_transport") and any(operation.glob("terraform-lock-*.json")):
+            try:
+                self.clear_terraform_lock(env)
+            except INVENTORY_ERRORS as error:
+                return inconclusive(error)
+        if recovery:
+            from interrupted_launch import discover
+
+            try:
+                state, managed = self.managed_state(env)
+                if managed:
+                    retry_path.unlink(missing_ok=True)
+                    return None
+                if (state["lineage"] not in {original["state_lineage"], None}
+                        or state["serial"] < original["state_serial"]):
+                    raise ValueError("Terraform state changed outside the approved removal.")
+                active, live = discover(self, env, recovery["approval"], recovery["plan"])
+                self.check_interrupted_instance(recovery, active, live, released=True)
+                if live:
+                    return None  # The approved orphan termination can still be retried.
+            except INVENTORY_ERRORS as error:
+                return inconclusive(error)
         try:
-            self.runtime(env, "verify-empty", receipt)
+            # Recovery can have no state lineage or newer serial. Its state and
+            # live inventory are verified independently of the pinned Runtime.
+            if not recovery:
+                self.runtime(env, "verify-empty", receipt)
         except subprocess.CalledProcessError as error:
             if error.returncode == 1:
                 # The pinned Runtime validates the bound receipt before making either of these reports.
@@ -1403,10 +1866,16 @@ class Gate:
             try:
                 self.hook("teardown-complete", self.teardown_handoff(operation, receipt, exact))
                 if self.config.get("aws_transport"):
-                    self.aws_transport({"AWS_PROFILE": "teardown"}).release_launch(read(receipt)["instance_id"])
+                    transport = self.aws_transport({"AWS_PROFILE": "teardown"})
+                    if recovery:
+                        transport.release_launch(read(receipt)["instance_id"], reviewed=recovery["reservation"])
+                    else:
+                        transport.release_launch(read(receipt)["instance_id"])
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
                 return self.defer_completion(frame, operation, "teardown-complete", error, "host_revocation_unconfirmed")
         (operation / "teardown-complete-retry.json").unlink(missing_ok=True)
+        if self.config.get("aws_transport") and (launch := self.latest_unfinished_apply()):
+            write(launch[0] / "interrupted-launch-removed.json", operation.name)
         self.emit(frame, "empty", inventory_verified=True)
         if self.config.get("sandbox_internet_toggle") is True:
             self.stop_internet_recovery()
@@ -1489,24 +1958,70 @@ class Gate:
             return True
         if read(dispatch) != digest(exact):
             raise ValueError("dispatch receipt did not match the prepared apply")
+        if self.config.get("aws_transport") and not (operation / "handoff.json").exists():
+            completed = operation / "apply-complete.json"
+            if not completed.exists() or read(completed) != digest(exact):
+                self.emit(frame, "recovery_required")
+                return True
         handoff = self.capture_handoff(self.environment("plan"), operation, operation / "deployment.tfvars.json")
         self.emit(frame, "verifying", reconcile_manifest=exact)
         self.verify_host(frame, handoff, "verify-enrollment")
 
+    def superseded(self, operation):
+        """Whether this operation was already current here. A folder alone can be left by a crash before that."""
+        return any((operation / name).exists() for name in ("superseded.json", "dispatch.json", "original-teardown.json"))
+
+    def reviewed_after(self, prior, revision):
+        try:
+            return json.loads(read(self.private / prior["operation_id"] / "prepared.json")).get("revision", 0) > revision
+        except FileNotFoundError:
+            return False
+
+    def report_busy(self, prior):
+        """Tell the customer why a new request waits. Console repeats it, so the message ends soon after the wait does."""
+        denial = self.private / "aws-guard-denial.json"
+        last = read(denial) if denial.exists() else {}
+        if not self.config.get("aws_guard") or last.get("operation_id") == prior["operation_id"] and last["code"] != "busy":
+            return
+        write(denial, {"code": "busy", "operation_id": prior["operation_id"], "until": time.time() + 180,
+                       "message": "This stack already has a server. Remove it before launching another."
+                       if prior["phase"] in {"verifying", "verified"} else
+                       "The manager has not finished an earlier request. Finish or approve that one first."})
+
     def busy_for_prepare(self, prior, frame=None):
-        if not prior or prior["phase"] not in ACTIVE:
+        if not prior:
+            return False
+        if (getattr(self, "config", {}).get("early_stack") and frame
+                and frame["command"].get("action") == "apply" and frame["operation_id"] != prior["operation_id"]
+                and prior["phase"] in {"prepared", "verifying", "verified", "quarantined", "recovery_required"}):
+            try:
+                revision = json.loads(frame["command"]["revision_json"])
+            except (KeyError, TypeError, ValueError, RecursionError):
+                revision = None
+            if isinstance(revision, dict) and "sandbox_internet_change" not in revision:
+                if (prior["phase"] in {"prepared", "verifying", "verified"}
+                        and (self.private / prior["operation_id"] / "dispatch.json").exists()):
+                    return True
+                if prior["phase"] == "prepared" and prior.get("manifest"):
+                    prepared = json.loads(prior["manifest"])
+                    if prepared.get("format") == FORMAT and prepared.get("action") == "apply":
+                        # The gate serializes inbox processing and persists progress
+                        # before preparing the replacement. Execute still matches
+                        # that operation ID and ignores a superseded approval.
+                        return False
+        if prior["phase"] not in ACTIVE:
             return False
         if prior["phase"] == "prepared" and prior.get("manifest"):
             manifest = json.loads(prior["manifest"])
             if manifest.get("format") == "paperplanes.sandbox-internet.v1":
-                if frame and manifest["enabled"] and frame["command"]["action"] == "apply":
+                if frame and manifest["enabled"] and frame["command"].get("action") == "apply":
                     try:
                         replacement = json.loads(frame["command"]["revision_json"])["sandbox_internet_change"]
                         if replacement["enabled"] is False and replacement["source_operation"] == manifest["source_operation"]:
                             # A new Off can be prepared while an older On awaits approval.
                             # Its own execute still requires the exact owner-approved manifest.
                             return False
-                    except (KeyError, TypeError, ValueError):
+                    except (KeyError, TypeError, ValueError, RecursionError):
                         pass
                 return manifest["expires_at_ms"] > time.time() * 1000
         return True
@@ -1530,9 +2045,16 @@ class Gate:
                            "failure": "saved_apply_unavailable"}), flush=True)
             return True
         if kind == "prepare":
-            if not recovery_prepare and (operation.exists() or self.busy_for_prepare(prior, frame)):
+            if not recovery_prepare and operation.exists():
                 return True
-            if recovery_prepare and prior and prior["phase"] == "empty" and prior["operation_id"] == frame["operation_id"]:
+            if not recovery_prepare and self.busy_for_prepare(prior, frame):
+                self.report_busy(prior)
+                return True
+            if recovery_prepare and command["action"] == "teardown" and prior and (
+                    prior["phase"] == "empty" if prior["operation_id"] == frame["operation_id"]
+                    else self.superseded(operation) or self.reviewed_after(prior, command["revision"])):
+                # A queued retry must not replace a newer operation's progress. Without either proof,
+                # this disk was restored, lost the removal, or stopped before it recorded the removal.
                 return True
             if not operation.exists():
                 operation.mkdir(mode=0o700)
@@ -1589,11 +2111,13 @@ class Gate:
                 if isinstance(error, GuardDenied):
                     denial = self.private / "aws-guard-denial.json"
                     previous = read(denial) if denial.exists() else {}
-                    if previous.get("operation_id") != frame["operation_id"] or not previous.get("action"):
+                    if (error.code in {"recovery_identity", "terraform_lock"}
+                            or previous.get("operation_id") != frame["operation_id"] or not previous.get("action")):
                         write(denial, {"code": error.code, "message": str(error),
-                                       "operation_id": frame["operation_id"]})
+                                       "operation_id": frame["operation_id"], "removal": command.get("action") == "teardown"})
+            detail = str(error) if getattr(error, "code", None) in {"recovery_identity", "terraform_lock"} else None
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
-                           "failure": type(error).__name__, "tool": tool}), flush=True)
+                           "failure": type(error).__name__, "tool": tool} | ({"detail": detail} if detail else {})), flush=True)
             if isinstance(error, SandboxInternetCheckError):
                 self.emit(frame, "recovery_required", reason=error.code)
             else:
@@ -1601,42 +2125,52 @@ class Gate:
                           reason=error.code if isinstance(error, HostOperationsSetupError) else None)
         return True
 
-    def acknowledge_result(self, path):
-        frame = read(path)
-        check = str(uuid.UUID(frame["check_id"]))
-        operation = str(uuid.UUID(frame["operation_id"]))
-        if (frame["type"] != "fleet.operation.reconcile.ack" or path.name != f"ack-{check}.json"
+    def validate_acknowledgment(self, path, frame):
+        if (not isinstance(frame, dict) or not isinstance(frame.get("check_id"), str)
+                or not isinstance(frame.get("operation_id"), str) or type(frame.get("sequence")) is not int
+                or frame["sequence"] <= 0 or not re.fullmatch(r"[a-f0-9]{64}", frame["revision_sha256"])):
+            raise ValueError("invalid fleet acknowledgment")
+        if (frame["type"] != "fleet.operation.reconcile.ack" or path.name != f"ack-{frame['check_id']}.json"
+                or str(uuid.UUID(frame["check_id"])) != frame["check_id"]
+                or str(uuid.UUID(frame["operation_id"])) != frame["operation_id"]
                 or frame["account_id"] != self.config["account_id"] or frame["pilot_id"] != self.config["pilot_id"]):
             raise ValueError("acknowledgment does not match the local installation")
+
+    def acknowledge_result(self, frame):
+        check, operation = (frame[key] for key in ("check_id", "operation_id"))
         pending = self.results / f"{check}.json"
         if not pending.exists():
-            return
+            return True
         result = read(pending)
         if any(result[key] != frame[key] for key in ("operation_id", "revision_sha256", "sequence", "check_id")):
-            raise ValueError("acknowledgment does not match the committed result")
+            return False
         self.remember_verified_apply(result)
         write(self.private / operation / f"ack-{check}", True)
         pending.unlink(missing_ok=True)
         pending.with_suffix(".snapshot").unlink(missing_ok=True)
+        return True
 
     def process_inbox(self, path):
+        acknowledgment = path.name.startswith("ack-")
         try:
-            if path.name.startswith("ack-"):
-                self.acknowledge_result(path)
-                frame = None
+            frame = read(path)
+            if acknowledgment:
+                self.validate_acknowledgment(path, frame)
             else:
-                frame = read_request(path, self.config)
+                validate_request(path, self.config, frame)
         except FileNotFoundError:
             return
         except OSError as error:
             if error.errno != errno.ELOOP:
                 raise
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, RecursionError):
             pass
         else:
-            if frame is None or self.step(frame):
+            consumed = self.acknowledge_result(frame) if acknowledgment else self.step(frame)
+            if consumed:
                 path.unlink(missing_ok=True)
-            return
+            if consumed or not acknowledgment:
+                return
         rejected = self.private / "rejected"
         rejected.mkdir(mode=0o700, exist_ok=True)
         os.replace(path, rejected / f"{uuid.uuid4()}.json")

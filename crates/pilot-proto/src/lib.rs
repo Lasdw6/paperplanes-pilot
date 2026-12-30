@@ -227,6 +227,16 @@ pub struct FleetCandidate {
     pub instance_type: String,
     pub purchase: String,
     pub availability_zones: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<FleetCandidateEndpoint>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct FleetCandidateEndpoint {
+    pub mode: String,
+    pub hostname: String,
+    pub public_zone_id: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -308,6 +318,15 @@ impl Params {
                         .availability_zones
                         .iter()
                         .any(|zone| !valid_identifier(zone))
+                    || candidate.endpoint.as_ref().is_some_and(|endpoint| {
+                        !matches!(endpoint.mode.as_str(), "managed" | "byo" | "private")
+                            || endpoint.hostname.len() > 64
+                            || !valid_identifier(&endpoint.hostname)
+                            || (endpoint.mode == "byo") != endpoint.public_zone_id.is_some()
+                            || endpoint.public_zone_id.as_ref().is_some_and(|zone| {
+                                zone.len() > 32 || !zone.starts_with('Z') || !valid_identifier(zone)
+                            })
+                    })
                 {
                     return Err(ErrorCode::InvalidParams);
                 }

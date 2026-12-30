@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 from aws_guard import GuardDenied
 from aws_transport import GuardedTransport, guarded_environment, isolated_command
+from early_stack import active
 from fleet_gate import CONFIG, STATE, read
 
 
@@ -115,9 +116,9 @@ def main(instance):
     # OpenSSH sends SIGHUP to ProxyCommand when the SSH connection ends.
     signal.signal(signal.SIGHUP, proxy_interrupted)
     signal.signal(signal.SIGTERM, proxy_interrupted)
-    config = read(CONFIG)
-    caller = os.environ.get("PPR_FLEET_CALLER", "controller")
     private = STATE / "private"
+    config = active(read(CONFIG), private)
+    caller = os.environ.get("PPR_FLEET_CALLER", "controller")
     env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "AWS_PROFILE": "host", "AWS_PAGER": ""}
     transport = GuardedTransport(config, private, "host", caller, "ppr-ssh")
     request = {"Target": instance, "DocumentName": "AWS-StartSSHSession", "Parameters": {"portNumber": ["22"]}}

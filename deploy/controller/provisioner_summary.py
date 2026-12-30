@@ -1,5 +1,6 @@
-"""Use the reviewed Ohio Linux On-Demand snapshot for guided capacity."""
+"""Use the reviewed Linux EC2, storage and networking rates for guided capacity."""
 from decimal import Decimal
+import json
 from pathlib import Path
 import sys
 
@@ -35,11 +36,24 @@ def add_guided_prices(prices):
         prices["sources"].setdefault(instance, OHIO_PRICE_SOURCE)
 
 
+def add_regional_prices(prices, snapshot):
+    prices["as_of"] = snapshot["as_of"]
+    for region, row in snapshot["regions"].items():
+        prices["regions"][region] = {
+            key: Decimal(value) for key, value in row.items() if key != "instances"
+        } | {"instances": {kind: {market: Decimal(value) for market, value in rates.items()}
+                          for kind, rates in row["instances"].items()}}
+    prices["sources"].update(snapshot["sources"])
+
+
 def main():
     sys.path.insert(0, str(Path.cwd().parent))
     import deployment
 
     add_guided_prices(deployment.PRICES)
+    snapshot = Path(__file__).with_name("early-stack-prices.json")
+    if snapshot.is_file():
+        add_regional_prices(deployment.PRICES, json.loads(snapshot.read_bytes()))
     deployment.main()
 
 

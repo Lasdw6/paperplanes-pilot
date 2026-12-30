@@ -57,8 +57,9 @@ SPOT_MARKET_OPTIONS = {
 }
 
 
-def isolated_command(command):
-    return ["systemd-run", "--quiet", "--scope", f"--unit=ppr-aws-{uuid4().hex}",
+def isolated_command(command, scope=None):
+    unit = scope or f"ppr-aws-{uuid4().hex}.scope"
+    return ["systemd-run", "--quiet", "--scope", f"--unit={unit}",
             "--property=IPAddressDeny=any", "--property=IPAddressAllow=localhost", "--", *command]
 
 
@@ -284,9 +285,16 @@ def read_operation(service, method, url, headers, body):
     raise GuardDenied("operation", "This AWS API operation is outside the guarded transport.")
 
 
+# Terraform deletes the VPC last, after everything it tracks, so in a normal removal the first request succeeds.
+# It would otherwise retry in silence for minutes when something it does not track is still in the network.
+VPC_BLOCKED_SECONDS = 60
+VPC_BLOCKED = (b"<Response><Errors><Error><Code>PaperplanesVpcStillInUse</Code><Message>The network still contains resources "
+               b"that this removal does not track.</Message></Error></Errors></Response>")
+
+
 class GuardedTransport:
     def __init__(self, config, private, phase, caller, session, *, launch_approval=None,
-                 upstream=http_aws, credential_source=instance_credentials):
+                 upstream=http_aws, credential_source=instance_credentials, lock_owner=None, lock_scope=None):
         self.config = config
         self.guard = AwsGuard(config, private, caller)
         self.deployment = config["deployment"]
@@ -295,15 +303,18 @@ class GuardedTransport:
         self.session = session
         self.upstream = upstream
         self.credential_source = credential_source
-        self.credentials = None
+        self.credentials_by_tags = {}
         self.lock = threading.Lock()
         self.launch_approval = launch_approval
+        self.lock_owner = lock_owner
+        self.lock_scope = lock_scope
+        self.vpc_blocked_since = None
         self.ssm_session = None
         self.ssm_commands = {}
 
     def control_request(self, name, method, value=None, etag=None):
         # Only the controller's own role reaches these objects. They are outside the runner's S3 allowlist.
-        if name not in CONTROL_DEFAULTS:
+        if name not in CONTROL_DEFAULTS and not (name == "zone" and self.config.get("early_stack")):
             raise ValueError("unknown controller record")
         state = self.deployment["state"]
         key = state["key"].rsplit("/", 1)[0] + f"/controller-{name}.json"
@@ -317,7 +328,8 @@ class GuardedTransport:
                             method, target, headers, body, [f"arn:aws:s3:::{state['bucket']}/{key}"])
 
     def seed_control(self):
-        for name, value in CONTROL_DEFAULTS.items():
+        records = CONTROL_DEFAULTS | ({"zone": {"id": None}} if self.config.get("early_stack") else {})
+        for name, value in records.items():
             status, _, _ = self.control_request(name, "PUT", value)
             if status not in {200, 412}:
                 raise GuardDenied("resource", "AWS could not initialize the installation's controller records.")
@@ -334,15 +346,29 @@ class GuardedTransport:
         if status != 200:
             raise GuardDenied("resource", "The installation's controller record changed or could not be saved.")
 
-    def release_launch(self, instance_id):
+    def release_launch(self, instance_id, *, reviewed=None):
         ledger, etag = self.read_control("launch")
         active = ledger["active"]
         if active is None:
             return
-        if not isinstance(instance_id, str) or not re.fullmatch(r"i-[a-f0-9]{17}", instance_id) or active.get("instance_id") != instance_id:
+        matches = active == reviewed if reviewed is not None else (
+            isinstance(instance_id, str) and re.fullmatch(r"i-[a-f0-9]{17}", instance_id)
+            and active.get("instance_id") == instance_id)
+        if not matches:
             raise GuardDenied("host_count", "The verified teardown does not match the recorded launch.")
         ledger["active"] = None
         self.write_control("launch", ledger, etag)
+
+    def mark_enrollment_requested(self, approval, instance_id):
+        ledger, etag = self.read_control("launch")
+        active = ledger["active"]
+        if active is None:
+            return  # Legacy callers with no reservation never qualify for the drain bypass.
+        if active["approval_sha256"] != approval or active.get("instance_id") != instance_id:
+            raise GuardDenied("recovery_identity", "Enrollment did not match the active AWS launch reservation.")
+        if active.get("enrollment") != "requested":
+            ledger["active"] = {**active, "enrollment": "requested"}
+            self.write_control("launch", ledger, etag)
 
     def query(self, service, operation, version, **parameters):
         body = urlencode({"Action": operation, "Version": version, **parameters}).encode()
@@ -359,31 +385,38 @@ class GuardedTransport:
             raise GuardDenied("role", "AWS could not verify the scoped customer session.")
         return {key: caller.findtext("{*}" + key, "") for key in ("Account", "Arn")}
 
-    def role_credentials(self):
+    def role_credentials(self, tags=None):
+        tag_set = tuple(sorted((tags or {}).items()))
         wait = request_deadline.get() is not None
         if not self.lock.acquire(timeout=remaining_request_time() if wait else -1):
             raise TimeoutError("guarded AWS credential lock deadline elapsed")
         try:
-            if self.credentials is not None and self.credentials["Expiration"] > datetime.datetime.now(datetime.timezone.utc):
-                return self.credentials
+            now = datetime.datetime.now(datetime.timezone.utc)
+            self.credentials_by_tags = {key: value for key, value in self.credentials_by_tags.items()
+                                        if value["Expiration"] > now}
+            if tag_set in self.credentials_by_tags:
+                return self.credentials_by_tags[tag_set]
             role = self.config["authority"][self.phase]["role_arn"]
             account = self.deployment["account_id"]
             if not re.fullmatch(rf"arn:aws:iam::{account}:role/[\w+=,.@/-]{{1,128}}", role):
                 raise GuardDenied("role", "The runner role is outside this customer account.")
             if not re.fullmatch(r"[\w+=,.@-]{2,64}", self.session):
                 raise GuardDenied("role", "Invalid runner session name.")
-            body = urlencode({"Action": "AssumeRole", "Version": "2011-06-15", "RoleArn": role,
-                              "RoleSessionName": self.session}).encode()
+            request = {"Action": "AssumeRole", "Version": "2011-06-15", "RoleArn": role, "RoleSessionName": self.session}
+            for index, (key, value) in enumerate(tag_set, 1):
+                request.update({f"Tags.member.{index}.Key": key, f"Tags.member.{index}.Value": value})
+            body = urlencode(request).encode()
             response = self.forward("sts", "AssumeRole", self.credential_source(), "POST", "/",
                                     {"content-type": "application/x-www-form-urlencoded"}, body, [role])
             if response[0] != 200:
                 raise GuardDenied("role", "AWS did not issue the scoped controller session.")
             root = ElementTree.fromstring(response[2])
-            credentials = next(element for element in root.iter() if element.tag.endswith("}Credentials"))
-            self.credentials = {element.tag.split("}")[-1]: element.text for element in credentials}
-            self.credentials["Expiration"] = (datetime.datetime.fromisoformat(self.credentials["Expiration"])
-                                               - datetime.timedelta(minutes=2))
-            return self.credentials
+            element = next(item for item in root.iter() if item.tag.endswith("}Credentials"))
+            credentials = {item.tag.split("}")[-1]: item.text for item in element}
+            credentials["Expiration"] = (datetime.datetime.fromisoformat(credentials["Expiration"])
+                                         - datetime.timedelta(minutes=2))
+            self.credentials_by_tags[tag_set] = credentials
+            return credentials
         finally:
             self.lock.release()
 
@@ -434,7 +467,15 @@ class GuardedTransport:
             return response
 
     def authorize(self, service, operation, parameters, headers, body, *, dry_run=False):
-        check_deployment(self.deployment, self.guard.limits)
+        if self.config.get("early_stack") and "instance_type" not in self.deployment:
+            if (self.deployment["region"] not in self.guard.limits["regions"]
+                    or self.deployment["vpc_cidr"] != self.guard.limits["vpc_cidr"]
+                    or self.deployment.get("existing_network")
+                    or not (READ_ACTION.match(operation) or (service, operation) == ("ec2", "CreateVpc") and dry_run
+                            or (self.phase, service, operation) == ("bootstrap", "s3", "PutObject"))):
+                raise GuardDenied("approval", "Select and approve an exact runtime deployment first.")
+        else:
+            check_deployment(self.deployment, self.guard.limits)
         permissions = self.config["aws_transport"][self.phase]
         permission_service = "tag" if service == "tagging" else service
         if operation == "HeadObject":
@@ -451,7 +492,7 @@ class GuardedTransport:
             query = parameters["query"]
             valid_keys = {state["key"], state["key"] + ".tflock"}
             if operation == "GetObjectVersion":
-                _, records = backend_keys(self.deployment["name"])
+                _, records = backend_keys(self.deployment["name"], early=bool(self.config.get("early_stack")))
                 valid_keys = {state["key"], *records}
             if (parameters["bucket"] != state["bucket"] or (key and key not in valid_keys)
                     or (operation in {"GetObject", "GetObjectVersion", "PutObject", "DeleteObject", "HeadObject"} and not key)):
@@ -535,6 +576,8 @@ class GuardedTransport:
                            and parameters.get("WithDecryption") is True)
             if not is_test_key and name != self.config["teardown_parameter"]:
                 raise GuardDenied("resource", "The SSM parameter is outside this installation.")
+        elif service == "route53" and self.config.get("early_stack"):
+            return self.authorize_early_dns(operation, parameters["path"], body)
         elif service == "route53" and operation in {"GetHostedZone", "ChangeResourceRecordSets", "ListResourceRecordSets",
                                                     "ListTagsForResource"}:
             zone = self.deployment["endpoint"]["public_zone_id"]
@@ -547,6 +590,64 @@ class GuardedTransport:
             if any(name in parameters and parameters[name] != role_name for name in ("RoleName", "InstanceProfileName")):
                 raise GuardDenied("resource", "The IAM request targets a different instance role or profile.")
         if not READ_ACTION.match(operation) and not dry_run:
+            self.consume_mutation()
+        return None
+
+    def record_customer_zone(self):
+        endpoint = self.deployment["endpoint"]
+        if endpoint["mode"] != "public":
+            return
+        managed = endpoint.get("managed_public_zone")
+        if managed and self.config.get("early_active"):
+            return
+        current, etag = self.read_control("zone")
+        empty = {"id": None}
+        reviewed = empty if managed else empty | {
+            "existing_zone": endpoint["public_zone_id"], "hostname": endpoint["hostname"]
+        }
+        if current == reviewed:
+            return
+        # A failed write before the apply fence must not reserve a customer zone forever.
+        previous_selection = (isinstance(current, dict) and current.keys() == {"id", "existing_zone", "hostname"}
+                              and current["id"] is None and not self.config.get("early_active"))
+        if current == empty or previous_selection:
+            self.write_control("zone", reviewed, etag)
+        else:
+            raise GuardDenied("resource", "The existing hosted zone differs from the approved deployment.")
+
+    def dns_tags(self):
+        endpoint = self.deployment["endpoint"]
+        if endpoint.get("mode") != "public" or not endpoint.get("public_zone_id"):
+            return None
+        return {"PprRuntimeHostname": endpoint["hostname"], "PprRuntimeZone": endpoint["public_zone_id"]}
+
+    def authorize_early_dns(self, operation, path, body):
+        endpoint = self.deployment["endpoint"]
+        hostname = endpoint["hostname"]
+        zone = endpoint.get("public_zone_id")
+        prefix = "/2013-04-01"
+        if operation in {"GetChange", "ListHostedZones"}:
+            return None
+        zone_path = f"{prefix}/hostedzone/{zone}"
+        tags_path = f"{prefix}/tags/hostedzone/{zone}"
+        expected = {"GetHostedZone": zone_path, "ListResourceRecordSets": zone_path + "/rrset",
+                    "ChangeResourceRecordSets": zone_path + "/rrset", "ListTagsForResource": tags_path}
+        if not zone or expected.get(operation) != path:
+            raise GuardDenied("resource", "The DNS request targets a different runtime zone.")
+        if operation == "ChangeResourceRecordSets":
+            request = dns_xml(body, "ChangeResourceRecordSetsRequest")
+            allowed = {"DELETE"} if self.phase == "teardown" else {"CREATE", "UPSERT"} if self.phase == "apply" else set()
+            changes = request.findall("{*}ChangeBatch/{*}Changes/{*}Change")
+            if not changes or len(changes) > 2:
+                raise GuardDenied("resource", "Unexpected number of runtime DNS record changes.")
+            for change in changes:
+                name = (change.findtext("{*}ResourceRecordSet/{*}Name") or "").rstrip(".")
+                kind = change.findtext("{*}ResourceRecordSet/{*}Type")
+                valid = (kind == "A" and name == hostname or kind == "CNAME"
+                         and re.fullmatch(r"_[a-f0-9]+\." + re.escape(hostname), name))
+                if not valid or change.findtext("{*}Action") not in allowed:
+                    raise GuardDenied("resource", "The DNS record is outside the approved runtime hostname.")
+        if not READ_ACTION.match(operation):
             self.consume_mutation()
         return None
 
@@ -723,7 +824,8 @@ class GuardedTransport:
         def reserve_launch(event):
             nonlocal reservation
             reservation = {"event_id": event["event_id"], "approval_sha256": self.session, "plan_sha256": approval["plan_sha256"],
-                           "host_count": approval["host_count"], "client_token_sha256": hashlib.sha256(token.encode()).hexdigest()}
+                           "host_count": approval["host_count"], "client_token_sha256": hashlib.sha256(token.encode()).hexdigest(),
+                           "enrollment": "unrequested", "operation_id": self.guard.caller}
             ledger["approvals"][self.session] = {key: reservation[key] for key in ("event_id", "plan_sha256", "host_count")}
             ledger["active"] = reservation
             try:
@@ -832,6 +934,12 @@ class GuardedTransport:
             target_id = "arn:aws:s3:::" + parameters["bucket"]
             key = parameters["key"]
             ids.append(target_id + "/" + key if key else target_id)
+            if self.lock_owner and operation == "PutObject" and key.endswith(".tflock"):
+                from interrupted_launch import record_lock
+
+                def before_dispatch(_event):
+                    record_lock(self.guard.private, self.lock_owner, self.phase,
+                                parameters["bucket"] + "/" + key.removesuffix(".tflock"), body, self.lock_scope)
         elif service == "cloudformation":
             ids.append(parameters["StackName"])
         elif service == "ssm" and operation == "GetParameter":
@@ -846,7 +954,9 @@ class GuardedTransport:
             key.startswith("Filter.") and key.endswith(".Name") and value == "tag:PaperplanesDeployment"
             for key, value in parameters.items()))
         try:
-            response = self.forward(service, operation, self.role_credentials(), method, target, headers, body, ids,
+            tags = self.dns_tags() if self.config.get("early_stack") and service in {"route53", "acm"} else None
+            credentials = self.role_credentials(tags) if tags else self.role_credentials()
+            response = self.forward(service, operation, credentials, method, target, headers, body, ids,
                                     include_returned, mutation=not READ_ACTION.match(operation) and not dry_run,
                                     before_dispatch=before_dispatch)
         except GuardDenied as error:
@@ -860,6 +970,10 @@ class GuardedTransport:
                 if self.guard.caller != "controller":
                     self.save_denial(service, operation, "aws_access_denied",
                                      f"AWS denied this request ({code or 'HTTP 403'}). Review the role and account policies.")
+            if operation == "DeleteVpc" and code == "DependencyViolation":
+                self.vpc_blocked_since = self.vpc_blocked_since or time.monotonic()
+                if time.monotonic() - self.vpc_blocked_since >= VPC_BLOCKED_SECONDS:
+                    return 400, {"content-type": "text/xml"}, VPC_BLOCKED
         if complete:
             complete(response[0], response[2])
         if service == "ssm" and operation == "SendCommand" and response[0] == 200:
@@ -868,7 +982,8 @@ class GuardedTransport:
         return response
 
     def deny(self, service, operation, error, resources=()):
-        if self.guard.caller != "controller":
+        # Refused by design: the gate releases the address itself once the NAT gateway is gone.
+        if self.guard.caller != "controller" and operation != "DisassociateAddress":
             self.save_denial(service, operation, error.code, str(error))
         self.guard.audit(f"{service}:{operation}", "deny", resources=resources, error=error.code)
 
@@ -876,6 +991,16 @@ class GuardedTransport:
         action = f"{service}:{operation}"
         write(self.guard.private / "aws-guard-denial.json",
               {"code": code, "message": message, "action": action, "operation_id": self.guard.caller})
+
+
+def dns_xml(body, root):
+    try:
+        value = ElementTree.fromstring(body)
+    except ElementTree.ParseError as error:
+        raise ValueError("Invalid Route 53 XML") from error
+    if value.tag.split("}")[-1] != root:
+        raise ValueError("Unexpected Route 53 document")
+    return value
 
 
 def tags_by_type(parameters):
@@ -934,7 +1059,9 @@ def guarded_environment(config, private, env, caller, transport=None):
     phase = env["AWS_PROFILE"]
     session = env.get("PPR_AWS_SESSION", "ppr-controller")
     transport = transport or GuardedTransport(config, private, phase, caller, session,
-                                               launch_approval=env.get("PPR_AWS_LAUNCH_APPROVAL"))
+                                               launch_approval=env.get("PPR_AWS_LAUNCH_APPROVAL"),
+                                               lock_owner=env.get("PPR_TF_LOCK_OWNER"),
+                                               lock_scope=env.get("PPR_TF_LOCK_SCOPE"))
     with tempfile.TemporaryDirectory(dir=private) as directory, contextlib.ExitStack() as servers:
         credentials = Path(directory) / "credentials"
         local_user = "PPRLOCAL" + secrets.token_hex(20)
@@ -952,6 +1079,8 @@ def guarded_environment(config, private, env, caller, transport=None):
                   "AWS_ENDPOINT_URL": "http://127.0.0.1:1",
                   "TF_CLI_CONFIG_FILE": str(private / "terraform.rc")}
         scoped.pop("PPR_AWS_LAUNCH_APPROVAL", None)
+        scoped.pop("PPR_TF_LOCK_OWNER", None)
+        scoped.pop("PPR_TF_LOCK_SCOPE", None)
         for service, aliases in AWS_ENDPOINTS.items():
             server = servers.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), handler_for(transport, service, local_user)))
             worker = threading.Thread(target=lambda listener=server: listener.serve_forever(poll_interval=0.05), daemon=True)

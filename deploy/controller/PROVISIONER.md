@@ -1,6 +1,6 @@
 # AWS provisioner controller v2
 
-The deployment stack installs Pilot v0.1.0-alpha.13, Terraform 1.14.3, the pinned
+The deployment stack installs Pilot v0.1.0-alpha.14, Terraform 1.14.3, the pinned
 runtime module and the fleet approval gate. It creates a customer-owned
 SSE-S3 bucket with versioning, public access blocking, a TLS-only policy and
 native S3 state locking. The controller has no inbound access.
@@ -356,16 +356,12 @@ profile needs permission to list, read and delete S3 object versions and to
 inspect live EC2, ACM, CloudFormation, IAM, and Route 53 resources. The
 inventory checks the stack's physical VPCs and subnets, every VPC in the recorded
 state, and any live VPC that matches the runtime CIDR in CloudFormation. An
-installation creates exactly one runtime VPC. During teardown the controller reads its
-own apply records. If they show at least one apply and that every apply finished, the
-recorded state has the VPC's ID, and AWS confirms that the ID is gone, another VPC with
-the same CIDR belongs to someone else and does not block removal. Otherwise the check stays inconclusive and names
-that VPC with the NAT gateways, Elastic IPs, interfaces and instances in it, because
-they may be the runtime's. This includes an apply that stopped partway on the
-controller. Terraform saves state to S3 at most every 20 seconds during an apply, so
-a stopped apply can leave a VPC that no record names. Confirm who owns those
-resources before deleting them. The cleanup tool can't see whether every apply
-finished, so it always stops on such a VPC. If the VPC belongs to something else,
+installation creates exactly one runtime VPC, always with its tags. The controller
+names a leftover that carries the tags or is in its records, and says to delete it.
+An untagged VPC that only has the same CIDR does not block a removal or a new launch.
+The cleanup tool runs when the controller's own checks may be gone, so it always stops
+on such a VPC and names the NAT gateways, Elastic IPs, interfaces and instances in it.
+Confirm who owns those resources before deleting them. If the VPC belongs to something else,
 rerun the same command with `--unrelated-vpc` and its ID. The audit records that
 choice. If the VPC is the installation's and its tags were removed, delete everything
 the tool listed in it. AWS keeps and bills an Elastic IP after its NAT gateway is
@@ -433,7 +429,7 @@ bandwidth policy sizes each sandbox's share for four active sandboxes.
 At higher density, provisioned EBS bandwidth and IOPS still bound
 aggregate performance.
 
-For this setup flow, pin Pilot alpha.13 for both the controller and host.
+For this setup flow, pin Pilot alpha.14 for both the controller and host.
 The host installer checks the ceiling Pilot writes and rejects mismatches.
 Publish the updated controller bundle before the Console chooses limits
 that differ from the published defaults. Existing enrolled servers retain
@@ -510,7 +506,46 @@ a release pins JSON document with these fields:
   pins, plus the profile revision and build digests. The stack supplies account,
   region, installation name, endpoint, state, zones, boundary and SSH public key.
 - `profile_ref` and `starter_profile` with the approved profile ID, label and
-  resource limits. Set `spot_ceiling_hourly_usd` for a Spot release.
+  resource limits. Set `spot_ceiling_hourly_usd` for a legacy Spot release.
+
+Early stacks pin a management AZ ID that offers `t3.small` in each region.
+The runtime AZs come from the account's live offerings. The On-Demand rate is
+the maximum compute rate for an early Spot plan. The manager checks the live
+Spot price in the selected AZs before applying. The Console setup offers
+On-Demand in this release.
+
+The controller can choose the hostname and public Route 53 zone for its DNS
+and ACM session tags after the customer approves a plan. IAM limits the tag
+keys. A principal with access to the controller role can supply tag values for
+another public zone and hostname in the same account. The manager's signed
+plan, zone ownership check and AWS request guard enforce the approved values.
+Bootstrap sessions do not use these tags.
+
+Use `enabled_setup_regions` to choose which qualified regions this template
+offers. Start with Ohio, and add other regions as they pass. The four-region
+capacity catalog stays in the controller bundle. The enabled list and receipts
+stay outside it, so adding a region preserves the bundle checksum. The generated
+`console-settings.json` contains the matching `PPR_AWS_SETUP_REGIONS` setting.
+
+Publication requires a passing private acceptance receipt for each enabled
+region and a passing public managed-address receipt from Ohio. Render candidates
+with `--test-early-stack` and copy `bundle-file-digests.json` into each receipt.
+Record `test_endpoint` as `private` or `public-managed`. Record the pinned
+instance and AMIs, manager enrollment, owner approval, sandbox check, and
+complete cleanup. The public run uses the production runtime module, including
+public setup, certificate validation and DNS removal. Record
+`managed_dns_verified`, `public_tls_verified` and
+`parent_ns_cleanup_verified` for the public receipt.
+
+The publisher checks the test bundle checksum and every file digest, including
+files inside its runtime Terraform archive. A test gateway CA can differ. The
+private run can also include a test runtime certificate, the private endpoint
+setting and the exact transport actions derived from the private endpoint policy in `release.json`, and the reviewed
+private endpoint changes in `compute.tf`, `deployment.py`, `endpoint.tf`,
+`network.tf` and `outputs.tf` inside the runtime module. The test Console
+address is a CloudFormation setting. The publisher prints the actual permitted
+differences for each receipt and rejects any change to the bundled manager
+source or Pilot archive.
 
 The [capacity release pins example](release-pins.capacity.example.json) is
 an overlay for the last reviewed release pins. Its Pilot archive fields are
@@ -667,8 +702,9 @@ SecureString at `/paperplanes/acceptance/<run>/tls-key`. The controller's
 scoped HostRole reads the key through the guarded transport, and the runtime
 uses local name resolution inside its VPC. From an SSM session on that host,
 exercise sandbox create, exec, files and delete with the test CA. The private
-test template grants no Route 53 or ACM permissions. Public HTTPS and managed
-DNS are outside this run's scope.
+test runners have no Route 53 or ACM permissions. A plan-selected acceptance
+stack still owns its managed zone. The private runtime does not use that
+zone or publish a public address.
 
 Record timings from Connect to the first sandbox. Tag test resources
 `ppr.test=<run>`. The 12 On-Demand vCPU limit covers the staging `t3.small`,
@@ -677,4 +713,36 @@ and audit `us-east-2`, `us-east-1` and `us-west-2`, including the staging
 network, keys, certificates and parameter.
 
 See [FLEET.md](FLEET.md) for the manual controller and recovery procedures.
+
+## Early manager setup
+
+An early template connects the AWS account before the owner chooses a server.
+The stack enrolls the controller and pins the owner passkey, regional runtime
+AMI, server allowlist and VPC CIDR. The saved plan and the owner's signature
+bind the one runtime instance, purchase option, ordered Availability Zones,
+hostname and Route 53 zone choice. The manager takes sandbox count and gp3
+settings from the release's hardware table. Older stacks continue using their
+stack-selected size and endpoint.
+
+The early template's `RuntimeSelectionMode` output is `plan`.
+`ManagedRuntimeZoneId` is the public hosted zone created by CloudFormation.
+The controller reports the zone ID and name servers in `fleet.capabilities.v1`
+so the Console can verify and delegate the managed address while the owner
+chooses a server. An approved own-domain plan uses its selected customer
+zone. CloudFormation owns the managed zone until stack teardown. AWS STS
+tags scope the runtime's record permissions to the selected hostname and zone.
+
+The [early-stack pins](release-pins.early-stack.example.json) contain reviewed
+AMI and instance availability metadata for Ohio, N. Virginia, Oregon and
+Ireland. Apply these as an overlay to the normal release pins. Hardware
+evidence is shared across regions for the same runtime and module build. Each
+region additionally requires its own successful owner-approved stack,
+sandbox and teardown receipt before the renderer will offer it. The private
+acceptance flag requires a separate gateway CA and origin and forbids
+publishing. [Regional price snapshot](early-stack-prices.json)
+
+Frankfurt, London, Tokyo, Singapore, Sydney, and Canada Central are further
+candidates from the AWS family catalog. Each still needs per-size and
+per-account Availability Zone checks, reviewed AMIs and prices, and a passing
+setup receipt. [Amazon EC2 instance types by Region](https://docs.aws.amazon.com/ec2/latest/instancetypes/ec2-instance-regions.html)
 

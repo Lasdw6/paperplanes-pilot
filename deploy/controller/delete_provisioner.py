@@ -245,7 +245,8 @@ def console_teardown(origin, access_key, attempt_id, installation):
 
 def assert_terraform_empty(name, current):
     state_key, records = backend_keys(name)
-    if current[state_key] is not None and current[state_key]["resources"]:
+    # A failed launch can leave empty entries for resources that Terraform never created.
+    if current[state_key] is not None and any(row["instances"] for row in current[state_key]["resources"]):
         raise ValueError("Terraform still records runtime resources. Complete fleet teardown first.")
     for key, record in records.items():
         if record == "launch" and current[key]["active"] is not None:
@@ -338,6 +339,12 @@ def managed_dns_identity(parameters, outputs, tracked, attempt_id):
     mode = parameters.get("RuntimeEndpointMode")
     zone = tracked.get("ManagedRuntimeZone")
     output_zone = outputs.get("ManagedRuntimeZoneId")
+    if outputs.get("RuntimeSelectionMode") == "plan":
+        if (mode is not None or not re.fullmatch(r"Z[A-Z0-9]{1,31}", output_zone or "")
+                or outputs.get("RuntimeHostname") != parameters.get("RuntimeHostname")
+                or outputs.get("SetupAttemptId") != attempt_id):
+            raise ValueError("CloudFormation could not verify the plan-selected endpoint settings.")
+        mode = "managed"
     if mode in {"byo", "private"} and not zone and not output_zone:
         return None
     hostname = parameters.get("RuntimeHostname")
@@ -365,7 +372,7 @@ def journal_identities(reviewed, field, *, required):
 
 def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *, abandoned_fleet=False,
             unrelated_vpcs=frozenset()):
-    pattern = r"arn:aws:cloudformation:(us-east-[12]):([0-9]{12}):stack/(ppr-onboard-[0-9a-f-]{36})/[0-9a-f-]+"
+    pattern = r"arn:aws:cloudformation:(us-east-[12]|us-west-2|eu-west-1):([0-9]{12}):stack/(ppr-onboard-[0-9a-f-]{36})/[0-9a-f-]+"
     match = re.fullmatch(pattern, stack_arn)
     if not match:
         raise ValueError("Select the exact ARN of the v2 Paperplanes manager stack.")
@@ -414,8 +421,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             with read_session() as (read_only, defer):
                 return assert_inventory_empty(read_only, name, hostname, cidr, tracked, recorded | cached | prior_stack_ids,
                                               byo_dns, stack_arn=stack_arn, before_stack_removal=before_stack_removal,
-                                              incomplete=reason, defer=defer, stack_identities=prior_stack_ids,
-                                              unrelated_vpcs=unrelated_vpcs)
+                                              incomplete=reason, defer=defer, unrelated_vpcs=unrelated_vpcs)
         except RemainingResources as error:
             # S3 can't show whether every apply finished, so only the owner can rule out a network with the same range.
             networks = [item for item in error.unattributed if item.startswith("vpc-")]
@@ -462,6 +468,16 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     if managed_hostname and not shutil.which("dig"):
         raise ValueError("Install dig (dnsutils or bind-utils) before cleaning up managed DNS.")
     byo_dns = byo_dns_evidence(parameters)
+    if outputs.get("RuntimeSelectionMode") == "plan" and (reviewed or {}).get("byo_dns") is not None:
+        saved_dns = reviewed["byo_dns"]
+        if (not isinstance(saved_dns, dict) or set(saved_dns) != {"hostname", "zones"}
+                or not isinstance(saved_dns["hostname"], str)
+                or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", saved_dns["hostname"])
+                or not isinstance(saved_dns["zones"], list) or len(saved_dns["zones"]) != 1
+                or not isinstance(saved_dns["zones"][0], str)
+                or not re.fullmatch(r"Z[A-Z0-9]{1,31}", saved_dns["zones"][0])):
+            raise ValueError("The cleanup journal has an invalid customer hosted zone.")
+        byo_dns = saved_dns
     hostname = parameters.get("RuntimeHostname")
     cidr = parameters.get("RuntimeVpcCidr")
     if not hostname or hostname != outputs.get("RuntimeHostname", hostname):
@@ -491,11 +507,19 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             assert_parent_delegation_removed(hostname, dig, deadline)
 
     def verified_backend(expected_fingerprint, incomplete=None):
+        nonlocal byo_dns
         progress("Checking saved setup state.")
         recorded = set()
         try:
             page = backend_versions(call, bucket, account)
-            current, fingerprint = inspect_backend(call, bucket, account, name, page, recorded, read_session=read_session)
+            current, fingerprint = inspect_backend(call, bucket, account, name, page, recorded, read_session=read_session,
+                                                   early=outputs.get("RuntimeSelectionMode") == "plan")
+            zone = current.get(f"installations/{name}/controller-zone.json", {})
+            if zone.get("existing_zone"):
+                verified_dns = {"hostname": zone["hostname"], "zones": [zone["existing_zone"]]}
+                if byo_dns is not None and byo_dns != verified_dns:
+                    raise ValueError("The customer hosted zone differs from the one reviewed before cleanup.")
+                byo_dns = verified_dns
             if expected_fingerprint is not None and fingerprint != expected_fingerprint:
                 raise ValueError("The backend versions differ from those reviewed before cleanup.")
         except INVENTORY_ERRORS as error:
@@ -582,6 +606,8 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         if purge_versions is not None:
             document["purge_versions"] = purge_versions
             document["backend_purge_started"] = backend_purge_started
+        if outputs.get("RuntimeSelectionMode") == "plan" and byo_dns:
+            document["byo_dns"] = byo_dns
         document["evidence_sha256"] = journal_digest(document)
         if len(encoded(document).encode()) > JOURNAL_LIMIT:
             raise ValueError("Manual review required. The cleanup checkpoint exceeds the journal size limit. "
@@ -603,7 +629,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             allowed_data = journal_identities(manifest, "Versions", required=True)
             allowed_markers = journal_identities(manifest, "DeleteMarkers", required=True)
             page = stopped_backend()
-            state_key, ledger_keys = backend_keys(name)
+            state_key, ledger_keys = backend_keys(name, early=outputs.get("RuntimeSelectionMode") == "plan")
             if not {state_key, *ledger_keys} <= {row[0] for row in allowed_data}:
                 raise ValueError("Manual review required. The purge checkpoint has incomplete reviewed versions.")
             # Retrying DeleteObject after a lost response can leave multiple

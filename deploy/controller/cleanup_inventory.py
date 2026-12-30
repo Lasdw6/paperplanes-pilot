@@ -251,10 +251,12 @@ class RemainingResources(ValueError):
 
     `unattributed` holds resources in a network that uses the runtime's address
     range when nothing shows whether this installation created that network.
+    `owners` names what each interface or volume disappears with: a server, or "AWS" for one that AWS manages.
     """
 
-    def __init__(self, message, remaining=(), unavailable=(), unattributed=()):
+    def __init__(self, message, remaining=(), unavailable=(), unattributed=(), owners=None):
         super().__init__(message)
+        self.owners = owners or {}
         self.remaining, self.unavailable, self.unattributed = list(remaining), list(unavailable), list(unattributed)
 
 
@@ -377,7 +379,7 @@ def byo_records(call, hostname, zone):
 
 
 def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, stack_arn, before_stack_removal, defer=None,
-                   records_complete=True, stack_identities=frozenset(), unrelated_vpcs=frozenset()):
+                   unrelated_vpcs=frozenset(), same_range_blocks=True):
     """Collect independent AWS findings and any checks that could not be completed."""
     remaining = set()
     unavailable = []
@@ -438,19 +440,10 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
     else:
         unavailable.append("CloudFormation runtime VPC CIDR")
     vpcs = {row[1] for row in identities | physical if row[0] == "aws_vpc"}
-    # The management VPC is recorded too, but it says nothing about the runtime's.
-    runtime_vpc = {row for row in identities - physical - stack_identities if row[0] == "aws_vpc"}
     # The owner can rule out a network that only shares the range. Tags and records still count as ours.
     candidates -= vpcs | unrelated_vpcs
-    if candidates and runtime_vpc and records_complete:
-        # An installation creates one runtime VPC. Once AWS confirms that the
-        # recorded one is gone, another VPC with the same range is not ours.
-        # Without its ID, an untagged runtime VPC looks like any other network.
-        try:
-            if not defer(remaining_identities, runtime_vpc)():
-                candidates = set()
-        except INVENTORY_ERRORS:
-            unavailable.append("the recorded runtime VPC")
+    if not same_range_blocks:
+        candidates &= remaining  # Their name shows that these are ours.
     subnets = {row[1] for row in identities | physical if row[0] == "aws_subnet"}
     for vpc in sorted(candidates):
         remaining.add(f"{vpc} ({SAME_RANGE}")
@@ -494,9 +487,10 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
     return sorted(remaining), sorted(unavailable), attached
 
 
-def backend_keys(name):
+def backend_keys(name, *, early=False):
     prefix = f"installations/{name}/"
-    return prefix + "terraform.tfstate", {prefix + f"controller-{record}.json": record for record in CONTROL_DEFAULTS}
+    controls = (*CONTROL_DEFAULTS, "zone") if early else CONTROL_DEFAULTS
+    return prefix + "terraform.tfstate", {prefix + f"controller-{record}.json": record for record in controls}
 
 
 def backend_versions(call, bucket, account, *, prefix=None):
@@ -540,13 +534,20 @@ def read_backend_version(path, key, state_key, records, identities):
                 identities.add(("aws_instance", active["instance_id"]))
             else:
                 identities.add(("launch_client_token_sha256", active["client_token_sha256"]))
+    elif records[key] == "zone":
+        if set(document) == {"id", "existing_zone", "hostname"}:
+            if (document["id"] is not None or not re.fullmatch(r"Z[A-Z0-9]{1,31}", document["existing_zone"])
+                    or not re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", document["hostname"])):
+                raise ValueError("The hosted zone ledger contains an invalid customer zone.")
+        elif document != {"id": None}:
+            raise ValueError("The S3 hosted zone ledger contains an invalid endpoint.")
     elif document["arn"]:
         identities.add(("aws_acm_certificate", document["arn"]))
     return document
 
 
-def inspect_backend(call, bucket, account, name, page, identities, *, read_session=None):
-    state_key, records = backend_keys(name)
+def inspect_backend(call, bucket, account, name, page, identities, *, read_session=None, early=False, reviewed_launch=None):
+    state_key, records = backend_keys(name, early=early)
     lock_key = state_key + ".tflock"
     evidence_keys = {state_key} | records.keys()
     allowed = evidence_keys | {lock_key}
@@ -590,7 +591,8 @@ def inspect_backend(call, bucket, account, name, page, identities, *, read_sessi
         if key not in current:
             continue
         document = current[key]
-        if record == "launch" and document["active"] is not None and not document["active"].get("instance_id"):
+        if (record == "launch" and document["active"] is not None and not document["active"].get("instance_id")
+                and document["active"] != reviewed_launch):
             errors.append("The controller has an unresolved EC2 launch reservation.")
         if record == "certificate" and "requesting" in document:
             errors.append("The controller has an unresolved ACM certificate request.")
@@ -626,17 +628,28 @@ REQUIRED_INVENTORY_READS = {
 
 def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_dns, *,
                            stack_arn, before_stack_removal, incomplete=None, defer=partial,
-                           creation_finished=False, stack_identities=frozenset(), unrelated_vpcs=frozenset()):
+                           unrelated_vpcs=frozenset(), same_range_blocks=True):
     """Raise unless AWS confirms that nothing from this installation is left.
 
-    Pass creation_finished=True only with evidence that every apply finished. One
-    that stopped partway can leave a VPC that no record names.
+    Pass same_range_blocks=False to accept a network that only shares the address
+    range. The guard never creates one without this installation's tags.
     """
     completed = set()
+    owners = {}
 
     def observe(reads, service, operation, *args):
         response = call(service, operation, *args)
         reads.add((service, operation))
+        if operation == "describe-network-interfaces":
+            for row in response.get("NetworkInterfaces") or []:
+                attachment = row.get("Attachment") or {}
+                if row.get("RequesterManaged") is True:
+                    owners[row["NetworkInterfaceId"]] = "AWS"
+                elif attachment.get("DeleteOnTermination") is True:
+                    owners[row["NetworkInterfaceId"]] = attachment.get("InstanceId")
+        elif operation == "describe-volumes":
+            owners.update((row["VolumeId"], attachment.get("InstanceId")) for row in response.get("Volumes") or []
+                          for attachment in row.get("Attachments") or [] if attachment.get("DeleteOnTermination") is True)
         return response
 
     def defer_observed(operation, *args):
@@ -655,8 +668,7 @@ def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_
 
     result = live_inventory(partial(observe, completed), name, hostname, cidr, tracked, identities, byo_dns,
                             stack_arn=stack_arn, before_stack_removal=before_stack_removal, defer=defer_observed,
-                            records_complete=not incomplete and creation_finished, stack_identities=stack_identities,
-                            unrelated_vpcs=unrelated_vpcs)
+                            unrelated_vpcs=unrelated_vpcs, same_range_blocks=same_range_blocks)
     if not isinstance(result, tuple) or len(result) != 3:
         raise ValueError("Cannot certify zero remaining resources. Live AWS inventory returned no evidence.")
     remaining, unavailable, attachments = result
@@ -678,8 +690,8 @@ def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_
             detail.append("Required live AWS reads did not complete: " + ", ".join(missing_reads))
         raise RemainingResources("Cannot certify zero remaining resources without complete AWS evidence. " + "\n".join(detail),
                                  owned, unavailable or ["installation records in S3" if incomplete else "required AWS lookups"],
-                                 unattributed)
+                                 unattributed, owners)
     if remaining:
         raise RemainingResources("Review these resources before cleanup:\n" + "\n".join(remaining),
-                                 owned, unattributed=unattributed)
+                                 owned, unattributed=unattributed, owners=owners)
     return attachments

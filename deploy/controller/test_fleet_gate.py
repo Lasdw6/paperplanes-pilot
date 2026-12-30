@@ -18,13 +18,110 @@ import zipfile
 
 from bootstrap import request
 from cleanup_inventory import RemainingResources
-from fleet_gate import PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, teardown_finding, write
+from fleet_gate import LIMIT, PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, still_in_aws, teardown_finding, write
 from fleet_host import Host
 import fleet_host_remote
 from provisioner_terraform import TF_SHA256, TF_URL
 
 
 class GateTests(unittest.TestCase):
+    def test_unreadable_requests_are_rejected_before_the_next_approval_and_removal(self):
+        config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40, "host_id": "host"}
+        revision = encoded({"host": {"fixture": "parser failure"}})
+        load = json.loads
+
+        def parse(value, *args, **kwargs):
+            if value == revision:
+                raise RecursionError("simulated input parser depth limit")
+            return load(value, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+
+            def request(number, **command):
+                operation = f"00000000-0000-4000-8000-{number:012}"
+                frame = {"type": "fleet.operation.request", "account_id": config["account_id"], "pilot_id": config["pilot_id"],
+                         "operation_id": operation, "revision_sha256": digest(command.get("revision_json", "{}")),
+                         "command": command}
+                return base / "inbox" / f"{operation}.{command['kind']}.json", frame
+
+            malformed = [
+                request(1, kind="prepare", action="apply", revision=1, revision_json=revision),
+                request(2, kind="prepare", action="teardown", revision=1, revision_json=revision, recovery=True),
+                request(3, kind="prepare", action="teardown", revision=True, revision_json="{}", recovery=True),
+                request(4, kind="prepare", action="apply", revision=1, revision_json="[]"),
+                request(5, kind="execute", manifest="{}", assertion="wrong type"),
+                request(6, kind="unknown"),
+            ]
+            for path, frame in malformed:
+                write(path, frame)
+            bad_utf8 = base / "inbox" / "invalid-encoding.json"
+            bad_utf8.write_bytes(b'"\xff"')
+            oversized = base / "inbox" / "oversized.json"
+            oversized.write_bytes(b" " * (LIMIT + 1))
+            bad_outer = base / "inbox" / "wrong-shape.json"
+            write(bad_outer, [])
+
+            approval_path, approval = request(7, kind="execute", manifest="{}", assertion={"fixture": "owner"})
+            teardown_path, teardown = request(8, kind="prepare", action="teardown", revision=2, revision_json="{}", recovery=True)
+            write(approval_path, approval)
+            write(teardown_path, teardown)
+
+            gate = Gate(config, base, verify_paths=False)
+            gate.step = Mock(return_value=True)
+            with patch("fleet_gate.json.loads", side_effect=parse):
+                for path in [*(path for path, _ in malformed), bad_utf8, oversized, bad_outer, approval_path, teardown_path]:
+                    gate.process_inbox(path)
+            self.assertEqual(gate.step.call_args_list, [call(approval), call(teardown)])
+            self.assertEqual(len(list((gate.private / "rejected").glob("*.json"))), len(malformed) + 3)
+            restarted = Gate(config, base, verify_paths=False)
+            self.assertEqual(list(restarted.inbox.glob("*.json")), [])
+
+    def test_early_gate_treats_unreadable_replacement_as_busy(self):
+        gate = Gate.__new__(Gate)
+        gate.config = {"early_stack": True}
+        good_manifest = encoded({"format": "paperplanes.fleet.execution.v1", "action": "apply"})
+        prior = {"operation_id": "first", "phase": "prepared", "manifest": good_manifest}
+        proposal = {"operation_id": "next", "command": {"action": "apply", "revision_json": "fixture"}}
+        load = json.loads
+
+        def parse(value):
+            if value == "fixture":
+                raise RecursionError("simulated input parser depth limit")
+            return load(value)
+
+        with patch("fleet_gate.json.loads", side_effect=parse):
+            self.assertTrue(gate.busy_for_prepare(prior, proposal))
+
+    def test_internal_gate_errors_are_not_classified_as_bad_inbox_input(self):
+        config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40, "host_id": "host"}
+        operation, check = str(uuid.uuid4()), str(uuid.uuid4())
+        identity = {key: config[key] for key in ("account_id", "pilot_id")}
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+            gate = Gate(config, base, verify_paths=False)
+            prepare = gate.inbox / f"{operation}.prepare.json"
+            write(prepare, {"type": "fleet.operation.request", **identity, "operation_id": operation,
+                            "revision_sha256": digest("{}"),
+                            "command": {"kind": "prepare", "action": "apply", "revision": 1, "revision_json": "{}"}})
+            gate.step = Mock(side_effect=RecursionError("internal error"))
+            with self.assertRaisesRegex(RecursionError, "internal error"):
+                gate.process_inbox(prepare)
+            self.assertTrue(prepare.exists())
+
+            ack = gate.inbox / f"ack-{check}.json"
+            write(ack, {"type": "fleet.operation.reconcile.ack", **identity, "operation_id": operation, "check_id": check,
+                        "revision_sha256": digest("{}"), "sequence": 1})
+            (gate.results / f"{check}.json").write_text("invalid internal result")
+            with self.assertRaises(json.JSONDecodeError):
+                gate.process_inbox(ack)
+            self.assertTrue(ack.exists())
+            self.assertFalse((gate.private / "rejected").exists())
+
     @unittest.skipUnless(os.environ.get("PPR_TEST_PINNED_TERRAFORM") == "1", "requires the pinned Terraform download")
     def test_pinned_terraform_preserves_backend_change_detection(self):
         class EmptyState(BaseHTTPRequestHandler):
@@ -871,34 +968,56 @@ class GateTests(unittest.TestCase):
                 self.assertEqual(installed.read_text(), document['pilot_toml'])
                 self.assertEqual((root / 'client.key').read_text(), 'test key')
 
-    def test_teardown_recovers_only_the_approved_detached_nat_allocation(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            receipt = Path(scratch) / 'receipt.json'
-            allocation = 'eipalloc-0123456789abcdef0'
-            address = 'module.host.aws_eip.nat[0]'
-            write(receipt, {'ids': {'aws_eip': [allocation]}})
-            manifest = {'receipt_sha256': digest(receipt.read_bytes()), 'state_lineage': 'fleet-lineage', 'state_serial': 1,
-                        'delete_targets': [{'address': address, 'id': allocation}], 'region': 'us-east-2'}
-            state = {'lineage': 'fleet-lineage', 'serial': 2, 'resources': [
-                {'mode': 'managed', 'type': 'aws_eip', 'instances': [{'attributes': {'id': allocation}}]}]}
-            gate = Gate.__new__(Gate)
-            gate.config = {'deployment': {'name': 'fleet', 'owner': 'operator'}}
-            gate.terraform = Mock(side_effect=[encoded(state), address, ''])
-            gate.state_version = Mock(return_value=('fleet-lineage', 2))
-            env = {'AWS_PROFILE': 'teardown'}
-            gate.describe_address = Mock(return_value={'Tags': [{'Key': 'Name', 'Value': 'foreign'}]})
-            with patch('fleet_gate.run') as run:
-                self.assertFalse(gate.finish_detached_address(env, receipt, manifest))
-                run.assert_not_called()
-                self.assertEqual(gate.terraform.call_count, 2)
-                gate.terraform.side_effect = [encoded(state), address, '']
-                gate.describe_address.side_effect = [
-                    {'Tags': [{'Key': key, 'Value': value} for key, value in
-                              {'Name': 'fleet', 'PaperplanesDeployment': 'fleet', 'ppr.owner': 'operator'}.items()]}, None]
-                self.assertTrue(gate.finish_detached_address(env, receipt, manifest))
-                run.assert_called_once_with('aws', '--profile', 'teardown', '--region', 'us-east-2', 'ec2', 'release-address',
-                                            '--allocation-id', allocation, env=env, timeout=30)
-                gate.terraform.assert_called_with(env, 'state', 'rm', '-lock-timeout=2m', address)
+    def test_teardown_releases_only_the_approved_detached_nat_address(self):
+        allocation, address = "eipalloc-0123456789abcdef0", "module.host.aws_eip.nat[0]"
+        ours = [{"Key": key, "Value": value} for key, value in
+                {"Name": "fleet", "PaperplanesDeployment": "fleet", "ppr.owner": "operator"}.items()]
+        eip = {"mode": "managed", "type": "aws_eip", "instances": [{"attributes": {"id": allocation}}]}
+        # Terraform keeps these after a launch that failed, for resources with a count of zero.
+        empty = [{"mode": "managed", "type": "aws_route53_record", "instances": []}, {"mode": "data", "type": "aws_vpc", "instances": []}]
+        vpc = {"mode": "managed", "type": "aws_vpc", "instances": [{"attributes": {"id": "vpc-1"}}]}
+        free, held = {"Tags": ours}, {"Tags": ours, "AssociationId": "eipassoc-1"}
+
+        def attempt(resources=(eip,), described=(free, None), serial=2, lineage="fleet-lineage", after=2, target=address, ids=(allocation,)):
+            with tempfile.TemporaryDirectory() as scratch, patch("fleet_gate.run") as run, patch("fleet_gate.time.sleep"), \
+                    patch("builtins.print") as log:
+                receipt = Path(scratch) / "receipt.json"
+                write(receipt, {"ids": {"aws_eip": list(ids)}})
+                manifest = {"receipt_sha256": digest(receipt.read_bytes()), "state_lineage": "fleet-lineage", "state_serial": 1,
+                            "delete_targets": [{"address": target, "id": allocation}], "region": "us-east-2"}
+                gate = Gate.__new__(Gate)
+                gate.config = {"deployment": {"name": "fleet", "owner": "operator"}}
+                gate.terraform = Mock(side_effect=lambda env, *args: {
+                    ("state", "pull"): encoded({"lineage": lineage, "serial": serial, "resources": list(resources)}),
+                    ("state", "list"): address}.get(args[:2], ""))
+                gate.state_version = Mock(return_value=("fleet-lineage", after))
+                gate.describe_address = Mock(side_effect=described)
+                finished = gate.finish_detached_address({"AWS_PROFILE": "teardown"}, receipt, manifest)
+                forgot = [call.args[1:] for call in gate.terraform.call_args_list if call.args[2] == "rm"]
+                self.assertIn(forgot, ([], [("state", "rm", "-lock-timeout=2m", address)]))
+                for call in run.call_args_list:
+                    self.assertEqual(call.args, ("aws", "--profile", "teardown", "--region", "us-east-2", "ec2", "release-address",
+                                                 "--allocation-id", allocation))
+                kept = [json.loads(call.args[0])["failure"] for call in log.call_args_list]
+                self.assertEqual(finished, not kept)
+                return run.call_count, len(forgot), *kept
+
+        self.assertEqual(attempt(), (1, 1))
+        self.assertEqual(attempt([eip, *empty]), (1, 1))
+        self.assertEqual(attempt(empty), (0, 0))
+        self.assertEqual(attempt(described=[held, held, free, None]), (1, 1))
+        self.assertEqual(attempt(described=[None, None]), (0, 1))
+        self.assertEqual(attempt([eip, vpc]), (1, 1, "other_resources_left"))
+        for options, reason in (
+                ({"resources": [vpc]}, "0_addresses_in_state"), ({"resources": [eip, eip]}, "2_addresses_in_state"),
+                ({"resources": [eip, vpc], "described": [held]}, "address_still_attached"),
+                ({"described": [held] * 6}, "address_still_attached"), ({"described": [{"Tags": [{"Key": "Name", "Value": "other"}]}]}, "address_tags"),
+                ({"described": subprocess.TimeoutExpired("aws", 30)}, "TimeoutExpired"), ({"lineage": "other"}, "state_lineage"),
+                ({"serial": 1}, "state_serial"), ({"target": "module.other"}, "address_not_approved"), ({"ids": ()}, "address_not_approved")):
+            with self.subTest(reason=reason, options=options):
+                self.assertEqual(attempt(**options), (0, 0, reason))
+        self.assertEqual(attempt(described=[free, free]), (1, 0, "address_still_in_aws"))
+        self.assertEqual(attempt(after=3), (1, 0, "state_changed"))
 
     def test_seeded_empty_terraform_state_has_no_lineage(self):
         gate = Gate.__new__(Gate)
@@ -1328,7 +1447,6 @@ class GateTests(unittest.TestCase):
             gate.config = {"passkeys": "/fake/trust", "stack_arn": "stack", "host_id": "fixture-host",
                            "deployment": {"region": "us-east-2"}, "account_id": "tenant", "pilot_id": str(uuid.uuid4())}
             gate.module_commit = "a" * 40
-            gate.current = {"phase": "recovery_required"}
             gate.pin_module, gate.emit, gate.hook = Mock(), Mock(), Mock()
             env = {"AWS_PROFILE": "test"}
             gate.environment = Mock(return_value=env)
@@ -1339,6 +1457,7 @@ class GateTests(unittest.TestCase):
             frame = json.loads(fixture.read_text().splitlines()[1])
             frame.update({"operation_id": operation_id, "revision_sha256": digest(revision), "pilot_id": gate.config["pilot_id"]})
             frame["command"]["revision_json"] = revision
+            gate.current = {**frame, "phase": "recovery_required"}
             prepare_path = Path(scratch) / f"{operation_id}.prepare.json"
             write(prepare_path, frame)
             residual = {"address": "aws_vpc.fleet", "id": "vpc-123"}
@@ -1405,6 +1524,135 @@ class GateTests(unittest.TestCase):
                 "instance_id": instance, "operation_id": operation_id, "manifest_sha256": digest(original),
             })
             self.assertEqual(receipt.read_bytes(), original_receipt)
+
+    def test_a_new_request_that_has_to_wait_says_why(self):
+        for phase, message in (("verified", "Remove it before launching another"), ("applying", "has not finished an earlier request")):
+            with self.subTest(phase), tempfile.TemporaryDirectory() as scratch:
+                gate = Gate.__new__(Gate)
+                gate.private, gate.config = Path(scratch), {"aws_guard": {"limits": 1}, "early_stack": {"types": {}}}
+                running = str(uuid.uuid4())
+                (gate.private / running).mkdir()
+                write(gate.private / running / "dispatch.json", "digest")
+                gate.current = {"operation_id": running, "phase": phase}
+                self.assertTrue(gate.step({"operation_id": str(uuid.uuid4()), "command": {
+                    "kind": "prepare", "action": "apply", "revision": 2, "revision_json": "{}"}}))
+                saved = read(gate.private / "aws-guard-denial.json")
+                self.assertEqual((saved["code"], saved["operation_id"], gate.current["phase"]), ("busy", running, phase))
+                self.assertIn(message, saved["message"])
+
+    def test_removal_retry_is_ignored_only_with_proof_that_it_is_old(self):
+        for saved, current, same, phase, ignored in (
+                ("superseded.json", None, False, "prepared", True), ("dispatch.json", None, False, "verified", True),
+                ("deployment.json", None, False, "verified", False), ("prepared.json", None, False, "verified", False),
+                (None, 8, False, "prepared", True), (None, 6, False, "prepared", False),
+                (None, None, False, "recovery_required", False), (None, None, True, "empty", True),
+                (None, None, True, "recovery_required", False), (None, None, False, None, False)):
+            with self.subTest(saved=saved, current=current, same=same, phase=phase), tempfile.TemporaryDirectory() as scratch:
+                gate = Gate.__new__(Gate)
+                gate.private = Path(scratch)
+                removal, other = str(uuid.uuid4()), str(uuid.uuid4())
+                (gate.private / other).mkdir()
+                (gate.private / removal).mkdir()
+                if saved:
+                    write(gate.private / removal / saved, "{}")
+                if current:
+                    write(gate.private / other / "prepared.json", encoded({"revision": current}))
+                gate.current = phase and {"operation_id": removal if same else other, "phase": phase}
+                gate.complete_approved_teardown = Mock(return_value=True)
+                self.assertTrue(gate.step({"operation_id": removal, "command": {
+                    "kind": "prepare", "action": "teardown", "recovery": True, "revision": 7}}))
+                self.assertEqual(gate.complete_approved_teardown.called, not ignored)
+
+    def test_a_newer_operation_marks_the_earlier_one_as_superseded(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base, first, second = Path(scratch), str(uuid.uuid4()), str(uuid.uuid4())
+            for directory in ("inbox", f"private/{first}", f"private/{second}"):
+                (base / directory).mkdir(parents=True)
+            gate = Gate({"account_id": "tenant", "pilot_id": first, "module_commit": "a" * 40, "host_id": "host"}, base,
+                        verify_paths=False)
+            for operation in (first, first, second):
+                gate.emit({"operation_id": operation, "revision_sha256": "b" * 64}, "recovery_required")
+            self.assertEqual([gate.superseded(gate.private / operation) for operation in (first, second)], [True, False])
+
+    def prepare_guarded(self, action, *, lineage="l", orphan=None, high=100):
+        """The manifest or the customer's message for one plan on a guarded stack."""
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+            config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40, "host_id": "host",
+                      "stack_arn": "stack", "deployment": {"region": "us-east-1"}, "aws_guard": {"on": 1}, "aws_transport": {"on": 1}}
+            gate = Gate(config, base, verify_paths=False)
+            for name in ("pin_module", "hook", "init_backend", "clear_terraform_lock", "verify_relaunch", "sync_teardown_fence"):
+                setattr(gate, name, Mock())
+            gate.environment, gate.state_version = Mock(return_value={}), Mock(return_value=(lineage, 3 if lineage else 0))
+            gate.interrupted_launch = Mock(return_value=("launch", {}, "approval"))
+            gate.recovery_receipt = Mock(return_value={"instance_id": "i-0123456789abcdef0", "interrupted_launch": {
+                "instance_id": "i-0123456789abcdef0", "orphan": orphan, "drain_required": False, "attachments": {}}})
+            gate.terraform = Mock(return_value="{}")
+            gate.runtime = Mock(return_value=encoded({
+                "delete_targets": [], "monthly_base_estimate_usd": {"on_demand": 50}, "account_id": "123456789012",
+                "region": "us-east-1", "deployment": "fixture", "plan_sha256": "b" * 64, "deployment_sha256": "c" * 64,
+                "data_origin": "https://fixture.example"}))
+            revision = encoded({"estimates": {"selected": {"high": high}}})
+            with patch("fleet_gate.deployment_for", return_value={"deployment": {"purchase": "on-demand"}}):
+                gate.step({"operation_id": str(uuid.uuid4()), "revision_sha256": digest(revision), "account_id": "tenant",
+                           "pilot_id": config["pilot_id"], "command": {"kind": "prepare", "action": action, "revision": 1,
+                                                                       "revision_json": revision}})
+            if gate.current["phase"] == "prepared":
+                return json.loads(gate.current["manifest"])
+            return read(gate.private / "aws-guard-denial.json")
+
+    def test_a_known_server_without_terraform_state_can_be_reviewed(self):
+        found = self.prepare_guarded("teardown", lineage=None, orphan=True)
+        self.assertEqual((found["state_lineage"], found["state_serial"], found["delete_targets"]),
+                         (None, 0, [{"address": "recovery.aws_instance.host", "id": "i-0123456789abcdef0"}]))
+        self.assertIn("did not find a reviewable removal plan", self.prepare_guarded("teardown", lineage=None)["message"])
+
+    def test_an_approved_removal_whose_resources_are_all_gone_updates_the_state_and_checks_again(self):
+        for tracked, applied in ((True, 1), (False, 0)):
+            with self.subTest(tracked=tracked), tempfile.TemporaryDirectory() as scratch:
+                base = Path(scratch)
+                operation = base / "private" / str(uuid.uuid4())
+                operation.mkdir(parents=True)
+                (base / "inbox").mkdir()
+                write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
+                config = {"deployment": {}, "module_commit": "a" * 40, "host_id": "host", "aws_transport": {"on": 1}}
+                gate = Gate(config, base, verify_paths=False)
+                for name in ("pin_module", "init_backend", "clear_terraform_lock", "sync_teardown_fence", "hook", "release_teardown_fence"):
+                    setattr(gate, name, Mock())
+                gate.environment, gate.state_version = Mock(return_value={}), Mock(return_value=("l", 3))
+                gate.interrupted_launch = Mock(return_value=None)
+                gate.approved_teardown = Mock(return_value={"action": "teardown"})
+                gate.ordinary_receipt = Mock(return_value={"instance_id": "i-0123456789abcdef0"})
+                gate.controller_instance_gone = Mock(return_value=True)
+                gate.managed_state = Mock(return_value=({}, tracked))
+                gate.complete_approved_teardown = Mock(return_value=True)
+                gate.finish_detached_address = Mock(return_value=False)
+                gate.runtime = Mock(return_value=encoded({"delete_targets": []}))
+                gate.terraform = Mock(return_value="{}")
+                revision = encoded({"estimates": {}})
+                frame = {"operation_id": operation.name, "revision_sha256": digest(revision), "command": {
+                    "kind": "prepare", "action": "teardown", "revision": 1, "revision_json": revision, "recovery": True}}
+                with patch("fleet_gate.deployment_for", return_value={"deployment": {}}):
+                    self.assertIs(gate.prepare_plan(frame, operation), tracked)
+                applies = [call for call in gate.terraform.call_args_list if call.args[1] == "apply"]
+                self.assertEqual([call.args[1:] for call in applies], [("apply", "-input=false", str(operation / "plan.tfplan"))] * applied)
+                self.assertEqual(gate.complete_approved_teardown.call_count, applied)
+                # Cut off with only the approved address left: the approval already covers it.
+                gate.finish_detached_address.return_value = True
+                gate.terraform.reset_mock()
+                with patch("fleet_gate.deployment_for", return_value={"deployment": {}}):
+                    self.assertIs(gate.prepare_plan(frame, operation), True)
+                gate.terraform.assert_not_called()
+                self.assertEqual(gate.finish_detached_address.call_args.args,
+                                 ({"PPR_TF_LOCK_OWNER": operation.name}, operation / "receipt.json", {"action": "teardown"}))
+
+    def test_a_launch_above_the_reviewed_price_says_so(self):
+        self.assertEqual(self.prepare_guarded("apply")["action"], "apply")
+        refused = self.prepare_guarded("apply", high=40)
+        self.assertEqual(refused["code"], "estimate")
+        self.assertIn("higher than the price you reviewed", refused["message"])
 
     def test_recovery_retries_revocation_after_terraform_finished_without_preparing_an_empty_plan(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -1559,7 +1807,7 @@ class GateTests(unittest.TestCase):
                     saved = read(retry)
                     self.assertEqual((saved["code"], saved["checked"], saved["check"]), ("remaining", moment, check))
                     self.assertNotIn("deleted every resource", saved["detail"])
-                    self.assertIn(f"Still in AWS: {gateway}.", saved["detail"])
+                    self.assertIn(f"Still in AWS: NAT gateway {gateway}. Delete it.", saved["detail"])
                 gate.prepare.assert_not_called()
                 gate.emit.assert_called_once_with({key: frame[key] for key in ("operation_id", "revision_sha256")},
                                                   "recovery_required", reason="verify_empty_inconclusive")
@@ -1569,54 +1817,55 @@ class GateTests(unittest.TestCase):
             gate.prepare.assert_called_once()
             self.assertFalse(retry.exists())
 
-    def test_only_completed_applies_prove_that_records_name_everything(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            gate = Gate.__new__(Gate)
-            gate.private = Path(scratch)
-
-            def started(name, action):
-                (gate.private / name).mkdir()
-                write(gate.private / name / "prepared.json", encoded({"action": action}))
-                write(gate.private / name / "dispatch.json", "digest")
-
-            self.assertFalse(gate.every_apply_finished(), "missing records prove nothing")
-            started("teardown", "teardown")
-            self.assertFalse(gate.every_apply_finished())
-            started("apply", "apply")
-            self.assertFalse(gate.every_apply_finished())
-            write(gate.private / "apply" / "handoff.json", {})
-            self.assertFalse(gate.every_apply_finished(), "reconciling can write a handoff after an interrupted apply")
-            write(gate.private / "apply" / "apply-complete.json", "older digest")
-            self.assertFalse(gate.every_apply_finished())
-            write(gate.private / "apply" / "apply-complete.json", "digest")
-            self.assertTrue(gate.every_apply_finished())
-            started("second", "apply")
-            self.assertFalse(gate.every_apply_finished())
-
     def test_teardown_finding_names_what_is_left_or_could_not_be_checked(self):
         left = RemainingResources("left", ["vpc-1", *[f"eni-{n}" for n in range(9)]])
         code, detail = teardown_finding(left, True)
         self.assertEqual(code, "remaining")
-        self.assertEqual(detail, "AWS deleted every resource in the plan. Still in AWS: vpc-1, eni-0, eni-1, eni-2, eni-3 and 5 more.")
+        self.assertEqual(detail, "AWS deleted every resource in the plan. Still in AWS: "
+                         + ", ".join(f"network interface eni-{n}" for n in range(9)) + ", VPC vpc-1. Delete them in this order, and wait "
+                         "for each to finish. Delete the VPC on the Your VPCs page of the Amazon VPC console, which also deletes its "
+                         "subnets, route tables, security groups and internet gateway.")
         code, detail = teardown_finding(RemainingResources("unread", [], ["deployment tags"]), True)
         self.assertEqual(code, "unverified")
         self.assertIn("did not finish: deployment tags.", detail)
         self.assertNotIn("Still in AWS", detail)
-        code, detail = teardown_finding(RemainingResources("doubt", unattributed=[*(f"eni-{n}" for n in range(6)), "vpc-1"]), True)
-        self.assertEqual(code, "unverified")
-        self.assertIn("Might be from this server: vpc-1, eni-0,", detail)
-        self.assertIn("before deleting anything", detail)
-        self.assertIn("contact Paperplanes support", detail)
-        self.assertNotIn("Still in AWS", detail)
-        long = RemainingResources("both", ["x" * 140] * 5, unattributed=["vpc-1", "vpc-2"])
-        code, detail = teardown_finding(long, False)
-        self.assertEqual(code, "remaining")
-        self.assertIn("contact Paperplanes support", detail[:880], "readiness keeps 880 characters")
         for error in (ValueError("secret detail"), OSError("socket")):
             code, detail = teardown_finding(error, True)
             self.assertEqual(code, "unverified")
             self.assertIn("The check for anything left behind did not finish.", detail)
             self.assertNotIn(str(error), detail)
+
+    def test_what_is_left_is_a_short_list_in_the_order_that_works(self):
+        ec2, iam, elb = "arn:aws:ec2:us-east-2:123456789012:", "arn:aws:iam::123456789012:", "arn:aws:elasticloadbalancing:us-east-2:1:"
+        vpc = (" Delete the VPC on the Your VPCs page of the Amazon VPC console, which also deletes its subnets, route tables, "
+               "security groups and internet gateway.")
+        order = " Delete them in this order, and wait for each to finish."
+        # The manager was cut off while AWS created the NAT gateway, and Terraform had saved nothing.
+        interrupted = [f"{iam}instance-profile/ppr-1-runtime", f"{iam}role/ppr-1-runtime", "eipalloc-1", "eni-1", "igw-1", "nat-1",
+                       "rtb-1", "rtb-2", "sg-1", "sgr-1", "sgr-2", "subnet-1", "subnet-2", "vpc-1",
+                       "eni-1 (in vpc-1, which matches the stack runtime CIDR)", "vpc-1 (matches the stack runtime CIDR)"]
+        self.assertEqual(still_in_aws(interrupted, {"eni-1": "AWS"}),
+                         "Still in AWS: NAT gateway nat-1, VPC vpc-1, Elastic IP eipalloc-1, instance profile ppr-1-runtime, "
+                         "role ppr-1-runtime." + order + vpc)
+        for items, owners, text in (
+                (["key-1"], {}, "key pair key-1. Delete it."),
+                (["vpc-1", "subnet-1"], {}, "VPC vpc-1." + vpc),
+                (["subnet-1", "sg-1"], {}, "subnet subnet-1, security group sg-1." + order),
+                (["eni-1"], {"eni-1": "AWS"}, "network interface eni-1. Delete it."),
+                (["eni-1", "eni-2", "vol-1", "vol-2", f"{ec2}instance/i-1", "i-1"], {"eni-1": "i-1", "vol-1": "i-1", "vol-2": "i-gone"},
+                 "server i-1, network interface eni-2, volume vol-2." + order),
+                ([f"{elb}targetgroup/data/22", f"{elb}listener/app/data/11/33", f"{elb}loadbalancer/app/data/11", "ppr-1-runtime",
+                  "ppr-1-runtime inline", f"{iam}role/ppr-1-runtime", "Route 53 Z1 A box.test"], {},
+                 "load balancer data, target group data, role ppr-1-runtime, Route 53 Z1 A box.test." + order)):
+            with self.subTest(items=items):
+                self.assertEqual(still_in_aws(items, owners), "Still in AWS: " + text)
+        many = [*interrupted, *(f"vol-{n:017x}" for n in range(60))]
+        unread = [f"a long name for one of the checks {n}" for n in range(9)]
+        for deleted in (True, False):
+            _, detail = teardown_finding(RemainingResources("left", many, unread, owners={"eni-1": "AWS"}), deleted)
+            self.assertLessEqual(len(detail), 880)  # The report adds two times and advice.
+            self.assertRegex(detail, r"AWS: NAT gateway nat-1, VPC vpc-1, Elastic IP eipalloc-1, volume .* and \d+ more\. Delete them")
+            self.assertIn("did not finish: a long name", detail)
 
     def test_stale_pending_fence_reacquires_for_the_same_operation_and_preserves_started_fence(self):
         for already_started in (False, True):

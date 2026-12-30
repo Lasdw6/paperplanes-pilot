@@ -22,6 +22,7 @@ from uuid import uuid4
 HERE = Path(__file__).resolve().parent
 CATALOG = json.loads((HERE / "runtime-capacity-candidates.json").read_bytes())
 REGION = "us-east-2"
+REGIONS = ("us-east-2", "us-east-1", "us-west-2", "eu-west-1")
 STACK_LIMIT_MINUTES = 8
 INSTANCE_LIMIT_MINUTES = 18
 ALLOCATION_MINS = STACK_LIMIT_MINUTES + INSTANCE_LIMIT_MINUTES
@@ -65,15 +66,18 @@ class CleanupFailed(RuntimeError):
 
 
 class Aws:
-    def __init__(self, account):
+    def __init__(self, account, region=REGION):
+        if region not in REGIONS:
+            raise ValueError("AWS region is outside the acceptance harness")
         self.account = account
+        self.region = region
         self.lock = Path.home() / ".t3/aws-serial.lock"
         self.thread_lock = Lock()
         self.env = {key: value for key, value in os.environ.items() if not key.startswith("AWS_")}
         self.env.update(AWS_PAGER="", AWS_MAX_ATTEMPTS="2", AWS_CLI_OUTPUT_ENCODING="UTF-8")
 
     def invoke(self, *args):
-        answer = subprocess.run(["aws", "--profile", "pprplanes", "--region", REGION, "--no-cli-pager",
+        answer = subprocess.run(["aws", "--profile", "pprplanes", "--region", self.region, "--no-cli-pager",
                                  "--output", "json", "--cli-connect-timeout", "8", "--cli-read-timeout", "20", *args],
                                 env=self.env, capture_output=True, encoding="utf-8", errors="replace", timeout=60)
         if answer.returncode:

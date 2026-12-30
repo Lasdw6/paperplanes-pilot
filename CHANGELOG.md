@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.1.0-alpha.14
+
+- Choose the AWS server size after opening the manager stack. Review the
+  selected size, sandbox capacity, storage and estimated cost before passkey
+  approval. The manager checks the approved placement and limits before it
+  launches a server.
+- Recover removal after the manager restarts during a launch or Terraform fails
+  after allocating a server. Removal presents the discovered resources for
+  passkey approval and retains the separate deletion confirmation.
+- When a removal is blocked by resources that Terraform does not track, stop
+  after about a minute and list what is left in the order to delete it. Finish
+  the removal by itself once everything it tracked is gone.
+- Release the approved public address after removing a launch that failed.
+- Keep the AWS region and size catalog gated by qualification results.
+  Publishing the binary does not change the templates or Console rollout.
+
 ## v0.1.0-alpha.13
 
 - Guided AWS setup creates one stack containing the manager and the read-only
