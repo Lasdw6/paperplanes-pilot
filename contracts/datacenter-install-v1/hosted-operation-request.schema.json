@@ -1,0 +1,159 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "type": {
+      "const": "host.operation.request.v2"
+    },
+    "account_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    },
+    "host_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    },
+    "session_epoch": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "command": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "datacenter_status"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 36,
+              "maxLength": 36,
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "verb": {
+                  "const": "status"
+                },
+                "operation_id": {
+                  "type": "string",
+                  "minLength": 36,
+                  "maxLength": 36,
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                }
+              },
+              "required": [
+                "verb",
+                "operation_id"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "params"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "datacenter_remove"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 36,
+              "maxLength": 36,
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            },
+            "params": {
+              "type": "object",
+              "properties": {
+                "verb": {
+                  "const": "remove"
+                },
+                "operation_id": {
+                  "type": "string",
+                  "minLength": 36,
+                  "maxLength": 36,
+                  "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+                },
+                "manifest": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 8192
+                },
+                "assertion": {
+                  "type": "object",
+                  "properties": {
+                    "credential_id": {
+                      "type": "string",
+                      "minLength": 2,
+                      "maxLength": 1366,
+                      "pattern": "^[A-Za-z0-9_-]+$"
+                    },
+                    "authenticator_data": {
+                      "type": "string",
+                      "minLength": 50,
+                      "maxLength": 1366,
+                      "pattern": "^[A-Za-z0-9_-]+$"
+                    },
+                    "client_data_json": {
+                      "type": "string",
+                      "minLength": 2,
+                      "maxLength": 5462,
+                      "pattern": "^[A-Za-z0-9_-]+$"
+                    },
+                    "signature": {
+                      "type": "string",
+                      "minLength": 2,
+                      "maxLength": 171,
+                      "pattern": "^[A-Za-z0-9_-]+$"
+                    }
+                  },
+                  "required": [
+                    "credential_id",
+                    "authenticator_data",
+                    "client_data_json",
+                    "signature"
+                  ],
+                  "additionalProperties": false
+                }
+              },
+              "required": [
+                "verb",
+                "operation_id",
+                "manifest",
+                "assertion"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "kind",
+            "id",
+            "params"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "required": [
+    "type",
+    "account_id",
+    "host_id",
+    "session_epoch",
+    "command"
+  ],
+  "additionalProperties": false
+}

@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "status": {
+      "const": "error"
+    },
+    "code": {
+      "enum": [
+        "unsupported_op",
+        "invalid_request",
+        "invalid_params",
+        "forbidden",
+        "rate_limited",
+        "approval_required",
+        "approval_invalid",
+        "approval_expired",
+        "approval_replayed",
+        "deadline_exceeded",
+        "cancelled",
+        "busy",
+        "not_found",
+        "runtime_conflict",
+        "runtime_unavailable",
+        "result_unavailable",
+        "internal"
+      ]
+    }
+  },
+  "required": [
+    "status",
+    "code"
+  ],
+  "additionalProperties": false
+}

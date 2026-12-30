@@ -66,6 +66,19 @@ enum Command {
     #[cfg(target_os = "linux")]
     #[command(hide = true)]
     AssessNetworkInternal,
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    DatacenterInstallWorkerInternal,
+    #[cfg(target_os = "linux")]
+    #[command(hide = true)]
+    DatacenterCheckDiskInternal,
+    /// Remove a data center install from this server when the Console cannot
+    #[cfg(target_os = "linux")]
+    DatacenterRemove {
+        /// Plan digest shown in the Console for this install
+        #[arg(long)]
+        plan_sha256: String,
+    },
     /// Start the outbound Pilot link
     Run {
         /// Start the data center link without runtime configuration or tokens
@@ -225,6 +238,7 @@ fn main() -> ExitCode {
             | Command::Disconnect { .. }
             | Command::AssessCollectorInternal
             | Command::AssessNetworkInternal
+            | Command::DatacenterInstallWorkerInternal
             | Command::Run {
                 assess_only: true,
                 ..
@@ -276,6 +290,14 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         Command::AssessCollectorInternal => datacenter::collector().await?,
         #[cfg(target_os = "linux")]
         Command::AssessNetworkInternal => datacenter::network_helper().await?,
+        #[cfg(target_os = "linux")]
+        Command::DatacenterInstallWorkerInternal => datacenter::install_worker().await?,
+        #[cfg(target_os = "linux")]
+        Command::DatacenterCheckDiskInternal => datacenter::check_disk().await?,
+        #[cfg(target_os = "linux")]
+        Command::DatacenterRemove { plan_sha256 } => {
+            datacenter::remove_install(&plan_sha256).await?;
+        }
         #[cfg(unix)]
         Command::Setup(options) => setup::install(*options)?,
         #[cfg(target_os = "linux")]

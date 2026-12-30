@@ -70,7 +70,7 @@ pub(super) fn valid(name: &str, value: &Value) -> bool {
 
 // serde_json's Value decoder normally treats repeated names as last-wins.
 // Keep signed claims and forwarded payloads unambiguous at the trust boundary.
-pub(super) fn strict_json(bytes: &[u8]) -> Option<Value> {
+pub fn strict_json(bytes: &[u8]) -> Option<Value> {
     use serde::{
         Deserialize, Deserializer,
         de::{Error, MapAccess, SeqAccess, Visitor},

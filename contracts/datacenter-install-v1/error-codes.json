@@ -1,0 +1,43 @@
+{
+  "envelope": {
+    "unsupported_op": "Pair again with installation enabled on the server.",
+    "invalid_request": "The install request is malformed.",
+    "invalid_params": "The install request contains unsupported settings.",
+    "forbidden": "The server refused this install request.",
+    "rate_limited": "Wait a minute before checking this server again.",
+    "approval_required": "Approve this exact plan with your passkey.",
+    "approval_invalid": "The approval or the reviewed plan did not match.",
+    "approval_expired": "Review the plan and approve it again.",
+    "approval_replayed": "Reconcile the existing operation before approving a new plan.",
+    "deadline_exceeded": "Check the saved progress before retrying.",
+    "cancelled": "Check the saved progress before retrying.",
+    "busy": "Check the operation already pending on this server.",
+    "not_found": "Check that this operation belongs to the connected server.",
+    "runtime_conflict": "Resolve the conflicting server configuration and check again.",
+    "runtime_unavailable": "Check that the install worker is running.",
+    "result_unavailable": "The evidence could not be returned within the install limits.",
+    "internal": "Check the install worker on the server."
+  },
+  "status": {
+    "host_not_dedicated": "Use a dedicated Ubuntu server or resolve the workload conflict.",
+    "assessment_incomplete": "Resolve the missing assessment checks before rechecking.",
+    "package_plan_changed": "Review the package plan again.",
+    "release_unavailable": "Check outbound access to the approved releases.",
+    "release_mismatch": "Review the release and its pinned digests again.",
+    "disk_ineligible": "Choose a new or verified empty disk.",
+    "disk_changed": "Check the selected disk and review a fresh plan.",
+    "disk_format_uncertain": "Inspect the selected disk locally before continuing.",
+    "disk_mount_failed": "Check that the approved XFS filesystem can be mounted.",
+    "os_space_insufficient": "Free space on the operating system disk.",
+    "firewall_conflict": "Resolve the firewall or transit network conflict.",
+    "tls_invalid": "Check the local certificate chain, hostname, expiry and key.",
+    "https_unreachable": "Enable TCP 443 for the intended clients and check the address.",
+    "enrollment_failed": "Check the managed enrollment and outbound gateway connection.",
+    "canary_failed": "Check the runtime and sandbox cleanup on the server.",
+    "activation_pending": "Wait for fresh hosted inventory and direct HTTPS verification.",
+    "workloads_active": "Drain the server before removal.",
+    "footprint_changed": "Inspect the changed files or disk locally before removal.",
+    "cleanup_unconfirmed": "Verify cleanup on the server.",
+    "local_recovery_required": "Inspect the saved install journal on the server."
+  }
+}

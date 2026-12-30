@@ -611,7 +611,7 @@ fn device_name(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
 }
 
-fn device_label(key: Option<&[u8]>, name: &str) -> String {
+pub(crate) fn device_label(key: Option<&[u8]>, name: &str) -> String {
     let path = fs::canonicalize(Path::new("/sys/class/block").join(name)).ok();
     let path = path.as_ref().and_then(|path| path.to_str()).unwrap_or(name);
     aliases::disk(key, path)

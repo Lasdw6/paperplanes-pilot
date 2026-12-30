@@ -1,0 +1,1087 @@
+use super::executor;
+use crate::datacenter::{Error, install, invalid};
+use pilot_proto::{ErrorCode, MAX_MESSAGE_BYTES, unix_ms};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    env, fs,
+    io::{self, Read, Write},
+    os::{
+        fd::FromRawFd,
+        unix::fs::{FileTypeExt, MetadataExt},
+    },
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{UnixListener, UnixStream},
+    time::timeout,
+};
+
+pub(in crate::datacenter) const SOCKET: &str = "/run/pilot-datacenter-install.sock";
+const JOURNAL: &str = "/var/lib/pilot-assess-install/managed-install.json";
+const JOURNAL_BYTES: usize = 768 * 1024;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Reply {
+    result: Result<Value, ErrorCode>,
+}
+
+/// The durable record of one install. Every status answer comes from here.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Operation {
+    pub(super) operation_id: String,
+    seq: u64,
+    pub(super) phase: Phase,
+    pub(super) step: Step,
+    pub(super) prep: Value,
+    pub(super) keys: Option<super::prepare::Keys>,
+    pub(super) plan: Option<Value>,
+    pub(super) plan_sha256: Option<String>,
+    pub(super) enrollment: Option<Value>,
+    removal_sha256: Option<String>,
+    footprint_sha256: Option<String>,
+    stop_at_boundary: bool,
+    pub(super) format_handoff_recorded: bool,
+    pub(super) packages_started: bool,
+    /// The profile set that was installed. Route changes only pause its access.
+    pub(super) internet_profile: Option<bool>,
+    internet_enabled: Option<bool>,
+    internet_off_reason: Option<String>,
+    pub(super) canary_attempt: u32,
+    pub(super) completion: Option<String>,
+    error_code: Option<String>,
+    active_sandboxes: Option<u64>,
+    challenge: Option<Value>,
+    activation: Option<Value>,
+    cutover_done: bool,
+    /// Removal started on the server, so no receipt will arrive from the Console.
+    local_removal: bool,
+    removed_at_ms: Option<u64>,
+    receipt: bool,
+    pilot_removed: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Phase {
+    #[default]
+    Prepared,
+    Accepted,
+    Staging,
+    Formatting,
+    Mounted,
+    Installing,
+    Verifying,
+    LocalComplete,
+    Ready,
+    Stopping,
+    Stopped,
+    Retryable,
+    OperatorRecovery,
+    Cancelled,
+    Removing,
+    Removed,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Step {
+    #[default]
+    Prepare,
+    Accept,
+    StageArtifacts,
+    InstallPackages,
+    CheckDisk,
+    FormatDisk,
+    MountDisk,
+    InstallRuntime,
+    ConfigureGuard,
+    ConfigureHttps,
+    RunCanary,
+    EnrollManaged,
+    Activate,
+    Drain,
+    RemoveRuntime,
+    HandBackDisk,
+    Complete,
+}
+
+impl Operation {
+    fn status(&self) -> Value {
+        let mut status = json!({
+            "operation_id": self.operation_id,
+            "seq": self.seq,
+            "phase": self.phase,
+            "step": self.step,
+            "plan_sha256": self.plan_sha256,
+        });
+        if let Some(digest) = &self.footprint_sha256 {
+            status["footprint_sha256"] = json!(digest);
+        }
+        if let Some(digest) = &self.removal_sha256 {
+            status["remove_sha256"] = json!(digest);
+        }
+        if let Some(code) = &self.error_code {
+            status["error_code"] = json!(code);
+        }
+        if let Some(completion) = &self.completion {
+            let (bytes, digest) = executor::encode_completion(completion);
+            status["completion_bytes"] = json!(bytes);
+            status["completion_sha256"] = json!(digest);
+        }
+        if let Some(enabled) = self.internet_enabled {
+            status["internet_enabled"] = json!(enabled);
+        }
+        if let Some(reason) = &self.internet_off_reason {
+            status["internet_off_reason"] = json!(reason);
+        }
+        if let Some(plan) = &self.plan {
+            status["counts"] = json!({
+                "installed_packages": plan["packages"].as_array().map_or(0, Vec::len),
+            });
+            if let Some(active) = self.active_sandboxes {
+                status["counts"]["active_sandboxes"] = json!(active.min(65_535));
+            }
+        }
+        status
+    }
+
+    /// Choose the installed profile set once. A failed guest check can still close it.
+    pub(super) fn set_internet(&mut self, enabled: bool, reason: Option<&str>) {
+        self.internet_profile = Some(enabled);
+        self.observe_internet(enabled, reason);
+    }
+
+    fn observe_internet(&mut self, enabled: bool, reason: Option<&str>) {
+        self.internet_enabled = Some(enabled);
+        self.internet_off_reason = reason.map(str::to_owned);
+    }
+
+    fn remove(&mut self, digest: Option<String>) -> Result<(), ErrorCode> {
+        match self.phase {
+            Phase::Stopped
+            | Phase::Retryable
+            | Phase::OperatorRecovery
+            | Phase::LocalComplete
+            | Phase::Ready => {}
+            // A step is running. Stop it first so removal never races it.
+            _ => return Err(ErrorCode::Busy),
+        }
+        self.local_removal = digest.is_none();
+        self.removal_sha256 = digest;
+        self.phase = Phase::Removing;
+        self.step = Step::Drain;
+        self.error_code = None;
+        self.stop_at_boundary = false;
+        self.seq += 1;
+        Ok(())
+    }
+
+    fn cancel(&mut self) -> bool {
+        if self.phase != Phase::Prepared || self.plan_sha256.is_some() {
+            return false;
+        }
+        self.phase = Phase::Cancelled;
+        self.step = Step::Complete;
+        self.seq += 1;
+        true
+    }
+
+    fn stop(&mut self, plan_sha256: &Value) -> Result<bool, ErrorCode> {
+        self.require_plan(plan_sha256)?;
+        if self.stop_at_boundary || self.phase == Phase::Stopped {
+            return Ok(false);
+        }
+        if !matches!(
+            self.phase,
+            Phase::Accepted
+                | Phase::Staging
+                | Phase::Formatting
+                | Phase::Mounted
+                | Phase::Installing
+                | Phase::Verifying
+                | Phase::Retryable
+        ) {
+            return Err(ErrorCode::Forbidden);
+        }
+        self.stop_at_boundary = true;
+        self.phase = Phase::Stopping;
+        self.seq += 1;
+        Ok(true)
+    }
+
+    fn resume(&mut self, plan_sha256: &Value) -> Result<bool, ErrorCode> {
+        self.require_plan(plan_sha256)?;
+        if matches!(
+            self.phase,
+            Phase::Accepted
+                | Phase::Staging
+                | Phase::Formatting
+                | Phase::Mounted
+                | Phase::Installing
+                | Phase::Verifying
+        ) {
+            return Ok(false);
+        }
+        if !matches!(self.phase, Phase::Stopped | Phase::Retryable) {
+            return Err(ErrorCode::Forbidden);
+        }
+        if self.format_handoff_recorded && matches!(self.step, Step::FormatDisk) {
+            return Err(ErrorCode::Forbidden);
+        }
+        self.stop_at_boundary = false;
+        self.error_code = None;
+        self.phase = match self.step {
+            Step::Prepare | Step::Accept => Phase::Accepted,
+            Step::StageArtifacts | Step::InstallPackages | Step::CheckDisk | Step::FormatDisk => {
+                Phase::Staging
+            }
+            Step::MountDisk => Phase::Mounted,
+            Step::InstallRuntime | Step::ConfigureGuard | Step::ConfigureHttps => Phase::Installing,
+            Step::RunCanary | Step::EnrollManaged | Step::Activate => Phase::Verifying,
+            _ => return Err(ErrorCode::Forbidden),
+        };
+        self.seq += 1;
+        Ok(true)
+    }
+
+    /// The first connection carries the result, so the hosted one can go right away.
+    pub(super) fn reports_itself(&self) -> bool {
+        self.activation.is_none() || self.local_removal
+    }
+
+    fn require_plan(&self, digest: &Value) -> Result<(), ErrorCode> {
+        if self
+            .plan_sha256
+            .as_deref()
+            .is_none_or(|stored| *digest != stored)
+        {
+            return Err(ErrorCode::ApprovalInvalid);
+        }
+        Ok(())
+    }
+}
+
+fn read_operation(path: &Path) -> io::Result<Option<Operation>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !meta.is_file() || meta.uid() != 0 || meta.mode() & 0o777 != 0o600 {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)?
+        .take(JOURNAL_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > JOURNAL_BYTES {
+        return Err(invalid());
+    }
+    let value = pilot::strict_json(&bytes).ok_or_else(invalid)?;
+    Ok(Some(serde_json::from_value(value).map_err(|_| invalid())?))
+}
+
+fn save_operation(path: &Path, operation: &Operation) -> io::Result<()> {
+    let parent = path.parent().ok_or_else(invalid)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(temp.as_file_mut(), operation).map_err(io::Error::other)?;
+    temp.as_file_mut().flush()?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|error| error.error)?;
+    fs::File::open(parent)?.sync_all()
+}
+
+pub(super) fn current() -> io::Result<Option<Operation>> {
+    read_operation(Path::new(JOURNAL))
+}
+
+/// Change the saved operation under the install lock. A change the Console can
+/// see always gets a new sequence number, and nothing else does.
+pub(super) fn update(change: impl FnOnce(&mut Operation)) -> io::Result<()> {
+    let _lock = install::lock()?;
+    let journal = Path::new(JOURNAL);
+    let mut operation = read_operation(journal)?.ok_or_else(invalid)?;
+    let (before, seq) = (operation.status(), operation.seq);
+    change(&mut operation);
+    if operation.seq == seq && operation.status() != before {
+        operation.seq += 1;
+    }
+    save_operation(journal, &operation)
+}
+
+pub(in crate::datacenter) fn can_unpair() -> io::Result<bool> {
+    let path = Path::new(JOURNAL);
+    let Some(operation) = read_operation(path)? else {
+        return Ok(true);
+    };
+    if operation.plan_sha256.is_some()
+        && !(operation.phase == Phase::Removed && operation.pilot_removed)
+    {
+        return Ok(false);
+    }
+    fs::remove_file(path)?;
+    fs::File::open(path.parent().ok_or_else(invalid)?)?.sync_all()?;
+    Ok(true)
+}
+
+pub(in crate::datacenter) fn available() -> bool {
+    fs::symlink_metadata(SOCKET).is_ok_and(|meta| {
+        meta.file_type().is_socket() && meta.uid() == 0 && meta.mode() & 0o777 == 0o660
+    })
+}
+
+pub(in crate::datacenter) async fn relay(raw: &str, deadline_ms: u64) -> Result<Value, ErrorCode> {
+    let remaining =
+        Duration::from_millis(deadline_ms.saturating_sub(unix_ms())).min(Duration::from_secs(90));
+    timeout(remaining, async {
+        let mut stream = UnixStream::connect(SOCKET)
+            .await
+            .map_err(|_| ErrorCode::RuntimeUnavailable)?;
+        stream
+            .write_all(raw.as_bytes())
+            .await
+            .map_err(|_| ErrorCode::RuntimeUnavailable)?;
+        stream
+            .shutdown()
+            .await
+            .map_err(|_| ErrorCode::RuntimeUnavailable)?;
+        let mut bytes = Vec::new();
+        stream
+            .take(MAX_MESSAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| ErrorCode::RuntimeUnavailable)?;
+        if bytes.len() > MAX_MESSAGE_BYTES {
+            return Err(ErrorCode::ResultUnavailable);
+        }
+        serde_json::from_slice::<Reply>(&bytes)
+            .map_err(|_| ErrorCode::ResultUnavailable)?
+            .result
+    })
+    .await
+    .map_err(|_| ErrorCode::DeadlineExceeded)?
+}
+
+fn listener() -> io::Result<UnixListener> {
+    let pid = std::process::id().to_string();
+    if env::var("LISTEN_PID").as_deref() != Ok(pid.as_str())
+        || env::var("LISTEN_FDS").as_deref() != Ok("1")
+    {
+        return Err(invalid());
+    }
+    // systemd passes exactly one open listening Unix socket, with fd 3 owned by this worker.
+    let socket = unsafe { std::os::unix::net::UnixListener::from_raw_fd(3) };
+    if socket.local_addr()?.as_pathname() != Some(Path::new(SOCKET)) {
+        return Err(invalid());
+    }
+    socket.set_nonblocking(true)?;
+    UnixListener::from_std(socket)
+}
+
+pub(in crate::datacenter) async fn serve() -> Result<(), Error> {
+    install::root()?;
+    let listener = listener()?;
+    tokio::spawn(drive());
+    loop {
+        let (mut stream, _) = listener.accept().await?;
+        let reply = Reply {
+            result: receive(&mut stream).await,
+        };
+        if let Ok(bytes) = serde_json::to_vec(&reply)
+            && bytes.len() <= MAX_MESSAGE_BYTES
+        {
+            let _ = timeout(Duration::from_secs(5), stream.write_all(&bytes)).await;
+        }
+    }
+}
+
+/// Work through the saved operation. Steps run without the install lock, so the
+/// Console can read progress and ask for a stop while a long step is running.
+async fn drive() {
+    let mut idle = 0_u32;
+    loop {
+        match advance(idle.is_multiple_of(5)).await {
+            Ok(true) => {
+                idle = 0;
+                continue;
+            }
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "data center install worker"),
+        }
+        idle = idle.wrapping_add(1);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// Returns true when the next step can start right away.
+async fn advance(check: bool) -> io::Result<bool> {
+    let Some(operation) = current()? else {
+        return Ok(false);
+    };
+    match operation.phase {
+        Phase::Stopping => {
+            update(|saved| {
+                saved.phase = Phase::Stopped;
+                saved.stop_at_boundary = false;
+            })?;
+        }
+        Phase::Accepted
+        | Phase::Staging
+        | Phase::Formatting
+        | Phase::Mounted
+        | Phase::Installing
+        | Phase::Verifying => {
+            let pending = install::load_pending()?.ok_or_else(invalid)?;
+            let result = executor::step(&operation, &pending).await;
+            if let Err(failure) = &result {
+                executor::log(failure, &json!(operation.step));
+            }
+            let next = result.is_ok();
+            update(|saved| {
+                saved.footprint_sha256 = executor::footprint(saved)
+                    .ok()
+                    .or(saved.footprint_sha256.take());
+                match result {
+                    Ok((phase, step)) => {
+                        saved.step = step;
+                        saved.phase = if saved.stop_at_boundary {
+                            Phase::Stopped
+                        } else {
+                            phase
+                        };
+                    }
+                    Err(failure) => {
+                        saved.error_code = Some(failure.code.into());
+                        saved.phase = if failure.recovery {
+                            Phase::OperatorRecovery
+                        } else {
+                            Phase::Retryable
+                        };
+                    }
+                }
+                saved.stop_at_boundary = false;
+            })?;
+            return Ok(next);
+        }
+        Phase::LocalComplete | Phase::Ready if check => watch(&operation).await?,
+        Phase::Removing if check => {
+            let result = executor::removal_step(&operation).await;
+            if let Err(failure) = &result {
+                executor::log(failure, &json!(operation.step));
+            }
+            let next = result.is_ok();
+            update(|saved| match result {
+                Ok((phase, step)) => {
+                    saved.phase = phase;
+                    saved.step = step;
+                    saved.error_code = None;
+                    if phase == Phase::Removed {
+                        saved.active_sandboxes = Some(0);
+                        saved.removed_at_ms = Some(unix_ms());
+                        saved.pilot_removed = saved.reports_itself();
+                        // Nothing may use these again.
+                        saved.keys = None;
+                        saved.enrollment = None;
+                    }
+                }
+                Err(failure) => saved.error_code = Some(failure.code.into()),
+            })?;
+            return Ok(next);
+        }
+        Phase::Removed if check && !operation.pilot_removed => {
+            // The receipt can be lost. The Console revokes this connection either way.
+            let waited = unix_ms().saturating_sub(operation.removed_at_ms.unwrap_or(0));
+            if operation.receipt || waited > RECEIPT_WAIT_MS {
+                match executor::remove_managed_pilot(&operation).await {
+                    Ok(()) => update(|saved| saved.pilot_removed = true)?,
+                    Err(failure) => executor::log(&failure, &json!("remove_pilot")),
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(false)
+}
+
+const RECEIPT_WAIT_MS: u64 = 15 * 60 * 1000;
+
+/// Keep a finished install safe: recheck the disk, guard and routes, and close
+/// customer creates as soon as one of them can no longer be proven.
+async fn watch(operation: &Operation) -> io::Result<()> {
+    let ready = operation.phase == Phase::Ready;
+    let opened = if ready {
+        executor::open_admission(operation).await
+    } else {
+        executor::renew_guard(operation).await
+    };
+    if let Err(failure) = &opened {
+        executor::log(failure, &json!(operation.step));
+    }
+    let cutover = ready && !operation.cutover_done && opened.is_ok() && {
+        let done = executor::finish_cutover().await;
+        if let Err(failure) = &done {
+            executor::log(failure, &json!("cutover"));
+        }
+        done.is_ok()
+    };
+    let active = executor::active_sandboxes().await.ok();
+    update(|saved| {
+        // A removal may have been accepted while these checks ran.
+        if saved.phase != operation.phase {
+            return;
+        }
+        saved.cutover_done |= cutover;
+        saved.active_sandboxes = active.or(saved.active_sandboxes);
+        if cutover {
+            saved.footprint_sha256 = executor::footprint(saved)
+                .ok()
+                .or(saved.footprint_sha256.take());
+        }
+        match opened {
+            Ok(internet) => {
+                saved.error_code = None;
+                if internet {
+                    saved.observe_internet(true, None);
+                } else if saved.internet_profile == Some(true) {
+                    saved.observe_internet(false, Some("route_scope_changed"));
+                }
+            }
+            Err(failure) => saved.error_code = Some(failure.code.into()),
+        }
+    })
+}
+
+async fn receive(stream: &mut UnixStream) -> Result<Value, ErrorCode> {
+    let mut bytes = Vec::new();
+    timeout(
+        Duration::from_secs(5),
+        stream
+            .take(MAX_MESSAGE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes),
+    )
+    .await
+    .map_err(|_| ErrorCode::DeadlineExceeded)?
+    .map_err(|_| ErrorCode::InvalidRequest)?;
+    let managed = pilot::strict_json(&bytes).filter(|input| input["verb"] == "managed");
+    if let Some(input) = managed {
+        return tokio::task::spawn_blocking(move || managed_request(&input))
+            .await
+            .map_err(|_| ErrorCode::Internal)?;
+    }
+    let input = super::request(&bytes)?;
+    tokio::task::spawn_blocking(move || dispatch(&input, PathBuf::from(JOURNAL)))
+        .await
+        .map_err(|_| ErrorCode::Internal)?
+}
+
+fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
+    use super::{Context, Pin, Preparation, sha256, verify_install, verify_remove};
+
+    let _lock = install::lock().map_err(|_| ErrorCode::Internal)?;
+    let pending = install::load_pending()
+        .map_err(|_| ErrorCode::Internal)?
+        .ok_or(ErrorCode::Forbidden)?;
+    let enrollment = pending.enrollment.as_ref().ok_or(ErrorCode::Forbidden)?;
+    let identity = enrollment.identity();
+    let pin = Pin::read(
+        enrollment
+            .install_pin
+            .as_deref()
+            .ok_or(ErrorCode::Forbidden)?,
+        pending
+            .install_pin_sha256
+            .as_deref()
+            .ok_or(ErrorCode::Forbidden)?,
+        &identity,
+        &pending.console,
+        Some(pending.pin_verified_at.ok_or(ErrorCode::Forbidden)?),
+    )?;
+    let verb = input["verb"].as_str().ok_or(ErrorCode::InvalidParams)?;
+    let previous = read_operation(&journal).map_err(|_| ErrorCode::Internal)?;
+    if verb == "prepare"
+        && previous.as_ref().is_none_or(|existing| {
+            input["operation_id"] != existing.operation_id
+                && matches!(existing.phase, Phase::Cancelled | Phase::Removed)
+        })
+    {
+        let spki = assessment_spki()?;
+        let (prep, keys) = tokio::runtime::Handle::current().block_on(async {
+            timeout(
+                Duration::from_secs(85),
+                super::prepare::collect(input, &pending, enrollment, &spki),
+            )
+            .await
+            .map_err(|_| ErrorCode::DeadlineExceeded)?
+        })?;
+        let operation = Operation {
+            operation_id: input["operation_id"]
+                .as_str()
+                .ok_or(ErrorCode::InvalidParams)?
+                .to_owned(),
+            seq: 1,
+            phase: Phase::Prepared,
+            step: Step::Prepare,
+            prep,
+            keys: Some(keys),
+            ..Operation::default()
+        };
+        save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
+        return Ok(operation.prep);
+    }
+    let mut operation = previous.ok_or(ErrorCode::NotFound)?;
+    if input["operation_id"] != operation.operation_id {
+        return Err(ErrorCode::NotFound);
+    }
+    let update = match verb {
+        "prepare" if operation.phase == Phase::Prepared => {
+            let prep = Preparation::from_response(&operation.prep)?;
+            if input["catalog_sha256"] != prep.value["catalog_sha256"]
+                || input["data_mode"] != prep.value["data_mode"]
+            {
+                return Err(ErrorCode::RuntimeConflict);
+            }
+            return Ok(operation.prep);
+        }
+        "status" => false,
+        "cancel" => operation.cancel(),
+        "stop" => operation.stop(&input["plan_sha256"])?,
+        "resume" => operation.resume(&input["plan_sha256"])?,
+        "apply" => {
+            let raw = input["manifest"].as_str().ok_or(ErrorCode::InvalidParams)?;
+            let digest = sha256(raw);
+            if let Some(accepted) = &operation.plan_sha256 {
+                if *accepted != digest {
+                    return Err(ErrorCode::ApprovalReplayed);
+                }
+                return Ok(operation.status());
+            }
+            if operation.phase != Phase::Prepared {
+                return Err(ErrorCode::Forbidden);
+            }
+            let prep = Preparation::from_response(&operation.prep)?;
+            let spki = assessment_spki()?;
+            let context = Context {
+                pin: &pin,
+                assessment: &identity,
+                spki: &spki,
+                console: &pending.console,
+                gateway_override: pending.gateway_override.as_ref(),
+            };
+            let verified = verify_install(input, &prep, &context, unix_ms())?;
+            super::prepare::verify_managed_credentials(
+                input,
+                operation.keys.as_ref().ok_or(ErrorCode::NotFound)?,
+                &verified.value,
+                &pending,
+            )?;
+            // Checked here and again right before the disk step. Packages and the
+            // disk are rechecked by their own steps, before anything is written.
+            tokio::runtime::Handle::current().block_on(async {
+                timeout(
+                    Duration::from_secs(10),
+                    super::prepare::verify_certificate(super::text(
+                        &verified.value["data"]["hostname"],
+                    )?),
+                )
+                .await
+                .map_err(|_| ErrorCode::DeadlineExceeded)?
+            })?;
+            debug_assert!(!verified.hosted_trust.is_empty());
+            operation.plan = Some(verified.value);
+            operation.plan_sha256 = Some(digest);
+            operation.enrollment = Some(input["enrollment"].clone());
+            operation.active_sandboxes = Some(0);
+            operation.footprint_sha256 = executor::footprint(&operation).ok();
+            operation.phase = Phase::Accepted;
+            operation.step = Step::Accept;
+            operation.seq += 1;
+            true
+        }
+        "remove" => {
+            let manifest = input["manifest"].as_str().ok_or(ErrorCode::InvalidParams)?;
+            let digest = sha256(manifest);
+            if let Some(previous) = &operation.removal_sha256 {
+                if *previous != digest {
+                    return Err(ErrorCode::ApprovalReplayed);
+                }
+                return Ok(operation.status());
+            }
+            let approved = verify_remove(
+                input,
+                operation.plan.as_ref().ok_or(ErrorCode::NotFound)?,
+                operation
+                    .plan_sha256
+                    .as_deref()
+                    .ok_or(ErrorCode::NotFound)?,
+                operation
+                    .footprint_sha256
+                    .as_deref()
+                    .ok_or(ErrorCode::NotFound)?,
+                &pin,
+                unix_ms(),
+            )?;
+            // Clearing the filesystem needs its own approval, which this release does not offer.
+            if approved["storage"] != "keep_xfs" {
+                return Err(ErrorCode::UnsupportedOp);
+            }
+            operation.remove(Some(digest))?;
+            executor::close_admission();
+            true
+        }
+        _ => return Err(ErrorCode::Forbidden),
+    };
+    if update {
+        save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
+    }
+    Ok(operation.status())
+}
+
+/// Requests from the hosted Pilot on this server. The socket admits only its group.
+fn managed_request(input: &Value) -> Result<Value, ErrorCode> {
+    let _lock = install::lock().map_err(|_| ErrorCode::Internal)?;
+    let journal = Path::new(JOURNAL);
+    let mut operation = read_operation(journal)
+        .map_err(|_| ErrorCode::Internal)?
+        .ok_or(ErrorCode::NotFound)?;
+    let now = unix_ms();
+    match input["action"].as_str() {
+        Some("prove") => {
+            let evidence = pilot::strict_json(super::text(&input["body"])?.as_bytes())
+                .ok_or(ErrorCode::InvalidParams)?;
+            super::schema("activation-evidence", &evidence)?;
+            operation.prove(&evidence, &input["request_id"], now)?;
+            save_operation(journal, &operation).map_err(|_| ErrorCode::Internal)?;
+            Ok(json!({"accepted": true}))
+        }
+        Some("activate") => {
+            let plan = operation.plan.as_ref().ok_or(ErrorCode::NotFound)?;
+            let enrollment = operation.enrollment.as_ref().ok_or(ErrorCode::NotFound)?;
+            let trust = super::decode(super::text(&enrollment["hosted_trust_bytes"])?, 96 * 1024)?;
+            let identity = pilot_proto::Identity {
+                account_id: super::text(&plan["account_id"])?.to_owned(),
+                pilot_id: super::text(&plan["managed_pilot_id"])?.to_owned(),
+            };
+            let claims = pilot::Hosted::activation_claims(
+                &trust,
+                &identity,
+                super::text(&input["signed_set"])?,
+                super::text(&input["authorization"])?,
+            )
+            .ok_or(ErrorCode::ApprovalInvalid)?;
+            super::schema("activation-ack-claims", &claims)?;
+            operation.activate(&claims, &input["session_epoch"], &input["session_nonce"])?;
+            // Record activation before anything opens.
+            save_operation(journal, &operation).map_err(|_| ErrorCode::Internal)?;
+            tokio::runtime::Handle::current()
+                .block_on(executor::open_admission(&operation))
+                .map_err(|failure| {
+                    executor::log(&failure, &json!("activate"));
+                    ErrorCode::RuntimeUnavailable
+                })?;
+            Ok(operation.status())
+        }
+        Some("receipt") => {
+            let receipt = &input["receipt"];
+            super::schema("hosted-cleanup-receipt", receipt)?;
+            if operation.phase != Phase::Removed
+                || receipt["operation_id"] != operation.operation_id
+                || receipt["plan_sha256"] != json!(operation.plan_sha256)
+                || receipt["remove_sha256"] != json!(operation.removal_sha256)
+                || receipt["seq"] != operation.seq
+            {
+                return Err(ErrorCode::RuntimeConflict);
+            }
+            operation.receipt = true;
+            save_operation(journal, &operation).map_err(|_| ErrorCode::Internal)?;
+            Ok(json!({"accepted": true}))
+        }
+        _ => Err(ErrorCode::InvalidParams),
+    }
+}
+
+impl Operation {
+    /// Remember one activation challenge, only if it names exactly this finished install.
+    fn prove(&mut self, evidence: &Value, request: &Value, now: u64) -> Result<(), ErrorCode> {
+        let plan = self.plan.as_ref().ok_or(ErrorCode::NotFound)?;
+        let completion = self
+            .completion
+            .as_deref()
+            .filter(|_| matches!(self.phase, Phase::LocalComplete | Phase::Ready))
+            .ok_or(ErrorCode::Forbidden)?;
+        let expires = evidence["expires_at_ms"].as_u64().unwrap_or(0);
+        if ["account_id", "host_id", "managed_pilot_id", "operation_id"]
+            .into_iter()
+            .any(|field| evidence[field] != plan[field])
+            || evidence["plan_sha256"] != json!(self.plan_sha256)
+            || evidence["completion_bytes"] != executor::encode_completion(completion).0
+        {
+            return Err(ErrorCode::ApprovalInvalid);
+        }
+        if expires <= now || expires > now + 35_000 {
+            return Err(ErrorCode::ApprovalExpired);
+        }
+        self.challenge = Some(json!({
+            "proof_request_id": request,
+            "session_epoch": evidence["session_epoch"],
+            "session_nonce": evidence["session_nonce"],
+        }));
+        Ok(())
+    }
+
+    /// Accept the signed answer to that one challenge on that one session.
+    fn activate(&mut self, claims: &Value, epoch: &Value, nonce: &Value) -> Result<(), ErrorCode> {
+        let plan = self.plan.as_ref().ok_or(ErrorCode::NotFound)?;
+        let completion = self
+            .completion
+            .as_deref()
+            .filter(|_| matches!(self.phase, Phase::LocalComplete | Phase::Ready))
+            .ok_or(ErrorCode::Forbidden)?;
+        let bound = json!({
+            "proof_request_id": claims["proof_request_id"],
+            "session_epoch": epoch,
+            "session_nonce": nonce,
+        });
+        if ["account_id", "host_id", "managed_pilot_id", "operation_id"]
+            .into_iter()
+            .any(|field| claims[field] != plan[field])
+            || claims["plan_sha256"] != json!(self.plan_sha256)
+            || claims["completion_sha256"] != executor::encode_completion(completion).1
+            || claims["session_epoch"] != *epoch
+            || claims["session_nonce"] != *nonce
+        {
+            return Err(ErrorCode::ApprovalInvalid);
+        }
+        // The Console repeats an acknowledgment until it sees our answer.
+        if self.activation.as_ref() == Some(&bound) {
+            return Ok(());
+        }
+        if self.challenge.take().as_ref() != Some(&bound) {
+            return Err(ErrorCode::ApprovalReplayed);
+        }
+        self.activation = Some(bound);
+        if self.phase != Phase::Ready {
+            self.phase = Phase::Ready;
+            self.step = Step::Complete;
+            self.seq += 1;
+        }
+        Ok(())
+    }
+}
+
+/// Remove an install from the server itself when the Console cannot approve it.
+pub(in crate::datacenter) async fn remove_locally(plan_sha256: &str) -> Result<(), Error> {
+    let saved = current()?
+        .filter(|operation| operation.plan_sha256.as_deref() == Some(plan_sha256))
+        .ok_or(Error::Message(
+            "No accepted install on this server has that plan digest.",
+        ))?;
+    if !matches!(saved.phase, Phase::Removing | Phase::Removed) {
+        let mut refused = Ok(());
+        update(|operation| refused = operation.remove(None))?;
+        if refused.is_err() {
+            return Err(Error::Message(
+                "A setup step is still running. Stop it in the Console, or wait and try again.",
+            ));
+        }
+        executor::close_admission();
+    }
+    let mut shown = None;
+    loop {
+        let operation = current()?.ok_or_else(invalid)?;
+        let state = (operation.step, operation.error_code.clone());
+        if shown.as_ref() != Some(&state) {
+            println!(
+                "{} {}",
+                json!(state.0).as_str().unwrap_or_default(),
+                state.1.as_deref().unwrap_or_default()
+            );
+            shown = Some(state);
+        }
+        if operation.phase == Phase::Removed {
+            break;
+        }
+        if operation.error_code.as_deref() == Some("workloads_active") {
+            return Err(Error::Message(
+                "Delete the remaining sandboxes, then run this command again.",
+            ));
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    println!("Removed. Packages, your certificate files and the empty filesystem were kept.");
+    Ok(())
+}
+
+fn assessment_spki() -> Result<Vec<u8>, ErrorCode> {
+    use rcgen::PublicKeyData;
+
+    let pem = crate::assessment::read(install::config_path("client.key"), 8192)
+        .map_err(|_| ErrorCode::Internal)?;
+    let key = rcgen::KeyPair::from_pem(&pem).map_err(|_| ErrorCode::Internal)?;
+    Ok(key.subject_public_key_info())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn operation(phase: Phase) -> Operation {
+        Operation {
+            phase,
+            operation_id: "fixture".into(),
+            seq: 1,
+            step: Step::StageArtifacts,
+            plan_sha256: (phase != Phase::Prepared).then(|| "plan".into()),
+            ..Operation::default()
+        }
+    }
+
+    #[test]
+    fn cancel_cannot_win_after_acceptance() {
+        let mut prepared = operation(Phase::Prepared);
+        assert!(prepared.cancel());
+        assert_eq!(prepared.phase, Phase::Cancelled);
+        assert!(!prepared.cancel());
+        assert_eq!(prepared.seq, 2);
+        assert!(!operation(Phase::Accepted).cancel());
+    }
+
+    #[test]
+    fn stop_and_resume_require_the_same_plan() {
+        let mut state = operation(Phase::Staging);
+        assert_eq!(state.stop(&json!("other")), Err(ErrorCode::ApprovalInvalid));
+        assert_eq!(state.stop(&json!("plan")), Ok(true));
+        assert_eq!(state.stop(&json!("plan")), Ok(false));
+        assert_eq!(state.resume(&json!("plan")), Err(ErrorCode::Forbidden));
+        state.phase = Phase::Stopped;
+        assert_eq!(state.resume(&json!("plan")), Ok(true));
+        assert_eq!(state.resume(&json!("plan")), Ok(false));
+        assert_eq!(state.seq, 3);
+    }
+
+    fn finished() -> Operation {
+        let mut state = operation(Phase::LocalComplete);
+        state.plan = Some(json!({"account_id": "a", "host_id": "h",
+            "managed_pilot_id": "m", "operation_id": "fixture", "packages": []}));
+        state.completion = Some("done".into());
+        state
+    }
+
+    fn evidence(state: &Operation) -> Value {
+        json!({"account_id": "a", "host_id": "h", "managed_pilot_id": "m",
+            "operation_id": "fixture", "plan_sha256": "plan", "session_epoch": 4,
+            "session_nonce": "n", "expires_at_ms": 20_000,
+            "completion_bytes": state.status()["completion_bytes"]})
+    }
+
+    fn claims(state: &Operation) -> Value {
+        json!({"account_id": "a", "host_id": "h", "managed_pilot_id": "m",
+            "operation_id": "fixture", "plan_sha256": "plan", "session_epoch": 4,
+            "session_nonce": "n", "proof_request_id": "r",
+            "completion_sha256": state.status()["completion_sha256"]})
+    }
+
+    #[test]
+    fn activation_needs_the_exact_challenge_on_the_same_session() {
+        let mut state = finished();
+        let ack = claims(&state);
+        let (epoch, nonce) = (json!(4), json!("n"));
+        assert_eq!(
+            state.activate(&ack, &epoch, &nonce),
+            Err(ErrorCode::ApprovalReplayed)
+        );
+        state.prove(&evidence(&state), &json!("r"), 1).unwrap();
+        for (field, value) in [
+            ("completion_sha256", json!("other")),
+            ("host_id", json!("other")),
+            ("session_epoch", json!(5)),
+            ("session_nonce", json!("other")),
+            ("plan_sha256", json!("other")),
+        ] {
+            let mut wrong = ack.clone();
+            wrong[field] = value;
+            assert_eq!(
+                state.activate(&wrong, &epoch, &nonce),
+                Err(ErrorCode::ApprovalInvalid),
+                "{field}"
+            );
+        }
+        assert_eq!(state.phase, Phase::LocalComplete);
+        state.activate(&ack, &epoch, &nonce).unwrap();
+        assert_eq!((state.phase, state.seq), (Phase::Ready, 2));
+        // The Console may repeat the acknowledgment it already sent.
+        state.activate(&ack, &epoch, &nonce).unwrap();
+        assert_eq!(state.seq, 2);
+        // It cannot be used on a later session.
+        let mut later = ack.clone();
+        later["session_epoch"] = json!(5);
+        assert_eq!(
+            state.activate(&later, &json!(5), &nonce),
+            Err(ErrorCode::ApprovalReplayed)
+        );
+    }
+
+    #[test]
+    fn activation_proof_refuses_unfinished_or_stale_evidence() {
+        let mut state = finished();
+        let good = evidence(&state);
+        assert_eq!(
+            state.prove(&good, &json!("r"), 20_000),
+            Err(ErrorCode::ApprovalExpired)
+        );
+        let mut wrong = good.clone();
+        wrong["completion_bytes"] = json!("b3RoZXI");
+        assert_eq!(
+            state.prove(&wrong, &json!("r"), 1),
+            Err(ErrorCode::ApprovalInvalid)
+        );
+        state.phase = Phase::Verifying;
+        assert_eq!(
+            state.prove(&good, &json!("r"), 1),
+            Err(ErrorCode::Forbidden)
+        );
+        assert!(state.challenge.is_none());
+    }
+
+    #[test]
+    fn removal_waits_for_a_running_step_and_drops_the_stop_request() {
+        let mut state = operation(Phase::Installing);
+        assert_eq!(state.remove(Some("digest".into())), Err(ErrorCode::Busy));
+        assert_eq!(state.phase, Phase::Installing);
+        state.phase = Phase::Retryable;
+        state.error_code = Some("canary_failed".into());
+        state.remove(Some("digest".into())).unwrap();
+        assert_eq!((state.phase, state.step), (Phase::Removing, Step::Drain));
+        assert_eq!(state.status()["remove_sha256"], "digest");
+        assert!(state.status().get("error_code").is_none());
+    }
+
+    #[test]
+    fn every_status_matches_the_shared_schema() {
+        let mut state = finished();
+        state.operation_id = "19c962ff-1780-43ce-a8ee-dc591a1386fb".into();
+        state.plan_sha256 = Some("a".repeat(64));
+        state.footprint_sha256 = Some("b".repeat(64));
+        state.set_internet(false, Some("guard_unverified"));
+        state.active_sandboxes = Some(3);
+        state.error_code = Some("workloads_active".into());
+        super::super::schema("status-result", &state.status()).unwrap();
+        let mut prepared = operation(Phase::Prepared);
+        prepared.operation_id = state.operation_id.clone();
+        super::super::schema("status-result", &prepared.status()).unwrap();
+    }
+
+    #[test]
+    fn resume_does_not_repeat_an_uncertain_format() {
+        let mut state = operation(Phase::Retryable);
+        state.step = Step::FormatDisk;
+        state.format_handoff_recorded = true;
+        assert_eq!(state.resume(&json!("plan")), Err(ErrorCode::Forbidden));
+        assert_eq!(state.phase, Phase::Retryable);
+        assert_eq!(state.seq, 1);
+    }
+}

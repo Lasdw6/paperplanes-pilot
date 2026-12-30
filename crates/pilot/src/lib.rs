@@ -23,6 +23,8 @@ use tokio::sync::Mutex as AsyncMutex;
 pub mod admin;
 mod fleet;
 mod hosted;
+#[doc(hidden)]
+pub use hosted::schema::strict_json;
 pub use hosted::{EnrollmentError as HostedEnrollmentError, Hosted};
 
 pub struct Pilot<R> {
@@ -383,7 +385,7 @@ impl<R: Runtime> Pilot<R> {
                 json!({ "profiles": profiles })
             }
             (Op::PilotInfo, Params::Empty(_)) => json!({ "version": env!("CARGO_PKG_VERSION") }),
-            (Op::HostAssess, _) => return Err(ErrorCode::UnsupportedOp),
+            (Op::HostAssess | Op::HostInstall, _) => return Err(ErrorCode::UnsupportedOp),
             _ => return Err(ErrorCode::Internal),
         };
         Ok(result)
@@ -510,6 +512,28 @@ impl<R: Runtime> Handler for Pilot<R> {
             return Err("invalid_request");
         }
         hosted::operations::enqueue(text, epoch, &self.identity, hosted.hello().host_id)
+    }
+
+    #[cfg(unix)]
+    fn datacenter_host(&self) -> bool {
+        self.hosted.as_ref().is_some_and(Hosted::datacenter_host)
+    }
+
+    #[cfg(unix)]
+    async fn datacenter_frame(
+        &self,
+        text: &str,
+        epoch: u64,
+        nonce: &str,
+        reconciled: bool,
+    ) -> Option<Value> {
+        let hosted = self.hosted.as_ref()?;
+        if self.runtime.contains_credential(text.as_bytes()) || !hosted.clean_request_id(text) {
+            return None;
+        }
+        hosted
+            .datacenter_frame(text, epoch, nonce, reconciled)
+            .await
     }
 
     fn fleet_operations(&self) -> bool {

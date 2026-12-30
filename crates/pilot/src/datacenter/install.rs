@@ -29,6 +29,18 @@ const SERVICE_DROP_INS: [&str; 2] = [
 ];
 const COLLECTOR_SOCKET: &str = "pilot-assess-collector.socket";
 const COLLECTOR: &str = "pilot-assess-collector@.service";
+const WORKER_SOCKET: &str = "pilot-datacenter-install.socket";
+const WORKER_SERVICE: &str = "pilot-datacenter-install.service";
+const WORKER_UNITS: [(&str, &str); 2] = [
+    (
+        WORKER_SOCKET,
+        include_str!("../../../../install/pilot-datacenter-install.socket"),
+    ),
+    (
+        WORKER_SERVICE,
+        include_str!("../../../../install/pilot-datacenter-install.service"),
+    ),
+];
 const WANTS: [(&str, &str); 2] = [
     ("multi-user.target.wants", SERVICE),
     ("sockets.target.wants", COLLECTOR_SOCKET),
@@ -143,9 +155,35 @@ pub(super) fn save_pending(pending: &Pending) -> io::Result<()> {
 }
 
 pub(super) fn discard_pending() -> io::Result<()> {
+    clear_install_files()?;
+    remove_file(&Path::new(STAGE).join("managed-install.json"))?;
     remove_file(&state_record())?;
     remove_file(&Path::new(STAGE).join(".state.new"))?;
     remove_empty_dir(Path::new(STAGE))
+}
+
+/// Everything the install worker keeps besides its journal.
+pub(super) fn clear_install_files() -> io::Result<()> {
+    let stage = Path::new(STAGE);
+    for name in ["source", "artifacts", "packages", "apt", "inputs", "enroll"] {
+        if exists(&stage.join(name))? {
+            fs::remove_dir_all(stage.join(name))?;
+        }
+    }
+    for name in [
+        "runtime-operate",
+        "runtime-admin",
+        "runtime-operator",
+        "runtime-lifecycle",
+        "runtime-customer-delete",
+        "runtime-trust-admin",
+        "runtime-ownership.json",
+        "runtime-ownership.lock",
+        "baseline.json",
+    ] {
+        remove_file(&stage.join(name))?;
+    }
+    Ok(())
 }
 
 pub(super) fn refuse_normal_install() -> Result<(), Error> {
@@ -180,6 +218,26 @@ fn normal_install_at(root: &Path) -> io::Result<bool> {
     Ok(root == Path::new("/")
         && systemctl_output(&["show", "--value", "--property=LoadState", "pilot.service"])
             .is_ok_and(|output| matches!(output.trim(), "loaded" | "masked")))
+}
+
+pub(super) fn check_managed_empty() -> Result<(), Error> {
+    let [socket, worker] = WORKER_UNITS.map(|(name, _)| unit(name));
+    for path in [
+        socket.clone(),
+        worker.clone(),
+        temporary_path(&socket)?,
+        temporary_path(&worker)?,
+        unit("sockets.target.wants").join(WORKER_SOCKET),
+        unit("multi-user.target.wants").join(WORKER_SERVICE),
+        PathBuf::from(super::managed_install::SOCKET),
+    ] {
+        if exists(&path)? {
+            return Err(Error::Message(
+                "An existing data center install worker file was found.",
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn check_empty() -> Result<(), Error> {
@@ -444,7 +502,7 @@ pub(super) fn verify_enrollment(
     Ok(())
 }
 
-fn private_pem(pem: &str) -> io::Result<(File, PathBuf)> {
+pub(super) fn private_pem(pem: &str) -> io::Result<(File, PathBuf)> {
     use std::os::fd::AsRawFd;
     let mut file = tempfile::tempfile_in(STAGE)?;
     file.write_all(pem.as_bytes())?;
@@ -458,8 +516,34 @@ pub(super) fn install(
     enrollment: &Enrollment,
 ) -> Result<(), Error> {
     install_files(pending, settings, enrollment, Path::new("/proc/self/exe"))?;
+    if pending.install_pin_sha256.is_some() {
+        let verified_at = pending.pin_verified_at.ok_or_else(invalid)?;
+        let pin = enrollment.install_pin.as_deref().ok_or_else(invalid)?;
+        super::managed_install::Pin::read(
+            pin,
+            pending.install_pin_sha256.as_deref().ok_or_else(invalid)?,
+            &settings.identity,
+            &settings.console,
+            Some(verified_at),
+        )
+        .map_err(|_| invalid())?;
+        for (name, contents) in WORKER_UNITS {
+            put_file(&unit(name), contents.as_bytes(), 0, 0o644)?;
+        }
+    }
     systemctl(&["daemon-reload"])?;
-    systemctl(&["enable", "--now", COLLECTOR_SOCKET, SERVICE])?;
+    if pending.install_pin_sha256.is_some() {
+        systemctl(&[
+            "enable",
+            "--now",
+            COLLECTOR_SOCKET,
+            WORKER_SOCKET,
+            WORKER_SERVICE,
+            SERVICE,
+        ])?;
+    } else {
+        systemctl(&["enable", "--now", COLLECTOR_SOCKET, SERVICE])?;
+    }
     Ok(())
 }
 
@@ -517,7 +601,7 @@ pub(super) fn mark_report_delivered() -> io::Result<()> {
     File::open(STATE)?.sync_all()
 }
 
-fn remove_file(path: &Path) -> io::Result<()> {
+pub(super) fn remove_file(path: &Path) -> io::Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -591,6 +675,86 @@ fn remove_state(path: &Path) -> io::Result<()> {
 
 pub(super) fn absent_wants_dirs() -> io::Result<[bool; 2]> {
     Ok([!exists(&unit(WANTS[0].0))?, !exists(&unit(WANTS[1].0))?])
+}
+
+/// Remove the hosted Pilot that an approved install added. Setup refused to start
+/// on a server that already had one, so these paths belong to that install.
+pub(super) fn remove_managed_pilot(pilot_id: &str) -> io::Result<()> {
+    const PILOT: &str = "pilot.service";
+    const UNIT: &[u8] = include_bytes!("../../../../install/pilot.service");
+    let config = Path::new("/etc/pilot");
+    match fs::read_to_string(config.join("pilot.toml")) {
+        Ok(raw) => {
+            let table: toml::Table = toml::from_str(&raw).map_err(io::Error::other)?;
+            if table
+                .get("identity")
+                .and_then(|identity| identity.get("pilot_id"))
+                .and_then(toml::Value::as_str)
+                != Some(pilot_id)
+            {
+                return Err(io::Error::other(
+                    "Another Pilot is installed on this server.",
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    let path = unit(PILOT);
+    if exists(&path)? {
+        if fs::read(&path)? != UNIT {
+            return Err(io::Error::other("The Pilot unit changed."));
+        }
+        systemctl(&["disable", "--now", PILOT])?;
+        remove_file(&path)?;
+        systemctl(&["daemon-reload"])?;
+    }
+    remove_state(Path::new("/var/lib/pilot"))?;
+    remove_state(&config.join("hosted-enrollment.json.state"))?;
+    for name in [
+        "pilot.toml",
+        "runtime.env",
+        ".setup.lock",
+        ".setup-in-progress",
+        "pilot-client-ca.pem",
+        "pilot-client.pem",
+        "pilot-client.key",
+        "console-ca.pem",
+        "hosted-enrollment.json",
+        "hosted-enrollment.json.authority.der",
+    ] {
+        remove_file(&config.join(name))?;
+    }
+    match remove_empty_dir(config) {
+        Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
+            tracing::warn!("/etc/pilot was kept because it holds other files");
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+pub(super) fn remove_managed() -> Result<(), Error> {
+    if !super::managed_install::can_unpair()? {
+        return Err(Error::Message(
+            "Finish the approved data center cleanup before disconnecting this Pilot.",
+        ));
+    }
+    for (name, contents) in WORKER_UNITS {
+        let path = unit(name);
+        if exists(&path)? {
+            if !fs::symlink_metadata(&path)?.is_file() || fs::read(&path)? != contents.as_bytes() {
+                return Err(Error::Message(
+                    "The data center worker unit changed. Check it locally before removing Pilot.",
+                ));
+            }
+            stop_unit(name)?;
+            systemctl(&["disable", name])?;
+            remove_file(&path)?;
+        }
+        remove_file(&temporary_path(&path)?)?;
+    }
+    Ok(())
 }
 
 pub(super) fn remove(binary_sha256: Option<&str>, created_wants_dirs: [bool; 2]) -> io::Result<()> {
@@ -836,6 +1000,7 @@ mod tests {
             gateway_url: pending.gateway_override.clone().unwrap(),
             confirm_phrase: super::super::confirm_phrase(&tls_key.subject_public_key_info())
                 .unwrap(),
+            install_pin: None,
         };
         super::super::validate_enrollment(
             &pending,
@@ -938,6 +1103,7 @@ mod tests {
             report_sha256: String::new(),
             private_console: false,
             gateway_override: Some(gateway.clone()),
+            install_pin_sha256: None,
         };
         let enrollment = Enrollment {
             schema: "paperplanes.connect-claim-result.v1".into(),
@@ -949,6 +1115,7 @@ mod tests {
             client_ca_pem: String::new(),
             gateway_url: gateway,
             confirm_phrase: String::new(),
+            install_pin: None,
         };
         let mut pending = Pending {
             label_key: settings.label_key.clone(),
@@ -962,6 +1129,9 @@ mod tests {
             hostname: "fixture-host".into(),
             hide_image_names: true,
             enrollment: None,
+            install_pin_sha256: None,
+            requested_install_pin_sha256: None,
+            pin_verified_at: None,
             gateway_override: None,
             binary_sha256: Some(binary_digest(Path::new(&binary)).unwrap()),
             created_wants_dirs: absent_wants_dirs().unwrap(),

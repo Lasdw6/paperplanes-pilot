@@ -1,9 +1,11 @@
 mod authority;
 pub(crate) mod capacity;
+#[cfg(unix)]
+mod datacenter;
 mod enrollment;
 pub(crate) mod health;
 pub(crate) mod operations;
-mod schema;
+pub(super) mod schema;
 mod state;
 mod state_authorization;
 mod types;
@@ -31,7 +33,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Mutex,
-        atomic::{AtomicBool, AtomicI64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -124,6 +126,8 @@ pub struct Hosted {
     signer_ack: Mutex<Option<SignerAck>>,
     pub(crate) mutation: AsyncMutex<()>,
     types: types::Types,
+    datacenter: bool,
+    activated_epoch: AtomicU64,
 }
 
 impl Hosted {
@@ -252,6 +256,11 @@ impl Hosted {
             signer_ack: Mutex::new(None),
             mutation: AsyncMutex::new(()),
             types: types::Types::default(),
+            #[cfg(unix)]
+            datacenter: datacenter::managed(),
+            #[cfg(not(unix))]
+            datacenter: false,
+            activated_epoch: AtomicU64::new(0),
         })
     }
 
@@ -660,6 +669,10 @@ impl Hosted {
         }
         let is_restore = op == HostedOp::SnapshotRestore;
         if op == HostedOp::Create || is_restore {
+            #[cfg(unix)]
+            if !self.datacenter_open(request.session_epoch) {
+                return Err((ErrorCode::RuntimeUnavailable, false));
+            }
             self.check_profile(
                 if is_restore { &body["create"] } else { &body },
                 is_restore,

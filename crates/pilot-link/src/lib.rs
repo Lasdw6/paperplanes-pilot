@@ -168,6 +168,15 @@ fn verified_identity<'a>(
     Ok(certificate)
 }
 
+pub fn enrollment_spki(mut pem: &[u8], identity: &Identity) -> Result<Vec<u8>, TlsError> {
+    let certificates = rustls_pemfile::certs(&mut pem)
+        .collect::<io::Result<Vec<_>>>()
+        .map_err(|_| TlsError::Certificate)?;
+    let leaf = certificates.first().ok_or(TlsError::Certificate)?;
+    let certificate = verified_identity(leaf, identity, true)?;
+    Ok(certificate.public_key().raw.to_vec())
+}
+
 pub fn enrollment_identity(mut pem: &[u8]) -> Result<Identity, TlsError> {
     let certs = rustls_pemfile::certs(&mut pem)
         .collect::<std::io::Result<Vec<_>>>()
@@ -363,6 +372,21 @@ pub trait Handler: Sync {
 
     fn host_operation(&self, _text: &str, _epoch: u64) -> Result<&'static str, &'static str> {
         Err("host_operations_unavailable")
+    }
+
+    fn datacenter_host(&self) -> bool {
+        false
+    }
+
+    /// Answer a data center activation or removal frame. No answer means it was refused.
+    async fn datacenter_frame(
+        &self,
+        _text: &str,
+        _epoch: u64,
+        _nonce: &str,
+        _reconciled: bool,
+    ) -> Option<Value> {
+        None
     }
 
     fn fleet_operations(&self) -> bool {
@@ -1043,6 +1067,20 @@ impl HostedSession {
             kind: String,
         }
         let frame: Frame = serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
+        if handler.datacenter_host() && datacenter_frame(&frame.kind, text) {
+            if let Some(answer) = handler
+                .datacenter_frame(
+                    text,
+                    self.epoch,
+                    &self.reconciliation_nonce,
+                    self.reconciled,
+                )
+                .await
+            {
+                send_value(socket, &answer).await?;
+            }
+            return Ok(true);
+        }
         match frame.kind.as_str() {
             "host.operation.request" => return Err(ConnectionError::LegacyHostOperation),
             "host.operation.request.v2" => {
@@ -1156,6 +1194,25 @@ impl HostedSession {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+}
+
+/// Frames of the bounded data center lane. Everything else keeps its usual checks.
+fn datacenter_frame(kind: &str, text: &str) -> bool {
+    let field = |path: &str| {
+        serde_json::from_str::<Value>(text)
+            .ok()
+            .and_then(|frame| frame.pointer(path)?.as_str().map(str::to_owned))
+    };
+    match kind {
+        "host.datacenter.activate.v1" | "host.operation.datacenter.receipt.v1" => true,
+        "host.authority.challenge" => {
+            field("/path").as_deref() == Some("/authorize/datacenter-activation")
+        }
+        "host.operation.request.v2" => {
+            field("/command/kind").is_some_and(|kind| kind.starts_with("datacenter_"))
+        }
+        _ => false,
     }
 }
 
@@ -1434,6 +1491,37 @@ mod tests {
         assert!(!delivery.heartbeat_acknowledged(14));
         assert!(delivery.heartbeat_acknowledged(13));
         assert!(!delivery.heartbeat_acknowledged(13));
+    }
+
+    #[test]
+    fn only_data_center_frames_use_the_data_center_lane() {
+        for (kind, text, expected) in [
+            ("host.datacenter.activate.v1", "{}", true),
+            ("host.operation.datacenter.receipt.v1", "{}", true),
+            (
+                "host.authority.challenge",
+                r#"{"path":"/authorize/datacenter-activation"}"#,
+                true,
+            ),
+            (
+                "host.authority.challenge",
+                r#"{"path":"/authorize/watermark"}"#,
+                false,
+            ),
+            (
+                "host.operation.request.v2",
+                r#"{"command":{"kind":"datacenter_remove"}}"#,
+                true,
+            ),
+            (
+                "host.operation.request.v2",
+                r#"{"command":{"kind":"upgrade"}}"#,
+                false,
+            ),
+            ("hosted.request", "{}", false),
+        ] {
+            assert_eq!(super::datacenter_frame(kind, text), expected, "{text}");
+        }
     }
 
     #[test]

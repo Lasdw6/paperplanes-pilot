@@ -1,0 +1,254 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "host.operation.response.v2"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 36,
+          "maxLength": 36,
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "disposition": {
+          "const": "accepted"
+        },
+        "result": {
+          "type": "object",
+          "properties": {
+            "operation_id": {
+              "type": "string",
+              "minLength": 36,
+              "maxLength": 36,
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            },
+            "plan_sha256": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 64,
+                  "maxLength": 64,
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "seq": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "phase": {
+              "enum": [
+                "prepared",
+                "accepted",
+                "staging",
+                "formatting",
+                "mounted",
+                "installing",
+                "verifying",
+                "ready",
+                "stopping",
+                "stopped",
+                "retryable",
+                "operator_recovery",
+                "local_complete",
+                "cancelled",
+                "removing",
+                "removed"
+              ]
+            },
+            "step": {
+              "enum": [
+                "prepare",
+                "accept",
+                "stage_artifacts",
+                "install_packages",
+                "check_disk",
+                "format_disk",
+                "mount_disk",
+                "install_runtime",
+                "configure_guard",
+                "configure_https",
+                "run_canary",
+                "enroll_managed",
+                "activate",
+                "drain",
+                "remove_runtime",
+                "hand_back_disk",
+                "complete"
+              ]
+            },
+            "error_code": {
+              "enum": [
+                "host_not_dedicated",
+                "assessment_incomplete",
+                "package_plan_changed",
+                "release_unavailable",
+                "release_mismatch",
+                "disk_ineligible",
+                "disk_changed",
+                "disk_format_uncertain",
+                "disk_mount_failed",
+                "os_space_insufficient",
+                "firewall_conflict",
+                "tls_invalid",
+                "https_unreachable",
+                "enrollment_failed",
+                "canary_failed",
+                "activation_pending",
+                "workloads_active",
+                "footprint_changed",
+                "cleanup_unconfirmed",
+                "local_recovery_required"
+              ]
+            },
+            "footprint_sha256": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "remove_sha256": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "completion_sha256": {
+              "type": "string",
+              "minLength": 64,
+              "maxLength": 64,
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "completion_bytes": {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 2731,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            },
+            "internet_enabled": {
+              "type": "boolean"
+            },
+            "internet_off_reason": {
+              "enum": [
+                "owner_selected_off",
+                "unproven_uplink",
+                "route_scope_changed",
+                "guard_unverified"
+              ]
+            },
+            "counts": {
+              "type": "object",
+              "properties": {
+                "active_sandboxes": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 65535
+                },
+                "installed_packages": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 128
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "operation_id",
+            "plan_sha256",
+            "seq",
+            "phase",
+            "step"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "type",
+        "session_epoch",
+        "host_id",
+        "id",
+        "disposition",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    {
+      "type": "object",
+      "properties": {
+        "type": {
+          "const": "host.operation.response.v2"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "host_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "id": {
+          "type": "string",
+          "minLength": 36,
+          "maxLength": 36,
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "disposition": {
+          "const": "rejected"
+        },
+        "code": {
+          "enum": [
+            "unsupported_op",
+            "invalid_request",
+            "invalid_params",
+            "forbidden",
+            "rate_limited",
+            "approval_required",
+            "approval_invalid",
+            "approval_expired",
+            "approval_replayed",
+            "deadline_exceeded",
+            "cancelled",
+            "busy",
+            "not_found",
+            "runtime_conflict",
+            "runtime_unavailable",
+            "result_unavailable",
+            "internal"
+          ]
+        }
+      },
+      "required": [
+        "type",
+        "session_epoch",
+        "host_id",
+        "id",
+        "disposition",
+        "code"
+      ],
+      "additionalProperties": false
+    }
+  ]
+}

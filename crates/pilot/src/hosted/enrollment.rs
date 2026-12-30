@@ -116,7 +116,7 @@ impl Enrollment {
         Ok((enrollment, bytes))
     }
 
-    fn validate(&self, identity: &Identity) -> Result<(), EnrollmentError> {
+    pub(super) fn validate(&self, identity: &Identity) -> Result<(), EnrollmentError> {
         let mut ids = HashSet::new();
         let origin = Url::parse(&self.data_origin).map_err(|_| EnrollmentError::Invalid)?;
         let issuer = Url::parse(&self.delete_issuer).map_err(|_| EnrollmentError::Invalid)?;
