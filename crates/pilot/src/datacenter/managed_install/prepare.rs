@@ -166,14 +166,35 @@ fn stopped<E: std::fmt::Debug>(
 
 /// Fetch current indexes. APT checks them against the pinned Ubuntu keyring.
 async fn update_indexes() -> std::io::Result<()> {
-    for name in ["apt/lists/partial", "apt/cache/archives/partial"] {
-        fs::create_dir_all(Path::new("/var/lib/pilot-assess-install").join(name))?;
+    let private = Path::new("/var/lib/pilot-assess-install/apt");
+    for name in ["lists/partial", "cache/archives/partial"] {
+        fs::create_dir_all(private.join(name))?;
     }
+    // The owner's settings, such as a proxy, still apply. Their update hooks do
+    // not, because they would record these private indexes as the server's own.
+    let parts = private.join("conf.d");
+    if parts.try_exists()? {
+        fs::remove_dir_all(&parts)?;
+    }
+    fs::create_dir(&parts)?;
+    for entry in fs::read_dir("/etc/apt/apt.conf.d")? {
+        let entry = entry?;
+        if entry.path().is_file() {
+            fs::copy(entry.path(), parts.join(entry.file_name()))?;
+        }
+    }
+    fs::write(
+        parts.join("zz-paperplanes.conf"),
+        "#clear APT::Update::Pre-Invoke;\n#clear APT::Update::Post-Invoke;\n#clear APT::Update::Post-Invoke-Success;\n",
+    )?;
+    let config = private.join("apt.conf");
+    fs::write(&config, format!("Dir::Etc::Parts {parts:?};\n"))?;
     let mut command = tokio::process::Command::new("/usr/bin/apt-get");
     command
         .args(APT_OPTIONS)
         .args(["-qq", "-o", "APT::Update::Error-Mode=any", "update"])
         .env_clear()
+        .env("APT_CONFIG", &config)
         .env("LC_ALL", "C")
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .stdin(std::process::Stdio::null())
