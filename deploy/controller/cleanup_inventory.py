@@ -534,6 +534,13 @@ def read_backend_version(path, key, state_key, records, identities):
         identities.update(state_identities(document))
     elif records[key] == "launch":
         active = document["active"]
+        infrastructure = document.get("infrastructure")
+        if infrastructure:
+            for request in infrastructure["requests"].values():
+                if request.get("id"):
+                    if request["kind"] not in {"aws_nat_gateway", "aws_lb", "aws_lb_target_group"}:
+                        raise ValueError("The S3 launch ledger contains an invalid infrastructure identity.")
+                    identities.add((request["kind"], request["id"]))
         if active is not None:
             if not isinstance(active, dict):
                 raise ValueError("The S3 launch ledger contains an invalid reservation.")
@@ -554,7 +561,7 @@ def read_backend_version(path, key, state_key, records, identities):
 
 
 def inspect_backend(call, bucket, account, name, page, identities, *, read_session=None, early=False,
-                    reviewed_launch=None):
+                    reviewed_launch=None, reviewed_infrastructure=None):
     state_key, records = backend_keys(name, early=early)
     lock_key = state_key + ".tflock"
     evidence_keys = {state_key} | records.keys()
@@ -602,6 +609,10 @@ def inspect_backend(call, bucket, account, name, page, identities, *, read_sessi
         if (record == "launch" and document["active"] is not None and not document["active"].get("instance_id")
                 and document["active"] != reviewed_launch):
             errors.append("The controller has an unresolved EC2 launch reservation.")
+        if record == "launch" and (infrastructure := document.get("infrastructure")):
+            if (infrastructure["approval_sha256"] != reviewed_infrastructure
+                    and any(request["status"] == "pending" for request in infrastructure["requests"].values())):
+                errors.append("The controller has unconfirmed infrastructure creation requests.")
         if record == "certificate" and "requesting" in document:
             errors.append("The controller has an unresolved ACM certificate request.")
     if errors:

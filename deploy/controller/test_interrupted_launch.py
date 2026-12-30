@@ -1,3 +1,4 @@
+import fcntl
 import json
 from pathlib import Path
 import subprocess
@@ -7,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from aws_guard import GuardDenied
 from fleet_gate import digest, terraform_apply_failure, write
-from interrupted_launch import clear_lock, discover, enrollment_may_have_started, record_lock
+from interrupted_launch import clear_lock, discover, enrollment_may_have_started, infrastructure, owns_gate_lock, record_lock, source
 
 
 ACCOUNT = "123456789012"
@@ -47,7 +48,7 @@ class InterruptedLaunchTests(unittest.TestCase):
         active = {"approval_sha256": APPROVAL, "plan_sha256": PLAN, "host_count": 1,
                   "client_token_sha256": digest(TOKEN)}
         gate.aws_transport.return_value.read_control.return_value = ({"active": active}, "etag")
-        candidate = self.candidate(TAGS | {"aws:ec2launchtemplate:id": "lt-0123456789abcdef0",
+        candidate = self.candidate(TAGS | {"cost-center": "42", "aws:ec2launchtemplate:id": "lt-0123456789abcdef0",
                                            "aws:ec2launchtemplate:version": "1"})
         self.inventory(gate, candidate, self.candidate({}, identifier=OTHER, token="unrelated"))
         self.assertEqual(discover(gate, {}, APPROVAL, PLAN), (active, candidate))
@@ -59,7 +60,7 @@ class InterruptedLaunchTests(unittest.TestCase):
                        "client_token_sha256": digest(TOKEN)}}, "etag")
         for inventory, detail in (
             ([self.candidate({})], INSTANCE),
-            ([self.candidate(TAGS | {"unreviewed": "tag"})], INSTANCE),
+            ([self.candidate(TAGS | {"ppr.owner": "someone-else"})], INSTANCE),
             ([self.candidate(token="other-token")], INSTANCE),
             ([self.candidate(), self.candidate({}, identifier=OTHER)], f"{INSTANCE}, {OTHER}"),
         ):
@@ -68,6 +69,42 @@ class InterruptedLaunchTests(unittest.TestCase):
                 with self.assertRaisesRegex(GuardDenied, detail):
                     discover(gate, {}, APPROVAL, PLAN)
         self.assertTrue(all(call.args[2] == "describe-instances" for call in gate.aws.call_args_list))
+
+    def test_only_the_aws_reservation_selects_an_interrupted_server_after_upgrade(self):
+        from fleet_gate import encoded
+
+        with tempfile.TemporaryDirectory() as scratch:
+            private = Path(scratch)
+            previous = private / "failed-before-upgrade"
+            healthy = private / "healthy-before-upgrade"
+            for operation in (previous, healthy):
+                operation.mkdir()
+                manifest = encoded({"operation_id": operation.name, "action": "apply", "plan_sha256": PLAN})
+                write(operation / "prepared.json", manifest)
+                write(operation / "dispatch.json", digest(manifest))
+            approval = digest(manifest)
+            active = {"approval_sha256": approval, "plan_sha256": PLAN}
+            self.assertEqual(source(private, active)[0], healthy)
+            write(healthy / "apply-complete.json", approval)
+            write(healthy / "handoff.json", {"host": {"instance_id": INSTANCE}})
+            self.assertIsNone(source(private, active))
+            self.assertIsNone(source(private, None))
+
+    def test_timeout_stops_only_the_scope_that_owns_the_terraform_command(self):
+        from contextlib import nullcontext
+        from fleet_gate import Gate
+
+        gate = Gate.__new__(Gate)
+        gate.root = Path(".")
+        gate.guarded_env = nullcontext
+        gate.scoped_command = Mock(return_value=["systemd-run", "terraform"])
+        with (patch("fleet_gate.run", side_effect=subprocess.TimeoutExpired("terraform", 1800)),
+              patch("fleet_gate.subprocess.run") as systemctl):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                gate.run_terraform_command({"PPR_TF_LOCK_OWNER": "operation"}, "terraform", "apply", timeout=1800)
+            scope = gate.scoped_command.call_args.kwargs["scope"]
+            self.assertRegex(scope, r"^ppr-aws-[a-f0-9]{32}\.scope$")
+            self.assertEqual(systemctl.call_args.args[0], ["systemctl", "stop", scope])
 
     def test_sanitizes_provider_failures_for_the_customer(self):
         for diagnostic, category in (
@@ -96,6 +133,46 @@ class InterruptedLaunchTests(unittest.TestCase):
             write(operation.parent / "host-enrollment.json", {"operation_id": "earlier", "instance_id": INSTANCE})
             self.assertTrue(enrollment_may_have_started(operation, INSTANCE))
 
+    def test_inflight_load_balancing_requires_reservation_and_exact_live_tags(self):
+        gate = self.gate()
+        gate.config["deployment"]["region"] = "us-east-2"
+        arn = f"arn:aws:elasticloadbalancing:us-east-2:{ACCOUNT}:loadbalancer/app/demo-data/0102030405060708"
+        entry = {"ResourceARN": arn, "Tags": [
+            {"Key": key, "Value": value} for key, value in (TAGS | {"PaperplanesOperation": APPROVAL}).items()
+        ]}
+        reservation = {"approval_sha256": APPROVAL, "plan_sha256": PLAN,
+                       "requests": {"event": {"kind": "aws_lb", "status": "pending"}}}
+        transport = gate.aws_transport.return_value
+        transport.read_control.return_value = ({"infrastructure": reservation}, "etag")
+        gate.aws.return_value = subprocess.CompletedProcess([], 0, json.dumps({"ResourceTagMappingList": [entry]}), "")
+        self.assertEqual(infrastructure(gate, {}, APPROVAL, PLAN), ({arn: "aws_lb"}, set(), set()))
+        self.assertEqual(infrastructure(gate, {}, "c" * 64, PLAN), ({}, set(), set()))
+        entry["Tags"][0]["Value"] = "other"
+        gate.aws.return_value = subprocess.CompletedProcess([], 0, json.dumps({"ResourceTagMappingList": [entry]}), "")
+        with self.assertRaisesRegex(GuardDenied, arn):
+            infrastructure(gate, {}, APPROVAL, PLAN)
+
+    def test_gate_lock_proof_uses_the_open_description(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "gate.lock"
+            with path.open("w") as lock:
+                self.assertFalse(owns_gate_lock(path))
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                self.assertTrue(owns_gate_lock(path))
+
+    def test_same_boot_lock_requires_a_dead_scope_while_the_gate_holds_its_lock(self):
+        from interrupted_launch import scope_gone
+
+        unit = "ppr-aws-" + "a" * 32 + ".scope"
+        status = subprocess.CompletedProcess([], 1, "LoadState=not-found\nActiveState=inactive\nSubState=dead\n", "")
+        with (patch("interrupted_launch.owns_gate_lock", return_value=True),
+              patch("interrupted_launch.subprocess.run", return_value=status)):
+            self.assertTrue(scope_gone(unit, Path("gate.lock")))
+            status.stdout = "LoadState=loaded\nActiveState=active\nSubState=running\nControlGroup=/system.slice/" + unit
+            self.assertFalse(scope_gone(unit, Path("gate.lock")))
+        with patch("interrupted_launch.owns_gate_lock", return_value=False):
+            self.assertFalse(scope_gone(unit, Path("gate.lock")))
+
     def test_unlock_requires_exact_request_from_older_boot_and_matching_etag(self):
         gate = self.gate()
         path = f"{STATE['bucket']}/{STATE['key']}"
@@ -116,7 +193,9 @@ class InterruptedLaunchTests(unittest.TestCase):
                 (SECOND_BOOT, stamp + 3, 412, False),  # Another writer changed the lock.
                 (SECOND_BOOT, stamp + 3, 204, True),
             ):
-                with self.subTest(boot=boot, start=start, result=result), patch("interrupted_launch.boot_identity", return_value=(boot, start)):
+                with (self.subTest(boot=boot, start=start, result=result),
+                      patch("interrupted_launch.boot_identity", return_value=(boot, start)),
+                      patch("interrupted_launch.socket.gethostname", return_value="manager")):
                     if result is not None:
                         with patch("interrupted_launch.boot_identity", return_value=(FIRST_BOOT, stamp)), patch(
                                 "interrupted_launch.socket.gethostname", return_value="manager"):

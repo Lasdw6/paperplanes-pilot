@@ -1425,7 +1425,6 @@ class GateTests(unittest.TestCase):
             gate.config = {"passkeys": "/fake/trust", "stack_arn": "stack", "host_id": "fixture-host",
                            "deployment": {"region": "us-east-2"}, "account_id": "tenant", "pilot_id": str(uuid.uuid4())}
             gate.module_commit = "a" * 40
-            gate.current = {"phase": "recovery_required"}
             gate.pin_module, gate.emit, gate.hook = Mock(), Mock(), Mock()
             env = {"AWS_PROFILE": "test"}
             gate.environment = Mock(return_value=env)
@@ -1436,6 +1435,7 @@ class GateTests(unittest.TestCase):
             frame = json.loads(fixture.read_text().splitlines()[1])
             frame.update({"operation_id": operation_id, "revision_sha256": digest(revision), "pilot_id": gate.config["pilot_id"]})
             frame["command"]["revision_json"] = revision
+            gate.current = {**frame, "phase": "recovery_required"}
             prepare_path = Path(scratch) / f"{operation_id}.prepare.json"
             write(prepare_path, frame)
             residual = {"address": "aws_vpc.fleet", "id": "vpc-123"}
@@ -1502,6 +1502,20 @@ class GateTests(unittest.TestCase):
                 "instance_id": instance, "operation_id": operation_id, "manifest_sha256": digest(original),
             })
             self.assertEqual(receipt.read_bytes(), original_receipt)
+
+    def test_stale_teardown_retry_does_not_replace_new_launch(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            gate = Gate.__new__(Gate)
+            gate.private = Path(scratch)
+            previous = str(uuid.uuid4())
+            (gate.private / previous).mkdir()
+            gate.current = {"operation_id": str(uuid.uuid4()), "phase": "prepared"}
+            gate.complete_approved_teardown = Mock()
+            self.assertTrue(gate.step({"operation_id": previous, "command": {
+                "kind": "prepare", "action": "teardown", "recovery": True,
+            }}))
+            gate.complete_approved_teardown.assert_not_called()
+            self.assertEqual(gate.current["phase"], "prepared")
 
     def test_recovery_retries_revocation_after_terraform_finished_without_preparing_an_empty_plan(self):
         with tempfile.TemporaryDirectory() as scratch:

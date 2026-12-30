@@ -479,12 +479,12 @@ class Gate:
             return subprocess.run(self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region",
                                   self.config["deployment"]["region"], *args), env=scoped, capture_output=True, text=True, **options)
 
-    def scoped_command(self, *command):
+    def scoped_command(self, *command, scope=None):
         if not self.config.get("aws_transport"):
             return list(command)
         from aws_transport import isolated_command
 
-        return isolated_command(command)
+        return isolated_command(command, scope)
 
     def runner_identity(self, env):
         if self.config.get("aws_transport"):
@@ -517,30 +517,52 @@ class Gate:
             raise ValueError("IAM did not authorize the deployment-tagged EC2 dry run")
         return "Scoped runner roles and EC2 VPC creation authorization verified"
 
+    def run_terraform_command(self, env, *args, **options):
+        if getattr(self, "config", {}).get("aws_transport"):
+            from interrupted_launch import RECOVERY_TAG
+
+            # The guard owns this tag. Terraform must not plan to update it.
+            env = {**env, "TF_AWS_IGNORE_TAGS_KEYS": RECOVERY_TAG}
+        scope = f"ppr-aws-{uuid.uuid4().hex}.scope" if env.get("PPR_TF_LOCK_OWNER") else None
+        if scope:
+            env = {**env, "PPR_TF_LOCK_SCOPE": scope}
+        with self.guarded_env(env) as scoped:
+            command = self.scoped_command(*args, scope=scope) if scope else self.scoped_command(*args)
+            try:
+                return run(*command, cwd=self.root, env=scoped, **options)
+            except subprocess.TimeoutExpired:
+                if scope:
+                    # subprocess only kills the systemd-run client on timeout.
+                    try:
+                        subprocess.run(["systemctl", "stop", scope], timeout=30, check=False,
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+                raise
+
     def runtime(self, env, *args):
         output = {"stderr": subprocess.PIPE} if args[0] in {"apply-approved", "verify-empty"} else {}
         metal_apply = args[0] == "apply-approved" and self.config["deployment"]["virtualization"] == "metal"
         script = Path(__file__).with_name("provisioner_summary.py") if (
             self.config.get("aws_guard") and args[0] == "summary") else "../deployment.py"
-        with self.guarded_env(env) as scoped:
-            try:
-                return run(*self.scoped_command(self.config.get("python", "python3"), script, "--profile", env["AWS_PROFILE"], *map(str, args)),
-                           cwd=self.root, env=scoped, timeout=2700 if metal_apply else 1800, **output)
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-                if args[0] == "apply-approved":
-                    failure = "request_timeout" if isinstance(error, subprocess.TimeoutExpired) else terraform_apply_failure(error.stderr)
-                    identifier = self.current["operation_id"]
-                    if self.config.get("aws_transport"):
-                        try:
-                            write(self.private / identifier / "apply-failure.json", failure)
-                        except OSError:
-                            pass  # Preserve the original failure if its diagnostic cannot be saved.
-                    print(encoded({"operation_id": identifier, "terraform_failure": failure}), flush=True)
-                raise
+        try:
+            return self.run_terraform_command(env, self.config.get("python", "python3"), script,
+                                              "--profile", env["AWS_PROFILE"], *map(str, args),
+                                              timeout=2700 if metal_apply else 1800, **output)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+            if args[0] == "apply-approved":
+                failure = "request_timeout" if isinstance(error, subprocess.TimeoutExpired) else terraform_apply_failure(error.stderr)
+                identifier = self.current["operation_id"]
+                if self.config.get("aws_transport"):
+                    try:
+                        write(self.private / identifier / "apply-failure.json", failure)
+                    except OSError:
+                        pass  # Preserve the original failure if its diagnostic cannot be saved.
+                print(encoded({"operation_id": identifier, "terraform_failure": failure}), flush=True)
+            raise
 
     def terraform(self, env, *args):
-        with self.guarded_env(env) as scoped:
-            return run(*self.scoped_command("terraform", *args), cwd=self.root, env=scoped)
+        return self.run_terraform_command(env, "terraform", *args)
 
     def state_version(self, env):
         raw = self.terraform(env, "state", "pull").strip()
@@ -934,15 +956,60 @@ class Gate:
         finally:
             self.config = previous
 
-    def interrupted_launch(self):
-        if getattr(self, "config", {}).get("aws_transport"):
-            from interrupted_launch import source
+    def launch_ledger(self, env=None):
+        ledger, _ = self.aws_transport(env or {"AWS_PROFILE": "plan"}).read_control("launch")
+        return ledger
 
-            return source(self.private)
+    def latest_unfinished_apply(self):
+        from interrupted_launch import dispatch_record
+
+        checkpoint = self.base / "applying.json"
+        if checkpoint.exists():
+            operation = self.private / read(checkpoint)["operation_id"]
+            record = dispatch_record(operation)
+            if record and not ((operation / "apply-complete.json").exists() and (operation / "handoff.json").exists()):
+                return record
         return None
 
+    def interrupted_launch(self):
+        if not getattr(self, "config", {}).get("aws_transport"):
+            return None
+        from interrupted_launch import source
+
+        ledger = self.launch_ledger()
+        reservation = ledger["active"] or ledger.get("infrastructure")
+        return source(self.private, reservation) if reservation else self.latest_unfinished_apply()
+
+    def clear_terraform_lock(self, env):
+        if self.config.get("aws_transport"):
+            from interrupted_launch import clear_lock
+
+            clear_lock(self, env)
+
+    def verify_relaunch(self, env, *, version=(None, 0), review_only=False):
+        if not getattr(self, "config", {}).get("aws_transport"):
+            return
+        from aws_guard import GuardDenied
+
+        message = "The approved server may be running and incurring AWS charges. Review removal before launching again."
+        ledger = self.launch_ledger(env)
+        if ledger["active"]:
+            raise GuardDenied("recovery_identity", message)
+        if (version == (None, 0) and not self.latest_unfinished_apply()
+                and not ledger.get("infrastructure") and not ledger.get("approvals")):
+            return
+        raw = self.terraform(env, "state", "pull").strip()
+        if raw and any(row["mode"] == "managed" and row["instances"] for row in json.loads(raw)["resources"]):
+            if review_only:
+                return  # A settings review cannot dispatch a new launch against partial state.
+            raise GuardDenied("recovery_identity", message)
+        try:
+            self.verify_teardown_inventory(self.environment("teardown"), {"instance_id": None})
+        except INVENTORY_ERRORS as error:
+            raise GuardDenied("recovery_identity", message) from error
+
     def recovery_receipt(self, env, tfvars, version, source, original):
-        from interrupted_launch import attachments, discover, enrollment_may_have_started
+        from interrupted_launch import attachments, discover, enrollment_may_have_started, infrastructure
 
         launch, manifest, approval = source
         pinned = read(launch / "deployment.json")["deployment"]
@@ -958,19 +1025,32 @@ class Gate:
             receipt = {key: current[key] for key in ("account_id", "region", "name")}
             receipt.update(instance_id=None, lineage=lineage, serial=serial, ids={})
         tracked = receipt["instance_id"]
+        found, pending, known = infrastructure(self, env, approval, manifest["plan_sha256"])
+        saved_ids = {(kind, str(row["attributes"]["id"])) for resource in state["resources"]
+                     if (kind := resource["type"]) in {"aws_nat_gateway", "aws_lb", "aws_lb_target_group"}
+                     for row in resource["instances"]}
+        orphans = sorted((kind, identifier) for identifier, kind in found.items() if (kind, identifier) not in saved_ids)
         active, live = discover(self, env, approval, manifest["plan_sha256"])
         if original:
             recovery = original["interrupted_launch"]
             self.check_interrupted_instance(recovery, active, live)
             if tracked and (tracked != recovery["instance_id"] or recovery["orphan"]):
                 raise ValueError("Terraform's tracked instance changed after removal approval")
+            if any(list(item) not in recovery.get("infrastructure", []) for item in orphans):
+                raise ValueError("AWS infrastructure changed outside the original removal approval.")
         else:
             identifier = live["InstanceId"] if live else (active or {}).get("instance_id")
             if tracked and tracked != identifier:
                 raise ValueError("Terraform's tracked instance does not match the interrupted launch")
             recovery = {"operation_id": launch.name, "approval": approval, "plan": manifest["plan_sha256"],
                         "reservation": active, "instance_id": identifier, "orphan": bool(identifier and not tracked),
-                        "attachments": attachments(live), "drain_required": enrollment_may_have_started(launch, identifier)}
+                        "attachments": attachments(live), "infrastructure": orphans,
+                        "infrastructure_ids": sorted(known | {(kind, identifier) for identifier, kind in found.items()}),
+                        "unresolved_infrastructure": sorted(pending),
+                        "drain_required": bool(identifier and (
+                            not active or active.get("enrollment") != "unrequested"
+                            or active.get("instance_id") != identifier and (launch / "handoff.json").exists()
+                            or enrollment_may_have_started(launch, identifier)))}
         return {**receipt, "instance_id": recovery["instance_id"], "interrupted_launch": recovery}
 
     def check_interrupted_instance(self, recovery, active, live, *, released=False):
@@ -1015,7 +1095,6 @@ class Gate:
             if dispatched["action"] == "apply":
                 return True  # Only read-only reconciliation can resolve a dispatched apply.
         action = command["action"]
-        interrupted = self.interrupted_launch()
         if action not in {"apply", "teardown"}:
             raise ValueError("unknown fleet action")
         if action == "apply":
@@ -1029,10 +1108,6 @@ class Gate:
             if action != "apply" or recovery:
                 raise ValueError("settings require a fresh apply plan")
             return self.internet_plan(frame, operation, revision)
-        if action == "apply" and interrupted:
-            from aws_guard import GuardDenied
-
-            raise GuardDenied("recovery_identity", "The approved server may be running and incurring AWS charges. Remove it before launching again.")
         deployment = deployment_for(revision, self.config)
         if self.config.get("early_stack"):
             self.config = scoped(self.config, deployment["deployment"])
@@ -1059,14 +1134,13 @@ class Gate:
             backend = operation / "backend.hcl"
             backend.write_text(self.runtime(env, "backend", tfvars, "--verify-owner") +
                                ("\nuse_path_style = true\n" if self.config.get("aws_transport") else ""))
-            if (action == "teardown" and self.config.get("aws_transport")
-                    and (interrupted or recovery or any(operation.glob("terraform-lock-*.json")))):
-                from interrupted_launch import clear_lock
-
-                operations = [operation] + ([interrupted[0]] if interrupted else [])
-                clear_lock(self, env, operations)
+            self.clear_terraform_lock(env)
             self.init_backend(env, backend, tfvars, reuse=action == "apply")
             lineage, serial = self.state_version(env)
+            if action == "apply":
+                self.verify_relaunch(env, version=(lineage, serial),
+                                     review_only=revision.get("network", {}).get("egress") == "nat-with-sandbox-internet")
+            interrupted = self.interrupted_launch() if action == "teardown" else None
 
             plan_args = ["plan", "-input=false", "-lock-timeout=5m",
                          "-var-file=" + str(tfvars),
@@ -1075,6 +1149,11 @@ class Gate:
                 original = self.approved_teardown(operation) if recovery else None
                 plan_receipt = operation / "plan-receipt.json" if original else receipt
                 if interrupted:
+                    if lineage is None and not self.launch_ledger(env)["active"]:
+                        self.verify_relaunch(env)
+                        from aws_guard import GuardDenied
+
+                        raise GuardDenied("recovery_identity", "AWS inventory is empty. Prepare a new launch.")
                     prior_receipt = read(receipt) if original else None
                     reviewed_receipt = self.recovery_receipt(env, tfvars, (lineage, serial), interrupted, prior_receipt)
                     write(plan_receipt, reviewed_receipt)
@@ -1092,7 +1171,7 @@ class Gate:
                         self.hook("drain-check", receipt)
                     fence_acquired = True
                 plan_args.append("-destroy")
-            plan_env = {**env, "PPR_TF_LOCK_OWNER": operation.name} if action == "teardown" and self.config.get("aws_transport") else env
+            plan_env = {**env, "PPR_TF_LOCK_OWNER": operation.name} if self.config.get("aws_transport") else env
             self.terraform(plan_env, *plan_args)
             summary = json.loads(self.runtime(env, "summary", saved))
             targets = summary["delete_targets"]
@@ -1108,8 +1187,13 @@ class Gate:
                 if fence_acquired:
                     self.release_teardown_fence(operation)
                 return False
-            if (action == "apply" and targets) or (action == "teardown" and not targets and not launch_recovery):
-                raise ValueError("saved plan has unexpected deletes")
+            if action == "apply" and targets:
+                raise ValueError("saved apply plan has unexpected deletes")
+            if action == "teardown" and (not targets or lineage is None):
+                from aws_guard import GuardDenied
+
+                raise GuardDenied("recovery_identity", "Terraform did not find a reviewable removal plan. "
+                                  "Check the AWS inventory before requesting another launch.")
             cents = round(revision["estimates"]["selected"]["high"] * 100)
             market = deployment["deployment"]["purchase"].replace("-", "_")
             estimate = summary["monthly_base_estimate_usd"][market]
@@ -1165,7 +1249,8 @@ class Gate:
         recovery = read(plan_receipt).get("interrupted_launch")
         run_destroy = True
         if recovery:
-            from interrupted_launch import discover, enrollment_may_have_started, reviewed_targets
+            from interrupted_launch import RECOVERY_DELETE, discover, enrollment_may_have_started, infrastructure, reviewed_targets
+            from cleanup_inventory import resource_exists
             from aws_guard import GuardDenied
 
             exact = read(operation / "prepared.json")
@@ -1182,7 +1267,25 @@ class Gate:
                 raise ValueError("the recovery resources were not reviewed")
             original = read(operation / "original-teardown.json")
             write(operation / "interrupted-teardown-dispatched.json", digest(original))
+            found, _, _ = infrastructure(self, env, recovery["approval"], recovery["plan"])
+            if any([kind, identifier] not in recovery.get("infrastructure_ids", []) for identifier, kind in found.items()):
+                raise GuardDenied("recovery_identity", "AWS infrastructure changed after the removal review.")
             self.terminate_interrupted_instance(env, recovery, live)
+            if recovery.get("infrastructure"):
+                def call(*args):
+                    return json.loads(self.aws(env, *args, "--output", "json", timeout=45, check=True).stdout)
+
+                for kind, identifier in recovery["infrastructure"]:
+                    if found.get(identifier) != kind:
+                        if resource_exists(call, kind, identifier):
+                            raise GuardDenied("recovery_identity", f"Resource {identifier} no longer has its reviewed tags.")
+                        continue
+                    self.aws(env, *RECOVERY_DELETE[kind], identifier, timeout=45, check=True)
+                    deadline = time.monotonic() + 180
+                    while resource_exists(call, kind, identifier):
+                        if time.monotonic() >= deadline:
+                            raise GuardDenied("recovery_identity", f"AWS has not confirmed removal of {identifier}.")
+                        time.sleep(5)
             run_destroy = any(target not in supplemental for target in manifest["delete_targets"])
         if run_destroy:
             try:
@@ -1193,6 +1296,16 @@ class Gate:
                 )
             except subprocess.CalledProcessError:
                 if not self.finish_detached_address(env, plan_receipt, manifest):
+                    if recovery:
+                        # An out-of-state dependency can prevent Terraform from
+                        # ever reaching its own empty-inventory check.
+                        try:
+                            self.verify_teardown_inventory(env, receipt)
+                        except RemainingResources as finding:
+                            self.defer_completion(frame, operation, "verify-empty", finding, "verify_empty_inconclusive",
+                                                  teardown_finding(finding, False), self.newest_waiting_check(frame, operation))
+                        except INVENTORY_ERRORS:
+                            pass  # Preserve the original destroy failure.
                     raise
         if not self.complete_approved_teardown(frame, operation, env):
             # The destroy plan already ran. Only the completion path may retry.
@@ -1300,9 +1413,7 @@ class Gate:
                     raise ValueError("original teardown receipt did not match its approval")
             env = self.environment(action)
             if action == "teardown" and resuming and guarded:
-                from interrupted_launch import clear_lock
-
-                clear_lock(self, env, [operation])
+                self.clear_terraform_lock(env)
             if action == "apply":
                 with ThreadPoolExecutor(max_workers=1) as tasks:
                     preflight = tasks.submit(self.hook, "preflight", operation / "deployment.json")
@@ -1312,8 +1423,8 @@ class Gate:
                 state_version = self.state_version(env)
             if state_version != (manifest["state_lineage"], manifest["state_serial"]):
                 raise ValueError("state changed after the saved plan was prepared")
-            if action == "apply" and not resuming and self.interrupted_launch():
-                raise ValueError("an interrupted launch requires verified removal before applying")
+            if action == "apply":
+                self.verify_relaunch(env, version=state_version)
             if action == "apply" and self.config.get("bundled_module"):
                 env = self.approved_apply_environment(env, operation, exact)
             if action == "apply" and self.config.get("aws_guard"):
@@ -1526,19 +1637,24 @@ class Gate:
                 raise ValueError("CloudFormation could not verify the runtime hosted zone.")
             dns = {"hostname": hostname, "zones": [zone]} if zone else None
             recorded = set()
-            document = read(receipt)
+            document = receipt if isinstance(receipt, dict) else read(receipt)
             instance_id = document["instance_id"]
             recovery = document.get("interrupted_launch")
             if instance_id is not None:
                 recorded.add(("aws_instance", instance_id))
             if recovery:
                 recorded.update((kind, identifier) for kind, ids in recovery["attachments"].items() for identifier in ids)
+                recorded.update(tuple(row) for row in recovery.get("infrastructure", []))
+                recorded.update(tuple(row) for row in recovery.get("infrastructure_ids", []))
             prefix = state["key"].rsplit("/", 1)[0] + "/"
             incomplete = None
+            if recovery and recovery.get("unresolved_infrastructure"):
+                incomplete = "AWS did not confirm the outcome of these creation requests: " + listed(recovery["unresolved_infrastructure"])
             try:
                 versions = backend_versions(call, state["bucket"], account, prefix=prefix)
                 inspect_backend(call, state["bucket"], account, name, versions, recorded, early=bool(early),
-                                reviewed_launch=recovery["reservation"] if recovery else None)
+                                reviewed_launch=recovery["reservation"] if recovery else None,
+                                reviewed_infrastructure=recovery["approval"] if recovery else None)
             except INVENTORY_ERRORS as error:
                 incomplete = str(error) if type(error) is ValueError else "AWS backend versions could not be verified."
             attachments = assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,
@@ -1613,13 +1729,12 @@ class Gate:
         except (OSError, ValueError, subprocess.SubprocessError) as error:
             return inconclusive(error)
         if rechecking and self.config.get("aws_transport") and any(operation.glob("terraform-lock-*.json")):
-            from interrupted_launch import clear_lock
-
             try:
-                clear_lock(self, env, [operation])
+                self.clear_terraform_lock(env)
             except INVENTORY_ERRORS as error:
                 return inconclusive(error)
         if recovery:
+            from cleanup_inventory import resource_exists
             from interrupted_launch import discover
 
             try:
@@ -1635,6 +1750,13 @@ class Gate:
                 self.check_interrupted_instance(recovery, active, live, released=True)
                 if live:
                     return None  # The approved orphan termination can still be retried.
+                if recovery.get("infrastructure"):
+                    def call(*args):
+                        result = self.aws(env, *args, "--output", "json", timeout=45, check=True)
+                        return json.loads(result.stdout)
+
+                    if any(resource_exists(call, kind, identifier) for kind, identifier in recovery["infrastructure"]):
+                        return None  # A reviewed infrastructure deletion can still be retried.
             except INVENTORY_ERRORS as error:
                 return inconclusive(error)
         try:
@@ -1695,7 +1817,8 @@ class Gate:
                 if self.config.get("aws_transport"):
                     transport = self.aws_transport({"AWS_PROFILE": "teardown"})
                     if recovery:
-                        transport.release_reviewed_launch(recovery["reservation"])
+                        transport.release_launch(read(receipt)["instance_id"], reviewed=recovery["reservation"],
+                                                 infrastructure_approval=recovery["approval"])
                     else:
                         transport.release_launch(read(receipt)["instance_id"])
             except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
@@ -1858,14 +1981,11 @@ class Gate:
                            "failure": "saved_apply_unavailable"}), flush=True)
             return True
         if kind == "prepare":
-            interrupted_prepare = (command["action"] == "teardown" and operation.exists()
-                                   and not (operation / "dispatch.json").exists()
-                                   and prior and prior["phase"] == "recovery_required"
-                                   and prior["operation_id"] == frame["operation_id"]
-                                   and prior["revision_sha256"] == frame["revision_sha256"])
-            if not recovery_prepare and not interrupted_prepare and (operation.exists() or self.busy_for_prepare(prior, frame)):
+            if not recovery_prepare and (operation.exists() or self.busy_for_prepare(prior, frame)):
                 return True
-            if recovery_prepare and prior and prior["phase"] == "empty" and prior["operation_id"] == frame["operation_id"]:
+            if recovery_prepare and command["action"] == "teardown" and (
+                    not prior or prior["operation_id"] != frame["operation_id"] or prior["phase"] == "empty"):
+                # A queued retry must not replace a newer operation's progress.
                 return True
             if not operation.exists():
                 operation.mkdir(mode=0o700)
