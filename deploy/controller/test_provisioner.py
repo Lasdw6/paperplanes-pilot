@@ -3552,8 +3552,8 @@ except KeyboardInterrupt:
             else:
                 for required in ("runtime", "verify_teardown_inventory"):
                     self.assertTrue(any(isinstance(statement, ast.Try) and statement.lineno < line
-                        and isinstance(statement.body[0], (ast.Expr, ast.Assign)) and isinstance(statement.body[0].value, ast.Call)
-                        and name(statement.body[0].value.func) == required for statement in function.body))
+                        and any(isinstance(call, ast.Call) and name(call.func) == required for call in ast.walk(statement))
+                        for statement in function.body))
         for file, caller, required in (
             ("delete_provisioner.py", "check_inventory", "assert_inventory_empty"),
             ("fleet_gate.py", "verify_teardown_inventory", "assert_inventory_empty"),

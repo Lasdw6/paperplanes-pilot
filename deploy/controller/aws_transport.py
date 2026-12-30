@@ -286,7 +286,7 @@ def read_operation(service, method, url, headers, body):
 
 class GuardedTransport:
     def __init__(self, config, private, phase, caller, session, *, launch_approval=None,
-                 upstream=http_aws, credential_source=instance_credentials):
+                 upstream=http_aws, credential_source=instance_credentials, lock_owner=None):
         self.config = config
         self.guard = AwsGuard(config, private, caller)
         self.deployment = config["deployment"]
@@ -298,6 +298,7 @@ class GuardedTransport:
         self.credentials_by_tags = {}
         self.lock = threading.Lock()
         self.launch_approval = launch_approval
+        self.lock_owner = lock_owner
         self.ssm_session = None
         self.ssm_commands = {}
 
@@ -344,6 +345,14 @@ class GuardedTransport:
             raise GuardDenied("host_count", "The verified teardown does not match the recorded launch.")
         ledger["active"] = None
         self.write_control("launch", ledger, etag)
+
+    def release_reviewed_launch(self, reviewed):
+        ledger, etag = self.read_control("launch")
+        if ledger["active"] is not None:
+            if ledger["active"] != reviewed:
+                raise GuardDenied("host_count", "The verified teardown does not match the reviewed launch reservation.")
+            ledger["active"] = None
+            self.write_control("launch", ledger, etag)
 
     def query(self, service, operation, version, **parameters):
         body = urlencode({"Action": operation, "Version": version, **parameters}).encode()
@@ -908,6 +917,12 @@ class GuardedTransport:
             target_id = "arn:aws:s3:::" + parameters["bucket"]
             key = parameters["key"]
             ids.append(target_id + "/" + key if key else target_id)
+            if self.lock_owner and operation == "PutObject" and key.endswith(".tflock"):
+                from interrupted_launch import record_lock
+
+                def before_dispatch(_event):
+                    record_lock(self.guard.private, self.lock_owner, self.phase,
+                                parameters["bucket"] + "/" + key.removesuffix(".tflock"), body)
         elif service == "cloudformation":
             ids.append(parameters["StackName"])
         elif service == "ssm" and operation == "GetParameter":
@@ -1022,7 +1037,8 @@ def guarded_environment(config, private, env, caller, transport=None):
     phase = env["AWS_PROFILE"]
     session = env.get("PPR_AWS_SESSION", "ppr-controller")
     transport = transport or GuardedTransport(config, private, phase, caller, session,
-                                               launch_approval=env.get("PPR_AWS_LAUNCH_APPROVAL"))
+                                               launch_approval=env.get("PPR_AWS_LAUNCH_APPROVAL"),
+                                               lock_owner=env.get("PPR_TF_LOCK_OWNER"))
     with tempfile.TemporaryDirectory(dir=private) as directory, contextlib.ExitStack() as servers:
         credentials = Path(directory) / "credentials"
         local_user = "PPRLOCAL" + secrets.token_hex(20)
@@ -1040,6 +1056,7 @@ def guarded_environment(config, private, env, caller, transport=None):
                   "AWS_ENDPOINT_URL": "http://127.0.0.1:1",
                   "TF_CLI_CONFIG_FILE": str(private / "terraform.rc")}
         scoped.pop("PPR_AWS_LAUNCH_APPROVAL", None)
+        scoped.pop("PPR_TF_LOCK_OWNER", None)
         for service, aliases in AWS_ENDPOINTS.items():
             server = servers.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), handler_for(transport, service, local_user)))
             worker = threading.Thread(target=lambda listener=server: listener.serve_forever(poll_interval=0.05), daemon=True)

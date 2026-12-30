@@ -553,7 +553,8 @@ def read_backend_version(path, key, state_key, records, identities):
     return document
 
 
-def inspect_backend(call, bucket, account, name, page, identities, *, read_session=None, early=False):
+def inspect_backend(call, bucket, account, name, page, identities, *, read_session=None, early=False,
+                    reviewed_launch=None):
     state_key, records = backend_keys(name, early=early)
     lock_key = state_key + ".tflock"
     evidence_keys = {state_key} | records.keys()
@@ -598,7 +599,8 @@ def inspect_backend(call, bucket, account, name, page, identities, *, read_sessi
         if key not in current:
             continue
         document = current[key]
-        if record == "launch" and document["active"] is not None and not document["active"].get("instance_id"):
+        if (record == "launch" and document["active"] is not None and not document["active"].get("instance_id")
+                and document["active"] != reviewed_launch):
             errors.append("The controller has an unresolved EC2 launch reservation.")
         if record == "certificate" and "requesting" in document:
             errors.append("The controller has an unresolved ACM certificate request.")

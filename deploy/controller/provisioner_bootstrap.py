@@ -52,7 +52,7 @@ def write_json(path, value):
 
 def install_controller_files(bundle):
     private_directory(LIB, 0o755)
-    for name in ("aws_guard.py", "aws_transport.py", "bootstrap.py", "cleanup_inventory.py", "early_stack.py",
+    for name in ("aws_guard.py", "aws_transport.py", "bootstrap.py", "cleanup_inventory.py", "interrupted_launch.py", "early_stack.py",
                  "fleet_gate.py", "fleet_diagnostics.py",
                  "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py",
                  "ssm_transport.py", "managed_dns.py", "guided_backup.py", "backup_cleanup.py", "backup_cleanup_review.py"):

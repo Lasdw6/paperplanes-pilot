@@ -713,15 +713,37 @@ def checks(config, host_config, candidate=None, *, deadline=None):
             detail = f"{last['action']}: {last['message']}" if last.get("action") else last["message"]
             readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": detail,
                               "remediation": "Review the stack limits and the customer CloudWatch audit log."})
-    if (early and candidate is None and gate.current
-            and gate.current.get("phase") in {"quarantined", "recovery_required"}):
-        operation = STATE / "private" / gate.current["operation_id"]
-        prepared = operation / "prepared.json"
-        if ((operation / "dispatch.json").exists() and not (operation / "apply-complete.json").exists()
-                and prepared.is_file() and json.loads(read(prepared)).get("action") == "apply"):
-            readiness.append({"id": "runtime_launch", "ok": False,
-                              "detail": "AWS did not finish launching the approved server.",
-                              "remediation": "Check what AWS created before retrying. The manager keeps the approved size and settings."})
+    if (candidate is None and config.get("aws_transport") and gate.current
+            and gate.current.get("phase") in {"quarantined", "recovery_required", "preparing",
+                                              "prepared", "waiting_for_confirmation", "destroying"}):
+        try:
+            interrupted = gate.interrupted_launch()
+        except (OSError, ValueError, TypeError, KeyError):
+            # An unreadable record or conflicting dispatch also needs review.
+            interrupted = True
+        if interrupted:
+            detail = "The approved server may be running and incurring AWS charges."
+            if interrupted is not True:
+                saved = interrupted[0] / "apply-failure.json"
+                try:
+                    failure = read(saved)
+                except (OSError, ValueError):
+                    failure = None
+                reason = {
+                    "request_timeout": "An AWS request timed out during launch.",
+                    "connection_error": "An AWS connection failed during launch.",
+                    "provider_unavailable": "The Terraform provider stopped responding during launch.",
+                    "quota": "An AWS quota blocked the launch.",
+                    "capacity": "AWS did not have the requested server capacity.",
+                    "permissions": "An AWS permission blocked the launch.",
+                    "apply_failed": "Terraform stopped before it finished the launch.",
+                }.get(failure) if isinstance(failure, str) else None
+                if reason:
+                    detail = f"{reason} {detail}"
+                elif (interrupted[0] / "apply-complete.json").exists():
+                    detail = "The manager could not verify the server after Terraform finished. " + detail
+            readiness.append({"id": "runtime_launch", "ok": False, "detail": detail,
+                              "remediation": "Review and approve removal to verify no resources remain."})
     if candidate is None and gate.current and gate.current.get("phase") == "recovery_required":
         retry = STATE / "private" / gate.current["operation_id"] / "verify-empty-retry.json"
         try:

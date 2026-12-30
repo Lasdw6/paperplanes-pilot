@@ -61,7 +61,7 @@ ELB_READS = ["DescribeCapacityReservation", "DescribeListeners", "DescribeListen
              "DescribeLoadBalancerAttributes", "DescribeRules", "DescribeSSLPolicies", "DescribeTags",
              "DescribeTargetGroups", "DescribeTargetGroupAttributes", "DescribeTargetHealth"]
 FILES = (
-    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_enrollment.py", "provisioner_terraform.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py", "guided_backup.py",
+    "bootstrap.py", "provisioner_bootstrap.py", "provisioner_enrollment.py", "provisioner_terraform.py", "provisioner_artifact.py", "aws_guard.py", "aws_transport.py", "cleanup_inventory.py", "interrupted_launch.py", "guided_backup.py",
     "early_stack.py", "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
     "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",

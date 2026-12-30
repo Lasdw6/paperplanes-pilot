@@ -518,6 +518,7 @@ class Host:
             write(bootstrap_path, bootstrap_material)
         key = bootstrap_material['host_key']
         if not enrollment_path.exists():
+            enrollment_stage = operation_dir / 'enrollment-stage.json'
             status = self.console_request('enrollment-status', context)
             enrollment = status.get('enrollment')
             if enrollment is None:
@@ -525,10 +526,15 @@ class Host:
                 binding = {'account_id': self.gate['account_id'], 'attempt_id': self.gate['pilot_id'],
                            'operation_id': context['operation_id'], 'manifest_sha256': context['manifest_sha256'], 'nonce': nonce}
                 attestation = self.retry(lambda: self.remote(instance_id, 'enrollment-attestation', key, binding))
+                if enrollment_stage.exists():
+                    # Persist before the request can issue credentials for this host.
+                    write(enrollment_stage, 'requested')
                 enrollment = self.console_request(
                     'enroll', context, authority_key=attestation['authority_public_key'],
                     csr_pem=bootstrap_material['csr'], enrollment_nonce=nonce,
                     host_enrollment_attestation=attestation, enrollment_sha256=digest(trust))
+            elif enrollment_stage.exists():
+                write(enrollment_stage, 'requested')
             write(enrollment_path, enrollment)
         if not progress.get('enrollment'):
             write(self.cache, {field: context[field] for field in ('operation_id', 'manifest_sha256', 'instance_id')} | {'host_key': key})
