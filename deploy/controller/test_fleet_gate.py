@@ -9,7 +9,7 @@ import os
 import shutil
 import subprocess
 import tempfile
-from threading import Thread
+from threading import Barrier, Thread
 import unittest
 from urllib.error import HTTPError
 from unittest.mock import Mock, call, patch
@@ -61,7 +61,7 @@ class GateTests(unittest.TestCase):
                 "state": {"bucket": bucket, "key": f"installations/{name}/terraform.tfstate"},
             },
         }
-        gate.guarded_env = nullcontext
+        gate.guarded_env = Mock(side_effect=lambda env, **_options: nullcontext(env))
         gate.scoped_command = Mock(return_value=["unused"])
         stack = {
             "StackId": stack_arn, "StackStatus": "DELETE_FAILED",
@@ -92,15 +92,27 @@ class GateTests(unittest.TestCase):
                                      "PhysicalResourceId": policy_arn, "ResourceStatus": boundary_status}
                 with (patch("fleet_gate.run", return_value=json.dumps({"Stacks": [stack]})),
                       patch("fleet_gate.stack_resources", return_value=[*resources, boundary_resource]),
-                      patch("fleet_gate.backend_versions", return_value={}),
+                      patch("fleet_gate.backend_versions", return_value={}) as versions,
                       patch("fleet_gate.inspect_backend"),
                       patch("fleet_gate.assert_inventory_empty", return_value=set()) as verify):
                     env, receipt = {"AWS_PROFILE": "teardown"}, {"instance_id": None}
                     if allowed:
                         with self.assertRaisesRegex(ValueError, "verify the inventory scope"):
                             gate.verify_teardown_inventory(env, receipt, for_removal=False)
+
+                        def live_inventory(*_args, defer, **_options):
+                            versions.assert_called_once()
+                            running = Barrier(3)
+                            jobs = [defer(running.wait, 3) for _ in range(3)]
+                            for result in jobs:
+                                result()
+                            return set()
+
+                        verify.side_effect = live_inventory
                         self.assertEqual(gate.verify_teardown_inventory(env, receipt), set())
                         verify.assert_called_once()
+                        gate.guarded_env.assert_called_with(env, inventory=True)
+                        self.assertEqual(versions.call_count, 2)
                     else:
                         with self.assertRaisesRegex(ValueError, "verify the inventory scope"):
                             gate.verify_teardown_inventory(env, receipt)
@@ -821,6 +833,48 @@ class GateTests(unittest.TestCase):
                 gate.process_inbox(request)
                 self.assertFalse(pending.exists())
                 self.assertFalse(request.exists())
+
+    def test_new_durable_check_replays_a_completed_removal_only_with_its_saved_proof(self):
+        for evidence in ("matching", "changed receipt", "unfinished check"):
+            with self.subTest(evidence=evidence), tempfile.TemporaryDirectory() as scratch:
+                base = Path(scratch)
+                for directory in ("private", "inbox"):
+                    (base / directory).mkdir()
+                config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40,
+                          "host_id": "fixture-host"}
+                gate = Gate(config, base, verify_paths=False)
+                operation_id, check_id = str(uuid.uuid4()), str(uuid.uuid4())
+                frame = {"type": "fleet.operation.request", "account_id": config["account_id"], "pilot_id": config["pilot_id"],
+                         "operation_id": operation_id, "revision_sha256": "b" * 64}
+                operation = gate.private / operation_id
+                operation.mkdir()
+                receipt = operation / "receipt.json"
+                write(receipt, {"instance_id": None})
+                write(operation / "original-teardown.json", encoded({
+                    "operation_id": operation_id, "revision_sha256": frame["revision_sha256"], "action": "teardown",
+                    "receipt_sha256": digest(receipt.read_bytes()),
+                }))
+                gate.emit(frame, "empty", inventory_verified=True)
+                if evidence == "changed receipt":
+                    write(receipt, {"instance_id": "i-unexpected"})
+                elif evidence == "unfinished check":
+                    write(operation / "verify-empty-retry.json", {"after": 100})
+                gate = Gate(config, base, verify_paths=False)
+                gate.complete_approved_teardown = Mock(return_value=False)
+                request = gate.inbox / f"{operation_id}.reconcile-{check_id}.json"
+                write(request, {**frame, "command": {"kind": "reconcile", "check_id": check_id, "durable_result": True}})
+                gate.process_inbox(request)
+                if evidence == "matching":
+                    gate.complete_approved_teardown.assert_not_called()
+                    self.assertFalse(request.exists())
+                    pending = gate.results / f"{check_id}.json"
+                    result = read(pending)
+                    self.assertEqual((result["sequence"], result["phase"], result["check_id"]), (2, "empty", check_id))
+                    self.assertEqual(read(pending.with_suffix(".snapshot")), result)
+                else:
+                    gate.complete_approved_teardown.assert_called_once()
+                    self.assertTrue(request.exists())
+                    self.assertFalse((gate.results / f"{check_id}.json").exists())
 
     def test_unsnapshotted_empty_result_is_rechecked_on_restart_and_before_replay(self):
         for boundary in ("restart", "unreadable snapshot", "inbox replay"):

@@ -29,6 +29,7 @@ from fleet_gate import read, strict_object, write
 
 
 MAX_BODY = 32 * 1024 * 1024
+INVENTORY_READ_TIMEOUT = 8
 AWS_ENDPOINTS = {
     "cloudformation": ("CLOUDFORMATION",), "ec2": ("EC2",), "s3": ("S3",), "sts": ("STS",), "iam": ("IAM",), "acm": ("ACM",),
     "elasticloadbalancing": ("ELASTIC_LOAD_BALANCING", "ELASTIC_LOAD_BALANCING_V2"),
@@ -292,9 +293,14 @@ VPC_BLOCKED = (b"<Response><Errors><Error><Code>PaperplanesVpcStillInUse</Code><
                b"that this removal does not track.</Message></Error></Errors></Response>")
 
 
+class InventoryTransportError(OSError):
+    """An inventory read failed before AWS delivered a response."""
+
+
 class GuardedTransport:
     def __init__(self, config, private, phase, caller, session, *, launch_approval=None,
-                 upstream=http_aws, credential_source=instance_credentials, lock_owner=None, lock_scope=None):
+                 upstream=http_aws, credential_source=instance_credentials, lock_owner=None, lock_scope=None,
+                 inventory_reads=False):
         self.config = config
         self.guard = AwsGuard(config, private, caller)
         self.deployment = config["deployment"]
@@ -308,6 +314,7 @@ class GuardedTransport:
         self.launch_approval = launch_approval
         self.lock_owner = lock_owner
         self.lock_scope = lock_scope
+        self.inventory_reads = inventory_reads
         self.vpc_blocked_since = None
         self.ssm_session = None
         self.ssm_commands = {}
@@ -424,6 +431,25 @@ class GuardedTransport:
                 *, mutation=None, before_dispatch=None):
         if mutation is None:
             mutation = not READ_ACTION.match(operation)
+        retry_read = self.inventory_reads and not mutation and READ_ACTION.match(operation)
+        args = service, operation, credentials, method, target, headers, body, resources, include_returned
+        if not retry_read:
+            return self.forward_once(*args, mutation=mutation, before_dispatch=before_dispatch)
+        parent_deadline = request_deadline.get()
+        for attempt in range(2):
+            deadline = time.monotonic() + INVENTORY_READ_TIMEOUT
+            token = request_deadline.set(min(deadline, parent_deadline) if parent_deadline is not None else deadline)
+            try:
+                remaining_request_time()
+                return self.forward_once(*args, mutation=False, before_dispatch=before_dispatch, inventory_read=True)
+            except InventoryTransportError:
+                if attempt:
+                    raise
+            finally:
+                request_deadline.reset(token)
+
+    def forward_once(self, service, operation, credentials, method, target, headers, body, resources, include_returned,
+                     *, mutation, before_dispatch, inventory_read=False):
         with self.guard.track(f"{service}:{operation}", resources, mutation=mutation) as event:
             if before_dispatch:
                 try:
@@ -434,8 +460,10 @@ class GuardedTransport:
                     raise
             try:
                 response = self.upstream(service, self.region, credentials, method, target, headers, body)
-            except (OSError, HTTPException):
+            except (OSError, HTTPException) as error:
                 self.guard.finish(event, None, "transport_error")
+                if inventory_read:
+                    raise InventoryTransportError(str(error)) from error
                 raise
             status, response_headers, response_body = response
             request_id = next((value for key, value in response_headers.items() if key in RESPONSE_ID
@@ -1016,7 +1044,11 @@ def handler_for(transport, service, local_user):
             return
 
         def exchange(self):
-            token = request_deadline.set(deadline)
+            limit = deadline
+            if transport.inventory_reads:
+                inventory_limit = time.monotonic() + 2 * INVENTORY_READ_TIMEOUT + 4
+                limit = min(limit, inventory_limit) if limit is not None else inventory_limit
+            token = request_deadline.set(limit)
             try:
                 self.exchange_request()
             finally:
@@ -1055,13 +1087,13 @@ def handler_for(transport, service, local_user):
 
 
 @contextlib.contextmanager
-def guarded_environment(config, private, env, caller, transport=None):
+def guarded_environment(config, private, env, caller, transport=None, *, inventory_reads=False):
     phase = env["AWS_PROFILE"]
     session = env.get("PPR_AWS_SESSION", "ppr-controller")
     transport = transport or GuardedTransport(config, private, phase, caller, session,
                                                launch_approval=env.get("PPR_AWS_LAUNCH_APPROVAL"),
                                                lock_owner=env.get("PPR_TF_LOCK_OWNER"),
-                                               lock_scope=env.get("PPR_TF_LOCK_SCOPE"))
+                                               lock_scope=env.get("PPR_TF_LOCK_SCOPE"), inventory_reads=inventory_reads)
     with tempfile.TemporaryDirectory(dir=private) as directory, contextlib.ExitStack() as servers:
         credentials = Path(directory) / "credentials"
         local_user = "PPRLOCAL" + secrets.token_hex(20)

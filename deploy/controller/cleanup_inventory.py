@@ -1,5 +1,6 @@
 """Read live AWS inventory for guided fleet cleanup."""
-from contextlib import nullcontext
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from functools import partial
 from hashlib import sha256
 from ipaddress import IPv4Network
@@ -8,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+from threading import Event, Lock
 
 
 INVENTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
@@ -19,6 +21,38 @@ RETAINED_STACK_RESOURCES = {
     "ControllerAuditLog": "AWS::Logs::LogGroup", "ControllerAuditStream": "AWS::Logs::LogStream",
     "SandboxBackupBucket": "AWS::S3::Bucket", "SandboxBackupBucketPolicy": "AWS::S3::BucketPolicy",
 }
+
+
+@contextmanager
+def inventory_reads(call, *, max_workers=8, share=True):
+    """Schedule independent inventory reads and join their workers before leaving the pass."""
+    cancel = Event()
+    lock = Lock()
+    results = {}
+    pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="cleanup-inventory")
+
+    def read(*command):
+        if cancel.is_set():
+            raise InterruptedError("AWS inventory read interrupted.")
+        if not share:
+            return call(*command, cancel=cancel)
+        with lock:
+            result = results.get(command)
+            first = result is None
+            if first:
+                result = results[command] = Future()
+        if first:
+            try:
+                result.set_result(call(*command, cancel=cancel))
+            except BaseException as error:
+                result.set_exception(error)
+        return result.result()
+
+    try:
+        yield read, lambda operation, *args: pool.submit(operation, *args).result
+    finally:
+        cancel.set()
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 # EC2 filters by ID return an empty list once the resource is absent. Some

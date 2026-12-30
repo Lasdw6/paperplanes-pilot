@@ -3535,7 +3535,7 @@ except KeyboardInterrupt:
                     gate.runtime, gate.hook, gate.emit = Mock(return_value="{}"), Mock(), Mock()
                     gate.runtime_with_fence_renew, gate.aws_transport = Mock(), Mock()
                     gate.environment = Mock(return_value=env)
-                    gate.guarded_env = nullcontext
+                    gate.guarded_env = lambda env, **_options: nullcontext(env)
                     gate.scoped_command = lambda *args: args
                     operation_id = str(uuid4())
                     operation = Path(scratch) / operation_id
@@ -3621,7 +3621,7 @@ except KeyboardInterrupt:
                     "endpoint": {"mode": "public", "hostname": fixture.hostname, "public_zone_id": "ZFIXTURE"},
                 }}
                 gate.current = None
-                gate.guarded_env = nullcontext
+                gate.guarded_env = lambda env, **_options: nullcontext(env)
                 gate.scoped_command = lambda *args: args
                 gate.hook, gate.emit = Mock(), Mock()
                 gate.runtime = Mock(side_effect=subprocess.CalledProcessError(

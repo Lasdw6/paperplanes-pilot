@@ -5,6 +5,7 @@ import configparser
 from contextlib import nullcontext
 import errno
 import fcntl
+from functools import partial
 import hashlib
 import json
 import os
@@ -21,7 +22,7 @@ import time
 import uuid
 
 from cleanup_inventory import (
-    INVENTORY_ERRORS, STACK_READY, RemainingResources, assert_inventory_empty, backend_versions, inspect_backend,
+    INVENTORY_ERRORS, STACK_READY, RemainingResources, assert_inventory_empty, backend_versions, inspect_backend, inventory_reads,
     only_failed_stack_resource, resource_ids, stack_resources,
 )
 
@@ -446,15 +447,20 @@ class Gate:
         self.remember_verified_apply(progress)
         if prior and prior["operation_id"] != frame["operation_id"] and (self.private / prior["operation_id"]).is_dir():
             write(self.private / prior["operation_id"] / "superseded.json", frame["operation_id"])
-        self.save_progress(progress)
         if pending and phase == "empty":
-            # Preserve per-check proof even when a later check advances progress.
-            write(pending.with_suffix(".snapshot"), progress, mode=0o640, group=self.group)
-            write(pending, progress, mode=0o640, group=self.group)
+            self.publish_empty_result(pending, progress)
+        else:
+            self.save_progress(progress)
         if phase in {"prepared", "applying", "verifying", "verified", "quarantined", "recovery_required"}:
             milestone = "failed" if phase in {"quarantined", "recovery_required"} else phase
             self.onboarding_time(frame, milestone)
         print(encoded({"operation_id": progress["operation_id"], "phase": phase, "time_ms": int(time.time() * 1000)}), flush=True)
+
+    def publish_empty_result(self, pending, progress):
+        self.save_progress(progress)
+        # Preserve per-check proof even when a later check advances progress.
+        write(pending.with_suffix(".snapshot"), progress, mode=0o640, group=self.group)
+        write(pending, progress, mode=0o640, group=self.group)
 
     def environment(self, phase):
         role = self.config["authority"][phase]
@@ -495,7 +501,7 @@ class Gate:
             raise ValueError("apply credentials did not use the approved manifest session")
         return bound
 
-    def guarded_env(self, env):
+    def guarded_env(self, env, *, inventory=False):
         if not self.config.get("aws_transport"):
             if self.config.get("aws_guard"):
                 from aws_guard import GuardDenied
@@ -504,7 +510,7 @@ class Gate:
             return nullcontext(env)
         from aws_transport import guarded_environment
 
-        return guarded_environment(self.config, self.private, env, self.aws_caller())
+        return guarded_environment(self.config, self.private, env, self.aws_caller(), inventory_reads=inventory)
 
     def aws_caller(self):
         return self.caller or (self.current["operation_id"] if self.current else "controller")
@@ -1702,11 +1708,11 @@ class Gate:
         stack_arn = self.config["stack_arn"]
         account, region, name = (deployment[key] for key in ("account_id", "region", "name"))
         endpoint, state = deployment["endpoint"], deployment["state"]
-        with self.guarded_env(env) as scoped:
-            def call(*args):
+        with self.guarded_env(env, inventory=True) as scoped:
+            def call(*args, cancel=None):
                 command = self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", region,
                                               "--output", "json", *args)
-                response = json.loads(run(*command, env=scoped, timeout=45, stderr=subprocess.PIPE))
+                response = json.loads(run(*command, env=scoped, timeout=25, stderr=subprocess.PIPE))
                 if not isinstance(response, dict):
                     raise ValueError("AWS returned an invalid inventory response.")
                 return response
@@ -1779,13 +1785,15 @@ class Gate:
             incomplete = None
             try:
                 versions = backend_versions(call, state["bucket"], account, prefix=prefix)
-                inspect_backend(call, state["bucket"], account, name, versions, recorded, early=bool(early),
+                read_versions = partial(inventory_reads, call, max_workers=3)
+                inspect_backend(call, state["bucket"], account, name, versions, recorded, read_session=read_versions, early=bool(early),
                                 reviewed_launch=recovery["reservation"] if recovery else None)
             except INVENTORY_ERRORS as error:
                 incomplete = str(error) if type(error) is ValueError else "AWS backend versions could not be verified."
-            attachments = assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,
-                                                 stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete,
-                                                 same_range_blocks=False)
+            with inventory_reads(call, max_workers=3, share=False) as (read_live, defer):
+                attachments = assert_inventory_empty(read_live, name, hostname, cidr, tracked, recorded, dns,
+                                                     stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete,
+                                                     same_range_blocks=False, defer=defer)
             if backend_versions(call, state["bucket"], account, prefix=prefix) != versions:
                 raise ValueError("The S3 backend changed during live fleet inventory.")
             return attachments
@@ -2137,6 +2145,13 @@ class Gate:
                         if result["phase"] != "empty" or self.empty_result_snapshotted(pending, result):
                             return True
                         pending.unlink(missing_ok=True)
+                    elif self.saved_removal_matches(prior, operation):
+                        # The matching empty progress is durable and came from a
+                        # completed teardown. Launch and AWS cleanup still check live inventory.
+                        self.publish_empty_result(pending, {
+                            **prior, "sequence": prior["sequence"] + 1, "check_id": check,
+                        })
+                        return True
                 if not durable_result and done.exists():
                     return True
                 if prior["phase"] == "empty":
@@ -2182,6 +2197,17 @@ class Gate:
                 self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required",
                           reason=error.code if isinstance(error, HostOperationsSetupError) else None)
         return True
+
+    def saved_removal_matches(self, progress, operation):
+        if (progress["phase"] != "empty" or not (operation / "original-teardown.json").is_file()
+                or any((operation / name).exists() for name in ("verify-empty-retry.json", "teardown-complete-retry.json"))):
+            return False
+        try:
+            original = self.approved_teardown(operation)
+            return original is not None and original["action"] == "teardown" and all(
+                original[key] == progress[key] for key in ("operation_id", "revision_sha256"))
+        except INVENTORY_ERRORS:
+            return False
 
     def validate_acknowledgment(self, path, frame):
         if (not isinstance(frame, dict) or not isinstance(frame.get("check_id"), str)

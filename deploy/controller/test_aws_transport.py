@@ -42,6 +42,43 @@ class GuardedTransportTests(unittest.TestCase):
         self.transport.guard.audit = Mock()
         self.transport.guard.deliver = Mock()
 
+    def test_manager_inventory_retries_only_an_upstream_transport_failure_once(self):
+        self.transport.inventory_reads = True
+        self.transport.deployment["name"] = "test"
+        self.transport.config["aws_transport"]["apply"].append("iam:GetInstanceProfile")
+        answer = (404, {"content-type": "text/xml"}, b"<Error><Code>NoSuchEntity</Code></Error>")
+        denied = (403, {"content-type": "text/xml"}, b"<Error><Code>AccessDenied</Code></Error>")
+        unexpected = (200, {"content-type": "text/xml"}, b"<Unrecognized/>")
+        request = urlencode({"Action": "GetInstanceProfile", "InstanceProfileName": "test-runtime"}).encode()
+        for label, replies, expected in (
+                ("retry", [TimeoutError("read timed out"), answer], answer),
+                ("exhausted", [TimeoutError("read timed out"), ConnectionResetError("connection reset")], None),
+                ("denied", [denied], denied), ("unexpected", [unexpected], unexpected)):
+            with self.subTest(label=label):
+                deadlines = []
+                replies = iter(replies)
+
+                def reply(*args):
+                    deadlines.append(request_deadline.get() - time.monotonic())
+                    item = next(replies)
+                    if isinstance(item, Exception):
+                        raise item
+                    return item
+
+                self.upstream.side_effect = reply
+                self.transport.guard.finish = Mock(wraps=self.transport.guard.finish) if label == "retry" else Mock()
+                if expected is None:
+                    with self.assertRaisesRegex(OSError, "connection reset"):
+                        self.transport.dispatch("iam", "POST", "/", {"content-type": "application/x-www-form-urlencoded"}, request)
+                else:
+                    self.assertEqual(self.transport.dispatch(
+                        "iam", "POST", "/", {"content-type": "application/x-www-form-urlencoded"}, request), expected)
+                self.assertEqual(len(deadlines), 2 if label in {"retry", "exhausted"} else 1)
+                self.assertTrue(all(0 < seconds <= 8 for seconds in deadlines))
+                self.assertEqual([item.args[-1] for item in self.transport.guard.finish.call_args_list],
+                                 {"retry": ["transport_error", "error"], "exhausted": ["transport_error"] * 2,
+                                  "denied": ["error"], "unexpected": ["response"]}[label])
+
     def test_pinned_gateway_and_inline_policy_provider_calls(self):
         from render_provisioner import role_policies, template, transport_operations
         from test_provisioner import PINS, policy_fixture
