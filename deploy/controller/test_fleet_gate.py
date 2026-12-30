@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from functools import partial
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,6 +26,61 @@ from provisioner_terraform import TF_SHA256, TF_URL
 
 
 class GateTests(unittest.TestCase):
+    def test_teardown_can_verify_inventory_after_the_runtime_boundary_blocks_stack_deletion(self):
+        account = "123456789012"
+        stack_arn = f"arn:aws:cloudformation:us-east-2:{account}:stack/ppr-example/fixture"
+        name, bucket, hostname, cidr = "ppr-example", "example-state", "runtime.example.test", "10.40.0.0/16"
+        boundary = f"arn:aws:iam::{account}:policy/{name}-runtime-boundary"
+        gate = Gate.__new__(Gate)
+        gate.config = {
+            "stack_arn": stack_arn, "deployment": {
+                "account_id": account, "region": "us-east-2", "name": name, "vpc_cidr": cidr,
+                "runtime_permissions_boundary_arn": boundary,
+                "endpoint": {"mode": "private", "hostname": hostname},
+                "state": {"bucket": bucket, "key": f"installations/{name}/terraform.tfstate"},
+            },
+        }
+        gate.guarded_env = nullcontext
+        gate.scoped_command = Mock(return_value=["unused"])
+        stack = {
+            "StackId": stack_arn, "StackStatus": "DELETE_FAILED",
+            "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in {
+                "RuntimeHostname": hostname, "RuntimeVpcCidr": cidr, "RuntimeEndpointMode": "private"}.items()],
+            "Outputs": [{"OutputKey": key, "OutputValue": value} for key, value in {
+                "ControllerBootstrapRevision": "pilot-controller-v2", "Installation": name, "StateBucket": bucket,
+                "RuntimeHostname": hostname, "RuntimeVpcCidr": cidr, "ControllerInstanceId": "i-example"}.items()],
+        }
+        resources = [{"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical}
+                     for logical, kind, physical in (
+                         ("Controller", "AWS::EC2::Instance", "i-example"),
+                         ("StateBucket", "AWS::S3::Bucket", bucket),
+                         ("ManagementVpc", "AWS::EC2::VPC", "vpc-example"),
+                         ("ManagementSubnet", "AWS::EC2::Subnet", "subnet-example"),
+                     )]
+        for stack_status, boundary_status, policy_arn, allowed in (
+            ("DELETE_FAILED", "DELETE_FAILED", boundary, True),
+            ("DELETE_FAILED", "CREATE_COMPLETE", boundary, False),
+            ("DELETE_FAILED", "DELETE_FAILED", boundary + "-other", False),
+            ("DELETE_IN_PROGRESS", "DELETE_FAILED", boundary, False),
+        ):
+            with self.subTest(stack_status=stack_status, boundary_status=boundary_status, policy_arn=policy_arn):
+                stack["StackStatus"] = stack_status
+                boundary_resource = {"LogicalResourceId": "RuntimeBoundary", "ResourceType": "AWS::IAM::ManagedPolicy",
+                                     "PhysicalResourceId": policy_arn, "ResourceStatus": boundary_status}
+                with (patch("fleet_gate.run", return_value=json.dumps({"Stacks": [stack]})),
+                      patch("fleet_gate.stack_resources", return_value=[*resources, boundary_resource]),
+                      patch("fleet_gate.backend_versions", return_value={}),
+                      patch("fleet_gate.inspect_backend"),
+                      patch("fleet_gate.assert_inventory_empty", return_value=set()) as verify):
+                    env, receipt = {"AWS_PROFILE": "teardown"}, {"instance_id": None}
+                    if allowed:
+                        self.assertEqual(gate.verify_teardown_inventory(env, receipt), set())
+                        verify.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(ValueError, "verify the inventory scope"):
+                            gate.verify_teardown_inventory(env, receipt)
+                        verify.assert_not_called()
+
     def test_unreadable_requests_are_rejected_before_the_next_approval_and_removal(self):
         config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40, "host_id": "host"}
         revision = encoded({"host": {"fixture": "parser failure"}})

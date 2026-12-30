@@ -1680,7 +1680,17 @@ class Gate:
 
             answer = call("cloudformation", "describe-stacks", "--stack-name", stack_arn)
             stack, = answer["Stacks"]
-            tracked = resource_ids(stack_resources(call, stack_arn))
+            resources = stack_resources(call, stack_arn)
+            tracked = resource_ids(resources)
+            status = stack["StackStatus"]
+            # An early stack delete can fail on the policy still used by the runtime.
+            # The customer must still be able to finish their approved server removal.
+            boundary_arn = deployment.get("runtime_permissions_boundary_arn")
+            boundary_delete_failed = status == "DELETE_FAILED" and boundary_arn and any(
+                row["LogicalResourceId"] == "RuntimeBoundary" and row["ResourceType"] == "AWS::IAM::ManagedPolicy"
+                and row.get("PhysicalResourceId") == boundary_arn and row.get("ResourceStatus") == "DELETE_FAILED"
+                for row in resources
+            )
             parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack["Parameters"]}
             outputs = {row["OutputKey"]: row["OutputValue"] for row in stack["Outputs"]}
             hostname, cidr = parameters.get("RuntimeHostname"), parameters.get("RuntimeVpcCidr")
@@ -1695,8 +1705,9 @@ class Gate:
                         or hostname != early["hostname"] or mode is not None):
                     raise ValueError("CloudFormation could not verify plan-selected runtime settings.")
                 mode = expected_mode
-            if (stack["StackId"] != stack_arn or answer.get("NextToken") or stack["StackStatus"] not in {
-                    "CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE"}
+            if (stack["StackId"] != stack_arn or answer.get("NextToken") or not (
+                    status in {"CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE"}
+                    or boundary_delete_failed)
                     or outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2"
                     or outputs.get("Installation") != name or not hostname or (not early and hostname != endpoint["hostname"])
                     or outputs.get("RuntimeHostname") != hostname
