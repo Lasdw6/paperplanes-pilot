@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 import zipfile
 
 from bootstrap import request
+from aws_guard import GuardDenied
 from cleanup_inventory import RemainingResources
 from fleet_gate import LIMIT, PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, still_in_aws, teardown_finding, write
 from fleet_host import Host
@@ -26,6 +27,26 @@ from provisioner_terraform import TF_SHA256, TF_URL
 
 
 class GateTests(unittest.TestCase):
+    def test_a_failed_stack_delete_blocks_initial_launch_and_relaunch(self):
+        gate = Gate.__new__(Gate)
+        arn = "arn:aws:cloudformation:us-east-2:123456789012:stack/ppr-example/fixture"
+        gate.config = {"aws_transport": True, "stack_arn": arn}
+        gate.environment = Mock(return_value={"AWS_PROFILE": "teardown"})
+        gate.launch_ledger = Mock(return_value={"active": None})
+        gate.latest_unfinished_apply = Mock(return_value=None)
+        gate.managed_state = Mock(return_value=({}, False))
+        gate.verify_nothing_left = Mock()
+        gate.aws = Mock(return_value=Mock(stdout=json.dumps({"Stacks": [{"StackId": arn, "StackStatus": "DELETE_FAILED"}]})))
+        for planning, version in ((True, (None, 0)), (False, ("existing-lineage", 1))):
+            with self.subTest(planning=planning), self.assertRaisesRegex(GuardDenied, "deletion failed.*Remove any remaining server"):
+                gate.verify_relaunch({}, version=version, planning=planning)
+        gate.launch_ledger.assert_not_called()
+        gate.aws.assert_called_with({"AWS_PROFILE": "teardown"}, "cloudformation", "describe-stacks",
+                                    "--stack-name", arn, "--output", "json", check=True, timeout=45)
+        gate.aws.return_value.stdout = json.dumps({"Stacks": [{"StackId": arn, "StackStatus": "CREATE_COMPLETE"}]})
+        gate.verify_relaunch({}, version=(None, 0), planning=True)
+        gate.launch_ledger.assert_called_once_with({})
+
     def test_teardown_can_verify_inventory_after_the_runtime_boundary_blocks_stack_deletion(self):
         account = "123456789012"
         stack_arn = f"arn:aws:cloudformation:us-east-2:{account}:stack/ppr-example/fixture"
@@ -33,7 +54,7 @@ class GateTests(unittest.TestCase):
         boundary = f"arn:aws:iam::{account}:policy/{name}-runtime-boundary"
         gate = Gate.__new__(Gate)
         gate.config = {
-            "stack_arn": stack_arn, "deployment": {
+            "stack_arn": stack_arn, "pilot_id": "fixture", "deployment": {
                 "account_id": account, "region": "us-east-2", "name": name, "vpc_cidr": cidr,
                 "runtime_permissions_boundary_arn": boundary,
                 "endpoint": {"mode": "private", "hostname": hostname},
@@ -45,26 +66,28 @@ class GateTests(unittest.TestCase):
         stack = {
             "StackId": stack_arn, "StackStatus": "DELETE_FAILED",
             "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in {
-                "RuntimeHostname": hostname, "RuntimeVpcCidr": cidr, "RuntimeEndpointMode": "private"}.items()],
-            "Outputs": [{"OutputKey": key, "OutputValue": value} for key, value in {
-                "ControllerBootstrapRevision": "pilot-controller-v2", "Installation": name, "StateBucket": bucket,
-                "RuntimeHostname": hostname, "RuntimeVpcCidr": cidr, "ControllerInstanceId": "i-example"}.items()],
+                "RuntimeHostname": hostname, "RuntimeVpcCidr": cidr, "RuntimeEndpointMode": "private",
+                "SetupAttemptId": "fixture"}.items()],
         }
-        resources = [{"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical}
+        resources = [{"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical,
+                      "ResourceStatus": "CREATE_COMPLETE"}
                      for logical, kind, physical in (
                          ("Controller", "AWS::EC2::Instance", "i-example"),
                          ("StateBucket", "AWS::S3::Bucket", bucket),
                          ("ManagementVpc", "AWS::EC2::VPC", "vpc-example"),
                          ("ManagementSubnet", "AWS::EC2::Subnet", "subnet-example"),
                      )]
-        for stack_status, boundary_status, policy_arn, allowed in (
-            ("DELETE_FAILED", "DELETE_FAILED", boundary, True),
-            ("DELETE_FAILED", "CREATE_COMPLETE", boundary, False),
-            ("DELETE_FAILED", "DELETE_FAILED", boundary + "-other", False),
-            ("DELETE_IN_PROGRESS", "DELETE_FAILED", boundary, False),
+        for stack_status, boundary_status, policy_arn, controller_status, allowed in (
+            ("DELETE_FAILED", "DELETE_FAILED", boundary, "CREATE_COMPLETE", True),
+            ("DELETE_FAILED", "CREATE_COMPLETE", boundary, "CREATE_COMPLETE", False),
+            ("DELETE_FAILED", "DELETE_FAILED", boundary + "-other", "CREATE_COMPLETE", False),
+            ("DELETE_FAILED", "DELETE_FAILED", boundary, "DELETE_COMPLETE", False),
+            ("DELETE_IN_PROGRESS", "DELETE_FAILED", boundary, "CREATE_COMPLETE", False),
         ):
-            with self.subTest(stack_status=stack_status, boundary_status=boundary_status, policy_arn=policy_arn):
+            with self.subTest(stack_status=stack_status, boundary_status=boundary_status,
+                              policy_arn=policy_arn, controller_status=controller_status):
                 stack["StackStatus"] = stack_status
+                resources[0]["ResourceStatus"] = controller_status
                 boundary_resource = {"LogicalResourceId": "RuntimeBoundary", "ResourceType": "AWS::IAM::ManagedPolicy",
                                      "PhysicalResourceId": policy_arn, "ResourceStatus": boundary_status}
                 with (patch("fleet_gate.run", return_value=json.dumps({"Stacks": [stack]})),
@@ -74,6 +97,8 @@ class GateTests(unittest.TestCase):
                       patch("fleet_gate.assert_inventory_empty", return_value=set()) as verify):
                     env, receipt = {"AWS_PROFILE": "teardown"}, {"instance_id": None}
                     if allowed:
+                        with self.assertRaisesRegex(ValueError, "verify the inventory scope"):
+                            gate.verify_teardown_inventory(env, receipt, for_removal=False)
                         self.assertEqual(gate.verify_teardown_inventory(env, receipt), set())
                         verify.assert_called_once()
                     else:

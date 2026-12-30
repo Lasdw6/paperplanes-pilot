@@ -21,7 +21,8 @@ import time
 import uuid
 
 from cleanup_inventory import (
-    INVENTORY_ERRORS, RemainingResources, assert_inventory_empty, backend_versions, inspect_backend, resource_ids, stack_resources,
+    INVENTORY_ERRORS, STACK_READY, RemainingResources, assert_inventory_empty, backend_versions, inspect_backend,
+    only_failed_stack_resource, resource_ids, stack_resources,
 )
 
 STATE = Path("/var/lib/paperplanes-fleet-ops")
@@ -1015,14 +1016,14 @@ class Gate:
 
             clear_lock(self, env)
 
-    def verify_nothing_left(self, bound=None):
+    def verify_nothing_left(self, bound=None, *, for_removal=False):
         from aws_guard import GuardDenied
 
         selected = self.config
         try:
             # Look for the earlier server under its own hostname and zone.
             self.config = bound or selected
-            self.verify_teardown_inventory(self.environment("teardown"), {"instance_id": None})
+            self.verify_teardown_inventory(self.environment("teardown"), {"instance_id": None}, for_removal=for_removal)
         except INVENTORY_ERRORS as error:
             left = getattr(error, "remaining", None)
             message = "The check for anything left behind did not finish. Retry."
@@ -1041,7 +1042,7 @@ class Gate:
     def report_empty(self):
         from aws_guard import GuardDenied
 
-        self.verify_nothing_left()
+        self.verify_nothing_left(for_removal=True)
         raise GuardDenied("recovery_identity", "AWS inventory is empty. Prepare a new launch.")
 
     def verify_relaunch(self, env, *, version, planning=False, bound=None):
@@ -1051,6 +1052,21 @@ class Gate:
             return
         from aws_guard import GuardDenied
 
+        if stack_arn := self.config.get("stack_arn"):
+            try:
+                result = self.aws(self.environment("teardown"), "cloudformation", "describe-stacks",
+                                  "--stack-name", stack_arn, "--output", "json", check=True, timeout=45)
+                answer = json.loads(result.stdout)
+                stack, = answer["Stacks"]
+                if stack["StackId"] != stack_arn or answer.get("NextToken"):
+                    raise ValueError("AWS returned a different stack")
+                status = stack["StackStatus"]
+            except INVENTORY_ERRORS as error:
+                raise GuardDenied("stack_status", "The manager could not verify the AWS stack. Check its status in AWS before launching a server.") from error
+            if status in {"DELETE_IN_PROGRESS", "DELETE_FAILED"}:
+                raise GuardDenied("stack_status", "AWS is deleting this stack or its deletion failed. Remove any remaining server here, then finish deleting the stack in AWS.")
+            if status not in STACK_READY:
+                raise GuardDenied("stack_status", "The AWS stack is not ready. Check its status in AWS before launching a server.")
         ledger, unfinished = self.launch_ledger(env), self.latest_unfinished_apply()
         if ledger["active"] or version != (None, 0) and self.managed_state(env)[1]:
             raise GuardDenied("recovery_identity", "The approved server may be running and incurring AWS charges. "
@@ -1664,7 +1680,7 @@ class Gate:
             self.emit({key: frame[key] for key in ("operation_id", "revision_sha256")}, "recovery_required", reason=reason)
         return False
 
-    def verify_teardown_inventory(self, env, receipt):
+    def verify_teardown_inventory(self, env, receipt, *, for_removal=True):
         deployment = self.config["deployment"]
         stack_arn = self.config["stack_arn"]
         account, region, name = (deployment[key] for key in ("account_id", "region", "name"))
@@ -1685,44 +1701,51 @@ class Gate:
             status = stack["StackStatus"]
             # An early stack delete can fail on the policy still used by the runtime.
             # The customer must still be able to finish their approved server removal.
-            boundary_arn = deployment.get("runtime_permissions_boundary_arn")
-            boundary_delete_failed = status == "DELETE_FAILED" and boundary_arn and any(
-                row["LogicalResourceId"] == "RuntimeBoundary" and row["ResourceType"] == "AWS::IAM::ManagedPolicy"
-                and row.get("PhysicalResourceId") == boundary_arn and row.get("ResourceStatus") == "DELETE_FAILED"
-                for row in resources
-            )
-            parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack["Parameters"]}
-            outputs = {row["OutputKey"]: row["OutputValue"] for row in stack["Outputs"]}
+            boundary_delete_failed = for_removal and status == "DELETE_FAILED" and only_failed_stack_resource(
+                resources, "RuntimeBoundary", "AWS::IAM::ManagedPolicy",
+                deployment.get("runtime_permissions_boundary_arn"), STACK_READY)
+            parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack.get("Parameters", [])}
+            outputs = {row["OutputKey"]: row["OutputValue"] for row in stack.get("Outputs", [])}
+            # DescribeStacks can omit outputs after deletion fails. Check the
+            # installed attempt, bucket and endpoint against the same stack's
+            # parameters and live resource records before reading its inventory.
+            without_outputs = boundary_delete_failed and not outputs
             hostname, cidr = parameters.get("RuntimeHostname"), parameters.get("RuntimeVpcCidr")
             mode = parameters.get("RuntimeEndpointMode")
             expected_mode = ("private" if endpoint["mode"] == "private" else
                              "managed" if endpoint.get("managed_public_zone") else "byo")
             early = self.config.get("early_stack")
             if early:
-                managed_zone = outputs.get("ManagedRuntimeZoneId")
-                if (outputs.get("RuntimeSelectionMode") != "plan" or managed_zone != early["managed_zone_id"]
-                        or tracked.get("ManagedRuntimeZone") != ["AWS::Route53::HostedZone", managed_zone]
+                if (tracked.get("ManagedRuntimeZone") != ["AWS::Route53::HostedZone", early["managed_zone_id"]]
+                        or not without_outputs and (outputs.get("RuntimeSelectionMode") != "plan"
+                                                    or outputs.get("ManagedRuntimeZoneId") != early["managed_zone_id"])
                         or hostname != early["hostname"] or mode is not None):
                     raise ValueError("CloudFormation could not verify plan-selected runtime settings.")
                 mode = expected_mode
-            if (stack["StackId"] != stack_arn or answer.get("NextToken") or not (
-                    status in {"CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE"}
-                    or boundary_delete_failed)
-                    or outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2"
-                    or outputs.get("Installation") != name or not hostname or (not early and hostname != endpoint["hostname"])
-                    or outputs.get("RuntimeHostname") != hostname
-                    or not cidr or cidr != deployment["vpc_cidr"] or outputs.get("RuntimeVpcCidr") != cidr
-                    or mode != expected_mode
-                    or tracked.get("Controller") != ["AWS::EC2::Instance", outputs.get("ControllerInstanceId")]
+            controller = tracked.get("Controller", (None, None))
+            if (stack["StackId"] != stack_arn or answer.get("NextToken") or not (status in STACK_READY or boundary_delete_failed)
+                    or not hostname or (not early and hostname != endpoint["hostname"])
+                    or not cidr or cidr != deployment["vpc_cidr"] or mode != expected_mode
+                    or controller[0] != "AWS::EC2::Instance" or not controller[1]
                     or tracked.get("StateBucket") != ["AWS::S3::Bucket", state["bucket"]]
-                    or outputs.get("StateBucket") != state["bucket"]
                     or not tracked.get("ManagementVpc") or not tracked.get("ManagementSubnet")):
+                raise ValueError("CloudFormation could not verify the inventory scope for this deployment.")
+            if without_outputs:
+                if parameters.get("SetupAttemptId") != self.config["pilot_id"]:
+                    raise ValueError("CloudFormation could not verify the installed setup attempt.")
+            elif (outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2"
+                    or outputs.get("Installation") != name or outputs.get("RuntimeHostname") != hostname
+                    or outputs.get("RuntimeVpcCidr") != cidr or outputs.get("ControllerInstanceId") != controller[1]
+                    or outputs.get("StateBucket") != state["bucket"]):
                 raise ValueError("CloudFormation could not verify the inventory scope for this deployment.")
             if early:
                 zone = endpoint.get("public_zone_id")
                 hostname = endpoint["hostname"]
             else:
-                zone = outputs.get("ManagedRuntimeZoneId") if mode == "managed" else parameters.get("PublicZoneId")
+                if mode == "managed":
+                    zone = endpoint.get("public_zone_id") if without_outputs else outputs.get("ManagedRuntimeZoneId")
+                else:
+                    zone = parameters.get("PublicZoneId")
             if mode != "private" and (not zone or zone != endpoint["public_zone_id"] or (
                     mode == "managed" and tracked.get("ManagedRuntimeZone") != ["AWS::Route53::HostedZone", zone])):
                 raise ValueError("CloudFormation could not verify the runtime hosted zone.")

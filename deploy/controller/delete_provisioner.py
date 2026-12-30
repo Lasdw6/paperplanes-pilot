@@ -29,8 +29,9 @@ from bootstrap import NoRedirects
 
 from fleet_gate import digest, encoded, read, write
 from cleanup_inventory import (
-    INVENTORY_ERRORS, RemainingResources, assert_inventory_empty, backend_keys, backend_versions, inspect_backend,
-    missing, resource_ids, stack_identity_candidates, stack_resources,
+    INVENTORY_ERRORS, RETAINED_STACK_RESOURCES, STACK_READY, RemainingResources, assert_inventory_empty,
+    backend_keys, backend_versions, inspect_backend, missing, only_failed_stack_resource, resource_ids,
+    stack_identity_candidates, stack_resources,
 )
 from managed_dns import assert_parent_delegation_removed
 
@@ -355,6 +356,27 @@ def managed_dns_identity(parameters, outputs, tracked, attempt_id):
     return hostname
 
 
+def failed_stack_outputs(call, stack_arn, attempt_id, name, parameters, tracked):
+    """Recover the identifiers from the exact v2 stack if CloudFormation omits outputs."""
+    try:
+        template = json.loads(call("cloudformation", "get-template", "--stack-name", stack_arn)["TemplateBody"])
+        definitions = template["Outputs"]
+        revision = definitions["ControllerBootstrapRevision"]["Value"]
+        if revision != "pilot-controller-v2" or parameters.get("SetupAttemptId") != attempt_id:
+            raise ValueError("the stack is not the reviewed v2 setup")
+        return {
+            "ControllerBootstrapRevision": revision, "SetupAttemptId": attempt_id, "Installation": name,
+            "StateBucket": tracked["StateBucket"][1], "ControllerInstanceId": tracked["Controller"][1],
+            "RuntimeHostname": parameters["RuntimeHostname"], "RuntimeVpcCidr": parameters["RuntimeVpcCidr"],
+            "RuntimeSelectionMode": definitions.get("RuntimeSelectionMode", {}).get("Value"),
+            "ManagedRuntimeZoneId": tracked.get("ManagedRuntimeZone", (None, None))[1],
+            "SandboxBackups": parameters.get("SandboxBackups"),
+            "SandboxBackupBucket": tracked.get("SandboxBackupBucket", (None, None))[1],
+        }
+    except INVENTORY_ERRORS as error:
+        raise ValueError("Manual review required. The failed stack's v2 template or cleanup identifiers could not be verified.") from error
+
+
 def journal_digest(document):
     return digest(encoded({key: value for key, value in document.items() if key != "evidence_sha256"}))
 
@@ -411,6 +433,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     cached = cached_runtime | cached_attachments
     prior_stack_ids = journal_identities(reviewed or {}, "stack_identities", required=required)
     tracked, hostname, cidr, byo_dns = {}, None, None, None
+    bucket_retry = False
 
     def read_session():
         return inventory_reads(profile, region)
@@ -420,7 +443,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         try:
             with read_session() as (read_only, defer):
                 return assert_inventory_empty(read_only, name, hostname, cidr, tracked, recorded | cached | prior_stack_ids,
-                                              byo_dns, stack_arn=stack_arn, before_stack_removal=before_stack_removal,
+                                              byo_dns, stack_arn=stack_arn, before_stack_removal=before_stack_removal and not bucket_retry,
                                               incomplete=reason, defer=defer, unrelated_vpcs=unrelated_vpcs)
         except RemainingResources as error:
             # S3 can't show whether every apply finished, so only the owner can rule out a network with the same range.
@@ -447,15 +470,35 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
                         "keep any .pending journal for Paperplanes support.")
     outputs = {row["OutputKey"]: row["OutputValue"] for row in stack.get("Outputs", [])}
     parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack.get("Parameters", [])}
-    if stack["StackId"] != stack_arn or outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2":
+    status = stack["StackStatus"]
+    if stack["StackId"] != stack_arn:
+        check_inventory(set(), "CloudFormation could not verify the v2 stack.")
+    retained_types = {key: kind for key, kind in RETAINED_STACK_RESOURCES.items() if key.startswith("ControllerAudit")}
+    if (outputs.get("SandboxBackups") or parameters.get("SandboxBackups")) == "on" and (
+            tracked.get("SandboxBackupBucket", (None,))[0] == "AWS::S3::Bucket"):
+        retained_types.update(SandboxBackupBucket="AWS::S3::Bucket", SandboxBackupBucketPolicy="AWS::S3::BucketPolicy")
+    boundary_retry = False
+    if status == "DELETE_FAILED":
+        boundary_retry = only_failed_stack_resource(resources, "RuntimeBoundary", "AWS::IAM::ManagedPolicy",
+                                                   f"arn:aws:iam::{account}:policy/{name}-runtime-boundary",
+                                                   STACK_READY, retained_types)
+        bucket_retry = only_failed_stack_resource(resources, "StateBucket", "AWS::S3::Bucket",
+                                                 tracked.get("StateBucket", (None, None))[1], {"DELETE_COMPLETE"},
+                                                 retained_types) and any(
+            row["LogicalResourceId"] == "StateBucket" and "not empty" in row.get("ResourceStatusReason", "").lower()
+            for row in resources
+        )
+        if not outputs and (boundary_retry or bucket_retry):
+            outputs = failed_stack_outputs(call, stack_arn, attempt_id, name, parameters, tracked)
+    if outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2":
         check_inventory(set(), "CloudFormation could not verify the v2 stack.")
     bucket, controller = outputs.get("StateBucket"), outputs.get("ControllerInstanceId")
     if outputs.get("Installation") != name or not bucket or not re.fullmatch(r"i-[a-f0-9]{8,17}", controller or ""):
         check_inventory(set(), "CloudFormation stack outputs are incomplete.")
-    if reviewed is None:
+    if reviewed is None and not bucket_retry:
         reason = "Manual review required. Cleanup has no journal"
         recovery = " Restore the original .pending journal or contact Paperplanes support."
-        if stack["StackStatus"].startswith("DELETE_") or any(row["ResourceStatus"].startswith("DELETE_") for row in resources):
+        if not boundary_retry and (status.startswith("DELETE_") or any(row["ResourceStatus"].startswith("DELETE_") for row in resources)):
             raise ValueError(reason + " and CloudFormation shows prior deletion." + recovery)
         try:
             instance = controller_instance(call, controller)
@@ -467,8 +510,9 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     managed_hostname = managed_dns_identity(parameters, outputs, tracked, attempt_id)
     if managed_hostname and not shutil.which("dig"):
         raise ValueError("Install dig (dnsutils or bind-utils) before cleaning up managed DNS.")
-    byo_dns = byo_dns_evidence(parameters)
-    if outputs.get("RuntimeSelectionMode") == "plan" and (reviewed or {}).get("byo_dns") is not None:
+    early = outputs.get("RuntimeSelectionMode") == "plan"
+    byo_dns = None if early else byo_dns_evidence(parameters)
+    if early and (reviewed or {}).get("byo_dns") is not None:
         saved_dns = reviewed["byo_dns"]
         if (not isinstance(saved_dns, dict) or set(saved_dns) != {"hostname", "zones"}
                 or not isinstance(saved_dns["hostname"], str)
@@ -513,7 +557,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         try:
             page = backend_versions(call, bucket, account)
             current, fingerprint = inspect_backend(call, bucket, account, name, page, recorded, read_session=read_session,
-                                                   early=outputs.get("RuntimeSelectionMode") == "plan")
+                                                   early=early)
             zone = current.get(f"installations/{name}/controller-zone.json", {})
             if zone.get("existing_zone"):
                 verified_dns = {"hostname": zone["hostname"], "zones": [zone["existing_zone"]]}
@@ -539,8 +583,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             or tracked.get("StateBucket") != ["AWS::S3::Bucket", bucket]
             or managed_hostname and not tracked.get("ManagedRuntimeZone")):
         check_inventory(set(), "CloudFormation resources are unavailable or do not match the stack outputs.")
-    status = stack["StackStatus"]
-    if status == "DELETE_FAILED" and required:
+    if status == "DELETE_FAILED" and required and not (boundary_retry or bucket_retry):
         raise ValueError("CloudFormation reports DELETE_FAILED. Review the failed resources in the exact stack's "
                          "Events tab and contact Paperplanes support for assisted cleanup. Keep the .pending journal.")
     if unsupported:
@@ -575,7 +618,10 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             instance = controller_instance(call, controller)
         except INVENTORY_ERRORS as error:
             raise ValueError("Manual review required. The stopped controller could not be verified.") from error
-        if instance is None or instance["State"]["Name"] != "stopped":
+        if bucket_retry:
+            if instance is not None and instance["State"]["Name"] != "terminated":
+                raise ValueError("Manual review required. AWS has not confirmed that the previous delete removed the controller.")
+        elif instance is None or instance["State"]["Name"] != "stopped":
             raise ValueError("The purged bucket must still be empty and the controller stopped before stack deletion. "
                              "Check the controller in AWS before retrying.")
         try:
@@ -606,7 +652,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         if purge_versions is not None:
             document["purge_versions"] = purge_versions
             document["backend_purge_started"] = backend_purge_started
-        if outputs.get("RuntimeSelectionMode") == "plan" and byo_dns:
+        if early and byo_dns:
             document["byo_dns"] = byo_dns
         document["evidence_sha256"] = journal_digest(document)
         if len(encoded(document).encode()) > JOURNAL_LIMIT:
@@ -618,6 +664,12 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     if not deletion_started:
         if purged:
             assert_purged_backend()
+        if bucket_retry and not purged:
+            stopped_backend()
+        if boundary_retry and required and not (purge_started or purged):
+            instance = controller_instance(call, controller)
+            if instance is None or instance["State"]["Name"] not in {"running", "pending", "stopping", "stopped"}:
+                raise ValueError("Manual review required. The manager is missing after the boundary deletion failure.")
         attachments.update(check_inventory(identities))
         if input("Enter the full reviewed stack ARN to stop and delete the controller and its state: ").strip() != stack_arn:
             raise ValueError("Stack ARN confirmation did not match.")
@@ -629,7 +681,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             allowed_data = journal_identities(manifest, "Versions", required=True)
             allowed_markers = journal_identities(manifest, "DeleteMarkers", required=True)
             page = stopped_backend()
-            state_key, ledger_keys = backend_keys(name, early=outputs.get("RuntimeSelectionMode") == "plan")
+            state_key, ledger_keys = backend_keys(name, early=early)
             if not {state_key, *ledger_keys} <= {row[0] for row in allowed_data}:
                 raise ValueError("Manual review required. The purge checkpoint has incomplete reviewed versions.")
             # Retrying DeleteObject after a lost response can leave multiple
@@ -649,8 +701,11 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             # Save the full manifest before stopping. Resume still requires
             # intact backend evidence until the stopped controller is reviewed.
             checkpoint(recorded | cached_runtime, purge_versions=manifest)
-            progress("Stopping the controller.")
-            stop_controller(call, controller)
+            if not bucket_retry:
+                progress("Stopping the controller.")
+                stop_controller(call, controller)
+            if boundary_retry or bucket_retry:
+                stopped_backend()
             page, recorded, fingerprint = verified_backend(fingerprint)
             identities = recorded | cached_runtime
             attachments.update(check_inventory(identities | attachments))
@@ -708,7 +763,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             raise ValueError("CloudFormation deletion has not been verified. Check the exact stack in AWS and rerun "
                              "with the same output path. Keep the .pending journal.") from error
     resources = stack_resources(call, stack_arn)
-    allowed_retained = {"ControllerAuditLog": "AWS::Logs::LogGroup", "ControllerAuditStream": "AWS::Logs::LogStream"}
+    allowed_retained = {key: kind for key, kind in RETAINED_STACK_RESOURCES.items() if key.startswith("ControllerAudit")}
     backup_bucket = outputs.get("SandboxBackupBucket")
     if backup_bucket and outputs.get("SandboxBackups") == "on" and tracked.get("SandboxBackupBucket") == ["AWS::S3::Bucket", backup_bucket]:
         allowed_retained.update(SandboxBackupBucket="AWS::S3::Bucket", SandboxBackupBucketPolicy="AWS::S3::BucketPolicy")
