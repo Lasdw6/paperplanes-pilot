@@ -1195,25 +1195,29 @@ async fn enroll(operation: &Operation, plan: &Value, pending: &Pending) -> Resul
     fs::remove_dir_all(&directory).map_err(fail(failed))
 }
 
-async fn units_active() -> bool {
+async fn inactive_unit() -> Option<&'static str> {
     for unit in UNITS {
         if output("/usr/bin/systemctl", &["is-active", unit])
             .await
             .is_err()
         {
-            return false;
+            return Some(unit);
         }
     }
-    true
+    None
 }
 
 /// Everything customer sandboxes depend on, checked on this boot.
 pub(super) async fn open_admission(operation: &Operation) -> Result<bool, Failure> {
     let plan = plan(operation)?;
-    let ready = units_active().await
-        && disk::mounted_as_approved(field(&plan["disk"], "filesystem_uuid")?)
-            .await
-            .unwrap_or(false);
+    let mounted = disk::mounted_as_approved(field(&plan["disk"], "filesystem_uuid")?)
+        .await
+        .unwrap_or(false);
+    let failed = if mounted {
+        inactive_unit().await
+    } else {
+        Some(UNITS[0])
+    };
     let internet = match renew_guard(operation).await {
         Ok(internet) => internet,
         Err(error) => {
@@ -1221,9 +1225,18 @@ pub(super) async fn open_admission(operation: &Operation) -> Result<bool, Failur
             return Err(error);
         }
     };
-    if !ready {
+    if let Some(unit) = failed {
         close_admission();
-        return Err(denied("disk_mount_failed", "a required unit is not active"));
+        let code = if unit.ends_with(".mount") {
+            "disk_mount_failed"
+        } else if unit.contains("proxy") {
+            "https_unreachable"
+        } else if unit.contains("guard") {
+            "firewall_conflict"
+        } else {
+            "activation_pending"
+        };
+        return Err(denied(code, unit));
     }
     if fs::read(READY).ok().as_deref() != Some(operation.operation_id.as_bytes()) {
         let write = || -> io::Result<()> {
