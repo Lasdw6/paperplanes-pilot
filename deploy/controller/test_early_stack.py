@@ -327,6 +327,7 @@ transport.dispatch.assert_called_once()
         for expected, report in ((False, failed), (True, empty)):
             offerings = next(row for row in report['readiness'] if row['id'] == 'instance_type_offerings')
             self.assertEqual(offerings['ok'], expected)
+            self.assertEqual(offerings['remediation'], "" if expected else "Retry the AWS server size check.")
             self.assertEqual(report['supported']['instance_types'], [])
             self.assertEqual(report['supported']['size_in_plan']['types'], {})
             self.assertEqual(report['supported']['size_in_plan']['region'], REGION)

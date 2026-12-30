@@ -745,7 +745,7 @@ def checks(config, host_config, candidate=None, *, deadline=None):
         readiness.append({"id": "instance_type_offerings", "ok": available,
                           "detail": "AWS server size availability checked" if available else
                           "AWS server size availability is temporarily unavailable",
-                          "remediation": None if available else "Retry the AWS server size check."})
+                          "remediation": "" if available else "Retry the AWS server size check."})
     result = {"readiness": readiness, "supported": supported(config, regional_types)}
     report = zone.result() if zone and zone not in overdue and zone.exception() is None else None
     if report is not None:

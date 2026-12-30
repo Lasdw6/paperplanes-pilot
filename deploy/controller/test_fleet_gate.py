@@ -18,13 +18,110 @@ import zipfile
 
 from bootstrap import request
 from cleanup_inventory import RemainingResources
-from fleet_gate import PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, teardown_finding, write
+from fleet_gate import LIMIT, PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, teardown_finding, write
 from fleet_host import Host
 import fleet_host_remote
 from provisioner_terraform import TF_SHA256, TF_URL
 
 
 class GateTests(unittest.TestCase):
+    def test_unreadable_requests_are_rejected_before_the_next_approval_and_removal(self):
+        config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40, "host_id": "host"}
+        revision = encoded({"host": {"fixture": "parser failure"}})
+        load = json.loads
+
+        def parse(value, *args, **kwargs):
+            if value == revision:
+                raise RecursionError("simulated input parser depth limit")
+            return load(value, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+
+            def request(number, **command):
+                operation = f"00000000-0000-4000-8000-{number:012}"
+                frame = {"type": "fleet.operation.request", "account_id": config["account_id"], "pilot_id": config["pilot_id"],
+                         "operation_id": operation, "revision_sha256": digest(command.get("revision_json", "{}")),
+                         "command": command}
+                return base / "inbox" / f"{operation}.{command['kind']}.json", frame
+
+            malformed = [
+                request(1, kind="prepare", action="apply", revision=1, revision_json=revision),
+                request(2, kind="prepare", action="teardown", revision=1, revision_json=revision, recovery=True),
+                request(3, kind="prepare", action="teardown", revision=True, revision_json="{}", recovery=True),
+                request(4, kind="prepare", action="apply", revision=1, revision_json="[]"),
+                request(5, kind="execute", manifest="{}", assertion="wrong type"),
+                request(6, kind="unknown"),
+            ]
+            for path, frame in malformed:
+                write(path, frame)
+            bad_utf8 = base / "inbox" / "invalid-encoding.json"
+            bad_utf8.write_bytes(b'"\xff"')
+            oversized = base / "inbox" / "oversized.json"
+            oversized.write_bytes(b" " * (LIMIT + 1))
+            bad_outer = base / "inbox" / "wrong-shape.json"
+            write(bad_outer, [])
+
+            approval_path, approval = request(7, kind="execute", manifest="{}", assertion={"fixture": "owner"})
+            teardown_path, teardown = request(8, kind="prepare", action="teardown", revision=2, revision_json="{}", recovery=True)
+            write(approval_path, approval)
+            write(teardown_path, teardown)
+
+            gate = Gate(config, base, verify_paths=False)
+            gate.step = Mock(return_value=True)
+            with patch("fleet_gate.json.loads", side_effect=parse):
+                for path in [*(path for path, _ in malformed), bad_utf8, oversized, bad_outer, approval_path, teardown_path]:
+                    gate.process_inbox(path)
+            self.assertEqual(gate.step.call_args_list, [call(approval), call(teardown)])
+            self.assertEqual(len(list((gate.private / "rejected").glob("*.json"))), len(malformed) + 3)
+            restarted = Gate(config, base, verify_paths=False)
+            self.assertEqual(list(restarted.inbox.glob("*.json")), [])
+
+    def test_early_gate_treats_unreadable_replacement_as_busy(self):
+        gate = Gate.__new__(Gate)
+        gate.config = {"early_stack": True}
+        good_manifest = encoded({"format": "paperplanes.fleet.execution.v1", "action": "apply"})
+        prior = {"operation_id": "first", "phase": "prepared", "manifest": good_manifest}
+        proposal = {"operation_id": "next", "command": {"action": "apply", "revision_json": "fixture"}}
+        load = json.loads
+
+        def parse(value):
+            if value == "fixture":
+                raise RecursionError("simulated input parser depth limit")
+            return load(value)
+
+        with patch("fleet_gate.json.loads", side_effect=parse):
+            self.assertTrue(gate.busy_for_prepare(prior, proposal))
+
+    def test_internal_gate_errors_are_not_classified_as_bad_inbox_input(self):
+        config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40, "host_id": "host"}
+        operation, check = str(uuid.uuid4()), str(uuid.uuid4())
+        identity = {key: config[key] for key in ("account_id", "pilot_id")}
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+            gate = Gate(config, base, verify_paths=False)
+            prepare = gate.inbox / f"{operation}.prepare.json"
+            write(prepare, {"type": "fleet.operation.request", **identity, "operation_id": operation,
+                            "revision_sha256": digest("{}"),
+                            "command": {"kind": "prepare", "action": "apply", "revision": 1, "revision_json": "{}"}})
+            gate.step = Mock(side_effect=RecursionError("internal error"))
+            with self.assertRaisesRegex(RecursionError, "internal error"):
+                gate.process_inbox(prepare)
+            self.assertTrue(prepare.exists())
+
+            ack = gate.inbox / f"ack-{check}.json"
+            write(ack, {"type": "fleet.operation.reconcile.ack", **identity, "operation_id": operation, "check_id": check,
+                        "revision_sha256": digest("{}"), "sequence": 1})
+            (gate.results / f"{check}.json").write_text("invalid internal result")
+            with self.assertRaises(json.JSONDecodeError):
+                gate.process_inbox(ack)
+            self.assertTrue(ack.exists())
+            self.assertFalse((gate.private / "rejected").exists())
+
     @unittest.skipUnless(os.environ.get("PPR_TEST_PINNED_TERRAFORM") == "1", "requires the pinned Terraform download")
     def test_pinned_terraform_preserves_backend_change_detection(self):
         class EmptyState(BaseHTTPRequestHandler):

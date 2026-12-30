@@ -79,13 +79,13 @@ def strict_object(items):
 
 
 def read(path, *, limit=LIMIT):
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as file:
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
         if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
             raise ValueError("expected a regular file")
         data = file.read(limit + 1)
-    if len(data.encode()) > limit:
+    if len(data) > limit:
         raise ValueError("document too large")
-    return json.loads(data, object_pairs_hook=strict_object)
+    return json.loads(data.decode("utf-8"), object_pairs_hook=strict_object)
 
 
 def write(path, value, mode=0o600, group=None):
@@ -149,12 +149,34 @@ def terraform_apply_failure(stderr):
 
 
 def read_request(path, config):
-    frame = read(path)
+    return validate_request(path, config, read(path))
+
+
+def validate_request(path, config, frame):
+    if not isinstance(frame, dict) or not isinstance(frame.get("operation_id"), str):
+        raise ValueError("invalid fleet request")
     operation = str(uuid.UUID(frame["operation_id"]))
     command = frame["command"]
+    if not isinstance(command, dict) or command.get("kind") not in ("prepare", "execute", "reconcile"):
+        raise ValueError("invalid fleet command")
     suffix = command["kind"]
-    if suffix == "reconcile":
-        suffix += "-" + str(uuid.UUID(str(command["check_id"])))
+    if suffix == "prepare":
+        revision = command.get("revision_json")
+        if (command.get("action") not in ("apply", "teardown") or type(command.get("revision")) is not int
+                or command["revision"] <= 0 or type(command.get("recovery", False)) is not bool
+                or not isinstance(revision, str) or digest(revision) != frame["revision_sha256"]
+                or not isinstance(json.loads(revision), dict)):
+            raise ValueError("invalid fleet preparation request")
+    elif suffix == "execute":
+        if (not isinstance(command.get("assertion"), dict) or not isinstance(command.get("manifest"), str)
+                or not isinstance(json.loads(command["manifest"]), dict)):
+            raise ValueError("invalid fleet execution request")
+    else:
+        check = command.get("check_id")
+        if not isinstance(check, str) or any(type(command.get(field, False)) is not bool
+                                             for field in ("durable_result", "backup_recheck")):
+            raise ValueError("invalid fleet reconciliation request")
+        suffix += "-" + str(uuid.UUID(check))
     if (frame["type"] != "fleet.operation.request" or frame["account_id"] != config["account_id"]
             or frame["operation_id"] != operation
             or frame["pilot_id"] != config["pilot_id"]
@@ -1401,7 +1423,7 @@ class Gate:
                            key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True):
             try:
                 request = read_request(path, self.config)
-            except (OSError, ValueError, KeyError, TypeError):
+            except (OSError, ValueError, KeyError, TypeError, RecursionError):
                 continue  # The inbox loop rejects it.
             check = request["command"]["check_id"]
             answered = [operation / f"checked-{check}", operation / f"ack-{check}"]
@@ -1581,11 +1603,11 @@ class Gate:
         if not prior:
             return False
         if (getattr(self, "config", {}).get("early_stack") and frame
-                and frame["command"]["action"] == "apply" and frame["operation_id"] != prior["operation_id"]
+                and frame["command"].get("action") == "apply" and frame["operation_id"] != prior["operation_id"]
                 and prior["phase"] in {"prepared", "verifying", "verified", "quarantined", "recovery_required"}):
             try:
                 revision = json.loads(frame["command"]["revision_json"])
-            except (KeyError, TypeError, ValueError):
+            except (KeyError, TypeError, ValueError, RecursionError):
                 revision = None
             if isinstance(revision, dict) and "sandbox_internet_change" not in revision:
                 dispatched = (self.private / prior["operation_id"] / "dispatch.json").exists()
@@ -1610,14 +1632,14 @@ class Gate:
         if prior["phase"] == "prepared" and prior.get("manifest"):
             manifest = json.loads(prior["manifest"])
             if manifest.get("format") == "paperplanes.sandbox-internet.v1":
-                if frame and manifest["enabled"] and frame["command"]["action"] == "apply":
+                if frame and manifest["enabled"] and frame["command"].get("action") == "apply":
                     try:
                         replacement = json.loads(frame["command"]["revision_json"])["sandbox_internet_change"]
                         if replacement["enabled"] is False and replacement["source_operation"] == manifest["source_operation"]:
                             # A new Off can be prepared while an older On awaits approval.
                             # Its own execute still requires the exact owner-approved manifest.
                             return False
-                    except (KeyError, TypeError, ValueError):
+                    except (KeyError, TypeError, ValueError, RecursionError):
                         pass
                 return manifest["expires_at_ms"] > time.time() * 1000
         return True
@@ -1712,42 +1734,52 @@ class Gate:
                           reason=error.code if isinstance(error, HostOperationsSetupError) else None)
         return True
 
-    def acknowledge_result(self, path):
-        frame = read(path)
-        check = str(uuid.UUID(frame["check_id"]))
-        operation = str(uuid.UUID(frame["operation_id"]))
-        if (frame["type"] != "fleet.operation.reconcile.ack" or path.name != f"ack-{check}.json"
+    def validate_acknowledgment(self, path, frame):
+        if (not isinstance(frame, dict) or not isinstance(frame.get("check_id"), str)
+                or not isinstance(frame.get("operation_id"), str) or type(frame.get("sequence")) is not int
+                or frame["sequence"] <= 0 or not re.fullmatch(r"[a-f0-9]{64}", frame["revision_sha256"])):
+            raise ValueError("invalid fleet acknowledgment")
+        if (frame["type"] != "fleet.operation.reconcile.ack" or path.name != f"ack-{frame['check_id']}.json"
+                or str(uuid.UUID(frame["check_id"])) != frame["check_id"]
+                or str(uuid.UUID(frame["operation_id"])) != frame["operation_id"]
                 or frame["account_id"] != self.config["account_id"] or frame["pilot_id"] != self.config["pilot_id"]):
             raise ValueError("acknowledgment does not match the local installation")
+
+    def acknowledge_result(self, frame):
+        check, operation = (frame[key] for key in ("check_id", "operation_id"))
         pending = self.results / f"{check}.json"
         if not pending.exists():
-            return
+            return True
         result = read(pending)
         if any(result[key] != frame[key] for key in ("operation_id", "revision_sha256", "sequence", "check_id")):
-            raise ValueError("acknowledgment does not match the committed result")
+            return False
         self.remember_verified_apply(result)
         write(self.private / operation / f"ack-{check}", True)
         pending.unlink(missing_ok=True)
         pending.with_suffix(".snapshot").unlink(missing_ok=True)
+        return True
 
     def process_inbox(self, path):
+        acknowledgment = path.name.startswith("ack-")
         try:
-            if path.name.startswith("ack-"):
-                self.acknowledge_result(path)
-                frame = None
+            frame = read(path)
+            if acknowledgment:
+                self.validate_acknowledgment(path, frame)
             else:
-                frame = read_request(path, self.config)
+                validate_request(path, self.config, frame)
         except FileNotFoundError:
             return
         except OSError as error:
             if error.errno != errno.ELOOP:
                 raise
-        except (ValueError, KeyError, TypeError):
+        except (ValueError, KeyError, TypeError, RecursionError):
             pass
         else:
-            if frame is None or self.step(frame):
+            consumed = self.acknowledge_result(frame) if acknowledgment else self.step(frame)
+            if consumed:
                 path.unlink(missing_ok=True)
-            return
+            if consumed or not acknowledgment:
+                return
         rejected = self.private / "rejected"
         rejected.mkdir(mode=0o700, exist_ok=True)
         os.replace(path, rejected / f"{uuid.uuid4()}.json")
