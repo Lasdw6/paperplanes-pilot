@@ -1383,12 +1383,26 @@ class ProvisionerTests(unittest.TestCase):
                 report = checks(config, {})
                 write(base / "progress.json", {"operation_id": operation, "phase": "empty"})
                 completed = checks(config, {})
+                self.assertEqual(json.loads(path.read_text()), denial)
+                write(base / "progress.json", {"operation_id": operation})
+                write(path, {**denial, "code": "stack_status", "action": None, "message": "Old stack status"})
+                with patch.object(Gate, "verify_launch_stack", side_effect=[
+                    GuardDenied("stack_status", "The latest AWS stack status blocks launch."), None,
+                ]) as verify_stack:
+                    blocked = checks(config, {})
+                    recovered = checks(config, {})
+                self.assertEqual(verify_stack.call_count, 2)
+            self.assertIn({"id": "aws_guard:stack_status", "ok": False,
+                           "detail": "The latest AWS stack status blocks launch.",
+                           "remediation": "Check the manager stack in CloudFormation before launching a server."},
+                          blocked["readiness"])
+            self.assertFalse(any(row["id"] == "aws_guard:stack_status" and not row["ok"] for row in recovered["readiness"]))
             self.assertTrue(callers)
             self.assertEqual(set(callers), {"controller"})
             host.assert_called_with(config, {}, caller="controller")
             self.assertIn(denial["action"] + ": " + denial["message"], [entry["detail"] for entry in report["readiness"]])
             self.assertFalse(any(entry["id"].startswith("aws_guard:") for entry in completed["readiness"]))
-            self.assertEqual(json.loads(path.read_text()), denial)
+            self.assertEqual(json.loads(path.read_text())["message"], "Old stack status")
 
     def test_diagnostics_report_what_the_last_teardown_check_found(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -2700,7 +2714,8 @@ except KeyboardInterrupt:
 
     def test_cleanup_resumes_across_s3_and_cloudformation_interruptions(self):
         for point in ("after-stop", "before-marker", "after-marker", "partly-purged", "empty-unrecorded",
-                      "bucket-deleted", "delete-in-progress", "delete-complete", "delete-failed"):
+                      "bucket-deleted", "delete-in-progress", "delete-complete", "delete-failed",
+                      "delete-in-progress-no-outputs", "delete-complete-no-outputs"):
             with self.subTest(point=point), tempfile.TemporaryDirectory() as scratch:
                 fixture = CleanupAws()
                 fixture.record_runtime()
@@ -2725,7 +2740,9 @@ except KeyboardInterrupt:
                 def after_delete_stack():
                     fixture.bucket_exists = False
                     fixture.controller_absent = True
-                    fixture.status = "DELETE_IN_PROGRESS" if point == "delete-in-progress" else "DELETE_COMPLETE"
+                    fixture.status = "DELETE_IN_PROGRESS" if point.startswith("delete-in-progress") else "DELETE_COMPLETE"
+                    if point.endswith("no-outputs"):
+                        fixture.outputs.clear()
                     interrupt()
 
                 if point in {"after-marker", "empty-unrecorded"}:
@@ -2761,13 +2778,13 @@ except KeyboardInterrupt:
                     self.assertEqual(journal.read_bytes(), original)
                     self.assertNotIn("delete-stack", fixture.actions())
                     continue
-                if point == "delete-in-progress":
+                if point.startswith("delete-in-progress"):
                     fixture.after["wait"] = lambda: setattr(fixture, "status", "DELETE_COMPLETE")
                 self.run_cleanup(fixture, output)
                 if point.startswith("delete-"):
                     self.assertNotIn("delete-stack", fixture.actions())
                     self.assertNotIn("delete-objects", fixture.actions())
-                    self.assertEqual("wait" in fixture.actions(), point == "delete-in-progress")
+                    self.assertEqual("wait" in fixture.actions(), point.startswith("delete-in-progress"))
                 else:
                     self.assertIn("delete-stack", fixture.actions())
                 self.assertFalse(journal.exists())

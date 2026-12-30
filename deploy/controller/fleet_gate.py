@@ -1045,6 +1045,26 @@ class Gate:
         self.verify_nothing_left(for_removal=True)
         raise GuardDenied("recovery_identity", "AWS inventory is empty. Prepare a new launch.")
 
+    def verify_launch_stack(self):
+        from aws_guard import GuardDenied, remaining_request_time
+
+        stack_arn = self.config["stack_arn"]
+        try:
+            env = self.environment("teardown")
+            result = self.aws(env, "cloudformation", "describe-stacks",
+                              "--stack-name", stack_arn, "--output", "json", check=True, timeout=remaining_request_time(45))
+            answer = json.loads(result.stdout)
+            stack, = answer["Stacks"]
+            if stack["StackId"] != stack_arn or answer.get("NextToken"):
+                raise ValueError("AWS returned a different stack")
+            status = stack["StackStatus"]
+        except INVENTORY_ERRORS as error:
+            raise GuardDenied("stack_status", "The manager could not verify the AWS stack. Check its status in AWS before launching a server.") from error
+        if status in {"DELETE_IN_PROGRESS", "DELETE_FAILED"}:
+            raise GuardDenied("stack_status", "AWS is deleting this stack or its deletion failed. Remove any remaining server here, then finish deleting the stack in AWS.")
+        if status not in STACK_READY:
+            raise GuardDenied("stack_status", "The AWS stack is not ready. Check its status in AWS before launching a server.")
+
     def verify_relaunch(self, env, *, version, planning=False, bound=None):
         """Refuse a launch over an earlier one. Planning leaves the full AWS check to dispatch unless a launch
         stopped partway or the customer chose another server than the `bound` one."""
@@ -1052,21 +1072,8 @@ class Gate:
             return
         from aws_guard import GuardDenied
 
-        if stack_arn := self.config.get("stack_arn"):
-            try:
-                result = self.aws(self.environment("teardown"), "cloudformation", "describe-stacks",
-                                  "--stack-name", stack_arn, "--output", "json", check=True, timeout=45)
-                answer = json.loads(result.stdout)
-                stack, = answer["Stacks"]
-                if stack["StackId"] != stack_arn or answer.get("NextToken"):
-                    raise ValueError("AWS returned a different stack")
-                status = stack["StackStatus"]
-            except INVENTORY_ERRORS as error:
-                raise GuardDenied("stack_status", "The manager could not verify the AWS stack. Check its status in AWS before launching a server.") from error
-            if status in {"DELETE_IN_PROGRESS", "DELETE_FAILED"}:
-                raise GuardDenied("stack_status", "AWS is deleting this stack or its deletion failed. Remove any remaining server here, then finish deleting the stack in AWS.")
-            if status not in STACK_READY:
-                raise GuardDenied("stack_status", "The AWS stack is not ready. Check its status in AWS before launching a server.")
+        if self.config.get("stack_arn"):
+            self.verify_launch_stack()
         ledger, unfinished = self.launch_ledger(env), self.latest_unfinished_apply()
         if ledger["active"] or version != (None, 0) and self.managed_state(env)[1]:
             raise GuardDenied("recovery_identity", "The approved server may be running and incurring AWS charges. "

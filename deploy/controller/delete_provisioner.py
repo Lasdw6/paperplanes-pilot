@@ -490,6 +490,26 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
         )
         if not outputs and (boundary_retry or bucket_retry):
             outputs = failed_stack_outputs(call, stack_arn, attempt_id, name, parameters, tracked)
+    if not outputs and status in {"DELETE_IN_PROGRESS", "DELETE_COMPLETE"} and required and reviewed.get("backend_purged") is True:
+        # The digest-checked checkpoint was written after the v2 stack review
+        # and purge. Match its identifiers before resuming a deletion already sent.
+        bucket = reviewed.get("backend_bucket")
+        controller = reviewed.get("controller_instance_id")
+        zone = tracked.get("ManagedRuntimeZone", (None, None))[1]
+        plan_selected = "RuntimeEndpointMode" not in parameters
+        if (not bucket or not controller or parameters.get("SetupAttemptId") != attempt_id
+                or tracked.get("Controller") != ["AWS::EC2::Instance", controller]
+                or tracked.get("StateBucket") != ["AWS::S3::Bucket", bucket]
+                or plan_selected and ("aws_route53_zone", zone) not in prior_stack_ids):
+            raise ValueError("Manual review required. CloudFormation cannot verify the purged setup identifiers.")
+        outputs = {
+            "ControllerBootstrapRevision": "pilot-controller-v2", "Installation": name, "SetupAttemptId": attempt_id,
+            "StateBucket": bucket, "ControllerInstanceId": controller,
+            "RuntimeHostname": parameters.get("RuntimeHostname"), "RuntimeVpcCidr": parameters.get("RuntimeVpcCidr"),
+            "RuntimeSelectionMode": "plan" if plan_selected else None, "ManagedRuntimeZoneId": zone,
+            "SandboxBackups": parameters.get("SandboxBackups"),
+            "SandboxBackupBucket": tracked.get("SandboxBackupBucket", (None, None))[1],
+        }
     if outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2":
         check_inventory(set(), "CloudFormation could not verify the v2 stack.")
     bucket, controller = outputs.get("StateBucket"), outputs.get("ControllerInstanceId")
