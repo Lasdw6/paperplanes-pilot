@@ -298,7 +298,6 @@ class GuardedTransport:
         self.credential_source = credential_source
         self.credentials_by_tags = {}
         self.lock = threading.Lock()
-        self.launch_ledger_lock = threading.Lock()
         self.launch_approval = launch_approval
         self.lock_owner = lock_owner
         self.lock_scope = lock_scope
@@ -339,23 +338,18 @@ class GuardedTransport:
         if status != 200:
             raise GuardDenied("resource", "The installation's controller record changed or could not be saved.")
 
-    def release_launch(self, instance_id, *, reviewed=None, infrastructure_approval=None):
+    def release_launch(self, instance_id, *, reviewed=None):
         ledger, etag = self.read_control("launch")
         active = ledger["active"]
-        if active is not None:
-            matches = active == reviewed if reviewed is not None else (
-                isinstance(instance_id, str) and re.fullmatch(r"i-[a-f0-9]{17}", instance_id)
-                and active.get("instance_id") == instance_id)
-            if not matches:
-                raise GuardDenied("host_count", "The verified teardown does not match the recorded launch.")
-            ledger["active"] = None
-        infrastructure = ledger.get("infrastructure")
-        clear_infrastructure = infrastructure and infrastructure["approval_sha256"] in {
-            infrastructure_approval, active["approval_sha256"] if active else None}
-        if clear_infrastructure:
-            del ledger["infrastructure"]
-        if active is not None or clear_infrastructure:
-            self.write_control("launch", ledger, etag)
+        if active is None:
+            return
+        matches = active == reviewed if reviewed is not None else (
+            isinstance(instance_id, str) and re.fullmatch(r"i-[a-f0-9]{17}", instance_id)
+            and active.get("instance_id") == instance_id)
+        if not matches:
+            raise GuardDenied("host_count", "The verified teardown does not match the recorded launch.")
+        ledger["active"] = None
+        self.write_control("launch", ledger, etag)
 
     def mark_enrollment_requested(self, approval, instance_id):
         ledger, etag = self.read_control("launch")
@@ -814,10 +808,9 @@ class GuardedTransport:
         if approval["expires_at_ms"] <= int(time.time() * 1000):
             raise GuardDenied("host_count", "The owner-approved launch expired while checking AWS inventory.")
         self.consume_mutation()
-        with self.launch_ledger_lock:
-            ledger, _ = self.read_control("launch")
-            if ledger["active"] is not None or self.session in ledger["approvals"]:
-                raise GuardDenied("host_count", "This installation or approval already has a launch reservation.")
+        ledger, etag = self.read_control("launch")
+        if ledger["active"] is not None or self.session in ledger["approvals"]:
+            raise GuardDenied("host_count", "This installation or approval already has a launch reservation.")
         reservation = None
 
         def reserve_launch(event):
@@ -825,25 +818,21 @@ class GuardedTransport:
             reservation = {"event_id": event["event_id"], "approval_sha256": self.session, "plan_sha256": approval["plan_sha256"],
                            "host_count": approval["host_count"], "client_token_sha256": hashlib.sha256(token.encode()).hexdigest(),
                            "enrollment": "unrequested", "operation_id": self.guard.caller}
-            with self.launch_ledger_lock:
-                ledger, etag = self.read_control("launch")
-                if ledger["active"] is not None or self.session in ledger["approvals"]:
-                    raise GuardDenied("host_count", "The installation's launch reservation changed.")
-                ledger["approvals"][self.session] = {key: reservation[key] for key in ("event_id", "plan_sha256", "host_count")}
-                ledger["active"] = reservation
-                try:
-                    self.write_control("launch", ledger, etag)
-                    if approval["expires_at_ms"] <= int(time.time() * 1000):
-                        raise GuardDenied("host_count", "The owner-approved launch expired before EC2 dispatch.")
-                except (GuardDenied, OSError, HTTPException):
-                    # S3 may have committed before losing the response. EC2 has not
-                    # received the request, so clear only this event's unconfirmed reservation.
-                    with contextlib.suppress(GuardDenied, OSError, HTTPException):
-                        current, current_etag = self.read_control("launch")
-                        if current["active"] == reservation:
-                            current["active"] = None
-                            self.write_control("launch", current, current_etag)
-                    raise
+            ledger["approvals"][self.session] = {key: reservation[key] for key in ("event_id", "plan_sha256", "host_count")}
+            ledger["active"] = reservation
+            try:
+                self.write_control("launch", ledger, etag)
+                if approval["expires_at_ms"] <= int(time.time() * 1000):
+                    raise GuardDenied("host_count", "The owner-approved launch expired before EC2 dispatch.")
+            except (GuardDenied, OSError, HTTPException):
+                # S3 may have committed before losing the response. EC2 has not
+                # received the request, so clear only this event's unconfirmed reservation.
+                with contextlib.suppress(GuardDenied, OSError, HTTPException):
+                    current, current_etag = self.read_control("launch")
+                    if current["active"] == reservation:
+                        current["active"] = None
+                        self.write_control("launch", current, current_etag)
+                raise
 
         def record_instance(status, response):
             if status != 200:
@@ -852,12 +841,11 @@ class GuardedTransport:
             instances = result.findall("{*}instancesSet/{*}item/{*}instanceId")
             if len(instances) != 1 or not re.fullmatch(r"i-[a-f0-9]{17}", instances[0].text or ""):
                 raise GuardDenied("host_count", "AWS did not confirm the single approved launch.")
-            with self.launch_ledger_lock:
-                ledger, etag = self.read_control("launch")
-                if ledger["active"] != reservation:
-                    raise GuardDenied("host_count", "The installation's launch reservation changed.")
-                ledger["active"] = {**reservation, "instance_id": instances[0].text}
-                self.write_control("launch", ledger, etag)
+            ledger, etag = self.read_control("launch")
+            if ledger["active"] != reservation:
+                raise GuardDenied("host_count", "The installation's launch reservation changed.")
+            ledger["active"] = {**reservation, "instance_id": instances[0].text}
+            self.write_control("launch", ledger, etag)
 
         return reserve_launch, record_instance
 
@@ -909,57 +897,6 @@ class GuardedTransport:
                 or self.ec2_inventory("DescribeVpcs", "VpcId.1", vpc, "vpcSet/item").findtext("cidrBlock") != cidr):
             raise GuardDenied("network", "The EC2 subnet or security group is outside the stack-reviewed VPC.")
 
-    def approve_infrastructure_create(self, service, operation, parameters):
-        from interrupted_launch import RECOVERY_CREATES, RECOVERY_TAG
-
-        spec = RECOVERY_CREATES.get((service, operation))
-        if self.phase != "apply" or not self.launch_approval or not spec:
-            return None
-        if not re.fullmatch(r"[a-f0-9]{64}", self.session):
-            raise GuardDenied("approval", "Infrastructure recovery requires the exact approved AWS session.")
-        kind, tag_prefix, identity_field = spec
-        if service == "ec2":
-            parents = [prefix for prefix, resource in tags_by_type(parameters).items() if resource == "natgateway"]
-            if len(parents) != 1:
-                raise GuardDenied("required_tags", "The NAT gateway must carry operation tags at creation.")
-            tag_prefix = parents[0] + ".Tag"
-        fields = {key: value for key, value in parameters.items() if key.startswith(tag_prefix + ".")}
-        tags = {value: fields.get(key.removesuffix(".Key") + ".Value") for key, value in fields.items() if key.endswith(".Key")}
-        required = self.guard.limits["required_tags"]
-        if RECOVERY_TAG in tags or any(tags.get(key) != value for key, value in required.items()):
-            raise GuardDenied("required_tags", "Infrastructure creation requires the installation tags.")
-        index = max((int(key.split(".")[-2]) for key in fields), default=0) + 1
-        parameters.update({f"{tag_prefix}.{index}.Key": RECOVERY_TAG, f"{tag_prefix}.{index}.Value": self.session})
-        intent = {"approval_sha256": self.session, "plan_sha256": self.launch_approval["plan_sha256"],
-                  "operation_id": self.guard.caller}
-        request = {}
-
-        def save(value):
-            with self.launch_ledger_lock:
-                ledger, etag = self.read_control("launch")
-                record = ledger.get("infrastructure")
-                if not record or any(record[key] != value for key, value in intent.items()):
-                    if value["status"] != "pending":
-                        raise GuardDenied("recovery_identity", "The infrastructure reservation changed during apply.")
-                    record = {**intent, "requests": {}}
-                record["requests"][request["event_id"]] = value
-                ledger["infrastructure"] = record
-                self.write_control("launch", ledger, etag)
-
-        def reserve(event):
-            request["event_id"] = event["event_id"]
-            save({"kind": kind, "status": "pending"})
-
-        def finish(status, response):
-            if 200 <= status < 300:
-                identifier = ElementTree.fromstring(response).findtext(f".//{{*}}{identity_field}")
-                if identifier:
-                    save({"kind": kind, "status": "created", "id": identifier})
-            elif 400 <= status < 500 and status not in {408, 409, 429}:
-                save({"kind": kind, "status": "refused"})
-
-        return reserve, finish
-
     def dispatch(self, service, method, target, headers, body):
         operation = "Unrecognized"
         ids = []
@@ -978,12 +915,6 @@ class GuardedTransport:
             dry_run = supports_dry_run and parameters.get("DryRun") == "true"
             before_dispatch, complete = self.authorize(service, operation, parameters, headers, body,
                                                        dry_run=dry_run) or (None, None)
-            infrastructure = self.approve_infrastructure_create(service, operation, parameters) if not dry_run else None
-            if infrastructure:
-                if method != "POST" or target != "/" or before_dispatch or complete:
-                    raise GuardDenied("operation", "Unexpected guarded infrastructure creation request.")
-                before_dispatch, complete = infrastructure
-                body = urlencode(parameters).encode()
         except GuardDenied as error:
             self.deny(service, operation, error, ids)
             raise

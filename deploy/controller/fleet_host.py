@@ -5,7 +5,7 @@ from contextvars import copy_context
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 import hashlib
-from http.client import IncompleteRead
+from http.client import HTTPException, IncompleteRead
 import json
 import os
 from pathlib import Path
@@ -26,7 +26,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 
 from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, SandboxInternetCheckError, SandboxInternetOffNotPersistedError, SandboxInternetOffNotSavedError, digest, read, run, write
-from aws_guard import AwsGuard, remaining_request_time
+from aws_guard import AwsGuard, GuardDenied, remaining_request_time
 from managed_dns import check_delegation, zone_report
 from fleet_host_remote import check_endpoint
 
@@ -467,6 +467,21 @@ class Host:
         progress[step] = True
         write(path, progress)
 
+    def record_enrollment(self, operation, context, instance_id):
+        """Save in S3 and on this disk that a later removal has to drain this server."""
+        def record():
+            try:
+                self.audit_guard.transport(self.config['profile']).mark_enrollment_requested(context['manifest_sha256'], instance_id)
+            except (GuardDenied, OSError, HTTPException) as error:
+                if getattr(error, 'code', None) == 'recovery_identity':
+                    raise
+                return False  # AWS did not confirm the write. A repeat reads the record again.
+        if self.gate.get('aws_transport'):
+            self.retry(record, seconds=60)
+        stage = operation / 'enrollment-stage.json'
+        if stage.exists():
+            write(stage, 'requested')
+
     def enroll(self, handoff_path, verify_only=False):
         handoff_path = Path(handoff_path)
         handoff = read(handoff_path)
@@ -518,7 +533,6 @@ class Host:
             write(bootstrap_path, bootstrap_material)
         key = bootstrap_material['host_key']
         if not enrollment_path.exists():
-            enrollment_stage = operation_dir / 'enrollment-stage.json'
             status = self.console_request('enrollment-status', context)
             enrollment = status.get('enrollment')
             if enrollment is None:
@@ -526,22 +540,14 @@ class Host:
                 binding = {'account_id': self.gate['account_id'], 'attempt_id': self.gate['pilot_id'],
                            'operation_id': context['operation_id'], 'manifest_sha256': context['manifest_sha256'], 'nonce': nonce}
                 attestation = self.retry(lambda: self.remote(instance_id, 'enrollment-attestation', key, binding))
-                if self.gate.get('aws_transport'):
-                    self.audit_guard.transport(self.config['profile']).mark_enrollment_requested(
-                        context['manifest_sha256'], instance_id)
-                if enrollment_stage.exists():
-                    # Persist before the request can issue credentials for this host.
-                    write(enrollment_stage, 'requested')
+                # Persist before the request can issue credentials for this host.
+                self.record_enrollment(operation_dir, context, instance_id)
                 enrollment = self.console_request(
                     'enroll', context, authority_key=attestation['authority_public_key'],
                     csr_pem=bootstrap_material['csr'], enrollment_nonce=nonce,
                     host_enrollment_attestation=attestation, enrollment_sha256=digest(trust))
             else:
-                if self.gate.get('aws_transport'):
-                    self.audit_guard.transport(self.config['profile']).mark_enrollment_requested(
-                        context['manifest_sha256'], instance_id)
-                if enrollment_stage.exists():
-                    write(enrollment_stage, 'requested')
+                self.record_enrollment(operation_dir, context, instance_id)
             write(enrollment_path, enrollment)
         if not progress.get('enrollment'):
             write(self.cache, {field: context[field] for field in ('operation_id', 'manifest_sha256', 'instance_id')} | {'host_key': key})
@@ -785,9 +791,11 @@ def main():
 
     os.umask(0o077)
     action, path = sys.argv[1:]
-    gate = active(json.loads(protected(str(CONFIG))), STATE / "private")
+    gate = json.loads(protected(str(CONFIG)))
     document = read(Path(path)) if action == 'preflight' else None
-    if document and gate.get("early_stack") and not gate.get("early_active"):
+    if not document or not gate.get("early_stack"):
+        gate = active(gate, STATE / "private")
+    else:
         desired = document["deployment"]
         endpoint = desired["endpoint"]
         mode = "private" if endpoint["mode"] == "private" else "managed" if endpoint.get("managed_public_zone") else "byo"

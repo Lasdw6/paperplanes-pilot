@@ -709,41 +709,48 @@ def checks(config, host_config, candidate=None, *, deadline=None):
     denial = STATE / "private/aws-guard-denial.json"
     if candidate is None and config.get("aws_guard") and denial.exists():
         last = read(denial)
-        if gate.current and gate.current.get("phase") != "empty" and gate.current["operation_id"] == last.get("operation_id"):
+        if (gate.current and gate.current.get("phase") != "empty" and gate.current["operation_id"] == last.get("operation_id")
+                and last.get("until", float("inf")) > time.time()):
             detail = f"{last['action']}: {last['message']}" if last.get("action") else last["message"]
             readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": detail,
                               "remediation": "Review the stack limits and the customer CloudWatch audit log."})
     if (candidate is None and config.get("aws_transport") and gate.current
             and gate.current.get("phase") in {"quarantined", "recovery_required", "preparing",
                                               "prepared", "waiting_for_confirmation", "destroying"}):
+        from interrupted_launch import finished
+
+        launch, detail = None, None
         try:
-            interrupted = gate.interrupted_launch()
+            launch = gate.interrupted_launch()
+            if launch and finished(launch[0], launch[2]):
+                launch = None
         except (OSError, ValueError, TypeError, KeyError):
-            # An unreadable record or conflicting dispatch also needs review.
-            interrupted = True
-        if interrupted:
+            detail = "The manager could not finish its check for an interrupted launch."
+        if launch:
             detail = "The approved server may be running and incurring AWS charges."
-            if interrupted is not True:
-                saved = interrupted[0] / "apply-failure.json"
-                try:
-                    failure = read(saved)
-                except (OSError, ValueError):
-                    failure = None
-                reason = {
-                    "request_timeout": "An AWS request timed out during launch.",
-                    "connection_error": "An AWS connection failed during launch.",
-                    "provider_unavailable": "The Terraform provider stopped responding during launch.",
-                    "quota": "An AWS quota blocked the launch.",
-                    "capacity": "AWS did not have the requested server capacity.",
-                    "permissions": "An AWS permission blocked the launch.",
-                    "apply_failed": "Terraform stopped before it finished the launch.",
-                }.get(failure) if isinstance(failure, str) else None
-                if reason:
-                    detail = f"{reason} {detail}"
-                elif (interrupted[0] / "apply-complete.json").exists():
-                    detail = "The manager could not verify the server after Terraform finished. " + detail
-            readiness.append({"id": "runtime_launch", "ok": False, "detail": detail,
-                              "remediation": "Review and approve removal to verify no resources remain."})
+            saved = launch[0] / "apply-failure.json"
+            try:
+                failure = read(saved)
+            except (OSError, ValueError):
+                failure = None
+            reason = {
+                "request_timeout": "An AWS request timed out during launch.",
+                "connection_error": "An AWS connection failed during launch.",
+                "provider_unavailable": "The Terraform provider stopped responding during launch.",
+                "quota": "An AWS quota blocked the launch.",
+                "capacity": "AWS did not have the requested server capacity.",
+                "permissions": "An AWS permission blocked the launch.",
+                "apply_failed": "Terraform stopped before it finished the launch.",
+            }.get(failure) if isinstance(failure, str) else None
+            if reason:
+                detail = f"{reason} {detail}"
+            elif (launch[0] / "apply-complete.json").exists():
+                detail = "The manager could not verify the server after Terraform finished. " + detail
+        if detail:
+            # Console shows only the aws_guard rows word for word.
+            readiness.append({"id": "runtime_launch" if launch else "aws_guard:launch_check", "ok": False, "detail": detail,
+                              "remediation": "Review and approve removal to verify no resources remain." if launch
+                              else "The manager repeats this check by itself."})
     if candidate is None and gate.current and gate.current.get("phase") == "recovery_required":
         retry = STATE / "private" / gate.current["operation_id"] / "verify-empty-retry.json"
         try:
@@ -752,10 +759,14 @@ def checks(config, host_config, candidate=None, *, deadline=None):
             last = {}
         if last.get("detail"):
             checked, following = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last[key])) for key in ("checked", "after"))
+            advice = "The manager repeats this check by itself." + (
+                " Delete what it lists as still in AWS." if last["code"] == "remaining" else "")
             readiness.append({"id": ":".join(filter(None, ("teardown_check", last["code"], gate.current["operation_id"], last.get("check")))), "ok": False,
                               "detail": f"{last['detail'][:880]} Last checked at {checked}. Next check after {following}.",
-                              "remediation": "The manager repeats this check by itself." + (
-                                  " Delete what it lists as still in AWS." if last["code"] == "remaining" else "")})
+                              "remediation": advice})
+            if config.get("aws_transport"):
+                readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": f"{last['detail'][:880]} {advice}",
+                                  "remediation": advice})
     if candidate is not None:
         error = next((entry.pop("candidate_error") for entry in readiness if "candidate_error" in entry), None)
         return {"ready": all(entry["ok"] for entry in readiness), "readiness": readiness,

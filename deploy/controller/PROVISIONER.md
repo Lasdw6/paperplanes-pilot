@@ -356,16 +356,12 @@ profile needs permission to list, read and delete S3 object versions and to
 inspect live EC2, ACM, CloudFormation, IAM, and Route 53 resources. The
 inventory checks the stack's physical VPCs and subnets, every VPC in the recorded
 state, and any live VPC that matches the runtime CIDR in CloudFormation. An
-installation creates exactly one runtime VPC. During teardown the controller reads its
-own apply records. If they show at least one apply and that every apply finished, the
-recorded state has the VPC's ID, and AWS confirms that the ID is gone, another VPC with
-the same CIDR belongs to someone else and does not block removal. Otherwise the check stays inconclusive and names
-that VPC with the NAT gateways, Elastic IPs, interfaces and instances in it, because
-they may be the runtime's. This includes an apply that stopped partway on the
-controller. Terraform saves state to S3 at most every 20 seconds during an apply, so
-a stopped apply can leave a VPC that no record names. Confirm who owns those
-resources before deleting them. The cleanup tool can't see whether every apply
-finished, so it always stops on such a VPC. If the VPC belongs to something else,
+installation creates exactly one runtime VPC, always with its tags. The controller
+names a leftover that carries the tags or is in its records, and says to delete it.
+An untagged VPC that only has the same CIDR does not block a removal or a new launch.
+The cleanup tool runs when the controller's own checks may be gone, so it always stops
+on such a VPC and names the NAT gateways, Elastic IPs, interfaces and instances in it.
+Confirm who owns those resources before deleting them. If the VPC belongs to something else,
 rerun the same command with `--unrelated-vpc` and its ID. The audit records that
 choice. If the VPC is the installation's and its tags were removed, delete everything
 the tool listed in it. AWS keeps and bills an Elastic IP after its NAT gateway is

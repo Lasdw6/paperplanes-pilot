@@ -7,8 +7,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from aws_guard import GuardDenied
-from fleet_gate import digest, terraform_apply_failure, write
-from interrupted_launch import clear_lock, discover, enrollment_may_have_started, infrastructure, owns_gate_lock, record_lock, source
+from cleanup_inventory import RemainingResources
+from fleet_gate import Gate, digest, encoded, terraform_apply_failure, write
+from fleet_host import Host
+from interrupted_launch import clear_lock, discover, enrollment_may_have_started, finished, owns_gate_lock, record_lock, source
 
 
 ACCOUNT = "123456789012"
@@ -71,8 +73,6 @@ class InterruptedLaunchTests(unittest.TestCase):
         self.assertTrue(all(call.args[2] == "describe-instances" for call in gate.aws.call_args_list))
 
     def test_only_the_aws_reservation_selects_an_interrupted_server_after_upgrade(self):
-        from fleet_gate import encoded
-
         with tempfile.TemporaryDirectory() as scratch:
             private = Path(scratch)
             previous = private / "failed-before-upgrade"
@@ -87,12 +87,153 @@ class InterruptedLaunchTests(unittest.TestCase):
             self.assertEqual(source(private, active)[0], healthy)
             write(healthy / "apply-complete.json", approval)
             write(healthy / "handoff.json", {"host": {"instance_id": INSTANCE}})
-            self.assertIsNone(source(private, active))
+            self.assertTrue(finished(healthy, approval))
+            self.assertFalse(finished(previous, approval))
             self.assertIsNone(source(private, None))
+
+    def test_reservation_names_the_launch_when_this_disk_lost_it(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            private, active = Path(scratch), {"approval_sha256": APPROVAL, "plan_sha256": PLAN}
+            self.assertEqual(source(private, active), (private / APPROVAL, {"plan_sha256": PLAN}, APPROVAL))
+            self.assertEqual(source(private, active | {"operation_id": LOCK_ID})[0], private / LOCK_ID)
+            with self.assertRaises(ValueError):
+                source(private, active | {"operation_id": "../elsewhere"})
+
+    def recovery(self, scratch, *, active, tracked=INSTANCE, outputs=(), live=True, local=(), original=None):
+        """The receipt for removing a launch whose folder holds only the `local` files."""
+        gate = Gate.__new__(Gate)
+        gate.config, gate.private = self.gate().config | {"aws_transport": True}, Path(scratch)
+        launch = gate.private / LOCK_ID
+        for name in local:
+            launch.mkdir(exist_ok=True)
+            write(launch / name, {})
+        active = active if active is None else {"approval_sha256": APPROVAL, "plan_sha256": PLAN, "host_count": 1,
+                             "client_token_sha256": digest(TOKEN)} | active
+        gate.aws_transport = Mock()
+        gate.aws_transport.return_value.read_control.return_value = ({"active": active}, "etag")
+        host = self.candidate() | {
+            "BlockDeviceMappings": [{"Ebs": {"VolumeId": "vol-0123456789abcdef0", "DeleteOnTermination": True}}],
+            "NetworkInterfaces": [{"NetworkInterfaceId": "eni-0123456789abcdef0", "Attachment": {"DeleteOnTermination": True}}]}
+        gate.aws = Mock()
+        self.inventory(gate, *([host] if live else []))
+        rows = [{"mode": "managed", "instances": [{}]}] if tracked else []
+        gate.terraform = Mock(return_value=json.dumps({"lineage": "l", "serial": 3, "resources": rows,
+                                                       "outputs": {key: {} for key in outputs}}))
+        gate.runtime = Mock(return_value=json.dumps({"instance_id": tracked}))
+        gate.verify_nothing_left = Mock()
+        tfvars = gate.private / "tfvars.json"
+        write(tfvars, {"deployment": gate.config["deployment"] | {"region": "us-east-2"}})
+        return gate.recovery_receipt({}, tfvars, ("l", 3), (launch, {"plan_sha256": PLAN}, APPROVAL), original)
+
+    def test_enrolled_server_gets_the_ordinary_drained_removal(self):
+        ledger = {"instance_id": INSTANCE}
+        for name, case in {
+            "disk lost after enrollment": {"active": ledger | {"enrollment": "requested"}},
+            "disk lost, reservation from an older manager": {"active": ledger, "outputs": ["handoff"]},
+            "older manager with a saved handoff": {"active": ledger, "local": ["handoff.json"]},
+            "local record contradicts the reservation": {
+                "active": ledger | {"enrollment": "unrequested"}, "local": ["enrollment-response.json"]},
+            "no reservation": {"active": None},
+        }.items():
+            with self.subTest(name), tempfile.TemporaryDirectory() as scratch:
+                self.assertEqual(self.recovery(scratch, **case), {"instance_id": INSTANCE})
+
+    def test_removal_skips_the_drain_only_when_enrollment_could_not_have_started(self):
+        ledger = {"instance_id": INSTANCE}
+        for name, case, orphan, drain in (
+            ("disk lost before enrollment", {"active": ledger | {"enrollment": "unrequested"}}, False, False),
+            ("disk lost and untracked", {"active": ledger | {"enrollment": "unrequested"}, "tracked": None}, True, False),
+            ("untracked but enrolled", {"active": ledger | {"enrollment": "requested"}, "tracked": None}, True, True),
+            ("older manager, apply failed", {"active": ledger}, False, False),
+            ("instance ID was never recorded", {"active": {}, "live": False}, False, False),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as scratch:
+                found = self.recovery(scratch, **case)["interrupted_launch"]
+                self.assertEqual((found["instance_id"], found["orphan"], found["drain_required"]), (INSTANCE, orphan, drain))
+
+    def test_retried_removal_keeps_its_approved_receipt_kind(self):
+        active = {"instance_id": INSTANCE, "enrollment": "unrequested"}
+        with tempfile.TemporaryDirectory() as scratch:
+            self.assertEqual(self.recovery(scratch, active=active, original={"instance_id": INSTANCE}), {"instance_id": INSTANCE})
+
+    def test_empty_removal_tells_console_to_prepare_a_new_launch(self):
+        with (tempfile.TemporaryDirectory() as scratch,
+              self.assertRaisesRegex(GuardDenied, r"^AWS inventory is empty\. Prepare a new launch\.$")):
+            self.recovery(scratch, active=None, tracked=None)
+
+    def test_removal_before_terraform_started_says_the_inventory_is_empty(self):
+        gate = Gate.__new__(Gate)
+        gate.config, gate.verify_nothing_left = {"aws_transport": True}, Mock()
+        gate.managed_state, gate.runtime = Mock(return_value=({}, False)), Mock(return_value='{"instance_id": null}')
+        with self.assertRaisesRegex(GuardDenied, r"^AWS inventory is empty\. Prepare a new launch\.$"):
+            gate.ordinary_receipt({}, "tfvars", None)
+        gate.verify_nothing_left.assert_called_once_with()
+        gate.ordinary_receipt({}, "tfvars", {"approved": True})
+        gate.managed_state.return_value = ({}, True)
+        gate.ordinary_receipt({}, "tfvars", None)
+        self.assertEqual((gate.verify_nothing_left.call_count, gate.runtime.call_count), (1, 2))
+
+    def relaunch(self, *, active=None, approvals=(), managed=False, unfinished=None, version=("l", 3), finding=None, **options):
+        gate = Gate.__new__(Gate)
+        gate.config = {"aws_transport": True}
+        gate.launch_ledger = Mock(return_value={"active": active, "approvals": approvals})
+        gate.latest_unfinished_apply = Mock(return_value=unfinished)
+        gate.managed_state, gate.environment = Mock(return_value=({}, managed)), Mock()
+        gate.verify_teardown_inventory = Mock(side_effect=finding)
+        gate.verify_relaunch({}, version=version, **options)
+        return gate.verify_teardown_inventory.call_count
+
+    def test_relaunch_checks_all_of_aws_once_at_dispatch(self):
+        self.assertEqual(self.relaunch(version=(None, 0)), 0, "nothing was ever launched")
+        for case in ({}, {"version": (None, 0), "approvals": {"a": 1}}):
+            self.assertEqual(self.relaunch(**case), 1)
+            self.assertEqual(self.relaunch(**case, planning=True), 0)
+        self.assertEqual(self.relaunch(unfinished=("launch",), planning=True), 1, "a launch stopped partway")
+
+    def test_another_server_is_checked_against_the_earlier_choice_at_plan_time(self):
+        gate = Gate.__new__(Gate)
+        chosen, bound = {"aws_transport": {"chosen": 1}}, {"aws_transport": {"bound": 1}}
+        gate.config, gate.launch_ledger = chosen, Mock(return_value={"active": None})
+        gate.latest_unfinished_apply, gate.environment, checked = Mock(return_value=None), Mock(), []
+        gate.verify_teardown_inventory = lambda *_: checked.append(gate.config)
+        gate.verify_relaunch({}, version=(None, 0), planning=True, bound=bound)
+        self.assertEqual((checked, gate.config), ([bound], chosen))
+        gate.verify_teardown_inventory = Mock(side_effect=RemainingResources("left", ["vpc-1"]))
+        with self.assertRaisesRegex(GuardDenied, "vpc-1"):
+            gate.verify_relaunch({}, version=(None, 0), planning=True, bound=bound)
+        self.assertEqual(gate.config, chosen)
+
+    def test_relaunch_over_partial_state_is_refused_at_plan_time(self):
+        for case in ({"managed": True}, {"active": {"instance_id": INSTANCE}, "version": (None, 0)}):
+            with self.subTest(case), self.assertRaisesRegex(GuardDenied, "Review removal before launching again"):
+                self.relaunch(**case, planning=True)
+
+    def test_relaunch_names_leftovers_without_claiming_a_running_server(self):
+        for finding, detail in ((RemainingResources("left", ["nat-1", "vpc-1"], ["tags"]), "Still in AWS: nat-1, vpc-1. Delete"),
+                                (RemainingResources("unread", [], ["tags"]), "did not finish"), (OSError("socket"), "did not finish")):
+            with self.subTest(detail), self.assertRaises(GuardDenied) as error:
+                self.relaunch(finding=finding)
+            self.assertIn(detail, str(error.exception))
+            self.assertNotIn("server", str(error.exception))
+
+    def test_enrollment_is_recorded_despite_a_passing_aws_failure(self):
+        with tempfile.TemporaryDirectory() as scratch, patch("fleet_host.time.sleep"):
+            operation = Path(scratch)
+            write(operation / "enrollment-stage.json", "not_requested")
+            host = Host.__new__(Host)
+            host.gate, host.config, host.audit_guard = {"aws_transport": True}, {"profile": "host"}, Mock()
+            mark = host.audit_guard.transport.return_value.mark_enrollment_requested
+            mark.side_effect = [GuardDenied("recovery_identity", "Another launch.")]
+            with self.assertRaises(GuardDenied):
+                host.record_enrollment(operation, {"manifest_sha256": APPROVAL}, INSTANCE)
+            self.assertFalse(enrollment_may_have_started(operation), "the request must not follow an unsaved record")
+            mark.side_effect = [GuardDenied("resource", "Throttled."), ConnectionResetError(), None]
+            host.record_enrollment(operation, {"manifest_sha256": APPROVAL}, INSTANCE)
+            self.assertTrue(enrollment_may_have_started(operation))
+            self.assertEqual(mark.call_count, 4)
 
     def test_timeout_stops_only_the_scope_that_owns_the_terraform_command(self):
         from contextlib import nullcontext
-        from fleet_gate import Gate
 
         gate = Gate.__new__(Gate)
         gate.root = Path(".")
@@ -132,25 +273,6 @@ class InterruptedLaunchTests(unittest.TestCase):
             write(stage, "not_requested")
             write(operation.parent / "host-enrollment.json", {"operation_id": "earlier", "instance_id": INSTANCE})
             self.assertTrue(enrollment_may_have_started(operation, INSTANCE))
-
-    def test_inflight_load_balancing_requires_reservation_and_exact_live_tags(self):
-        gate = self.gate()
-        gate.config["deployment"]["region"] = "us-east-2"
-        arn = f"arn:aws:elasticloadbalancing:us-east-2:{ACCOUNT}:loadbalancer/app/demo-data/0102030405060708"
-        entry = {"ResourceARN": arn, "Tags": [
-            {"Key": key, "Value": value} for key, value in (TAGS | {"PaperplanesOperation": APPROVAL}).items()
-        ]}
-        reservation = {"approval_sha256": APPROVAL, "plan_sha256": PLAN,
-                       "requests": {"event": {"kind": "aws_lb", "status": "pending"}}}
-        transport = gate.aws_transport.return_value
-        transport.read_control.return_value = ({"infrastructure": reservation}, "etag")
-        gate.aws.return_value = subprocess.CompletedProcess([], 0, json.dumps({"ResourceTagMappingList": [entry]}), "")
-        self.assertEqual(infrastructure(gate, {}, APPROVAL, PLAN), ({arn: "aws_lb"}, set(), set()))
-        self.assertEqual(infrastructure(gate, {}, "c" * 64, PLAN), ({}, set(), set()))
-        entry["Tags"][0]["Value"] = "other"
-        gate.aws.return_value = subprocess.CompletedProcess([], 0, json.dumps({"ResourceTagMappingList": [entry]}), "")
-        with self.assertRaisesRegex(GuardDenied, arn):
-            infrastructure(gate, {}, APPROVAL, PLAN)
 
     def test_gate_lock_proof_uses_the_open_description(self):
         with tempfile.TemporaryDirectory() as scratch:

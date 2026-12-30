@@ -1424,6 +1424,40 @@ class ProvisionerTests(unittest.TestCase):
                 write(retry, {"attempts": 1, "after": 0, "checked": 0, "code": "unverified", "detail": "Old."})
                 self.assertEqual(found(), [])
 
+    def test_an_unreadable_launch_record_does_not_claim_a_running_server(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            base, operation = Path(scratch), str(uuid4())
+            launch = base / "private" / operation
+            launch.mkdir(parents=True)
+            config = {"deployment": {"instance_type": "c8i.4xlarge"}, "aws_transport": True, "aws_guard": True}
+            gate = Mock(current={"operation_id": operation, "phase": "recovery_required"})
+            with (patch("fleet_diagnostics.STATE", base), patch("fleet_diagnostics.Gate", return_value=gate),
+                  patch("fleet_diagnostics.Host"), patch("fleet_diagnostics.supported", return_value={}),
+                  patch("fleet_diagnostics.state_backend"), patch("fleet_diagnostics.terraform"),
+                  patch("fleet_diagnostics.approval_gate"), patch("fleet_diagnostics.trust"), patch("fleet_diagnostics.vcpu_quota")):
+                def found():
+                    return [(entry["id"], entry["detail"]) for entry in checks(config, {})["readiness"]
+                            if entry["id"].startswith(("runtime_launch", "aws_guard:"))]
+
+                gate.interrupted_launch.side_effect = GuardDenied("resource", "S3 throttled the read.")
+                self.assertEqual(found(), [("aws_guard:launch_check", "The manager could not finish its check for an interrupted launch.")])
+                gate.interrupted_launch.side_effect = None
+                gate.interrupted_launch.return_value = None
+                self.assertEqual(found(), [])
+                gate.interrupted_launch.return_value = (launch, {}, "a" * 64)
+                self.assertEqual(found(), [("runtime_launch", "The approved server may be running and incurring AWS charges.")])
+
+                gate.interrupted_launch.return_value = None
+                write(launch / "verify-empty-retry.json", {"attempts": 1, "after": 0, "checked": 0, "code": "remaining",
+                                                           "detail": "Still in AWS: nat-1."})
+                (row, detail), = found()
+                self.assertEqual(row, "aws_guard:remaining")
+                self.assertRegex(detail, r"^Still in AWS: nat-1\. .*Delete what it lists as still in AWS\.$")
+                gate.current["phase"] = "verified"
+                for until, shown in ((time.time() + 60, 1), (time.time() - 60, 0)):
+                    write(base / "private/aws-guard-denial.json", {"code": "busy", "message": "Wait.", "operation_id": operation, "until": until})
+                    self.assertEqual(found(), [("aws_guard:busy", "Wait.")] * shown)
+
     def test_provider_warmup_uses_the_pinned_mirror_without_a_backend(self):
         with tempfile.TemporaryDirectory() as folder:
             aws_home = Path(folder)
@@ -2957,10 +2991,8 @@ except KeyboardInterrupt:
             "records name no resource": (set(), {}),
             "records name other resources only": ({("aws_eip", "eipalloc-0123456789abcdef0")}, {}),
             "records name only the management network": ({management}, {}),
-            "journal names a deleted management network": (
-                {("aws_vpc", "vpc-0123456789abcdef9")}, {"stack_identities": {("aws_vpc", "vpc-0123456789abcdef9")}}),
             "creation stopped before its records were saved": ({recorded}, {}),
-            "records are incomplete": ({recorded}, {"incomplete": "No state.", "creation_finished": True}),
+            "records are incomplete": ({recorded}, {"incomplete": "No state."}),
         }
         for name, (identities, options) in cases.items():
             with self.subTest(name):
@@ -2973,10 +3005,11 @@ except KeyboardInterrupt:
                 for identifier in billable:
                     self.assertIn(identifier, str(error.exception))
 
-    def test_unrelated_network_does_not_block_once_aws_confirms_ours_is_gone(self):
-        fixture = CleanupAws()
-        self.same_range_vpc(fixture)
-        self.assertEqual(self.verify_empty(fixture, {("aws_vpc", fixture.vpc)}, creation_finished=True), set())
+    def test_manager_accepts_an_untagged_network_that_only_shares_the_range(self):
+        for identities in (set(), {("aws_vpc", CleanupAws.vpc)}):
+            fixture = CleanupAws()
+            self.same_range_vpc(fixture)
+            self.assertEqual(self.verify_empty(fixture, identities, same_range_blocks=False), set())
 
     def test_cleanup_needs_the_owner_to_rule_out_a_same_range_network(self):
         # S3 can hold the ID of an earlier network that is gone while a later apply left another one behind.
@@ -3032,8 +3065,7 @@ except KeyboardInterrupt:
 
                 with self.assertRaises(RemainingResources) as error:
                     assert_inventory_empty(call, fixture.name, fixture.hostname, fixture.cidr, fixture.resources,
-                                           {("aws_vpc", fixture.vpc)}, None, stack_arn=fixture.arn, before_stack_removal=True,
-                                           creation_finished=True)
+                                           {("aws_vpc", fixture.vpc)}, None, stack_arn=fixture.arn, before_stack_removal=True)
                 self.assertEqual(error.exception.unattributed, billable)
                 self.assertEqual(error.exception.remaining, [fixture.vpc] if failure == "live" else [])
 
@@ -3042,11 +3074,10 @@ except KeyboardInterrupt:
         billable = self.same_range_vpc(fixture)
         vpc = billable[-1]
         fixture.network["describe-vpcs", f"Name=tag:Name,Values={fixture.name}"] = [{"VpcId": vpc}]
-        # A second network is ours even when the recorded one is gone.
-        for identities in (set(), {("aws_vpc", fixture.vpc)}):
+        for options in ({}, {"same_range_blocks": False}):
             with self.assertRaises(RemainingResources) as error:
-                self.verify_empty(fixture, identities, creation_finished=True)
-            self.assertIn(vpc, error.exception.remaining)
+                self.verify_empty(fixture, **options)
+            self.assertEqual(error.exception.remaining, billable)
             self.assertEqual(error.exception.unattributed, [])
 
     def test_ec2_tag_index_matches_require_live_identity_checks(self):
@@ -3382,7 +3413,7 @@ except KeyboardInterrupt:
                         "endpoint": {"mode": "public", "hostname": fixture.hostname, "public_zone_id": "ZFIXTURE"},
                     }}
                     gate.current = None
-                    gate.private = Path(scratch)
+                    gate.base = gate.private = Path(scratch)
                     gate.results = gate.private / "results"
                     gate.results.mkdir()
                     gate.runtime, gate.hook, gate.emit = Mock(return_value="{}"), Mock(), Mock()

@@ -377,7 +377,7 @@ def byo_records(call, hostname, zone):
 
 
 def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, stack_arn, before_stack_removal, defer=None,
-                   records_complete=True, stack_identities=frozenset(), unrelated_vpcs=frozenset()):
+                   unrelated_vpcs=frozenset(), same_range_blocks=True):
     """Collect independent AWS findings and any checks that could not be completed."""
     remaining = set()
     unavailable = []
@@ -438,19 +438,10 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
     else:
         unavailable.append("CloudFormation runtime VPC CIDR")
     vpcs = {row[1] for row in identities | physical if row[0] == "aws_vpc"}
-    # The management VPC is recorded too, but it says nothing about the runtime's.
-    runtime_vpc = {row for row in identities - physical - stack_identities if row[0] == "aws_vpc"}
     # The owner can rule out a network that only shares the range. Tags and records still count as ours.
     candidates -= vpcs | unrelated_vpcs
-    if candidates and runtime_vpc and records_complete:
-        # An installation creates one runtime VPC. Once AWS confirms that the
-        # recorded one is gone, another VPC with the same range is not ours.
-        # Without its ID, an untagged runtime VPC looks like any other network.
-        try:
-            if not defer(remaining_identities, runtime_vpc)():
-                candidates = set()
-        except INVENTORY_ERRORS:
-            unavailable.append("the recorded runtime VPC")
+    if not same_range_blocks:
+        candidates &= remaining  # Their name shows that these are ours.
     subnets = {row[1] for row in identities | physical if row[0] == "aws_subnet"}
     for vpc in sorted(candidates):
         remaining.add(f"{vpc} ({SAME_RANGE}")
@@ -534,13 +525,6 @@ def read_backend_version(path, key, state_key, records, identities):
         identities.update(state_identities(document))
     elif records[key] == "launch":
         active = document["active"]
-        infrastructure = document.get("infrastructure")
-        if infrastructure:
-            for request in infrastructure["requests"].values():
-                if request.get("id"):
-                    if request["kind"] not in {"aws_nat_gateway", "aws_lb", "aws_lb_target_group"}:
-                        raise ValueError("The S3 launch ledger contains an invalid infrastructure identity.")
-                    identities.add((request["kind"], request["id"]))
         if active is not None:
             if not isinstance(active, dict):
                 raise ValueError("The S3 launch ledger contains an invalid reservation.")
@@ -560,8 +544,7 @@ def read_backend_version(path, key, state_key, records, identities):
     return document
 
 
-def inspect_backend(call, bucket, account, name, page, identities, *, read_session=None, early=False,
-                    reviewed_launch=None, reviewed_infrastructure=None):
+def inspect_backend(call, bucket, account, name, page, identities, *, read_session=None, early=False, reviewed_launch=None):
     state_key, records = backend_keys(name, early=early)
     lock_key = state_key + ".tflock"
     evidence_keys = {state_key} | records.keys()
@@ -609,10 +592,6 @@ def inspect_backend(call, bucket, account, name, page, identities, *, read_sessi
         if (record == "launch" and document["active"] is not None and not document["active"].get("instance_id")
                 and document["active"] != reviewed_launch):
             errors.append("The controller has an unresolved EC2 launch reservation.")
-        if record == "launch" and (infrastructure := document.get("infrastructure")):
-            if (infrastructure["approval_sha256"] != reviewed_infrastructure
-                    and any(request["status"] == "pending" for request in infrastructure["requests"].values())):
-                errors.append("The controller has unconfirmed infrastructure creation requests.")
         if record == "certificate" and "requesting" in document:
             errors.append("The controller has an unresolved ACM certificate request.")
     if errors:
@@ -647,11 +626,11 @@ REQUIRED_INVENTORY_READS = {
 
 def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_dns, *,
                            stack_arn, before_stack_removal, incomplete=None, defer=partial,
-                           creation_finished=False, stack_identities=frozenset(), unrelated_vpcs=frozenset()):
+                           unrelated_vpcs=frozenset(), same_range_blocks=True):
     """Raise unless AWS confirms that nothing from this installation is left.
 
-    Pass creation_finished=True only with evidence that every apply finished. One
-    that stopped partway can leave a VPC that no record names.
+    Pass same_range_blocks=False to accept a network that only shares the address
+    range. The guard never creates one without this installation's tags.
     """
     completed = set()
 
@@ -676,8 +655,7 @@ def assert_inventory_empty(call, name, hostname, cidr, tracked, identities, byo_
 
     result = live_inventory(partial(observe, completed), name, hostname, cidr, tracked, identities, byo_dns,
                             stack_arn=stack_arn, before_stack_removal=before_stack_removal, defer=defer_observed,
-                            records_complete=not incomplete and creation_finished, stack_identities=stack_identities,
-                            unrelated_vpcs=unrelated_vpcs)
+                            unrelated_vpcs=unrelated_vpcs, same_range_blocks=same_range_blocks)
     if not isinstance(result, tuple) or len(result) != 3:
         raise ValueError("Cannot certify zero remaining resources. Live AWS inventory returned no evidence.")
     remaining, unavailable, attachments = result

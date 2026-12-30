@@ -1503,19 +1503,41 @@ class GateTests(unittest.TestCase):
             })
             self.assertEqual(receipt.read_bytes(), original_receipt)
 
-    def test_stale_teardown_retry_does_not_replace_new_launch(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            gate = Gate.__new__(Gate)
-            gate.private = Path(scratch)
-            previous = str(uuid.uuid4())
-            (gate.private / previous).mkdir()
-            gate.current = {"operation_id": str(uuid.uuid4()), "phase": "prepared"}
-            gate.complete_approved_teardown = Mock()
-            self.assertTrue(gate.step({"operation_id": previous, "command": {
-                "kind": "prepare", "action": "teardown", "recovery": True,
-            }}))
-            gate.complete_approved_teardown.assert_not_called()
-            self.assertEqual(gate.current["phase"], "prepared")
+    def test_a_new_request_that_has_to_wait_says_why(self):
+        for phase, message in (("verified", "Remove it before launching another"), ("applying", "has not finished an earlier request")):
+            with self.subTest(phase), tempfile.TemporaryDirectory() as scratch:
+                gate = Gate.__new__(Gate)
+                gate.private, gate.config = Path(scratch), {"aws_guard": {"limits": 1}, "early_stack": {"types": {}}}
+                running = str(uuid.uuid4())
+                (gate.private / running).mkdir()
+                write(gate.private / running / "dispatch.json", "digest")
+                gate.current = {"operation_id": running, "phase": phase}
+                self.assertTrue(gate.step({"operation_id": str(uuid.uuid4()), "command": {
+                    "kind": "prepare", "action": "apply", "revision": 2, "revision_json": "{}"}}))
+                saved = read(gate.private / "aws-guard-denial.json")
+                self.assertEqual((saved["code"], saved["operation_id"], gate.current["phase"]), ("busy", running, phase))
+                self.assertIn(message, saved["message"])
+
+    def test_removal_retry_is_ignored_only_with_proof_that_it_is_old(self):
+        for saved, current, same, phase, ignored in (
+                (True, None, False, "prepared", True), (False, 8, False, "prepared", True),
+                (False, 6, False, "prepared", False), (False, None, False, "recovery_required", False),
+                (True, None, True, "empty", True), (True, None, True, "recovery_required", False),
+                (False, None, False, None, False)):
+            with self.subTest(saved=saved, current=current, same=same, phase=phase), tempfile.TemporaryDirectory() as scratch:
+                gate = Gate.__new__(Gate)
+                gate.private = Path(scratch)
+                removal, other = str(uuid.uuid4()), str(uuid.uuid4())
+                (gate.private / other).mkdir()
+                if saved:
+                    (gate.private / removal).mkdir()
+                if current:
+                    write(gate.private / other / "prepared.json", encoded({"revision": current}))
+                gate.current = phase and {"operation_id": removal if same else other, "phase": phase}
+                gate.complete_approved_teardown = Mock(return_value=True)
+                self.assertTrue(gate.step({"operation_id": removal, "command": {
+                    "kind": "prepare", "action": "teardown", "recovery": True, "revision": 7}}))
+                self.assertEqual(gate.complete_approved_teardown.called, not ignored)
 
     def test_recovery_retries_revocation_after_terraform_finished_without_preparing_an_empty_plan(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -1680,30 +1702,6 @@ class GateTests(unittest.TestCase):
             gate.prepare.assert_called_once()
             self.assertFalse(retry.exists())
 
-    def test_only_completed_applies_prove_that_records_name_everything(self):
-        with tempfile.TemporaryDirectory() as scratch:
-            gate = Gate.__new__(Gate)
-            gate.private = Path(scratch)
-
-            def started(name, action):
-                (gate.private / name).mkdir()
-                write(gate.private / name / "prepared.json", encoded({"action": action}))
-                write(gate.private / name / "dispatch.json", "digest")
-
-            self.assertFalse(gate.every_apply_finished(), "missing records prove nothing")
-            started("teardown", "teardown")
-            self.assertFalse(gate.every_apply_finished())
-            started("apply", "apply")
-            self.assertFalse(gate.every_apply_finished())
-            write(gate.private / "apply" / "handoff.json", {})
-            self.assertFalse(gate.every_apply_finished(), "reconciling can write a handoff after an interrupted apply")
-            write(gate.private / "apply" / "apply-complete.json", "older digest")
-            self.assertFalse(gate.every_apply_finished())
-            write(gate.private / "apply" / "apply-complete.json", "digest")
-            self.assertTrue(gate.every_apply_finished())
-            started("second", "apply")
-            self.assertFalse(gate.every_apply_finished())
-
     def test_teardown_finding_names_what_is_left_or_could_not_be_checked(self):
         left = RemainingResources("left", ["vpc-1", *[f"eni-{n}" for n in range(9)]])
         code, detail = teardown_finding(left, True)
@@ -1713,16 +1711,6 @@ class GateTests(unittest.TestCase):
         self.assertEqual(code, "unverified")
         self.assertIn("did not finish: deployment tags.", detail)
         self.assertNotIn("Still in AWS", detail)
-        code, detail = teardown_finding(RemainingResources("doubt", unattributed=[*(f"eni-{n}" for n in range(6)), "vpc-1"]), True)
-        self.assertEqual(code, "unverified")
-        self.assertIn("Might be from this server: vpc-1, eni-0,", detail)
-        self.assertIn("before deleting anything", detail)
-        self.assertIn("contact Paperplanes support", detail)
-        self.assertNotIn("Still in AWS", detail)
-        long = RemainingResources("both", ["x" * 140] * 5, unattributed=["vpc-1", "vpc-2"])
-        code, detail = teardown_finding(long, False)
-        self.assertEqual(code, "remaining")
-        self.assertIn("contact Paperplanes support", detail[:880], "readiness keeps 880 characters")
         for error in (ValueError("secret detail"), OSError("socket")):
             code, detail = teardown_finding(error, True)
             self.assertEqual(code, "unverified")

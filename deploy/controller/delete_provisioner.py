@@ -420,8 +420,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             with read_session() as (read_only, defer):
                 return assert_inventory_empty(read_only, name, hostname, cidr, tracked, recorded | cached | prior_stack_ids,
                                               byo_dns, stack_arn=stack_arn, before_stack_removal=before_stack_removal,
-                                              incomplete=reason, defer=defer, stack_identities=prior_stack_ids,
-                                              unrelated_vpcs=unrelated_vpcs)
+                                              incomplete=reason, defer=defer, unrelated_vpcs=unrelated_vpcs)
         except RemainingResources as error:
             # S3 can't show whether every apply finished, so only the owner can rule out a network with the same range.
             networks = [item for item in error.unattributed if item.startswith("vpc-")]

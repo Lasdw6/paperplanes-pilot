@@ -1,5 +1,4 @@
 """Recover a dispatched launch without trusting partial Terraform state."""
-from collections import Counter
 import json
 from pathlib import Path
 import re
@@ -181,36 +180,28 @@ def dispatch_record(operation):
 
 
 def source(private, active):
-    """An EC2 reservation identifies exactly one approved operation."""
+    """Name the approved launch behind the EC2 reservation, even if this disk lost its records."""
     if active is None:
         return None
-    matches = []
-    identifier = active.get("operation_id")
-    if identifier is not None:
-        if str(UUID(identifier)) != identifier:
-            raise GuardDenied("recovery_identity", "The AWS launch reservation has an invalid operation ID.")
-        indexes = [private / identifier / "dispatch.json"]
-    else:
-        indexes = private.glob("*/dispatch.json")  # Published ledgers were keyed by the approval digest only.
-    for dispatch in indexes:
+    approval, plan, identifier = active["approval_sha256"], active["plan_sha256"], active.get("operation_id")
+    if identifier is not None and str(UUID(identifier)) != identifier:
+        raise GuardDenied("recovery_identity", "The AWS launch reservation has an invalid operation ID.")
+    # Published ledgers were keyed by the approval digest only.
+    for dispatch in [private / identifier / "dispatch.json"] if identifier else private.glob("*/dispatch.json"):
         try:
-            approved = read(dispatch)
+            record = dispatch_record(dispatch.parent) if read(dispatch) == approval else None
         except (OSError, ValueError):
             continue
-        if approved != active["approval_sha256"]:
-            continue
-        record = dispatch_record(dispatch.parent)
-        if record and record[1]["plan_sha256"] == active["plan_sha256"]:
-            matches.append(record)
-    if len(matches) != 1:
-        raise GuardDenied("recovery_identity", "The current AWS launch reservation has no unique local approval.")
-    record = matches[0]
-    operation, _, approval = record
+        if record and record[1]["plan_sha256"] == plan:
+            return record
+    return private / (identifier or approval), {"plan_sha256": plan}, approval
+
+
+def finished(operation, approval):
+    """Whether this launch got as far as enrolling its server."""
     complete = operation / "apply-complete.json"
-    if (complete.exists() and read(complete) == approval and (operation / "handoff.json").exists()
-            and enrollment_may_have_started(operation)):
-        return None
-    return record
+    return (complete.exists() and read(complete) == approval and (operation / "handoff.json").exists()
+            and enrollment_may_have_started(operation))
 
 
 def discover(gate, env, approval, plan):
@@ -281,87 +272,4 @@ def reviewed_targets(recovery):
     return ([{"address": "recovery.aws_instance.host", "id": recovery["instance_id"]}] if recovery["orphan"] else []) + [
         {"address": f"recovery.{kind}.delete_on_termination", "id": identifier}
         for kind, ids in recovery["attachments"].items() for identifier in ids
-    ] + [{"address": f"recovery.{kind}.inflight", "id": identifier}
-         for kind, identifier in recovery.get("infrastructure", [])]
-
-
-RECOVERY_TAG = "PaperplanesOperation"
-RECOVERY_CREATES = {
-    ("ec2", "CreateNatGateway"): ("aws_nat_gateway", "TagSpecification.1.Tag", "natGatewayId"),
-    ("elasticloadbalancing", "CreateLoadBalancer"): ("aws_lb", "Tags.member", "LoadBalancerArn"),
-    ("elasticloadbalancing", "CreateTargetGroup"): ("aws_lb_target_group", "Tags.member", "TargetGroupArn"),
-}
-RECOVERY_DELETE = {
-    "aws_lb": ("elbv2", "delete-load-balancer", "--load-balancer-arn"),
-    "aws_lb_target_group": ("elbv2", "delete-target-group", "--target-group-arn"),
-    "aws_nat_gateway": ("ec2", "delete-nat-gateway", "--nat-gateway-id"),
-}
-
-
-def operation_resource(gate, arn):
-    deployment = gate.config["deployment"]
-    scope = re.escape(f"{deployment['region']}:{deployment['account_id']}")
-    nat = re.fullmatch(rf"arn:aws:ec2:{scope}:natgateway/(nat-[a-f0-9]{{8,17}})", arn)
-    if nat:
-        return "aws_nat_gateway", nat[1]
-    prefix = re.escape(deployment["name"])
-    if re.fullmatch(rf"arn:aws:elasticloadbalancing:{scope}:loadbalancer/app/{prefix}-data/[0-9a-f]{{16}}", arn):
-        return "aws_lb", arn
-    if re.fullmatch(rf"arn:aws:elasticloadbalancing:{scope}:targetgroup/{prefix}-data/[0-9a-f]{{16}}", arn):
-        return "aws_lb_target_group", arn
-    return None
-
-
-def infrastructure(gate, env, approval, plan):
-    """Return identities proven by the approved request and AWS resource tags."""
-    from cleanup_inventory import inventory_rows
-
-    ledger, _ = gate.aws_transport(env).read_control("launch")
-    reservation = ledger.get("infrastructure")
-    if not reservation or reservation["approval_sha256"] != approval or reservation["plan_sha256"] != plan:
-        return {}, set(), set()
-    requests = reservation["requests"]
-    kinds = {request["kind"] for request in requests.values() if request["status"] != "refused"}
-    if not kinds:
-        return {}, set(), set()
-    required = {**gate.config["aws_guard"]["required_tags"], RECOVERY_TAG: approval}
-    deployment = gate.config["deployment"]
-
-    def call(*args):
-        return json.loads(gate.aws(env, *args, "--output", "json", timeout=45, check=True).stdout)
-
-    found = {}
-    if "aws_nat_gateway" in kinds:
-        filters = [f"Name=tag:{key},Values={value}" for key, value in required.items()]
-        rows = inventory_rows(call("ec2", "describe-nat-gateways", "--filter", *filters), "NatGateways")
-        for row in rows:
-            identifier = row["NatGatewayId"]
-            tags = {tag["Key"]: tag["Value"] for tag in row.get("Tags", [])}
-            if row["State"] == "deleted":
-                continue
-            if not re.fullmatch(r"nat-[a-f0-9]{8,17}", identifier) or any(tags.get(key) != value for key, value in required.items()):
-                raise GuardDenied("recovery_identity", f"NAT gateway {identifier} lacks the approved operation tags.")
-            found[identifier] = "aws_nat_gateway"
-    if kinds & {"aws_lb", "aws_lb_target_group"}:
-        rows = inventory_rows(call("resourcegroupstaggingapi", "get-resources", "--tag-filters",
-                                   f"Key={RECOVERY_TAG},Values={approval}",
-                                   f"Key=PaperplanesDeployment,Values={deployment['name']}",
-                                   "--resource-type-filters", "elasticloadbalancing:loadbalancer",
-                                   "elasticloadbalancing:targetgroup"), "ResourceTagMappingList")
-        for row in rows:
-            arn = row["ResourceARN"]
-            identity = operation_resource(gate, arn)
-            tags = {tag["Key"]: tag["Value"] for tag in row.get("Tags", [])}
-            if identity is None or identity[0] not in kinds or any(tags.get(key) != value for key, value in required.items()):
-                raise GuardDenied("recovery_identity", f"Load balancing resource {arn} lacks the approved operation identity.")
-            found[arn] = identity[0]
-    # A committed response identifies a resource even when the tag index is
-    # behind. Keep that identity for final verification, never for deletion
-    # without a matching live tag read.
-    pending = Counter(request["kind"] for request in requests.values() if request["status"] == "pending")
-    known = {(request["kind"], request["id"]) for request in requests.values() if request.get("id")}
-    discovered = Counter(kind for identifier, kind in found.items() if (kind, identifier) not in known)
-    if any(count > pending[kind] for kind, count in discovered.items()):
-        unexpected = sorted(identifier for identifier, kind in found.items() if (kind, identifier) not in known)
-        raise GuardDenied("recovery_identity", "Infrastructure did not match the approved creation requests: " + ", ".join(unexpected))
-    return found, set(pending - discovered), known
+    ]
