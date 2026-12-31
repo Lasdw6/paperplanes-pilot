@@ -749,7 +749,7 @@ async fn watch(operation: &Operation) -> io::Result<()> {
         executor::log(failure, &json!("certificate"));
     }
     let cutover = ready && !operation.cutover_done && opened.is_ok() && {
-        let done = executor::finish_cutover().await;
+        let done = executor::finish_cutover(operation).await;
         if let Err(failure) = &done {
             executor::log(failure, &json!("cutover"));
         }

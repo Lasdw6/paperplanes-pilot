@@ -463,15 +463,24 @@ fn probe_route(operation: &Operation, hostname: &str) -> Result<Value, Failure> 
     }))
 }
 
+/// The roots of the approved CA, for this proxy and for checks of it.
+pub(super) fn roots() -> std::path::PathBuf {
+    staged("ca-roots.pem")
+}
+
+/// Stop answering the probe. Connections stay open.
+pub(super) async fn retire_probe(operation: &Operation) -> Result<(), Failure> {
+    let config = config(operation, false)?.to_string();
+    executor::put(&staged("caddy.json"), config.as_bytes()).map_err(fail("activation_pending"))?;
+    systemctl(&["reload", UNIT]).await
+}
+
 /// Put the proxy in place. Every part can run again after a power cut.
 async fn install(operation: &Operation) -> Result<(), Failure> {
     let failed = "local_recovery_required";
     unpack(operation).await?;
-    executor::put(
-        &staged("ca-roots.pem"),
-        managed(operation)?.ca_root_pem.as_bytes(),
-    )
-    .map_err(fail(failed))?;
+    let ca = managed(operation)?.ca_root_pem.as_bytes();
+    executor::put(&roots(), ca).map_err(fail(failed))?;
     let config = config(operation, true)?.to_string();
     executor::put(&staged("caddy.json"), config.as_bytes()).map_err(fail(failed))?;
     install::put_file(Path::new(UNIT_FILE), UNIT_BODY.as_bytes(), 0, 0o644)
