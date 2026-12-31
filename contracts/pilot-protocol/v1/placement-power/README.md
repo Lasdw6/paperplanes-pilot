@@ -26,6 +26,14 @@ the same target and order, with a refreshed signature, boot ID or budget when
 allowed by the runtime contract. Use the existing `runtime.hosted.create_status`
 with the signed place operation ID as both the attempt key and operation ID.
 After a lost response, a valid receipt may already be durable at the runtime.
+Pilot keeps pending confirm and supersede orders beside its hosted state,
+with a digest of the most recently dispatched envelope. Reissue the same
+order with fresh envelope times or boot ID after a stale-order refusal. Pilot checks any ready placement
+receipt against the sandbox's current generation before returning it.
+
+Pilot verifies placement JWS with the installed hosted signer set. The issuer
+comes from the enrollment's `bootstrap_issuer` field and defaults to its
+`delete_issuer` when both issuers use the same value.
 
 Pilot policy for cross-host snapshots requires a signed attestation of runtime
 retirement or observed instance termination for every source generation

@@ -1,0 +1,457 @@
+use super::*;
+use base64::{
+    Engine,
+    engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+};
+use ring::{
+    rand::SystemRandom,
+    signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair, KeyPair},
+};
+use runtime_client::HttpRuntime;
+use std::fs;
+use tokio::net::TcpListener;
+
+const FEATURES: &str = "/hosted/v1/features";
+const CONFIRM: &str = "/hosted/v1/placements/confirm";
+const SUPERSEDE: &str = "/hosted/v1/placements/supersede";
+const RELEASE_BOOT: &str = "00000000-0000-4000-8000-000000000003";
+const RESTART_BOOT: &str = "00000000-0000-4000-8000-000000000004";
+
+pub(in crate::hosted) fn fixture_entry(filename: &str, schema: &str) -> Value {
+    let fixture = match filename {
+        "placement" => include_str!(
+            "../../../../contracts/pilot-protocol/v1/placement-power/fixtures/placement.json"
+        ),
+        "power" => include_str!(
+            "../../../../contracts/pilot-protocol/v1/placement-power/fixtures/power.json"
+        ),
+        _ => panic!("unknown fixture"),
+    };
+    serde_json::from_str::<Value>(fixture).unwrap()["valid"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["schema"].as_str().unwrap().rsplit('/').next() == Some(schema))
+        .unwrap_or_else(|| panic!("missing {schema}"))["value"]
+        .clone()
+}
+
+pub(in crate::hosted) fn release_features(boot: &str) -> Value {
+    let mut body = types::tests::fixtures()["features"]["runtime_alpha_27"].clone();
+    body["boot_id"] = json!(boot);
+    body
+}
+
+fn key() -> EcdsaKeyPair {
+    let algorithm = &ECDSA_P256_SHA256_FIXED_SIGNING;
+    let rng = SystemRandom::new();
+    let bytes = EcdsaKeyPair::generate_pkcs8(algorithm, &rng).unwrap();
+    EcdsaKeyPair::from_pkcs8(algorithm, bytes.as_ref(), &rng).unwrap()
+}
+
+fn jwk(key: &EcdsaKeyPair) -> Value {
+    let point = key.public_key().as_ref();
+    json!({"kty":"EC","crv":"P-256","x":URL_SAFE_NO_PAD.encode(&point[1..33]),"y":URL_SAFE_NO_PAD.encode(&point[33..])})
+}
+
+fn sign(key: &EcdsaKeyPair, kid: &str, typ: &str, claims: &Value) -> String {
+    let header = json!({"alg":"ES256","typ":typ,"kid":kid});
+    let signing_input = format!(
+        "{}.{}",
+        URL_SAFE_NO_PAD.encode(header.to_string()),
+        URL_SAFE_NO_PAD.encode(claims.to_string())
+    );
+    let signature = key
+        .sign(&SystemRandom::new(), signing_input.as_bytes())
+        .unwrap();
+    format!(
+        "{signing_input}.{}",
+        URL_SAFE_NO_PAD.encode(signature.as_ref())
+    )
+}
+
+pub(in crate::hosted) struct Relay {
+    dir: tempfile::TempDir,
+    identity: Identity,
+    pub(in crate::hosted) legacy: HttpRuntime,
+    keys: BTreeMap<&'static str, EcdsaKeyPair>,
+}
+
+use std::collections::BTreeMap;
+
+impl Relay {
+    pub(in crate::hosted) async fn new(listener: &TcpListener) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let identity = Identity {
+            account_id: "account".into(),
+            pilot_id: "pilot".into(),
+        };
+        let root = key();
+        let keys = BTreeMap::from([
+            ("current", key()),
+            ("retired-a", key()),
+            ("retired-b", key()),
+        ]);
+        let signers: Vec<_> = keys
+            .iter()
+            .map(|(kid, key)| json!({"kid":kid,"public_jwk":jwk(key)}))
+            .collect();
+        let source: Value = serde_json::from_str(
+            include_str!("../../../../contracts/onboarding-tenant-trust.ndjson")
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let mut bundle: Value =
+            serde_json::from_slice(&STANDARD.decode(source["bundle"].as_str().unwrap()).unwrap())
+                .unwrap();
+        bundle["account_id"] = json!(identity.account_id);
+        bundle["host_id"] = json!("dest");
+        bundle["data_origin"] = json!("https://dest.example");
+        bundle["root_public_jwk"] = jwk(&root);
+        bundle["management_url"] = json!(format!("http://{}", listener.local_addr().unwrap()));
+        bundle["state_file"] = json!(path.join("state.json"));
+        bundle["bootstrap_issuer"] = json!("https://keys.example");
+        bundle["max_sandboxes"] = json!(240);
+        bundle["initial_signer_set"] = json!(sign(
+            &root,
+            bundle["trust_root_id"].as_str().unwrap(),
+            "pp-signers+jwt",
+            &json!({
+                "account_id":identity.account_id,"root_id":bundle["trust_root_id"],"version":1,"signers":signers
+            })
+        ));
+        for (field, token) in [
+            ("lifecycle_token_file", "test-lifecycle"),
+            ("trust_admin_token_file", "test-trust"),
+            ("customer_delete_token_file", "test-delete"),
+        ] {
+            let file = path.join(token);
+            fs::write(&file, token).unwrap();
+            bundle[field] = json!(file);
+        }
+        let enrollment = path.join("enrollment.json");
+        let anchor = Hosted::state_identity_path(&enrollment);
+        fs::create_dir(anchor.parent().unwrap()).unwrap();
+        fs::write(&enrollment, bundle.to_string()).unwrap();
+        let authority = Hosted::authority_key_path(&enrollment);
+        fs::write(
+            &authority,
+            Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+                .unwrap()
+                .as_ref(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&authority, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let (typed, _) = Enrollment::read(&enrollment, &identity, None).unwrap();
+        StateFile::initialize(
+            &typed,
+            &identity,
+            &anchor,
+            true,
+            false,
+            unix_ms() / 1000,
+            async || Ok(0),
+        )
+        .await
+        .unwrap();
+        let legacy = HttpRuntime::new(
+            "http://127.0.0.1:1".parse().unwrap(),
+            "legacy-operator".into(),
+            "legacy-admin".into(),
+        )
+        .unwrap();
+        let relay = Self {
+            dir,
+            identity,
+            legacy,
+            keys,
+        };
+        relay
+            .open()
+            .commit(|state| state.signed_set = Some(typed.initial_signer_set))
+            .unwrap();
+        relay
+    }
+
+    pub(in crate::hosted) fn open(&self) -> Hosted {
+        let mut hosted = Hosted::load(
+            &self.dir.path().join("enrollment.json"),
+            &self.identity,
+            &self.legacy,
+        )
+        .unwrap();
+        hosted.placement_enabled = true;
+        hosted
+    }
+
+    fn wire(&self, operation: Operation, kid: &'static str, claims: &Value) -> Value {
+        let (request, _, _, typ, _) = operation.contract();
+        let mut wire = fixture_entry("placement", request);
+        wire["params"]["signed_order"] = json!(sign(&self.keys[kid], kid, typ, claims));
+        wire["params"]["budget"] = json!({"deadline_ms":unix_ms()+60000, "remaining_ms":60000});
+        wire
+    }
+
+    async fn send(&self, hosted: &Hosted, operation: Operation, wire: &Value) -> HostedOutcome {
+        hosted
+            .place_order(
+                operation,
+                wire,
+                Budget::new(
+                    &wire["params"]["budget"],
+                    unix_ms(),
+                    Instant::now(),
+                    RPC_TIMEOUT,
+                ),
+                || false,
+                &self.legacy,
+                |_| Ok(()),
+            )
+            .await
+    }
+}
+
+fn fresh_claims(schema: &str, boot: &str) -> Value {
+    let mut claims = fixture_entry("placement", schema);
+    let now = unix_ms() / 1000;
+    claims["iat"] = json!(now);
+    claims["exp"] = json!(now + 120);
+    claims["boot_id"] = json!(boot);
+    claims
+}
+
+#[tokio::test]
+async fn placement_fails_closed_during_probe_errors_and_recovers() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let hosted = fixture.open();
+    let features = release_features(RELEASE_BOOT);
+    let receipt = fixture_entry("placement", "ConfirmResponse")["result"].clone();
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(
+        listener,
+        vec![
+            ("GET", FEATURES, 404, json!({})),
+            ("GET", FEATURES, 200, features.clone()),
+            ("GET", FEATURES, 503, json!({})),
+            ("GET", FEATURES, 200, features),
+            ("POST", CONFIRM, 200, receipt.clone()),
+        ],
+    ));
+    let wire = fixture.wire(
+        Operation::Confirm,
+        "current",
+        &fresh_claims("ConfirmClaims", RELEASE_BOOT),
+    );
+    let probe = || hosted.types.probe_features(&hosted.runtime, RPC_TIMEOUT);
+    assert_eq!(probe().await, Some(false));
+    assert_eq!(
+        fixture.send(&hosted, Operation::Confirm, &wire).await,
+        Err((ErrorCode::UnsupportedOp, false))
+    );
+    assert_eq!(probe().await, Some(true));
+    let boot = hosted.placement_boot_id();
+    assert!(boot.is_some());
+    assert_eq!(probe().await, None);
+    assert_eq!(hosted.placement_boot_id(), boot);
+    assert_eq!(
+        fixture.send(&hosted, Operation::Confirm, &wire).await,
+        Err((ErrorCode::RuntimeUnavailable, false))
+    );
+    assert!(hosted.placement_ready());
+    assert_eq!(probe().await, Some(true));
+    assert_eq!(
+        fixture.send(&hosted, Operation::Confirm, &wire).await,
+        Ok(receipt)
+    );
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reissue() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let mut claims = fresh_claims("SupersedeClaims", RELEASE_BOOT);
+    claims["target"]["host_id"] = json!("dest");
+    claims["order"]["successor"]["host_id"] = json!("next");
+    let old_wire = fixture.wire(Operation::Supersede, "current", &claims);
+    let mut receipt = fixture_entry("placement", "SupersedeResponse")["result"].clone();
+    receipt["target"] = claims["target"].clone();
+    receipt["boot_id"] = json!(RESTART_BOOT);
+    let mut wrong_generation = receipt.clone();
+    wrong_generation["target"]["generation"] = json!(2);
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(
+        listener,
+        vec![
+            ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+            (
+                "POST",
+                SUPERSEDE,
+                503,
+                json!({"code":"service_unavailable","message":"hosted result unavailable"}),
+            ),
+            ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+            (
+                "POST",
+                SUPERSEDE,
+                409,
+                json!({"code":"conflict","message":"hosted operation conflicts with local state"}),
+            ),
+            ("GET", FEATURES, 200, release_features(RESTART_BOOT)),
+            ("POST", SUPERSEDE, 200, wrong_generation),
+            ("POST", SUPERSEDE, 200, receipt.clone()),
+            ("POST", SUPERSEDE, 200, receipt.clone()),
+        ],
+    ));
+    let hosted = fixture.open();
+    hosted
+        .types
+        .probe_features(&hosted.runtime, RPC_TIMEOUT)
+        .await;
+    assert_eq!(
+        fixture.send(&hosted, Operation::Supersede, &old_wire).await,
+        Err((ErrorCode::RuntimeUnavailable, true))
+    );
+    assert!(!hosted.placement_ready());
+    drop(hosted);
+    let hosted = fixture.open();
+    assert!(!hosted.placement_ready());
+    hosted
+        .types
+        .probe_features(&hosted.runtime, RPC_TIMEOUT)
+        .await;
+    assert_eq!(
+        fixture.send(&hosted, Operation::Supersede, &old_wire).await,
+        Err((ErrorCode::RuntimeConflict, true))
+    );
+    assert!(!hosted.placement_ready());
+    hosted
+        .types
+        .probe_features(&hosted.runtime, RPC_TIMEOUT)
+        .await;
+    assert_eq!(
+        fixture.send(&hosted, Operation::Supersede, &old_wire).await,
+        Err((ErrorCode::RuntimeConflict, true))
+    );
+    assert!(hosted.placement_ready());
+
+    claims["boot_id"] = json!(RESTART_BOOT);
+    let replay = fixture.wire(Operation::Supersede, "current", &claims);
+    assert_eq!(
+        fixture.send(&hosted, Operation::Supersede, &replay).await,
+        Err((ErrorCode::ResultUnavailable, true))
+    );
+    assert!(!hosted.placement_ready());
+    assert_eq!(
+        fixture.send(&hosted, Operation::Supersede, &old_wire).await,
+        Err((ErrorCode::RuntimeConflict, false))
+    );
+    assert!(!hosted.placement_ready());
+    assert_eq!(
+        fixture.send(&hosted, Operation::Supersede, &replay).await,
+        Ok(receipt.clone())
+    );
+    assert_eq!(
+        fixture.send(&hosted, Operation::Supersede, &replay).await,
+        Ok(receipt)
+    );
+    assert!(hosted.placement_ready());
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_definite_runtime_refusal_unblocks_reissuing_a_previously_uncertain_order() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let claims = fresh_claims("ConfirmClaims", RELEASE_BOOT);
+    let wire = fixture.wire(Operation::Confirm, "current", &claims);
+    let receipt = fixture_entry("placement", "ConfirmResponse")["result"].clone();
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(
+        listener,
+        vec![
+            ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+            (
+                "POST",
+                CONFIRM,
+                503,
+                json!({"code":"service_unavailable","message":"hosted result unavailable"}),
+            ),
+            ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+            (
+                "POST",
+                CONFIRM,
+                403,
+                json!({"code":"policy_denied","message":"hosted credential denied"}),
+            ),
+            ("POST", CONFIRM, 200, receipt.clone()),
+        ],
+    ));
+    let hosted = fixture.open();
+    hosted
+        .types
+        .probe_features(&hosted.runtime, RPC_TIMEOUT)
+        .await;
+    assert_eq!(
+        fixture.send(&hosted, Operation::Confirm, &wire).await,
+        Err((ErrorCode::RuntimeUnavailable, true))
+    );
+    assert!(!hosted.placement_ready());
+    drop(hosted);
+    let hosted = fixture.open();
+    hosted
+        .types
+        .probe_features(&hosted.runtime, RPC_TIMEOUT)
+        .await;
+    assert!(!hosted.placement_ready());
+    assert_eq!(
+        fixture.send(&hosted, Operation::Confirm, &wire).await,
+        Err((ErrorCode::Forbidden, true))
+    );
+    assert!(hosted.placement_ready());
+    let mut fresh = claims;
+    fresh["exp"] = json!(fresh["exp"].as_u64().unwrap() + 1);
+    let reissue = fixture.wire(Operation::Confirm, "current", &fresh);
+    assert_eq!(
+        fixture.send(&hosted, Operation::Confirm, &reissue).await,
+        Ok(receipt)
+    );
+    assert!(hosted.placement_ready());
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn earlier_signer_revocations_and_the_enrolled_issuer_survive_restart() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let mut claims = fresh_claims("ConfirmClaims", RELEASE_BOOT);
+    let hosted = fixture.open();
+    let verify = |hosted: &Hosted, kid: &str, claims: &Value| {
+        let raw = sign(&fixture.keys[kid], kid, "pp-placement-confirm+jwt", claims);
+        hosted.verify_placement_order(&raw, "pp-placement-confirm+jwt", "ConfirmClaims")
+    };
+    for (i, kid) in ["retired-a", "retired-b"].into_iter().enumerate() {
+        assert!(verify(&hosted, kid, &claims).is_some());
+        let revocation = json!({
+            "account_id":"account","host_id":"dest","kind":"signer","subject_id":kid,"sequence":i+1
+        });
+        hosted
+            .remember_signer_revocation(&revocation, false)
+            .unwrap();
+        hosted
+            .commit(|state| state.last_revocation = Some(revocation))
+            .unwrap();
+    }
+    drop(hosted);
+    let hosted = fixture.open();
+    assert!(verify(&hosted, "retired-a", &claims).is_none());
+    assert!(verify(&hosted, "retired-b", &claims).is_none());
+    assert!(verify(&hosted, "current", &claims).is_some());
+    claims["iss"] = json!(hosted.enrollment.delete_issuer);
+    assert!(verify(&hosted, "current", &claims).is_none());
+}

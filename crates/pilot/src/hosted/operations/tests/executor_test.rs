@@ -58,6 +58,7 @@ impl Handler for HostedHandler {
             host_id: "host",
             runtime_revision: "fixture",
             revocation_sequence: 0,
+            placement_boot_id: None,
             capabilities: Self::CAPABILITIES.to_vec(),
         })
     }

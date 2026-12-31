@@ -570,6 +570,10 @@ impl<R: Runtime> Handler for Pilot<R> {
         }
     }
 
+    fn hosted_placement_ready(&self) -> bool {
+        self.hosted.as_ref().is_some_and(Hosted::placement_ready)
+    }
+
     fn hosted_signer_set(&self) -> Option<String> {
         self.hosted.as_ref()?.active_signer_set()
     }
