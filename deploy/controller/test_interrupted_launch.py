@@ -555,7 +555,7 @@ class InterruptedLaunchTests(unittest.TestCase):
         gate.managed_state, gate.runtime = Mock(return_value=({}, False)), Mock(return_value='{"instance_id": null}')
         with self.assertRaisesRegex(GuardDenied, r"^AWS inventory is empty\. Prepare a new launch\.$"):
             gate.ordinary_receipt({}, "tfvars", None)
-        gate.verify_nothing_left.assert_called_once_with()
+        gate.verify_nothing_left.assert_called_once_with(for_removal=True)
         gate.ordinary_receipt({}, "tfvars", {"approved": True})
         gate.managed_state.return_value = ({}, True)
         gate.ordinary_receipt({}, "tfvars", None)
@@ -583,9 +583,9 @@ class InterruptedLaunchTests(unittest.TestCase):
         chosen, bound = {"aws_transport": {"chosen": 1}}, {"aws_transport": {"bound": 1}}
         gate.config, gate.launch_ledger = chosen, Mock(return_value={"active": None})
         gate.latest_unfinished_apply, gate.environment, checked = Mock(return_value=None), Mock(), []
-        gate.verify_teardown_inventory = lambda *_: checked.append(gate.config)
+        gate.verify_teardown_inventory = lambda *_, **options: checked.append((gate.config, options))
         gate.verify_relaunch({}, version=(None, 0), planning=True, bound=bound)
-        self.assertEqual((checked, gate.config), ([bound], chosen))
+        self.assertEqual((checked, gate.config), ([(bound, {"for_removal": False})], chosen))
         gate.verify_teardown_inventory = Mock(side_effect=RemainingResources("left", ["vpc-1"]))
         with self.assertRaisesRegex(GuardDenied, "vpc-1"):
             gate.verify_relaunch({}, version=(None, 0), planning=True, bound=bound)

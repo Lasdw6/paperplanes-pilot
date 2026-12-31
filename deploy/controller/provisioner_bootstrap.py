@@ -246,6 +246,10 @@ def initialize_installation(config, document, host_config, manifest):
     if not document.get("early_stack"):
         env = gate.environment("plan")
         gate.runtime(env, "compile-manifest", manifest)
+    # The loader starts enrollment in parallel with package install. Successful
+    # enrollment proves the stack has finished creating the boundary before we
+    # put objects in a versioned bucket that CloudFormation may need to roll back.
+    run("systemctl", "start", "pilot-controller-enrollment.service")
     bootstrap_env = gate.environment("bootstrap")
     gate.runtime(bootstrap_env, "seed-state", manifest)
     gate.aws_transport(bootstrap_env).seed_control()

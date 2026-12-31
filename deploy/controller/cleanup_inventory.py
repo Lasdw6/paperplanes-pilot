@@ -14,6 +14,11 @@ INVENTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.Subproc
 
 CONTROLLER_STACK_TAG = "PaperplanesControllerStack"
 CONTROL_DEFAULTS = {"launch": {"active": None, "approvals": {}}, "certificate": {"arn": None}}
+STACK_READY = {"CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE"}
+RETAINED_STACK_RESOURCES = {
+    "ControllerAuditLog": "AWS::Logs::LogGroup", "ControllerAuditStream": "AWS::Logs::LogStream",
+    "SandboxBackupBucket": "AWS::S3::Bucket", "SandboxBackupBucketPolicy": "AWS::S3::BucketPolicy",
+}
 
 
 # EC2 filters by ID return an empty list once the resource is absent. Some
@@ -617,6 +622,19 @@ def resource_ids(resources):
             physical = physical.split("/")[-1]
         ids[row["LogicalResourceId"]] = [kind, physical]
     return ids
+
+
+def only_failed_stack_resource(resources, name, kind, physical_id, other_statuses, retained=RETAINED_STACK_RESOURCES):
+    """Match the exact failed resource and confirm the disposition of every other resource."""
+    failed = [row for row in resources if row["ResourceStatus"] == "DELETE_FAILED"]
+    if len(failed) != 1 or not physical_id:
+        return False
+    resource, = failed
+    if (resource["LogicalResourceId"], resource["ResourceType"], resource.get("PhysicalResourceId")) != (name, kind, physical_id):
+        return False
+    return all(row is resource or row["ResourceStatus"] in other_statuses or (
+        row["ResourceStatus"] == "DELETE_SKIPPED" and retained.get(row["LogicalResourceId"]) == row["ResourceType"]
+    ) for row in resources)
 
 
 REQUIRED_INVENTORY_READS = {

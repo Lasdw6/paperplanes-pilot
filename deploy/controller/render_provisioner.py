@@ -988,8 +988,14 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     status_policy.append(allow(["ec2:DescribeInstanceStatus", "ec2:DescribeInstances", "ec2:DescribeSubnets", "ec2:DescribeVpcs", "cloudtrail:LookupEvents"], "*", regional))
     policies = role_policies(runtime_policies, pins)
     installation = installation_name()
-    resources["RuntimeBoundary"] = resource("IAM::ManagedPolicy", ManagedPolicyName={"Fn::Join": ["", [installation, "-runtime-boundary"]]},
-                                           PolicyDocument=policies.pop("Boundary"))
+    boundary_name = {"Fn::Join": ["", [installation, "-runtime-boundary"]]}
+    # A runtime role outside the stack prevents this policy from being deleted.
+    # Keep the whole manager and its status role available when that happens.
+    # Its bootstrap can start while IAM creates the boundary. Enrollment waits
+    # for CloudFormation to finish before the manager can take fleet requests.
+    resources["RuntimeBoundary"] = dict(resource("IAM::ManagedPolicy", ManagedPolicyName=boundary_name,
+                                                 PolicyDocument=policies.pop("Boundary")),
+                                        DependsOn=["Controller", "ControllerProfile", "StatusRole"])
     role_arns, tagged_role_arns = [], []
     for phase, documents in policies.items():
         role = phase + "Role"
@@ -1036,7 +1042,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "plan_role": "${PlanRole.Arn}", "apply_role": "${ApplyRole.Arn}", "host_role": "${HostRole.Arn}",
         "bootstrap_role": "${BootstrapRole.Arn}", "teardown_role": "${TeardownRole.Arn}",
         "host_document": "${RuntimeHostDocument}",
-        "runtime_boundary": "${RuntimeBoundary}", "teardown_parameter": "${TeardownApproval}", "approval_passkey": "${ApprovalPasskey}",
+        "runtime_boundary": "${RuntimeBoundaryArn}", "teardown_parameter": "${TeardownApproval}", "approval_passkey": "${ApprovalPasskey}",
         "host_trust": "${HostedTrust}", "host_trust_sha256": "${HostedTrustSha256}", "hostname": "${RuntimeHostname}",
         "zone_id": "${RuntimePublicZoneId}", "zones": "${RuntimeZones}", "endpoint_mode": "${RuntimeEndpointMode}",
         "instance_type": "${RuntimeInstanceType}", "virtualization": "${RuntimeVirtualization}", "audit_log": "${ControllerAuditLog}",
@@ -1045,6 +1051,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     }
     substitutions = {
         "Installation": installation,
+        "RuntimeBoundaryArn": {"Fn::Sub": ["arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${BoundaryName}",
+                                         {"BoundaryName": boundary_name}]},
         "RuntimePublicZoneId": {"Fn::If": ["ManagedDns", ref("ManagedRuntimeZone"), ref("PublicZoneId")]},
         "RuntimeVirtualization": {"Fn::FindInMap": ["RuntimeTypes", ref("RuntimeInstanceType"), "Virtualization"]},
         "AmiOwners": {"Fn::Join": [",", ref("AllowedAmiOwners")]},
@@ -1134,7 +1142,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         if not result["Conditions"]:
             del result["Conditions"]
         del result["Outputs"]["ManagedRuntimeZoneId"]
-        status_policy[:] = [statement for statement in status_policy if statement["Action"] != "route53:GetHostedZone"]
+        status_policy[:] = [statement for statement in status_policy if statement.get("Action") != "route53:GetHostedZone"]
         substitutions["RuntimePublicZoneId"] = ""
     return result
 

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 from functools import partial
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 import zipfile
 
 from bootstrap import request
+from aws_guard import GuardDenied
 from cleanup_inventory import RemainingResources
 from fleet_gate import LIMIT, PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, still_in_aws, teardown_finding, write
 from fleet_host import Host
@@ -25,6 +27,85 @@ from provisioner_terraform import TF_SHA256, TF_URL
 
 
 class GateTests(unittest.TestCase):
+    def test_a_failed_stack_delete_blocks_initial_launch_and_relaunch(self):
+        gate = Gate.__new__(Gate)
+        arn = "arn:aws:cloudformation:us-east-2:123456789012:stack/ppr-example/fixture"
+        gate.config = {"aws_transport": True, "stack_arn": arn}
+        gate.environment = Mock(return_value={"AWS_PROFILE": "teardown"})
+        gate.launch_ledger = Mock(return_value={"active": None})
+        gate.latest_unfinished_apply = Mock(return_value=None)
+        gate.managed_state = Mock(return_value=({}, False))
+        gate.verify_nothing_left = Mock()
+        gate.aws = Mock(return_value=Mock(stdout=json.dumps({"Stacks": [{"StackId": arn, "StackStatus": "DELETE_FAILED"}]})))
+        for planning, version in ((True, (None, 0)), (False, ("existing-lineage", 1))):
+            with self.subTest(planning=planning), self.assertRaisesRegex(GuardDenied, "deletion failed.*Remove any remaining server"):
+                gate.verify_relaunch({}, version=version, planning=planning)
+        gate.launch_ledger.assert_not_called()
+        gate.aws.assert_called_with({"AWS_PROFILE": "teardown"}, "cloudformation", "describe-stacks",
+                                    "--stack-name", arn, "--output", "json", check=True, timeout=45)
+        gate.aws.return_value.stdout = json.dumps({"Stacks": [{"StackId": arn, "StackStatus": "CREATE_COMPLETE"}]})
+        gate.verify_relaunch({}, version=(None, 0), planning=True)
+        gate.launch_ledger.assert_called_once_with({})
+
+    def test_teardown_can_verify_inventory_after_the_runtime_boundary_blocks_stack_deletion(self):
+        account = "123456789012"
+        stack_arn = f"arn:aws:cloudformation:us-east-2:{account}:stack/ppr-example/fixture"
+        name, bucket, hostname, cidr = "ppr-example", "example-state", "runtime.example.test", "10.40.0.0/16"
+        boundary = f"arn:aws:iam::{account}:policy/{name}-runtime-boundary"
+        gate = Gate.__new__(Gate)
+        gate.config = {
+            "stack_arn": stack_arn, "pilot_id": "fixture", "deployment": {
+                "account_id": account, "region": "us-east-2", "name": name, "vpc_cidr": cidr,
+                "runtime_permissions_boundary_arn": boundary,
+                "endpoint": {"mode": "private", "hostname": hostname},
+                "state": {"bucket": bucket, "key": f"installations/{name}/terraform.tfstate"},
+            },
+        }
+        gate.guarded_env = nullcontext
+        gate.scoped_command = Mock(return_value=["unused"])
+        stack = {
+            "StackId": stack_arn, "StackStatus": "DELETE_FAILED",
+            "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in {
+                "RuntimeHostname": hostname, "RuntimeVpcCidr": cidr, "RuntimeEndpointMode": "private",
+                "SetupAttemptId": "fixture"}.items()],
+        }
+        resources = [{"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical,
+                      "ResourceStatus": "CREATE_COMPLETE"}
+                     for logical, kind, physical in (
+                         ("Controller", "AWS::EC2::Instance", "i-example"),
+                         ("StateBucket", "AWS::S3::Bucket", bucket),
+                         ("ManagementVpc", "AWS::EC2::VPC", "vpc-example"),
+                         ("ManagementSubnet", "AWS::EC2::Subnet", "subnet-example"),
+                     )]
+        for stack_status, boundary_status, policy_arn, controller_status, allowed in (
+            ("DELETE_FAILED", "DELETE_FAILED", boundary, "CREATE_COMPLETE", True),
+            ("DELETE_FAILED", "CREATE_COMPLETE", boundary, "CREATE_COMPLETE", False),
+            ("DELETE_FAILED", "DELETE_FAILED", boundary + "-other", "CREATE_COMPLETE", False),
+            ("DELETE_FAILED", "DELETE_FAILED", boundary, "DELETE_COMPLETE", False),
+            ("DELETE_IN_PROGRESS", "DELETE_FAILED", boundary, "CREATE_COMPLETE", False),
+        ):
+            with self.subTest(stack_status=stack_status, boundary_status=boundary_status,
+                              policy_arn=policy_arn, controller_status=controller_status):
+                stack["StackStatus"] = stack_status
+                resources[0]["ResourceStatus"] = controller_status
+                boundary_resource = {"LogicalResourceId": "RuntimeBoundary", "ResourceType": "AWS::IAM::ManagedPolicy",
+                                     "PhysicalResourceId": policy_arn, "ResourceStatus": boundary_status}
+                with (patch("fleet_gate.run", return_value=json.dumps({"Stacks": [stack]})),
+                      patch("fleet_gate.stack_resources", return_value=[*resources, boundary_resource]),
+                      patch("fleet_gate.backend_versions", return_value={}),
+                      patch("fleet_gate.inspect_backend"),
+                      patch("fleet_gate.assert_inventory_empty", return_value=set()) as verify):
+                    env, receipt = {"AWS_PROFILE": "teardown"}, {"instance_id": None}
+                    if allowed:
+                        with self.assertRaisesRegex(ValueError, "verify the inventory scope"):
+                            gate.verify_teardown_inventory(env, receipt, for_removal=False)
+                        self.assertEqual(gate.verify_teardown_inventory(env, receipt), set())
+                        verify.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(ValueError, "verify the inventory scope"):
+                            gate.verify_teardown_inventory(env, receipt)
+                        verify.assert_not_called()
+
     def test_unreadable_requests_are_rejected_before_the_next_approval_and_removal(self):
         config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40, "host_id": "host"}
         revision = encoded({"host": {"fixture": "parser failure"}})
@@ -1168,6 +1249,59 @@ class GateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'protected or retained'):
                 host.drain(str(receipt))
             host.remote.assert_not_called()
+
+    def test_teardown_prepare_reports_http_drain_refusal_without_console_response_body(self):
+        from contextlib import redirect_stdout
+        import fleet_host
+
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            (base / "private").mkdir()
+            (base / "inbox").mkdir()
+            config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40,
+                      "host_id": "fixture", "host_helper": "fleet_host.py", "aws_guard": {"on": True}}
+            gate = Gate(config, base, verify_paths=False)
+            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": "b" * 64,
+                     "command": {"kind": "prepare", "action": "teardown"}}
+            host = Host.__new__(Host)
+            host.cache = base / "enrolled.json"
+            host.account, host.region, host.name = "123456789012", "us-east-2", "fixture"
+            host.instance = Mock()
+            host.api = Mock(side_effect=HTTPError("https://fixture.example", 409, "private fixture message", {}, None))
+            host.remote = Mock()
+            instance_id = "i-0123456789abcdef0"
+            write(host.cache, {"instance_id": instance_id, "host_key": "fixture"})
+
+            def prepare(_frame, operation):
+                receipt = operation / "receipt.json"
+                write(receipt, {"account_id": host.account, "region": host.region,
+                                "name": host.name, "instance_id": instance_id})
+                return gate.hook("drain-check", receipt)
+
+            def run_helper(*command, **_options):
+                output = io.StringIO()
+                with (patch("fleet_host.sys.argv", list(command)),
+                      patch("fleet_host.os.umask"),
+                      patch("fleet_host.protected", return_value="{}"),
+                      patch("fleet_host.Host", return_value=host), redirect_stdout(output)):
+                    try:
+                        fleet_host.main()
+                    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                        raise subprocess.CalledProcessError(1, command) from error
+                return output.getvalue()
+
+            gate.prepare = prepare
+            with patch("fleet_gate.run", side_effect=run_helper), patch("builtins.print", side_effect=print) as journal:
+                self.assertTrue(gate.step(frame))
+            self.assertEqual(gate.current["phase"], "recovery_required")
+            denial = read(gate.private / "aws-guard-denial.json")
+            self.assertEqual(denial["operation_id"], frame["operation_id"])
+            self.assertEqual(denial["code"], "teardown_drain")
+            self.assertIn("HTTP 409", denial["message"])
+            self.assertNotIn("private fixture message", denial["message"])
+            self.assertTrue(any("HTTP 409" in str(entry.args[0]) for entry in journal.call_args_list))
+            host.remote.assert_not_called()
+
 
     def test_hosted_profile_uses_the_same_digest_as_the_terraform_contract(self):
         host = Host.__new__(Host)

@@ -42,6 +42,10 @@ class VcpuQuotaExceeded(ValueError):
         super().__init__(f"EC2 vCPU quota: {needed} vCPUs required, {available:g} available in this Region.")
 
 
+class DrainBlocked(ValueError):
+    pass
+
+
 class NoRedirects(HTTPRedirectHandler):
     def redirect_request(self, *args):
         return None
@@ -730,13 +734,13 @@ requests_per_minute = 60
         context = self.matching_enrollment(instance_id)
         if context:
             if not self.console_request('drain', context, conflict_seconds=0)['verified']:
-                raise ValueError('console still holds protected or retained sandboxes')
+                raise DrainBlocked('console still holds protected or retained sandboxes')
             key = context['host_key']
         else:
             key = self.instance_host_key(instance_id)
         result = self.remote(instance_id, 'drain', key, document)
         if result.get('verified') is not True or 'fence' not in result:
-            raise ValueError('host runtime inventory is not empty')
+            raise DrainBlocked('host runtime inventory is not empty')
         write(operation / 'teardown-fence.json', result['fence'])
 
     def teardown_fence(self, action, fence_path):
@@ -816,7 +820,14 @@ def main():
         print(json.dumps(host.apply_internet(path) if action == 'internet-apply' else host.close_internet(path)))
         return
     elif action == 'drain-check':
-        host.drain(path)
+        try:
+            host.drain(path)
+        except HTTPError as error:
+            print(json.dumps({'verified': False, 'code': 'drain_console', 'http_status': error.code}))
+            return
+        except DrainBlocked:
+            print(json.dumps({'verified': False, 'code': 'drain_blocked'}))
+            return
     elif action in {'teardown-fence-renew', 'teardown-fence-release', 'teardown-fence-begin'}:
         host.teardown_fence(action, path)
     elif action in {'teardown-complete', 'verify-revoked'}:
