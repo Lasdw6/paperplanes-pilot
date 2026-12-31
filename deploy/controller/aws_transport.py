@@ -49,6 +49,10 @@ AUTHORIZATION_CODES = {
 }
 READ_ACTION = re.compile(r"(?:Describe|Get|List|Head)[A-Z]")
 ELB_SERVICE = "elasticloadbalancing.amazonaws.com"
+AUDIT_IDLE_SECONDS = 20
+AUDIT_CREDENTIAL_SECONDS = 600
+AUDIT_CREDENTIAL_MARGIN = 120
+EXPIRED_SESSION_CODES = {"ExpiredToken", "ExpiredTokenException", "UnrecognizedClientException", "InvalidClientTokenId"}
 
 ELB_ROLE_SETTLE_SECONDS = 60
 ELB_ROLE_REQUEST_SECONDS = 8
@@ -154,11 +158,15 @@ class DeadlineConnection(HTTPConnection):
         raise OSError("guarded AWS connection failed") from last_error
 
 
-def http_exchange(connection, method, target, headers, body, limit):
+def http_exchange(connection, method, target, headers, body, limit, *, keep=False):
     timer = None
+    complete = False
     try:
+        if connection.sock is not None:
+            connection.sock.settimeout(remaining_request_time())
         if request_deadline.get() is not None:
-            connection.connect()
+            if connection.sock is None:
+                connection.connect()
             peer = connection.sock
 
             def interrupt():
@@ -183,11 +191,13 @@ def http_exchange(connection, method, target, headers, body, limit):
             if (method != "HEAD" and response.status >= 200 and response.status not in {204, 304} and length is not None
                     and (not re.fullmatch(r"[0-9]{1,16}", length) or len(payload) != int(length))):
                 raise OSError("AWS response did not match its declared length")
+            complete = True
             return response.status, response_headers, payload
     finally:
         if timer is not None:
             timer.cancel()
-        connection.close()
+        if not (keep and complete):
+            connection.close()
 
 
 def http_aws(service, region, credentials, method, target, headers, body):
@@ -220,6 +230,76 @@ def instance_credentials():
     credentials = json.loads(metadata_request(base + role, 8192, headers=headers))
     credentials["SessionToken"] = credentials.pop("Token")
     return credentials
+
+
+class AuditLogClient:
+    """One CloudWatch Logs connection and instance session for every audit record this process sends.
+
+    A new connection costs a name lookup process, a TLS setup and three metadata requests.
+    Paying that for every record kept slow managers from finishing their checks in time.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.connection = None
+        self.used_at = 0.0
+        self.credentials = None
+        self.credentials_until = 0.0
+
+    def session(self):
+        if self.credentials is None or time.time() >= self.credentials_until:
+            credentials = instance_credentials()
+            expires = datetime.datetime.fromisoformat(credentials["Expiration"]).timestamp()
+            # Instance roles get new credentials at least five minutes before the old ones expire.
+            self.credentials_until = min(expires - AUDIT_CREDENTIAL_MARGIN, time.time() + AUDIT_CREDENTIAL_SECONDS)
+            self.credentials = credentials
+        return self.credentials
+
+    def close(self):
+        if self.connection is not None:
+            self.connection.close()
+            self.connection = None
+
+    def exchange(self, region, headers, body):
+        host, signed = aws_signature("POST", "/", "", body, headers, "logs", region, self.session(),
+                                     datetime.datetime.now(datetime.timezone.utc))
+        if self.connection is not None and (self.connection.host != host
+                                            or time.monotonic() - self.used_at > AUDIT_IDLE_SECONDS):
+            self.close()
+        reused = self.connection is not None and self.connection.sock is not None
+        if self.connection is None:
+            self.connection = DeadlineConnection(host, 443, tls=True)
+        try:
+            response = http_exchange(self.connection, "POST", "/", signed, body, MAX_BODY, keep=True)
+        except (OSError, HTTPException):
+            self.close()
+            if not reused:
+                raise
+            # AWS may close an idle connection at any time. The event ID identifies a record that arrives twice.
+            remaining_request_time()
+            self.connection = DeadlineConnection(host, 443, tls=True)
+            try:
+                response = http_exchange(self.connection, "POST", "/", signed, body, MAX_BODY, keep=True)
+            except (OSError, HTTPException):
+                self.close()
+                raise
+        self.used_at = time.monotonic()
+        return response
+
+    def send(self, region, headers, body):
+        if not self.lock.acquire(timeout=remaining_request_time()):
+            raise TimeoutError("audit delivery deadline elapsed")
+        try:
+            response = self.exchange(region, headers, body)
+            if response[0] in {400, 401, 403} and aws_error_code("logs", response[1], response[2]) in EXPIRED_SESSION_CODES:
+                self.credentials = None
+                response = self.exchange(region, headers, body)
+            return response
+        finally:
+            self.lock.release()
+
+
+audit_log = AuditLogClient()
 
 
 def aws_error_code(service, headers, body):

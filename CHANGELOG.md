@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.1.0-alpha.16
+
+- Prepare a server plan on managers that reach AWS slowly. The manager sends
+  waiting audit records together over one connection. Each call still waits for
+  its own record, and a change starts only after CloudWatch accepts its intent.
+- Repeat only the setup checks that ran out of time, and never run two rounds
+  of checks at once. Plan checks always run in full.
+
 ## v0.1.0-alpha.15
 
 - Install and remove Pilot on a data center server.

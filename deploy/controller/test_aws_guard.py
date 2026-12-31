@@ -2,7 +2,7 @@ import json
 import tempfile
 from pathlib import Path
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from aws_guard import AuditExpired, AwsGuard, GuardDenied, check_plan
 
@@ -70,14 +70,11 @@ class AwsGuardTests(unittest.TestCase):
         config = {"deployment": self.deployment, "aws_guard": self.limits}
         guard = AwsGuard(config, Path("."), "console-operation")
         event = guard.record("ec2:DescribeInstances", "allow", request_id="aws-request-id")
-        with patch("aws_transport.instance_credentials", return_value=Mock()) as identity, \
-                patch("aws_transport.http_aws", return_value=(200, {}, b"{}")) as request:
+        with patch("aws_transport.audit_log.send", return_value=(200, {}, b"{}")) as request:
             guard.deliver([event])
-            identity.assert_called_once_with()
             request.assert_called_once()
-            service, region, credentials, method, target, headers, body = request.call_args.args
-            self.assertEqual((service, region, method, target), ("logs", "us-east-2", "POST", "/"))
-            self.assertIs(credentials, identity.return_value)
+            region, headers, body = request.call_args.args
+            self.assertEqual(region, "us-east-2")
             self.assertEqual(headers["x-amz-target"], "Logs_20140328.PutLogEvents")
             payload = json.loads(body)
             self.assertEqual(payload["logGroupName"], self.limits["log_group"])

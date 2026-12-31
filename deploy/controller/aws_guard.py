@@ -28,6 +28,11 @@ EC2_RESOURCE = re.compile(r"(?:i|ami|sg|sgr|subnet|vpc|vpce|igw|rtb|nat|eipalloc
 CLI_REQUEST_ID = re.compile(r"['\"](?:x-amz(?:n)?-request-?id|requestid)['\"]\s*:\s*['\"]([a-zA-Z0-9-]{12,64})", re.I)
 AUDIT_PHASES = {"intent", "result", "denial"}
 AUDIT_RECOVERY_MS = 120_000
+# https://docs.aws.amazon.com/AmazonCloudWatchLogs/latest/APIReference/API_PutLogEvents.html
+AUDIT_BATCH_RECORDS = 10_000
+AUDIT_BATCH_BYTES = 1_048_576
+AUDIT_RECORD_OVERHEAD = 26
+AUDIT_BATCH_SPAN_MS = 24 * 60 * 60 * 1000
 request_deadline = ContextVar("request_deadline", default=None)
 
 
@@ -144,12 +149,12 @@ class AwsGuard:
     def deliver(self, records):
         events = [{"timestamp": item["time_ms"], "message": encoded(item)} for item in records]
         # Use the instance role. The Terraform roles cannot write the audit stream.
-        from aws_transport import http_aws, instance_credentials
+        from aws_transport import audit_log
 
         payload = encoded({"logGroupName": self.limits["log_group"], "logStreamName": "controller", "logEvents": events}).encode()
         headers = {"content-type": "application/x-amz-json-1.1", "x-amz-target": "Logs_20140328.PutLogEvents"}
         try:
-            status, _, body = http_aws("logs", self.deployment["region"], instance_credentials(), "POST", "/", headers, payload)
+            status, _, body = audit_log.send(self.deployment["region"], headers, payload)
             response = json.loads(body or "{}") if status == 200 else {}
             if not isinstance(response, dict):
                 raise ValueError("invalid CloudWatch acknowledgement")
@@ -159,13 +164,44 @@ class AwsGuard:
         except (OSError, HTTPException, ValueError) as cause:
             raise GuardDenied("audit_unavailable", "The customer CloudWatch audit stream is unavailable.") from cause
         expired = [rejected.get(key) for key in ("expiredLogEventEndIndex", "tooOldLogEventEndIndex")]
-        if any(type(index) is int and index >= 0 for index in expired):
+        if any(type(index) is int and index >= 0 for index in expired) or status == 200 and rejected and len(records) > 1:
             raise AuditExpired()
         if status != 200 or rejected:
             raise GuardDenied("audit_unavailable", "The customer CloudWatch audit stream did not acknowledge the record.")
 
+    def deliver_batch(self, batch, required_intent):
+        try:
+            self.deliver([event for _, event in batch])
+        except AuditExpired:
+            if len(batch) > 1:
+                # CloudWatch refused part of the batch. Send each record alone to learn which.
+                return any([self.deliver_batch([item], required_intent) for item in batch])
+            if batch[0][0] == required_intent:
+                raise
+            self.quarantine(batch[0][0])
+            return False
+        for path, _ in batch:
+            path.unlink()
+        return any(path == required_intent for path, _ in batch)
+
+    def deliver_ready(self, ready, required_intent):
+        """Send (path, event) pairs in as few requests as CloudWatch allows. A file leaves only after its acknowledgement."""
+        acknowledged = False
+        batches = []
+        for path, event in sorted(ready, key=lambda item: (item[1]["time_ms"], item[1]["phase"] != "intent")):
+            size = len(encoded(event).encode()) + AUDIT_RECORD_OVERHEAD
+            if (not batches or len(batches[-1][0]) >= AUDIT_BATCH_RECORDS or batches[-1][1] + size > AUDIT_BATCH_BYTES
+                    or event["time_ms"] - batches[-1][0][0][1]["time_ms"] >= AUDIT_BATCH_SPAN_MS):
+                batches.append([[], 0])
+            batches[-1][0].append((path, event))
+            batches[-1][1] += size
+        for batch, _ in batches:
+            acknowledged = self.deliver_batch(batch, required_intent) or acknowledged
+        return acknowledged
+
     @contextmanager
-    def audit_lock(self):
+    def audit_lock(self, waiting_for=None):
+        """Hold the outbox. Yield None instead if another caller delivers the record in waiting_for first."""
         outbox = self.private / "aws-audit-outbox"
         outbox.mkdir(mode=0o700, exist_ok=True)
         with (outbox / "delivery.lock").open("a", encoding="ascii") as lock:
@@ -178,6 +214,9 @@ class AwsGuard:
                         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         break
                     except BlockingIOError:
+                        if waiting_for is not None and not waiting_for.exists():
+                            yield None
+                            return
                         time.sleep(min(0.05, remaining))
             yield outbox
 
@@ -214,12 +253,13 @@ class AwsGuard:
             pass
         return False
 
-    def flush(self):
-        with self.audit_lock() as outbox:
-            self.flush_locked(outbox)
+    def flush(self, record=None):
+        with self.audit_lock(record) as outbox:
+            if outbox is not None:
+                self.flush_locked(outbox)
 
     def flush_locked(self, outbox, required_intent=None):
-        acknowledged = required_intent is None
+        ready = []
         for path in sorted(outbox.glob("*.json")):
             try:
                 event = read(path)
@@ -241,17 +281,10 @@ class AwsGuard:
                 event = {**event, "result": "response_unknown"}
                 write(path, event)
                 lease.unlink(missing_ok=True)
-            try:
-                self.deliver([event])
-            except AuditExpired:
-                if path == required_intent:
-                    raise
-                self.quarantine(path)
-                continue
-            if path == required_intent:
-                acknowledged = True
-            path.unlink()
-        if not acknowledged:
+            ready.append((path, event))
+        # Every caller saves its record before it waits for the lock, so one request can carry them all.
+        acknowledged = self.deliver_ready(ready, required_intent)
+        if required_intent is not None and not acknowledged:
             raise GuardDenied("audit_unavailable", "CloudWatch did not acknowledge the current mutation intent.")
 
     @contextmanager
@@ -272,17 +305,20 @@ class AwsGuard:
                 lease_path.unlink(missing_ok=True)
 
     def begin_tracked(self, event, mutation):
+        if not mutation:
+            # Nothing has to reach CloudWatch before a read, and the event lease already protects this marker.
+            write(self.private / "aws-audit-outbox" / f"{event['event_id']}-result.json", event)
+            return
         with self.audit_lock() as outbox:
             result = outbox / f"{event['event_id']}-result.json"
-            if mutation:
-                intent = outbox / f"{event['event_id']}-intent.json"
-                write(intent, {**event, "phase": "intent", "result": "authorized"})
-                try:
-                    self.flush_locked(outbox, required_intent=intent)
-                except GuardDenied:
-                    write(result, {**event, "result": "not_dispatched", "error_code": "audit_unavailable"})
-                    raise
-                event["time_ms"] = int(time.time() * 1000)
+            intent = outbox / f"{event['event_id']}-intent.json"
+            write(intent, {**event, "phase": "intent", "result": "authorized"})
+            try:
+                self.flush_locked(outbox, required_intent=intent)
+            except GuardDenied:
+                write(result, {**event, "result": "not_dispatched", "error_code": "audit_unavailable"})
+                raise
+            event["time_ms"] = int(time.time() * 1000)
             write(result, event)
 
     def replay(self):
@@ -300,7 +336,7 @@ class AwsGuard:
             return
         write(path, {**event, "time_ms": int(time.time() * 1000), "request_id": request_id, "result": result})
         try:
-            self.flush()
+            self.flush(path)
         except (GuardDenied, TimeoutError):
             # Keep the durable result for replay if delivery is unavailable or out of time.
             pass
