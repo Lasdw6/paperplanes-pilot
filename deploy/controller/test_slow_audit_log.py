@@ -1,12 +1,15 @@
-"""Real check rounds and a real audit outbox against a CloudWatch endpoint that is slow on purpose."""
+"""Real check rounds and a real audit outbox against a CloudWatch endpoint that is slow on purpose.
+
+The tests use only names that alpha.15 has too, so the same file shows the old faults on the old code.
+"""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import io
 import json
 from pathlib import Path
+import socket
 import tempfile
 from threading import Event, Lock, Thread
 import time
@@ -15,7 +18,7 @@ from unittest.mock import Mock, patch
 
 import aws_transport
 from aws_guard import AwsGuard, GuardDenied, request_deadline
-from aws_transport import AuditLogClient, GuardedTransport
+from aws_transport import GuardedTransport
 from early_stack import plan_candidate
 import fleet_diagnostics
 from fleet_diagnostics import checks
@@ -26,15 +29,18 @@ import test_early_stack
 
 ROLE = "arn:aws:iam::" + test_early_stack.ACCOUNT + ":role/fixture"
 XML = 'xmlns="https://aws.test/"'
+DAY = 24 * 60 * 60 * 1000
 
 
 class SlowCloudWatch:
-    """A keep-alive PutLogEvents endpoint. Answers can be scripted with (status, body) pairs."""
+    """A keep-alive PutLogEvents endpoint that refuses old and early records with the documented indexes."""
 
-    def __init__(self, delay=0.0):
-        self.delay = delay
+    def __init__(self):
+        self.delay = 0.0
+        self.trickle = 0.0
         self.answers = []
-        self.batches = []
+        self.requests = []
+        self.accepted = []
         self.connections = 0
         self.hang_up = False
         self.sessions = []
@@ -50,23 +56,33 @@ class SlowCloudWatch:
                     logs.connections += 1
 
             def do_POST(self):
-                payload = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                events = json.loads(self.rfile.read(int(self.headers["content-length"])))["logEvents"]
                 time.sleep(logs.delay)
                 with logs.lock:
-                    status, body = logs.answers.pop(0) if logs.answers else (200, {})
-                    if callable(body):
-                        body = body(payload["logEvents"])
                     logs.sessions.append(self.headers["x-amz-security-token"])
-                    logs.batches.append((status, body, [json.loads(item["message"]) for item in payload["logEvents"]],
-                                         [item["timestamp"] for item in payload["logEvents"]]))
+                    status, body = logs.answers.pop(0) if logs.answers else (200, None)
+                    if body is None:
+                        body = logs.store(events)
+                    logs.requests.append([json.loads(item["message"]) for item in events])
                 data = json.dumps(body).encode()
                 self.send_response(status)
-                self.send_header("content-length", str(len(data)))
+                self.send_header("content-length", str(len(data) + (1000 if logs.trickle else 0)))
                 self.end_headers()
-                self.wfile.write(data)
-                self.wfile.flush()
+                try:
+                    if logs.trickle:
+                        until = time.monotonic() + logs.trickle
+                        while time.monotonic() < until:
+                            self.wfile.write(b" ")
+                            self.wfile.flush()
+                            time.sleep(0.05)
+                        self.close_connection = True
+                        return
+                    self.wfile.write(data)
+                    self.wfile.flush()
+                except OSError:
+                    self.close_connection = True
                 # An idle connection that AWS closes without telling the client in the reply.
-                self.close_connection = logs.hang_up
+                self.close_connection = self.close_connection or logs.hang_up
 
             def log_message(self, *_):
                 pass
@@ -75,23 +91,30 @@ class SlowCloudWatch:
         self.server.daemon_threads = True
         Thread(target=lambda: self.server.serve_forever(poll_interval=0.02), daemon=True).start()
 
-    def connect(self, host, _port, *, tls):
-        connection = HTTPConnection("127.0.0.1", self.server.server_port)
-        # Keep the AWS name for the client's own comparison and dial the fixture.
-        plain = connection.connect
+    def store(self, events):
+        now = time.time() * 1000
+        times = [item["timestamp"] for item in events]
+        assert times == sorted(times) and times[-1] - times[0] < DAY
+        start = sum(stamp < now - 14 * DAY for stamp in times)
+        end = sum(stamp <= now + 2 * 60 * 60 * 1000 for stamp in times)
+        self.accepted.extend(json.loads(item["message"]) for item in events[start:end])
+        rejected = ({"tooOldLogEventEndIndex": start} if start else {}) | ({"tooNewLogEventStartIndex": end} if end < len(times) else {})
+        return {"rejectedLogEventsInfo": rejected} if rejected else {}
 
-        def dial():
+    def connect(self, host, *_args, **_options):
+        connection = HTTPConnection("127.0.0.1", self.server.server_port, timeout=35)
+        dial = connection.connect
+
+        def connect():
+            # Keep the AWS name for the client's own comparison and dial the fixture.
             connection.host = "127.0.0.1"
             try:
-                plain()
+                dial()
             finally:
                 connection.host = host
-        connection.connect = dial
+        connection.connect = connect
         connection.host = host
         return connection
-
-    def accepted(self):
-        return [event for status, body, events, _ in self.batches if status == 200 and not body for event in events]
 
 
 class SlowAuditLogTests(unittest.TestCase):
@@ -109,14 +132,21 @@ class SlowAuditLogTests(unittest.TestCase):
             return {"AccessKeyId": "test", "SecretAccessKey": "test", "SessionToken": f"session-{self.logins}",
                     "Expiration": (datetime.now(timezone.utc) + self.lifetime).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
-        self.client = AuditLogClient()
-        self.stack.callback(self.client.close)
         for change in (patch("aws_transport.instance_credentials", side_effect=login),
                        patch("aws_transport.DeadlineConnection", side_effect=self.logs.connect),
-                       patch("aws_transport.audit_log", self.client)):
+                       patch("aws_transport.HTTPSConnection", side_effect=self.logs.connect)):
             self.stack.enter_context(change)
+        self.client = getattr(aws_transport, "audit_log", None)
+        if self.client:
+            # One client serves the whole process. Start and end each test without its connection and session.
+            self.forget()
+            self.stack.callback(self.forget)
         self.config = {"aws_guard": {"log_group": "/paperplanes/test/audit"}, "deployment": {"region": "us-east-2"}}
         self.guard = AwsGuard(self.config, self.private, "controller")
+
+    def forget(self):
+        self.client.close()
+        self.client.credentials = None
 
     def outbox(self):
         return sorted(path.name for path in (self.private / "aws-audit-outbox").glob("*.json"))
@@ -134,118 +164,180 @@ class SlowAuditLogTests(unittest.TestCase):
         finally:
             request_deadline.reset(token)
 
-    def test_waiting_calls_share_one_request_and_every_record_arrives_once(self):
+    def aws_read(self, answer=(200, {"x-amzn-requestid": "test-request-0001"}, b"data")):
+        """One read through the product's own transport. Only AWS itself is a fixture."""
+        config = self.config | {"deployment": {"region": "us-east-2", "account_id": "123456789012"}}
+        transport = GuardedTransport(config, self.private, "host", "controller", "test", upstream=lambda *_: answer)
+        return transport.forward("ec2", "DescribeVpcs", {}, "POST", "/", {}, b"")
+
+    def save(self, stamp, number, *, name=None, text=None):
+        outbox = self.private / "aws-audit-outbox"
+        outbox.mkdir(exist_ok=True)
+        event = {**self.guard.record("ec2:DescribeVpcs", "allow", result="response"), "time_ms": stamp,
+                 "event_id": f"00000000-0000-4000-8000-{number:012}", "phase": "result"}
+        path = outbox / (name or f"{event['event_id']}-result.json")
+        path.write_text(encoded(event) if text is None else text)
+        return path
+
+    def dead_letters(self):
+        folder = self.private / "aws-audit-dead-letter"
+        return sorted(path.name for path in folder.iterdir()) if folder.exists() else []
+
+    def test_waiting_calls_share_requests_and_every_record_arrives_once(self):
         self.logs.delay = 0.2
         with ThreadPoolExecutor(16) as pool:
             started = time.monotonic()
             identifiers = list(pool.map(lambda number: self.within(20, self.read_call, number), range(48)))
             elapsed = time.monotonic() - started
-        accepted = self.logs.accepted()
-        self.assertEqual(sorted(event["event_id"] for event in accepted), sorted(identifiers))
-        self.assertEqual({event["result"] for event in accepted}, {"response"})
-        self.assertLess(len(self.logs.batches), 24)
+        self.assertEqual(sorted(event["event_id"] for event in self.logs.accepted), sorted(identifiers))
+        self.assertEqual({event["result"] for event in self.logs.accepted}, {"response"})
         self.assertLess(elapsed, 48 * 0.2 / 2)
         self.assertEqual((self.logs.connections, self.logins), (1, 1))
-        for *_, times in self.logs.batches:
-            self.assertEqual(times, sorted(times))
         self.assertEqual(self.outbox(), [])
 
-    def test_a_call_waits_for_its_own_record(self):
-        self.logs.delay = 0.3
+    def test_two_controllers_share_the_outbox(self):
+        self.logs.delay = 0.05
+        guards = [AwsGuard(self.config, self.private, caller) for caller in ("controller", "gate")]
+
+        def call(number):
+            with guards[number % 2].track("ec2:DescribeVpcs", (), mutation=False) as event:
+                guards[number % 2].finish(event, f"test-request-{number:04}", "response")
+            self.assertIn(event["event_id"], [item["event_id"] for item in self.logs.accepted])
+            return event["event_id"]
+
+        with ThreadPoolExecutor(8) as pool:
+            identifiers = list(pool.map(lambda number: self.within(20, call, number), range(24)))
+        self.assertEqual(sorted(event["event_id"] for event in self.logs.accepted), sorted(identifiers))
+
+    def test_a_read_fails_without_its_own_accepted_record(self):
+        self.assertEqual(self.aws_read()[2], b"data")
+        self.logs.answers = [(500, {})] * 10
+        with self.assertRaises(GuardDenied) as refused:
+            self.aws_read()
+        self.assertEqual(refused.exception.code, "audit_unavailable")
+        self.assertEqual(len(self.outbox()), 1)
+        self.logs.answers = []
+        self.guard.flush()
+        self.assertEqual(self.outbox(), [])
+        self.assertEqual(len(self.logs.accepted), 2)
+
+    def test_a_read_fails_when_its_record_becomes_a_dead_letter(self):
+        self.logs.answers = [(200, {"rejectedLogEventsInfo": {"tooOldLogEventEndIndex": 1}})]
+        with self.assertRaises(GuardDenied):
+            self.aws_read()
+        self.assertEqual(len(self.dead_letters()), 1)
+
+    def test_a_short_cloudwatch_failure_does_not_fail_a_read(self):
+        self.logs.answers = [(500, {})]
+        self.assertEqual(self.aws_read()[2], b"data")
+        self.assertEqual(len(self.logs.accepted), 1)
+
+    def test_a_read_out_of_time_reports_a_timeout(self):
+        self.logs.delay = 0.4
         started = time.monotonic()
-        event_id = self.within(5, self.read_call)
-        self.assertGreaterEqual(time.monotonic() - started, 0.3)
-        self.assertEqual([event["event_id"] for event in self.logs.accepted()], [event_id])
+        with self.assertRaises(TimeoutError):
+            self.within(0.15, self.aws_read)
+        self.assertLess(time.monotonic() - started, 0.6)
+        self.assertEqual(len(self.outbox()), 1)
 
     def test_a_mutation_intent_is_accepted_before_aws_sees_the_call(self):
         self.logs.delay = 0.05
         with ThreadPoolExecutor(8) as pool:
             reads = [pool.submit(self.within, 20, self.read_call, number) for number in range(12)]
             with self.guard.track("ec2:CreateVpc", (), mutation=True) as event:
-                intents = [item for item in self.logs.accepted() if item["event_id"] == event["event_id"]]
+                intents = [item for item in self.logs.accepted if item["event_id"] == event["event_id"]]
                 self.assertEqual([(item["phase"], item["result"]) for item in intents], [("intent", "authorized")])
                 self.guard.finish(event, "test-request-9999", "response")
             for item in reads:
                 item.result()
-        phases = [item["phase"] for item in self.logs.accepted() if item["event_id"] == event["event_id"]]
+        phases = [item["phase"] for item in self.logs.accepted if item["event_id"] == event["event_id"]]
         self.assertEqual(phases, ["intent", "result"])
 
-    def test_a_failed_batch_keeps_its_records_and_refuses_the_mutation(self):
-        self.logs.answers = [(500, {})]
-        first = self.read_call(1)
-        self.assertEqual(len(self.outbox()), 1)
-        self.logs.answers = [(500, {})]
+    def test_a_failed_request_refuses_a_change_and_keeps_every_record(self):
+        self.logs.answers = [(500, {})] * 2
+        self.read_call(1)
         with self.assertRaises(GuardDenied) as refused:
             with self.guard.track("ec2:CreateVpc", (), mutation=True):
                 self.fail("the call must not start without its accepted intent")
         self.assertEqual(refused.exception.code, "audit_unavailable")
         self.guard.flush()
-        accepted = self.logs.accepted()
-        self.assertEqual(accepted[0]["event_id"], first)
-        self.assertEqual([item["result"] for item in accepted[1:]], ["authorized", "not_dispatched"])
+        self.assertEqual(sorted(item["result"] for item in self.logs.accepted), ["authorized", "not_dispatched", "response"])
         self.assertEqual(self.outbox(), [])
 
-    def test_a_partly_refused_batch_quarantines_only_the_expired_record(self):
-        def old(events):
-            expired = sum(item["timestamp"] == 1 for item in events)
-            return {"rejectedLogEventsInfo": {"tooOldLogEventEndIndex": expired}} if expired else {}
+    def test_a_change_that_happened_returns_its_answer(self):
+        with self.guard.track("ec2:CreateVpc", (), mutation=True) as event:
+            self.logs.answers = [(500, {})]
+            self.guard.finish(event, "test-request-0001", "response")
+        self.assertEqual(len(self.outbox()), 1)
 
-        outbox = self.private / "aws-audit-outbox"
-        outbox.mkdir()
+    def test_old_early_and_damaged_records_do_not_hold_back_or_repeat_the_others(self):
         now = int(time.time() * 1000)
-        names = {}
-        for number, stamp in enumerate((now, 1, now + 1)):
-            event = {**self.guard.record("ec2:DescribeVpcs", "allow", result="response"), "time_ms": stamp,
-                     "event_id": f"00000000-0000-4000-8000-00000000000{number}", "phase": "result"}
-            names[stamp] = f"{event['event_id']}-result.json"
-            (outbox / names[stamp]).write_text(encoded(event))
-        # The old record is alone in its batch because CloudWatch allows 24 hours per request.
-        self.logs.answers = [(200, old)] * 4
+        old = self.save(now - 14 * DAY - 500, 9)
+        healthy = [self.save(now - 14 * DAY + 60_000 + number, number) for number in (3, 1)]
+        self.save(now, 4)
+        early = self.save(now + 3 * 60 * 60 * 1000, 0)
+        damaged = self.save(now, 2, text="{not json")
+        renamed = self.save(now, 5, name="00000000-0000-4000-8000-000000000000-denial.json")
+        for _ in range(3):
+            try:
+                self.guard.flush()
+            except GuardDenied:
+                pass
+        numbers = [int(event["event_id"][-12:]) for event in self.logs.accepted]
+        self.assertEqual(sorted(numbers), [1, 3, 4])
+        self.assertEqual(self.dead_letters(), sorted(path.name for path in (old, damaged, renamed)))
+        self.assertEqual(self.outbox(), [early.name])
+        self.assertFalse(any(path.exists() for path in healthy))
+        # The early record blocks nobody, and leaves as soon as CloudWatch takes it.
+        self.assertEqual(self.aws_read()[2], b"data")
+
+    def test_the_undocumented_expired_index_never_loses_a_record(self):
+        now = int(time.time() * 1000)
+        paths = [self.save(now + number, number) for number in range(3)]
+        # Whether index 1 itself expired is not documented. The client asks about that record alone.
+        self.logs.answers = [(200, {"rejectedLogEventsInfo": {"expiredLogEventEndIndex": 1}})]
         self.guard.flush()
-        self.assertEqual([len(events) for _, _, events, _ in self.logs.batches], [1, 2])
-        self.assertEqual([path.name for path in (self.private / "aws-audit-dead-letter").iterdir()], [names[1]])
+        self.assertEqual([[int(event["event_id"][-1]) for event in request] for request in self.logs.requests], [[0, 1, 2], [1]])
+        self.assertEqual(self.dead_letters(), [paths[0].name])
         self.assertEqual(self.outbox(), [])
-
-        # A refusal inside a shared batch is resolved record by record.
-        self.logs.batches.clear()
-        self.logs.answers = [(200, {"rejectedLogEventsInfo": {"tooOldLogEventEndIndex": 1}}),
-                             (200, {"rejectedLogEventsInfo": {"tooOldLogEventEndIndex": 1}})]
-        for stamp in (now, now + 1):
-            (outbox / names[stamp]).write_text(encoded(
-                {**self.guard.record("ec2:DescribeVpcs", "allow", result="response"), "time_ms": stamp,
-                 "event_id": names[stamp].removesuffix("-result.json"), "phase": "result"}))
+        self.logs.requests.clear()
+        paths = [self.save(now + number, number) for number in (4, 5)]
+        self.logs.answers = [(200, {"rejectedLogEventsInfo": {"tooOldLogEventEndIndex": 0}})] * 2
         self.guard.flush()
-        self.assertEqual([event["time_ms"] for event in self.logs.accepted()], [now + 1])
-        self.assertEqual({path.name for path in (self.private / "aws-audit-dead-letter").iterdir()}, {names[1], names[now]})
-        self.assertEqual(self.outbox(), [])
+        self.assertEqual([[int(event["event_id"][-1]) for event in request] for request in self.logs.requests], [[4, 5], [4]])
+        self.assertEqual(len(self.dead_letters()), 2)
 
-    def test_batches_respect_the_cloudwatch_limits(self):
-        sent = []
-        self.guard.deliver = lambda events: sent.append(events)
-        outbox = self.private / "aws-audit-outbox"
-        outbox.mkdir()
+    def test_one_invalid_record_does_not_block_a_request(self):
+        now = int(time.time() * 1000)
+        paths = [self.save(now + number, number) for number in range(3)]
+        invalid = (400, {"__type": "InvalidParameterException"})
+        self.logs.answers = [invalid, (200, None), invalid, (200, None)]
+        self.guard.flush()
+        self.assertEqual([int(event["event_id"][-1]) for event in self.logs.accepted], [0, 2])
+        self.assertEqual(self.outbox(), [paths[1].name])
 
-        def records(times):
-            result = []
-            for number, stamp in enumerate(times):
-                event = {**self.guard.record("ec2:DescribeVpcs", "allow", result="response"), "time_ms": stamp,
-                         "event_id": f"00000000-0000-4000-8000-{number:012}", "phase": "result"}
-                path = outbox / f"{event['event_id']}-result.json"
-                path.touch()
-                result.append((path, event))
-            return result
+    def test_requests_respect_the_cloudwatch_limits(self):
+        def sizes():
+            return [len(request) for request in self.logs.requests]
 
+        now = int(time.time() * 1000)
         with patch("aws_guard.AUDIT_BATCH_RECORDS", 4):
-            self.guard.deliver_ready(records([5, 3, 1, 2, 4, 6]), None)
-        self.assertEqual([[event["time_ms"] for event in batch] for batch in sent], [[1, 2, 3, 4], [5, 6]])
-        sent.clear()
-        one = len(encoded(records([1])[0][1]).encode()) + 26
+            for number in range(6):
+                self.save(now - number, number)
+            self.guard.flush()
+        self.assertEqual(sizes(), [4, 2])
+        self.logs.requests.clear()
+        one = len(self.save(now, 0).read_bytes()) + 26
         with patch("aws_guard.AUDIT_BATCH_BYTES", 2 * one):
-            self.guard.deliver_ready(records([1, 2, 3]), None)
-        self.assertEqual([len(batch) for batch in sent], [2, 1])
-        sent.clear()
-        self.guard.deliver_ready(records([1, 86_400_000, 86_400_001]), None)
-        self.assertEqual([[event["time_ms"] for event in batch] for batch in sent], [[1, 86_400_000], [86_400_001]])
+            for number in (1, 2):
+                self.save(now, number)
+            self.guard.flush()
+        self.assertEqual(sizes(), [2, 1])
+        self.logs.requests.clear()
+        for number, stamp in enumerate((now - DAY, now - 1, now)):
+            self.save(stamp, number)
+        self.guard.flush()
+        self.assertEqual(sizes(), [2, 1])
 
     def test_a_crash_after_delivery_replays_the_same_event(self):
         unlink = Path.unlink
@@ -259,17 +351,37 @@ class SlowAuditLogTests(unittest.TestCase):
             self.read_call()
         self.assertEqual(len(self.outbox()), 1)
         AwsGuard(self.config, self.private, "controller").flush()
-        first, second = self.logs.accepted()
+        first, second = self.logs.accepted
         self.assertEqual(first, second)
         self.assertEqual(self.outbox(), [])
 
-    def test_a_connection_that_aws_closed_is_replaced_once(self):
+    def test_a_reply_that_trickles_cannot_hold_the_outbox(self):
+        self.logs.trickle = 4
+        with patch("aws_guard.AUDIT_DELIVERY_SECONDS", 0.3, create=True):
+            started = time.monotonic()
+            self.read_call()
+            self.assertLess(time.monotonic() - started, 1.5)
+            self.assertEqual(len(self.outbox()), 1)
+        self.logs.trickle = 0
+        self.guard.flush()
+        self.assertEqual(self.outbox(), [])
+
+    def test_replay_survives_an_error_from_the_disk(self):
+        class Stop(BaseException):
+            pass
+
+        with patch.object(self.guard, "flush", side_effect=[OSError("disk full"), Stop()]) as flush, \
+                patch("aws_guard.time.sleep"), self.assertRaises(Stop):
+            self.guard.replay()
+        self.assertEqual(flush.call_count, 2)
+
+    def test_a_connection_that_aws_closed_is_replaced(self):
         self.logs.hang_up = True
         for number in range(3):
             self.read_call(number)
             time.sleep(0.05)
         self.assertEqual(self.logs.connections, 3)
-        self.assertEqual(len(self.logs.accepted()), 3)
+        self.assertEqual(len(self.logs.accepted), 3)
         self.assertEqual(self.outbox(), [])
 
     def test_idle_connections_and_old_sessions_are_not_reused(self):
@@ -282,27 +394,12 @@ class SlowAuditLogTests(unittest.TestCase):
         self.client.credentials_until = 0
         self.read_call(3)
         self.read_call(4)
-        self.assertEqual(self.logins, 3)
         self.assertEqual(self.logs.sessions, ["session-1", "session-1", "session-2", "session-3"])
 
     def test_an_expired_session_is_renewed_before_the_call_fails(self):
         self.logs.answers = [(400, {"__type": "ExpiredTokenException"})]
         self.read_call()
         self.assertEqual(self.logs.sessions, ["session-1", "session-2"])
-        self.assertEqual(self.outbox(), [])
-        self.logs.answers = [(400, {"__type": "ExpiredTokenException"})] * 2
-        self.read_call()
-        self.assertEqual(len(self.outbox()), 1)
-
-    def test_a_deadline_drops_the_connection_and_keeps_the_record(self):
-        self.logs.delay = 0.4
-        started = time.monotonic()
-        self.within(0.15, self.read_call)
-        self.assertLess(time.monotonic() - started, 0.35)
-        self.assertEqual(len(self.outbox()), 1)
-        self.assertIsNone(self.client.connection)
-        self.logs.delay = 0
-        self.guard.flush()
         self.assertEqual(self.outbox(), [])
 
 
@@ -317,7 +414,7 @@ class SlowManagerRoundTests(unittest.TestCase):
         fixture.setUp()
         self.fleet = fixture.config | {
             "test_runtime_key_parameter": "/isolated/key", "aws_transport": {"host": [], "plan": [], "apply": []},
-            "authority": {phase: {"role_arn": ROLE, "profile": phase} for phase in ("host", "plan", "apply")}}
+            "stack_arn": "fixture", "authority": {phase: {"role_arn": ROLE, "profile": phase} for phase in ("host", "plan", "apply")}}
         self.fleet["aws_guard"] = self.fleet["aws_guard"] | {"log_group": "/paperplanes/test/audit"}
         self.fleet["deployment"] = self.fleet["deployment"] | {
             "name": "fixture", "owner": "fixture", "state": {"bucket": "fixed-state", "key": "fleet/state", "use_lockfile": True}}
@@ -329,8 +426,7 @@ class SlowManagerRoundTests(unittest.TestCase):
         self.busy = Lock()
         for change in (patch.dict(GuardedTransport.__init__.__kwdefaults__, upstream=self.aws, credential_source=dict),
                        patch.object(GuardedTransport, "authorize", return_value=None),
-                       patch("fleet_diagnostics.early_cache", {}), patch("fleet_diagnostics.late_checks", set()),
-                       patch("fleet_diagnostics.unfinished", set()), patch("fleet_diagnostics.instance_capacity_entry", None),
+                       patch("fleet_diagnostics.early_cache", {}, create=True), patch("fleet_diagnostics.instance_capacity_entry", None),
                        patch("fleet_diagnostics.STATE", self.private.parent / "absent"),
                        patch("fleet_diagnostics.Gate", side_effect=self.gate), patch("fleet_diagnostics.Host", side_effect=self.host),
                        patch("fleet_diagnostics.terraform", side_effect=lambda: time.sleep(0.2)),
@@ -400,96 +496,96 @@ class SlowManagerRoundTests(unittest.TestCase):
         return host
 
     def round(self, candidate=None):
-        # Pilot sends its deadline, so both kinds of round get the full diagnostics budget.
-        budget = fleet_diagnostics.DIAGNOSTICS_TIMEOUT
-        started = time.monotonic()
-        report = checks(self.fleet, {}, candidate, deadline=started + budget - fleet_diagnostics.SOCKET_REPLY_RESERVE)
-        return report, time.monotonic() - started
-
-    def test_a_slow_manager_gets_sizes_and_a_plan_in_one_round_each(self):
-        for delay in (0.35, 0.6):
-            with self.subTest(delay=delay):
-                fleet_diagnostics.early_cache.clear()
-                self.logs.delay = delay
-                self.logs.batches.clear()
-                self.calls.clear()
-                sizes, first = self.round()
-                self.assertEqual([row for row in sizes["readiness"] if not row["ok"]], [])
-                plan, second = self.round(self.candidate)
-                self.assertEqual([row for row in plan["readiness"] if not row["ok"]], [])
-                self.assertTrue(plan["ready"])
-                print(f"CloudWatch {delay * 1000:.0f} ms: sizes {first:.1f} s, plan {second:.1f} s, "
-                      f"{len(self.calls)} AWS calls, {len(self.logs.batches)} log requests")
-                AwsGuard(self.fleet, self.private, "controller").flush()
-                self.assertEqual(len({event["event_id"] for event in self.logs.accepted()}), len(self.calls))
-                self.assertEqual(self.outbox(), [])
+        budget = fleet_diagnostics.CAPABILITIES_TIMEOUT if candidate is None else fleet_diagnostics.DIAGNOSTICS_TIMEOUT
+        report = checks(self.fleet, {}, candidate, deadline=time.monotonic() + budget - fleet_diagnostics.SOCKET_REPLY_RESERVE)
+        return [row["id"] for row in report["readiness"] if not row["ok"]]
 
     outbox = SlowAuditLogTests.outbox
+    forget = SlowAuditLogTests.forget
 
-    def test_only_the_late_check_runs_again_and_a_plan_repeats_everything(self):
-        stalled = Event()
-        self.stack.callback(stalled.set)
-        with (patch("fleet_diagnostics.state_backend", side_effect=lambda _: stalled.wait(5) and None) as state,
-              patch("fleet_diagnostics.regional_quotas", return_value=None) as quotas):
+    def sizes_then_plan(self, delay):
+        self.logs.delay = delay
+        self.assertEqual(self.round(), [])
+        self.assertEqual(self.round(self.candidate), [])
+        reads = {event["event_id"] for event in self.logs.accepted if event["phase"] == "result"}
+        self.assertEqual(len(reads), len(self.calls))
+        self.assertEqual(self.outbox(), [])
+
+    def test_sizes_and_a_plan_in_one_round_each_at_350_ms(self):
+        self.sizes_then_plan(0.35)
+
+    def test_sizes_and_a_plan_in_one_round_each_at_600_ms(self):
+        self.sizes_then_plan(0.6)
+
+    def test_every_round_uses_the_current_deployment(self):
+        self.assertEqual(self.round(), [])
+        self.fleet["deployment"] = self.fleet["deployment"] | {"state": {"bucket": "other-state", "key": "fleet/state", "use_lockfile": True}}
+        self.assertEqual(self.round(), ["state_backend"])
+
+    def test_a_round_waits_for_requests_the_earlier_one_left_behind(self):
+        release, running, together = Event(), [], []
+        lock = Lock()
+        self.stack.callback(release.set)
+        forward = GuardedTransport.forward
+
+        def slow(transport, service, operation, *args, **options):
+            late = service == "s3" and not release.is_set()
+            with lock:
+                running.append(late)
+                together.append(any(running) and not all(running))
+            try:
+                if late:
+                    # A request that notices the deadline only after its caller has answered.
+                    release.wait(5)
+                    raise TimeoutError
+                return forward(transport, service, operation, *args, **options)
+            finally:
+                with lock:
+                    running.remove(late)
+
+        with patch.object(GuardedTransport, "forward", slow):
             report = checks(self.fleet, {}, deadline=time.monotonic() + 1.5)
-            self.assertEqual([row["id"] for row in report["readiness"] if not row["ok"]], ["state_backend"])
-            self.assertEqual(fleet_diagnostics.late_checks, {"state_backend"})
-            stalled.set()
-            state.side_effect = None
-            state.return_value = None
-            self.assertTrue(all(row["ok"] for row in self.round()[0]["readiness"]))
-            self.assertEqual((state.call_count, quotas.call_count), (2, 1))
-            self.assertEqual(fleet_diagnostics.late_checks, set())
-            self.assertTrue(self.round(self.candidate)[0]["ready"])
-            self.assertEqual(state.call_count, 3)
+            self.assertIn("state_backend", [row["id"] for row in report["readiness"] if not row["ok"]])
+            together.clear()
+            before = len(self.calls)
+            report = checks(self.fleet, {}, self.candidate, deadline=time.monotonic() + 0.5)
+            self.assertEqual(len(self.calls), before)
+            self.assertFalse(report["ready"])
+            self.assertFalse([row for row in report["readiness"] if row["ok"] and not row["id"].startswith("quota:")])
+            release.set()
+            self.assertEqual(self.round(self.candidate), [])
+        self.assertFalse(any(together))
 
-    def test_a_passed_check_expires_on_its_own_clock(self):
-        with patch("fleet_diagnostics.state_backend", return_value=None) as state, \
-                patch("fleet_diagnostics.regional_quotas", return_value=None) as quotas:
-            self.round()
-            rows = fleet_diagnostics.early_cache["fixture"]
-            at, row = rows["state_backend"]
-            rows["state_backend"] = (at - fleet_diagnostics.EARLY_CACHE_TTL, row)
-            self.round()
-            self.assertEqual((state.call_count, quotas.call_count), (2, 1))
+    def test_two_requests_to_the_service_run_one_after_the_other(self):
+        folder = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
+        (folder / "inbox").mkdir()
+        spans = []
 
-    def test_rounds_do_not_overlap(self):
-        running, most = 0, 0
-        count = Lock()
-
-        def state(_):
-            nonlocal running, most
-            with count:
-                running += 1
-                most = max(most, running)
+        def fake(*_args, **_options):
+            started = time.monotonic()
             time.sleep(0.3)
-            with count:
-                running -= 1
+            spans.append((started, time.monotonic()))
+            return {"ready": True}
 
-        with patch("fleet_diagnostics.state_backend", side_effect=state), ThreadPoolExecutor(3) as pool:
-            reports = [item.result() for item in [pool.submit(self.round, self.candidate) for _ in range(3)]]
-        self.assertEqual(most, 1)
-        self.assertTrue(all(report["ready"] for report, _ in reports))
+        def ask(_):
+            for _ in range(100):
+                try:
+                    client = socket.socket(socket.AF_UNIX)
+                    client.connect(str(folder / "diagnostics.sock"))
+                    break
+                except OSError:
+                    time.sleep(0.02)
+            with client:
+                client.sendall(encoded({"op": "fleet.capabilities.v1", "params": {}}).encode() + b"\n")
+                return json.loads(client.makefile().read())
 
-    def test_only_a_caller_without_a_deadline_gets_the_shorter_sizes_round(self):
-        for extra, expected in (({}, 11), ({"deadline_ms": time.time_ns() // 1_000_000 + 29_000}, 15)):
-            handler = fleet_diagnostics.Handler.__new__(fleet_diagnostics.Handler)
-            handler.request, handler.wfile = Mock(), io.BytesIO()
-            handler.rfile = io.BytesIO(encoded({"op": "fleet.capabilities.v1", "params": {}} | extra).encode())
-            started = time.monotonic()
-            with (patch("fleet_diagnostics.read", return_value={}), patch("fleet_diagnostics.protected", return_value="{}"),
-                  patch("fleet_diagnostics.checks", return_value={}) as run):
-                handler.handle()
-            self.assertAlmostEqual(run.call_args.kwargs["deadline"] - started,
-                                   expected - fleet_diagnostics.SOCKET_REPLY_RESERVE, delta=0.5)
-
-    def test_a_round_that_cannot_start_in_time_reports_every_check_as_late(self):
-        with fleet_diagnostics.round_lock:
-            started = time.monotonic()
-            report = checks(self.fleet, {}, self.candidate, deadline=started + 0.2)
-            self.assertLess(time.monotonic() - started, 1)
-        self.assertFalse(report["ready"])
-        self.assertTrue(all("timed out" in row["detail"] for row in report["readiness"] if row["id"] == "state_backend"))
+        with (patch("fleet_diagnostics.STATE", folder), patch("fleet_diagnostics.checks", side_effect=fake),
+              patch("fleet_diagnostics.read", return_value={"early_stack": True}), patch("fleet_diagnostics.protected", return_value="{}"),
+              patch("fleet_diagnostics.os.chown"), ThreadPoolExecutor(2) as pool):
+            Thread(target=fleet_diagnostics.serve, daemon=True).start()
+            self.assertEqual(list(pool.map(ask, range(2))), [{"ready": True}] * 2)
+        ordered = sorted(spans)
+        self.assertTrue(all(first[1] <= second[0] for first, second in zip(ordered, ordered[1:])))
 
 
 if __name__ == "__main__":

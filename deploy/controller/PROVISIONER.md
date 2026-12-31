@@ -103,11 +103,10 @@ The `dns_delegation` check compares public DNS with the exact Route 53
 nameservers before the gate prepares or applies a managed endpoint.
 
 Network quota checks read through the guarded AWS transport and use fresh
-inventory. The local socket gives each round of checks 15 seconds, including a
-second for the reply. A caller that sends no deadline gets 11 seconds for
-capabilities. Rounds never overlap. A capabilities round keeps the installation
-checks that passed in the last minute and repeats the others. A candidate
-preflight always runs every check. To see the start time, duration and outcome of
+inventory. The local socket budgets 13 seconds for capabilities and 15 seconds
+for candidate preflight, including a second for the reply. Every round runs
+every check, and starts only after the work of the round before it has ended. To
+see the start time, duration and outcome of
 each network quota request, look for `network_preflight_call` records in
 `journalctl -u pilot-fleet-diagnostics.service`. These records omit request
 parameters and response contents.
@@ -277,10 +276,11 @@ already have been removed when an outage starts. Restore access to the stack's
 Once audit delivery resumes, use Fleet to reconcile the teardown against live
 inventory. Review and approve a fresh teardown manifest if Fleet requires one.
 
-The controller sends waiting records together over one connection. A read
-finishes after CloudWatch accepts its result record. If delivery fails or runs
-out of time, the record stays in the outbox. A change starts only after
-CloudWatch accepts its intent record.
+The controller sends waiting records together over one connection. A read fails
+unless CloudWatch accepts its result record. A change starts only after
+CloudWatch accepts its intent record. If delivery of any record fails, it stays
+in the outbox and the controller sends it again. The controller moves a file it
+cannot read as an audit record to the dead-letter directory.
 
 CloudWatch can reject older events after its ingestion or retention window
 closes. The controller preserves those records in

@@ -33,6 +33,8 @@ AUDIT_BATCH_RECORDS = 10_000
 AUDIT_BATCH_BYTES = 1_048_576
 AUDIT_RECORD_OVERHEAD = 26
 AUDIT_BATCH_SPAN_MS = 24 * 60 * 60 * 1000
+AUDIT_DELIVERY_SECONDS = 15
+AUDIT_READ_ATTEMPTS = 3
 request_deadline = ContextVar("request_deadline", default=None)
 
 
@@ -55,6 +57,17 @@ class GuardDenied(ValueError):
 class AuditExpired(GuardDenied):
     def __init__(self):
         super().__init__("audit_unavailable", "CloudWatch rejected an audit record outside its retention window.")
+
+
+class AuditRejected(GuardDenied):
+    """CloudWatch refused part of a request: records[:expired] for good, and records[future:] until later.
+
+    It accepted records[accepted:future]. Records between expired and accepted have to be sent alone.
+    """
+
+    def __init__(self, expired, accepted, future):
+        super().__init__("audit_unavailable", "CloudWatch did not accept every audit record.")
+        self.expired, self.accepted, self.future = expired, max(expired, accepted), max(expired, accepted, future)
 
 
 def supported_instance(kind, virtualization):
@@ -149,12 +162,15 @@ class AwsGuard:
     def deliver(self, records):
         events = [{"timestamp": item["time_ms"], "message": encoded(item)} for item in records]
         # Use the instance role. The Terraform roles cannot write the audit stream.
-        from aws_transport import audit_log
+        from aws_transport import audit_log, aws_error_code
 
         payload = encoded({"logGroupName": self.limits["log_group"], "logStreamName": "controller", "logEvents": events}).encode()
         headers = {"content-type": "application/x-amz-json-1.1", "x-amz-target": "Logs_20140328.PutLogEvents"}
+        # The sender holds the outbox. End it even when nobody set a deadline or the reply trickles in.
+        limit = time.monotonic() + AUDIT_DELIVERY_SECONDS
+        token = request_deadline.set(min(limit, request_deadline.get() or limit))
         try:
-            status, _, body = audit_log.send(self.deployment["region"], headers, payload)
+            status, reply, body = audit_log.send(self.deployment["region"], headers, payload)
             response = json.loads(body or "{}") if status == 200 else {}
             if not isinstance(response, dict):
                 raise ValueError("invalid CloudWatch acknowledgement")
@@ -163,26 +179,55 @@ class AwsGuard:
                 raise ValueError("invalid CloudWatch rejection details")
         except (OSError, HTTPException, ValueError) as cause:
             raise GuardDenied("audit_unavailable", "The customer CloudWatch audit stream is unavailable.") from cause
-        expired = [rejected.get(key) for key in ("expiredLogEventEndIndex", "tooOldLogEventEndIndex")]
-        if any(type(index) is int and index >= 0 for index in expired) or status == 200 and rejected and len(records) > 1:
-            raise AuditExpired()
-        if status != 200 or rejected:
+        finally:
+            request_deadline.reset(token)
+        count = len(records)
+        if status == 400 and count > 1 and aws_error_code("logs", reply, body) == "InvalidParameterException":
+            raise AuditRejected(0, count, count)
+        if status != 200:
             raise GuardDenied("audit_unavailable", "The customer CloudWatch audit stream did not acknowledge the record.")
+        if not rejected:
+            return
+
+        def index(key):
+            value = rejected.get(key)
+            return value if type(value) is int and value >= 0 else None
+
+        old, expired, future = map(index, ("tooOldLogEventEndIndex", "expiredLogEventEndIndex", "tooNewLogEventStartIndex"))
+        if (old, expired, future) == (None, None, None):
+            raise GuardDenied("audit_unavailable", "The customer CloudWatch audit stream did not acknowledge the record.")
+        end = max(old or 0, expired or 0)
+        if count == 1 and (old, expired) != (None, None):
+            raise AuditExpired()
+        # AWS documents that the old end is outside its range and the new start inside. It does not document
+        # the expired end, and an old end of 0 names no record. The record on such a boundary is sent alone.
+        unclear = end == expired or end == old == 0
+        raise AuditRejected(end, end + unclear, count if future is None else future)
 
     def deliver_batch(self, batch, required_intent):
+        expired, unclear, accepted = [], [], batch
         try:
             self.deliver([event for _, event in batch])
         except AuditExpired:
-            if len(batch) > 1:
-                # CloudWatch refused part of the batch. Send each record alone to learn which.
-                return any([self.deliver_batch([item], required_intent) for item in batch])
-            if batch[0][0] == required_intent:
-                raise
-            self.quarantine(batch[0][0])
-            return False
-        for path, _ in batch:
+            expired, accepted = batch, []
+        except AuditRejected as answer:
+            expired, unclear = batch[:answer.expired], batch[answer.expired:answer.accepted]
+            accepted = batch[answer.accepted:answer.future]
+        for path, _ in accepted:
             path.unlink()
-        return any(path == required_intent for path, _ in batch)
+        for path, _ in expired:
+            if path != required_intent:
+                self.quarantine(path)
+        acknowledged = any(path == required_intent for path, _ in accepted)
+        for item in unclear:
+            try:
+                acknowledged = self.deliver_batch([item], required_intent) or acknowledged
+            except GuardDenied:
+                if item[0] == required_intent:
+                    raise
+        if any(path == required_intent for path, _ in expired):
+            raise AuditExpired()
+        return acknowledged
 
     def deliver_ready(self, ready, required_intent):
         """Send (path, event) pairs in as few requests as CloudWatch allows. A file leaves only after its acknowledgement."""
@@ -267,8 +312,12 @@ class AwsGuard:
                         or type(event.get("time_ms")) is not int or "result" not in event
                         or path.name != f"{event.get('event_id')}-{event['phase']}.json"):
                     raise ValueError("invalid audit record")
-            except (OSError, ValueError) as cause:
+            except OSError as cause:
                 raise GuardDenied("audit_unavailable", f"Review the unreadable customer audit record {path.name}.") from cause
+            except ValueError:
+                # Keep the file for review without holding back every other record.
+                self.quarantine(path)
+                continue
             now = int(time.time() * 1000)
             if event["phase"] == "intent":
                 pending = outbox / f"{event['event_id']}-result.json"
@@ -325,21 +374,33 @@ class AwsGuard:
         while True:
             try:
                 self.flush()
-            except GuardDenied:
+            except (GuardDenied, OSError):
                 pass
             time.sleep(30)
 
-    def finish(self, event, request_id, result):
+    def accepted(self, path):
+        """A record leaves the outbox only when CloudWatch accepts it or when it moves to the dead letters."""
+        return not path.exists() and not (self.private / "aws-audit-dead-letter" / path.name).exists()
+
+    def finish(self, event, request_id, result, *, required=False):
+        """Save and send the result. With required, fail unless CloudWatch accepted this event's own record."""
         # The active event lease keeps replay from replacing the pending result.
         path = self.private / "aws-audit-outbox" / f"{event['event_id']}-result.json"
-        if not path.exists() or read(path)["result"] != "dispatch_pending":
-            return
-        write(path, {**event, "time_ms": int(time.time() * 1000), "request_id": request_id, "result": result})
-        try:
-            self.flush(path)
-        except (GuardDenied, TimeoutError):
-            # Keep the durable result for replay if delivery is unavailable or out of time.
-            pass
+        if path.exists() and read(path)["result"] == "dispatch_pending":
+            write(path, {**event, "time_ms": int(time.time() * 1000), "request_id": request_id, "result": result})
+            for attempt in range(AUDIT_READ_ATTEMPTS if required else 1):
+                if attempt:
+                    time.sleep(0.2)
+                try:
+                    self.flush(path)
+                except (GuardDenied, TimeoutError):
+                    # Keep the durable result for replay if delivery is unavailable or out of time.
+                    pass
+                if not path.exists():
+                    break
+        if required and not self.accepted(path):
+            remaining_request_time()
+            raise GuardDenied("audit_unavailable", "CloudWatch did not accept the audit record for this read.")
 
     def audit(self, operation, decision, **fields):
         event = {**self.record(operation, decision, **fields), "event_id": str(uuid4()),

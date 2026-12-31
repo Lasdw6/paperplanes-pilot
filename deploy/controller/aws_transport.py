@@ -647,7 +647,8 @@ class GuardedTransport:
                     arn = None
                 if self.is_certificate_arn(arn):
                     event["resource_ids"] = [arn]
-            self.guard.finish(event, request_id, "response" if status < 400 else "error")
+            # A change already happened, so its caller needs the answer. A read can be repeated.
+            self.guard.finish(event, request_id, "response" if status < 400 else "error", required=not mutation)
             return response
 
     def authorize(self, service, operation, parameters, headers, body, *, dry_run=False):

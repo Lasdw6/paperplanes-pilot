@@ -1,5 +1,5 @@
 """Read-only checks performed inside the customer's controller boundary."""
-from concurrent.futures import ThreadPoolExecutor, as_completed, wait
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed, wait
 from http.client import HTTPException
 import json
 import os
@@ -7,7 +7,7 @@ import re
 import socketserver
 import subprocess
 import sys
-from threading import Lock, Thread
+from threading import Lock
 import time
 from urllib.parse import quote, urlencode
 from xml.etree import ElementTree
@@ -23,7 +23,6 @@ from early_stack import CAPABILITY, CandidateError, active, scoped, select
 TERRAFORM_VERSION = "1.14.3"
 STATE_CHECK_REQUESTS = [("GET", "?versioning"), ("GET", "?encryption"), ("GET", "?publicAccessBlock"), ("GET", "?policy")]
 STATE_CHECK_TIMEOUT = 8
-STATE_CHECK_RETRY_TIMEOUT = 14
 state_check_pool = ThreadPoolExecutor(max_workers=len(STATE_CHECK_REQUESTS) + 1)
 state_check_slot = Lock()
 NETWORK_QUOTAS = (
@@ -34,20 +33,15 @@ NETWORK_QUOTAS = (
 )
 NETWORK_CHECK_TIMEOUT = 12
 DIAGNOSTICS_TIMEOUT = 15
-CAPABILITIES_TIMEOUT = 11
+# Pilot does not forward its deadline. A capabilities round and the preflight behind it must fit in the Console's 29 seconds.
+CAPABILITIES_TIMEOUT = 13
 SOCKET_REPLY_RESERVE = 1
 QUOTA_REPLY_RESERVE = 0.25
 INSTANCE_CAPACITY_TTL = 60
 instance_capacity_lock = Lock()
 instance_capacity_entry = None
-early_cache_lock = Lock()
-early_cache = {}
-EARLY_CACHE_TTL = 60
-round_lock = Lock()
-# Work an earlier round left running, and the checks that ran out of time in the latest round.
+# Every check and child request that is still queued or running.
 unfinished = set()
-late_checks = set()
-EARLY_BASE_CHECKS = {"iam_permissions", "state_backend", "terraform", "approval_gate", "trust", "regional_quotas"}
 network_check_pool = ThreadPoolExecutor(max_workers=2 * len(NETWORK_QUOTAS) + 3)
 diagnostics_pool = ThreadPoolExecutor(max_workers=11)
 NETWORK_CHECK_ERRORS = (OSError, HTTPException, KeyError, TypeError, ValueError, AttributeError, StopIteration,
@@ -94,6 +88,20 @@ def within_deadline(deadline, call, *args):
         return call(*args)
     finally:
         request_deadline.reset(token)
+
+
+def start(pool, call, *args):
+    future = pool.submit(call, *args)
+    unfinished.add(future)
+    future.add_done_callback(unfinished.discard)
+    return future
+
+
+def earlier_round_ended(deadline):
+    while running := list(unfinished):
+        if wait(running, timeout=max(0, deadline - time.monotonic())).not_done:
+            return False
+    return True
 
 
 def supported(config, regional_types=None):
@@ -176,8 +184,7 @@ def terraform():
 
 
 def state_backend(make_host):
-    limit = STATE_CHECK_RETRY_TIMEOUT if "state_backend" in late_checks else STATE_CHECK_TIMEOUT
-    deadline = min(time.monotonic() + limit, request_deadline.get() or float("inf"))
+    deadline = min(time.monotonic() + STATE_CHECK_TIMEOUT, request_deadline.get() or float("inf"))
     if not state_check_slot.acquire(timeout=max(0, deadline - time.monotonic())):
         raise TimeoutError("state backend diagnostics are busy")
     pending = {}
@@ -228,7 +235,7 @@ def verify_state_backend(host, deadline, pending):
 
         requests = [*STATE_CHECK_REQUESTS, ("HEAD", "/" + quote(state["key"], safe="/"))]
         for pos, args in enumerate(requests):
-            pending[state_check_pool.submit(s3, *args)] = pos
+            pending[start(state_check_pool, s3, *args)] = pos
         documents = [None] * len(requests)
         for completed in as_completed(pending, timeout=max(0, deadline - time.monotonic())):
             documents[pending[completed]] = completed.result()
@@ -565,7 +572,7 @@ def network_checks(make_host, deployment):
     account = deployment["account_id"]
 
     def submit(call, *args):
-        return network_check_pool.submit(within_deadline, deadline, call, *args)
+        return start(network_check_pool, within_deadline, deadline, call, *args)
 
     host = submit(lambda: network_transport(make_host()))
 
@@ -616,22 +623,8 @@ def left_without_server(finding):
 
 
 def checks(config, host_config, candidate=None, *, deadline=None):
-    """Run one round at a time. Rounds that overlap slow each other down until neither can finish."""
     if deadline is None:
         deadline = time.monotonic() + DIAGNOSTICS_TIMEOUT
-    # A round that cannot start in time still answers. All of its checks then report a timeout.
-    locked = round_lock.acquire(timeout=max(0, deadline - time.monotonic()))
-    try:
-        if locked:
-            for future in wait(list(unfinished), timeout=max(0, deadline - time.monotonic())).done:
-                unfinished.discard(future)
-        return check_round(config, host_config, candidate, deadline)
-    finally:
-        if locked:
-            round_lock.release()
-
-
-def check_round(config, host_config, candidate, deadline):
     early = config.get("early_stack")
     if early:
         config = active(config, STATE / "private")
@@ -648,9 +641,19 @@ def check_round(config, host_config, candidate, deadline):
             "remediation": "Select the instance type, purchase option and ordered availability zones reviewed for this stack.",
         }]}
     gate = Gate(config, verify_paths=False, caller="controller")
+    # Rounds that overlap slow each other down until neither can finish.
+    ready_to_start = earlier_round_ended(deadline)
+
+    def submit(call, *args, until=deadline):
+        if ready_to_start:
+            return start(diagnostics_pool, within_deadline, until, call, *args)
+        late = Future()
+        late.set_exception(TimeoutError("the earlier checks have not ended"))
+        return late
+
     # Every Host validates the scoped role with STS. Share that verified session
     # within this report so parallel checks do not repeat the identity exchange.
-    host = diagnostics_pool.submit(within_deadline, deadline, lambda: Host(config, host_config, caller="controller"))
+    host = submit(lambda: Host(config, host_config, caller="controller"))
 
     def make_host():
         return host.result(timeout=remaining_request_time())
@@ -688,7 +691,7 @@ def check_round(config, host_config, candidate, deadline):
 
     zone = None
     if endpoint.get("managed_public_zone"):
-        zone = diagnostics_pool.submit(within_deadline, deadline, managed_zone)
+        zone = submit(managed_zone)
         def delegation():
             report = zone.result(timeout=remaining_request_time())
             if report is None:
@@ -705,41 +708,25 @@ def check_round(config, host_config, candidate, deadline):
     if candidate is not None:
         pending.append(("az_availability", lambda: make_host().check_offerings(), "EC2 availability zone offering",
                         "Use a supported zone or retry once the offering is available."))
-    network = (diagnostics_pool.submit(within_deadline, deadline - QUOTA_REPLY_RESERVE, network_checks, make_host, config["deployment"])
+    network = (submit(network_checks, make_host, config["deployment"], until=deadline - QUOTA_REPLY_RESERVE)
                if candidate is not None else None)
     fleet_types = None
     if early and candidate is None:
-        fleet_types = diagnostics_pool.submit(within_deadline, deadline,
+        fleet_types = submit(
             lambda: account_types(make_host(), early["types"], private=bool(config.get("test_runtime_key_parameter"))))
-    cached = {}
-    if early and candidate is None:
-        with early_cache_lock:
-            cached = {check_id: row for check_id, (at, row) in early_cache.get(config["stack_arn"], {}).items()
-                      if time.monotonic() < at + EARLY_CACHE_TTL}
-    pending = [row for row in pending if row[0] not in cached]
-    started = time.monotonic()
-    required = [diagnostics_pool.submit(within_deadline, deadline, check, *args) for args in pending]
+    required = [submit(check, *args) for args in pending]
     optional = [future for future in (host, zone, network, fleet_types) if future is not None]
     # Return before Pilot's 30-second socket deadline even when a check stalls.
     # Workers share the deadline and get no fresh budget when queued.
     _, overdue = wait([*required, *optional], timeout=max(0, deadline - time.monotonic()))
     for future in overdue:
-        if not future.cancel():
-            unfinished.add(future)
-    readiness = list(cached.values())
+        future.cancel()
+    readiness = []
     for (check_id, _, detail, remediation), future in zip(pending, required):
         if future in overdue or isinstance(future.exception(), TimeoutError):
             readiness.append({"id": check_id, "ok": False, "detail": detail + " check timed out", "remediation": remediation})
         else:
             readiness.append(future.result())
-    late_checks.clear()
-    late_checks.update(row["id"] for row in readiness if row["detail"].endswith(" check timed out"))
-    if early and candidate is None:
-        # Keep each check that passed, so that the next round only repeats the late ones.
-        passed = {row["id"]: (started, row) for row in readiness
-                  if row["ok"] and row["id"] in EARLY_BASE_CHECKS and row["id"] not in cached}
-        with early_cache_lock:
-            early_cache.setdefault(config["stack_arn"], {}).update(passed)
     if network:
         if network in overdue or isinstance(network.exception(), TimeoutError):
             readiness.extend(network_quota(resource, label,
@@ -842,7 +829,7 @@ class Handler(socketserver.StreamRequestHandler):
                 return
             if data["op"] == "fleet.capabilities.v1" and data["params"] == {}:
                 candidate = None
-                budget = CAPABILITIES_TIMEOUT if caller_deadline is None else DIAGNOSTICS_TIMEOUT
+                budget = CAPABILITIES_TIMEOUT
             elif data["op"] == "fleet.preflight.v1" and isinstance(data["params"], dict):
                 candidate = data["params"]
                 budget = DIAGNOSTICS_TIMEOUT
@@ -867,9 +854,6 @@ def serve():
     with socketserver.UnixStreamServer(str(path), Handler) as server:
         os.chown(path, 0, (STATE / "inbox").stat().st_gid)
         path.chmod(0o660)
-        config = read(CONFIG)
-        if config.get("early_stack"):
-            Thread(target=checks, args=(config, json.loads(protected(str(HOST_CONFIG)))), daemon=True).start()
         server.serve_forever()
 
 

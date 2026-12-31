@@ -1712,7 +1712,6 @@ class ProvisionerTests(unittest.TestCase):
                 returned.set()
 
         host.audit_guard.transport.return_value.dispatch.side_effect = respond
-        self.enterContext(patch("fleet_diagnostics.late_checks", set()))
         checker = Thread(target=run_check)
         checker.start()
         try:

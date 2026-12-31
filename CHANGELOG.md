@@ -3,10 +3,12 @@
 ## v0.1.0-alpha.16
 
 - Prepare a server plan on managers that reach AWS slowly. The manager sends
-  waiting audit records together over one connection. Each call still waits for
-  its own record, and a change starts only after CloudWatch accepts its intent.
-- Repeat only the setup checks that ran out of time, and never run two rounds
-  of checks at once. Plan checks always run in full.
+  waiting audit records together over one connection, and a new round of checks
+  starts only after the earlier one has ended.
+- Fail an AWS read unless CloudWatch accepted its own audit record. One old,
+  early or damaged record no longer holds back the others.
+- Run every setup check in every round. The manager no longer reuses a result
+  from the last minute.
 
 ## v0.1.0-alpha.15
 
