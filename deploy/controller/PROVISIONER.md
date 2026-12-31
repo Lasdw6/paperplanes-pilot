@@ -560,11 +560,15 @@ an overlay for the last reviewed release pins. Its Pilot archive fields are
 filled after publishing the archive. Use its verified public byte count and
 SHA-256, and set the Terraform module commit to the pinned runtime tag commit.
 
-For the alpha.27 Ohio qualification, copy the `qualified` array from the
-[AWS receipts](runtime-capacity.alpha27-ohio.json) into
-`runtime_capacity_acceptance` in the release pins. Use the instance types
-listed in the overlay and the Ohio AMI from those receipts. The diagnostic
-and failed attempts are retained for review.
+The overlay names runtime alpha.28. Its sizes still need an AWS qualification
+run, and the renderer refuses them until then. Copy the `qualified` results of
+that run into `runtime_capacity_acceptance` in the release pins, and use the
+Ohio AMI from those receipts. The
+[alpha.27 receipts](runtime-capacity.alpha27-ohio.json) only serve as the
+comparison for that run.
+
+`CLEANUP_RUNTIME_COMMIT` in `guided_backup.py` must name the same runtime
+commit. Compare the runtime's `backup-gc` code before you change it.
 
 | Field | Source |
 | --- | --- |

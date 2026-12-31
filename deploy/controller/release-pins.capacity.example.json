@@ -10,9 +10,9 @@
       "archive_sha256": null
     },
     "runtime": {
-      "tag": "v0.1.0-alpha.27",
-      "commit": "7eafa71e286301052a61428aa84fc208cb606dfb",
-      "checksums_sha256": "1fd1b679cadf9fe85022250b41bc3feb186269f09c670273edc32b88fac1baee"
+      "tag": "v0.1.0-alpha.28",
+      "commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c"
     }
   },
   "scale_with_hardware": true,
