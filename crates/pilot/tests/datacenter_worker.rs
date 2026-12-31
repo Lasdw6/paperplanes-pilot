@@ -49,6 +49,8 @@ cases! {
     a_day_old_approval_changes_nothing
     #[cfg(target_arch = "x86_64")]
     a_wrong_formatter_stops_before_any_package
+    #[cfg(target_arch = "x86_64")]
+    a_power_cut_empties_the_package_indexes
     requests_after_a_removal
     a_mount_missed_at_boot_is_tried_again
     a_renewed_certificate_is_loaded
