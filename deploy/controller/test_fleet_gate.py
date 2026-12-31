@@ -1501,6 +1501,11 @@ class GateTests(unittest.TestCase):
                         {"address": residual["address"], "id": "vpc-other"}]})
                 with self.assertRaisesRegex(ValueError, "original approved teardown"):
                     gate.assert_residual_teardown(json.loads(original), {**plan, "host_instance_id": "i-00000000000000000"})
+                late = {"address": "recovery.aws_nat_gateway.host", "id": "nat-0123456789abcdef0"}  # AWS showed it only after the approval.
+                gate.assert_residual_teardown(json.loads(original), {**plan, "delete_targets": [late, *plan["delete_targets"]]})
+                with self.assertRaisesRegex(ValueError, "original approved teardown"):
+                    gate.assert_residual_teardown(json.loads(original), {**plan, "delete_targets": [
+                        late | {"address": "recovery.aws_instance.host"}, *plan["delete_targets"]]})
                 self.assertEqual(receipt.read_bytes(), original_receipt)
                 self.assertEqual(read(operation / "original-teardown.json"), original)
                 gate.hook.assert_not_called()
@@ -1606,6 +1611,7 @@ class GateTests(unittest.TestCase):
             gate.environment, gate.state_version = Mock(return_value={}), Mock(return_value=(lineage, 3 if lineage else 0))
             gate.interrupted_launch = Mock(return_value=("launch", {}, "approval"))
             gate.recovery_receipt = Mock(return_value={"instance_id": "i-0123456789abcdef0", "interrupted_launch": {
+                "approval": "e" * 64,
                 "instance_id": "i-0123456789abcdef0", "orphan": orphan, "drain_required": False, "attachments": {}}})
             gate.terraform = Mock(return_value="{}")
             gate.runtime = Mock(return_value=encoded({
