@@ -786,22 +786,23 @@ class GateTests(unittest.TestCase):
                     gate.process_inbox(request)
                     self.assertTrue(request.exists())
                     self.assertFalse(pending.exists())
-                    self.assertEqual(read(gate.progress), prior)
+                    self.assertEqual(read(gate.progress), {**prior, "sequence": 5, "reason": "verify_empty_inconclusive"})
                     gate.hook.assert_not_called()
                     gate.verify_teardown_inventory.assert_called_once_with({}, receipt)
                     clock.return_value = 115
                     gate.process_inbox(request)
                 self.assertFalse(request.exists())
                 self.assertEqual(gate.verify_teardown_inventory.call_count, 2)
-                self.assertEqual(read(pending), interrupted_result)
-                self.assertEqual(read(pending.with_suffix(".snapshot")), interrupted_result)
-                self.assertEqual(read(gate.progress), interrupted_result)
+                confirmed_result = {**interrupted_result, "sequence": 6}
+                self.assertEqual(read(pending), confirmed_result)
+                self.assertEqual(read(pending.with_suffix(".snapshot")), confirmed_result)
+                self.assertEqual(read(gate.progress), confirmed_result)
                 gate = Gate(config, base, verify_paths=False)
                 gate.verify_teardown_inventory = Mock(side_effect=AssertionError("a committed result was rechecked"))
                 write(request, frame)
                 gate.process_inbox(request)
                 self.assertFalse(request.exists())
-                self.assertEqual(read(pending), interrupted_result)
+                self.assertEqual(read(pending), confirmed_result)
 
     def test_invalid_frames_are_retained_in_private_quarantine(self):
         with tempfile.TemporaryDirectory() as scratch:
