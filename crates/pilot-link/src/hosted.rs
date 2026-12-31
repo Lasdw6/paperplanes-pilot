@@ -204,6 +204,9 @@ pub struct HostedRequest {
     pub op: HostedOp,
     pub params: Box<RawValue>,
     pub signer_set_version: Option<u64>,
+    /// Whether this session's Console accepted `hosted.placement.v1`. Never on the wire.
+    #[serde(skip)]
+    pub placement: bool,
 }
 
 impl HostedRequest {

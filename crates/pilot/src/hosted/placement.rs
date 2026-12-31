@@ -402,7 +402,7 @@ impl Hosted {
             }
         };
         if operation == Operation::Place {
-            super::create_failure::generalize(&mut result);
+            super::create_failure::generalize(&mut result, true);
         }
         let mut response = wire.clone();
         response["type"] = json!("hosted.response");

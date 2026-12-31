@@ -957,7 +957,42 @@
           "const": "ok"
         },
         "result": {
-          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/CreateOutcome"
+          "oneOf": [
+            {
+              "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/CreateOutcome"
+            },
+            {
+              "$ref": "#/$defs/PlacementSnapshotFailure"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PlacementSnapshotFailure": {
+      "description": "A placement that the runtime stopped because of another snapshot of the sandbox. Returned by place, and by create_status for the same attempt.",
+      "type": "object",
+      "required": [
+        "state",
+        "attempt",
+        "reason"
+      ],
+      "properties": {
+        "state": {
+          "const": "failed"
+        },
+        "attempt": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Attempt"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 56,
+          "pattern": "^(newer_snapshot|unreadable_snapshot):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "released_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
         }
       },
       "additionalProperties": false

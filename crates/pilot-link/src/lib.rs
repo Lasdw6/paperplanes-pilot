@@ -1202,8 +1202,9 @@ impl HostedSession {
                 handler.hosted_signer_ack(&ack.signer_set_sha256, &ack.kid);
             }
             "hosted.request" => {
-                let request: HostedRequest =
+                let mut request: HostedRequest =
                     serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
+                request.placement = self.has_capability(PLACEMENT_CAPABILITY);
                 if request.session_epoch != self.epoch
                     || (request.signer_set_version.is_some()
                         && !self.has_capability(SIGNER_FENCE_CAPABILITY))
@@ -1734,6 +1735,101 @@ mod tests {
         }
         assert!(put.requires_reconciliation());
         assert!(!list.requires_reconciliation());
+    }
+
+    #[tokio::test]
+    async fn a_request_carries_whether_its_console_accepted_placement() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        struct Echo;
+        #[async_trait]
+        impl Handler for Echo {
+            async fn handle(
+                &self,
+                _: Received,
+                _: &Cancellation,
+            ) -> Result<Response, HandlerError> {
+                panic!("unexpected request")
+            }
+
+            fn busy(&self, _: Received) -> Response {
+                panic!("unexpected busy response")
+            }
+
+            fn ingress(&self, _: IngressCounts, _: bool) -> Result<(), HandlerError> {
+                Ok(())
+            }
+
+            async fn handle_hosted(
+                &self,
+                request: HostedRequest,
+                _: u64,
+                _: StdInstant,
+                _: &Cancellation,
+            ) -> Value {
+                json!(request.placement)
+            }
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (pilot, (_console, _)) = tokio::try_join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        )
+        .unwrap();
+        let mut socket =
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(pilot), Role::Client, None)
+                .await;
+        let (_shutdown, shutdown) = watch::channel(false);
+        let (_disconnect, disconnected) = watch::channel(());
+        let cancellation = Cancellation {
+            disconnected,
+            shutdown,
+        };
+        let status = watch::channel(LinkStatus::default()).0;
+        let hello = HostedHello {
+            placement_boot_id: Some(Uuid::from_u128(1)),
+            capabilities: vec![
+                hosted::AUTHORITY_CAPABILITY,
+                "hosted.lifecycle.v1",
+                PLACEMENT_CAPABILITY,
+            ],
+            ..Default::default()
+        };
+        let request = json!({
+            "type":"hosted.request","session_epoch":1,"id":"status-1",
+            "op":"runtime.hosted.create_status","params":{},
+        });
+        for accepted in [
+            &["hosted.lifecycle.v1"][..],
+            &["hosted.lifecycle.v1", PLACEMENT_CAPABILITY],
+        ] {
+            let ack = serde_json::from_value(json!({
+                "type":"hello_ack","version":"v1","session_epoch":1,"capabilities":accepted,
+                "create_credit":1,"usage_event_credit":32,
+            }))
+            .unwrap();
+            let mut session = HostedSession::negotiated(&hello, ack, "nonce".into()).unwrap();
+            let mut pending = PendingRequests::default().hosted;
+            session
+                .receive(
+                    &mut socket,
+                    &request.to_string(),
+                    &Echo,
+                    &mut pending,
+                    &cancellation,
+                    &status,
+                )
+                .await
+                .unwrap();
+            let (_, reply) = pending.next().await.unwrap();
+            assert_eq!(reply, json!(accepted.len() == 2));
+        }
+        // The Console cannot set it in the request.
+        let mut forged = request;
+        forged["placement"] = json!(true);
+        assert!(serde_json::from_value::<HostedRequest>(forged).is_err());
     }
 
     #[test]

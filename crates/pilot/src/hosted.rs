@@ -864,9 +864,13 @@ impl Hosted {
                 self.remember_signer_revocation(&body, false)?;
             }
         }
-        let result = self
+        let mut result = self
             .forward_bounded(op, &mut body, &budget, remaining)
             .await?;
+        if op == HostedOp::CreateStatus && !request.placement {
+            // This Console does not know the snapshot reasons of a placement.
+            create_failure::generalize(&mut result, false);
+        }
         if !self.matches_result(op, &body, &result)
             || serde_json::to_vec(&result).is_ok_and(|bytes| {
                 self.runtime.contains_credential(&bytes) || legacy.contains_credential(&bytes)
@@ -1160,7 +1164,8 @@ async fn forward(
         op,
         HostedOp::Create | HostedOp::CreateStatus | HostedOp::SnapshotRestore
     ) {
-        create_failure::generalize(&mut result);
+        // A create or restore-as-copy never places a sandbox. A status can be about a placement.
+        create_failure::generalize(&mut result, op == HostedOp::CreateStatus);
     }
     let mut reply = json!({
         "type": "hosted.response", "session_epoch": 1, "id": "reply",
@@ -1185,7 +1190,12 @@ async fn forward(
     let disk_size_mismatch = (op == HostedOp::CreateStatus
         || (op == HostedOp::SnapshotRestore && body["source"].get("profile_revision").is_some()))
         && valid("RestoreDiskSizeMismatchOutcome", &reply["result"]);
-    if !disk_size_mismatch && !valid(&format!("{}.response", op.as_str()), &reply) {
+    let snapshot_failure =
+        op == HostedOp::CreateStatus && valid("PlacementSnapshotFailure", &reply["result"]);
+    if !disk_size_mismatch
+        && !snapshot_failure
+        && !valid(&format!("{}.response", op.as_str()), &reply)
+    {
         return Err((ErrorCode::ResultUnavailable, true));
     }
     Ok(result)
