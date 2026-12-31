@@ -169,14 +169,16 @@ impl Hosted {
         .then_some(claims)
     }
 
-    /// Check the Console's word that an address works from outside. Only the key that the owner
-    /// approved for this counts. The gateway can use the data signers, so they do not.
+    /// Check the Console's word about an address: the records it saw, or that the address works
+    /// from outside. `kind` keeps the two apart. Only the key that the owner approved for this
+    /// counts. The gateway can use the data signers, so they do not.
     pub fn endpoint_claims(
+        kind: &str,
         verifier: &Value,
         authorization: &str,
         now_ms: u64,
     ) -> Result<Value, ErrorCode> {
-        let claims = verified_claims(authorization, "pp-datacenter-endpoint+jwt", |kid| {
+        let claims = verified_claims(authorization, kind, |kid| {
             (verifier["kid"] == kid).then_some(&verifier["public_jwk"])
         })
         .ok_or(ErrorCode::ApprovalInvalid)?;
@@ -266,7 +268,8 @@ mod tests {
         let plan = read(shared!("fixtures/install-plan.json"));
         let verifier = &plan["endpoint_verifier"];
         let verify = |request: &Value, now: u64| {
-            Hosted::endpoint_claims(verifier, request["authorization"].as_str().unwrap(), now)
+            let authorization = request["authorization"].as_str().unwrap();
+            Hosted::endpoint_claims("pp-datacenter-endpoint+jwt", verifier, authorization, now)
         };
         let vectors = read(shared!("vectors.json"));
         let now = vectors["now_ms"].as_u64().unwrap();
@@ -297,6 +300,19 @@ mod tests {
                 assert_ne!(found.unwrap(), expected, "{name}");
             }
         }
+        // What the Console saw in DNS has a type of its own, so neither message can stand in for
+        // the other.
+        let records = read(shared!("fixtures/endpoint-published.json"));
+        let seen = |kind| {
+            let authorization = records["authorization"].as_str().unwrap();
+            Hosted::endpoint_claims(kind, verifier, authorization, now)
+        };
+        let claims = read(shared!("fixtures/endpoint-published-claims.json"));
+        assert_eq!(seen("pp-datacenter-dns+jwt"), Ok(claims));
+        assert_eq!(
+            seen("pp-datacenter-endpoint+jwt"),
+            Err(ErrorCode::ApprovalInvalid)
+        );
         let trust = read(shared!("fixtures/hosted-trust.json"));
         let identity = Identity {
             account_id: "fixture-account".into(),
