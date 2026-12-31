@@ -421,6 +421,47 @@ printf 'installed 1'
     assert made.read_text() == "made\n" and archive.read_text() == "archive", CALLS.read_text()
 
 
+def case_a_power_cut_empties_the_package_indexes():
+    assessment()
+    Path("/etc/apt/apt.conf.d").mkdir(parents=True)
+    write("/etc/apt/sources.list.d/ubuntu.sources", "Types: deb\nURIs: http://archive.example.test/\nSuites: noble\n"
+          "Components: main\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n")
+    archive = hashlib.sha256(b"archive").hexdigest()
+    # Like the real one, update leaves an index alone that is there already, and works with what it holds.
+    stand_in("apt-get", """#!/bin/bash
+index=/var/lib/pilot-assess-install/apt/lists/index
+echo "apt-get $*" >>/var/calls
+case " $* " in
+    *" update "*) [[ -e $index ]] || { echo "apt-get fetches" >>/var/calls; echo tool >$index; } ;;
+    *" --simulate "*) [[ -s $index ]] && echo "Inst tool (1 Ubuntu:24.04/noble [all])" ;;
+    *) exit 1 ;;
+esac
+""")
+    stand_in("apt-cache", f"""#!/bin/bash
+printf 'Package: tool\\nVersion: 1\\nArchitecture: all\\nSHA256: {archive}\\n'
+""")
+    stand_in("dpkg-query", "#!/bin/bash\nexit 1\n")
+    packages = [{"name": "tool", "version": "1", "architecture": "all", "sha256": archive}]
+    index, owner = STAGE / "apt/lists/index", STAGE / "apt/boot_id"
+    setup = {"phase": "staging", "step": "install_packages", "format_handoff_recorded": False, "packages_started": False}
+
+    def planned():
+        """The plan is confirmed as soon as the worker goes on and downloads the package."""
+        operation(**setup, plan=journal_plan(packages=packages))
+        with worker() as run:
+            run.until(failed)
+        assert any(" download tool=1" in call for call in calls("apt-get")), CALLS.read_text()
+        return "apt-get fetches" in calls("apt-get")
+
+    # Written before the power cut and never flushed.
+    for torn in ("another boot", ""):
+        write(index, "")
+        write(owner, torn)
+        assert planned() and index.read_text() == "tool\n"
+    # The same boot keeps what it has.
+    assert not planned()
+
+
 def case_requests_after_a_removal():
     assessment()
     request = json.loads((FIXTURES / "prepare.json").read_text())

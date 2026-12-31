@@ -167,6 +167,17 @@ fn stopped<E: std::fmt::Debug>(
 /// Fetch current indexes. APT checks them against the pinned Ubuntu keyring.
 async fn update_indexes() -> std::io::Result<()> {
     let private = Path::new("/var/lib/pilot-assess-install/apt");
+    // APT never flushes its indexes, and does not fetch one again that has the right name and
+    // date. After a power cut they can be empty for good, so each boot starts with new ones.
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let owner = private.join("boot_id");
+    if fs::read_to_string(&owner).ok().as_deref() != Some(&boot) {
+        if private.try_exists()? {
+            fs::remove_dir_all(private)?;
+        }
+        fs::create_dir_all(private)?;
+        fs::write(&owner, &boot)?;
+    }
     for name in ["lists/partial", "cache/archives/partial"] {
         fs::create_dir_all(private.join(name))?;
     }

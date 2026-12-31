@@ -144,7 +144,8 @@
         "hosted.operations.signed-releases.v1",
         "hosted.backup.v1",
         "hosted.capacity.v1",
-        "hosted.types.v1"
+        "hosted.types.v1",
+        "hosted.types.sleep.v1"
       ]
     },
     "Hello": {
@@ -299,6 +300,20 @@
         },
         "cert_renewal": {
           "type": "boolean"
+        }
+      },
+      "if": {
+        "properties": {
+          "capabilities": {
+            "contains": { "const": "hosted.types.sleep.v1" }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "capabilities": {
+            "contains": { "const": "hosted.types.v1" }
+          }
         }
       },
       "additionalProperties": false
