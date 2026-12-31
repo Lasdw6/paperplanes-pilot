@@ -194,7 +194,6 @@ def configure_installation(config, bundle, pins, aws_home):
         "sandbox_internet": (early or slots <= SANDBOX_INTERNET_MAX_SLOTS) and pins.get("sandbox_internet") is True,
         "sandbox_internet_toggle": (early or slots <= SANDBOX_INTERNET_MAX_SLOTS) and pins.get("sandbox_internet_toggle") is True,
         **({"sandbox_backup": backup} if backup else {}),
-        "teardown_parameter": config["teardown_parameter"],
         "deployment": deployment, "authority": authority, "aws_home": str(aws_home), "passkeys": str(passkeys),
         "host_helper": str(LIB / "fleet_host.py"),
         "host_document": config["host_document"],

@@ -13,7 +13,6 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 import tarfile
 import tempfile
 import threading
@@ -1206,6 +1205,8 @@ class Gate:
             self.clear_terraform_lock(env)
             self.init_backend(env, backend, tfvars, reuse=action == "apply")
             original = self.approved_teardown(operation) if action == "teardown" and recovery else None
+            if original and (original["operation_id"], original["revision_sha256"]) != (operation.name, frame["revision_sha256"]):
+                raise ValueError("teardown recovery did not match the original approval")
             if original and self.config.get("aws_transport") and self.finish_detached_address(
                     {**self.environment("teardown"), "PPR_TF_LOCK_OWNER": operation.name}, receipt, original):
                 # The approved removal was cut off with only its address left, or with nothing.
@@ -1309,18 +1310,6 @@ class Gate:
                     raise error from release_error
             raise
 
-    def teardown_approval(self, operation):
-        local = operation / "teardown-confirmation.json"
-        parameter = self.config.get("teardown_parameter")
-        if not parameter:
-            return read(local) if local.exists() else None
-        try:
-            env = self.environment("plan")
-            result = self.aws(env, "ssm", "get-parameter", "--name", parameter, "--output", "json", timeout=30, check=True).stdout
-            return json.loads(result)["Parameter"]["Value"]
-        except subprocess.SubprocessError:
-            return None
-
     def finish_teardown(self, frame, operation, manifest, env, host_gone):
         saved = operation / "plan.tfplan"
         receipt = operation / "receipt.json"
@@ -1344,10 +1333,14 @@ class Gate:
             if any(target not in manifest["delete_targets"] for target in supplemental):
                 raise ValueError("the recovery resources were not reviewed")
             original = read(operation / "original-teardown.json")
+            if manifest["expires_at_ms"] <= time.time() * 1000:
+                raise ValueError("approval expired before interrupted teardown")
             write(operation / "interrupted-teardown-dispatched.json", digest(original))
             self.terminate_interrupted_instance(env, recovery, live)
             run_destroy = any(target not in supplemental for target in manifest["delete_targets"])
         if run_destroy:
+            if manifest["expires_at_ms"] <= time.time() * 1000:
+                raise ValueError("approval expired before destroy")
             try:
                 self.runtime_with_fence_renew(
                     operation,
@@ -1382,21 +1375,13 @@ class Gate:
         if state.get("destroy_started_pending") is True:
             self.hook("teardown-fence-begin", fence_state)
 
-    def verify_execute_approvals(self, frame, operation, exact, manifest, command):
+    def verify_execute_approvals(self, frame, exact, manifest, command):
+        expires_at = manifest["expires_at_ms"]
         if (command["manifest"] != exact or manifest["revision_sha256"] != frame["revision_sha256"]
-                or manifest["expires_at_ms"] <= time.time() * 1000):
+                or type(expires_at) is not int or expires_at <= time.time() * 1000):
             raise ValueError("approval did not match prepared bytes or expired")
         run(PILOT, "verify-fleet-approval", "--trust", self.config["passkeys"],
             data=encoded({"manifest": exact, "assertion": command["assertion"]}), timeout=5)
-        if manifest["action"] == "teardown":
-            independently_approved = self.teardown_approval(operation)
-            if (not independently_approved or independently_approved == "unapproved"
-                    or (self.config.get("teardown_parameter") and independently_approved != digest(exact))):
-                if self.current["phase"] != "waiting_for_confirmation":
-                    self.emit(frame, "waiting_for_confirmation")
-                return False
-            if independently_approved != digest(exact):
-                raise ValueError("local destructive approval does not match this manifest")
         return True
 
     def teardown_destroy_can_resume(self, operation, frame, exact, manifest, host_gone):
@@ -1438,7 +1423,7 @@ class Gate:
         dispatch = operation / "internet-dispatch.json"
         if internet and dispatch.exists() and self.current and self.current["phase"] != "prepared":
             return True
-        if not self.verify_execute_approvals(frame, operation, exact, manifest, command):
+        if not self.verify_execute_approvals(frame, exact, manifest, command):
             return False
         if internet:
             write(dispatch, digest(exact))
@@ -1593,6 +1578,8 @@ class Gate:
             if any(tags.get(key) != value for key, value in expected.items()):
                 return "address_tags"
             if not address.get("AssociationId"):
+                if manifest["expires_at_ms"] <= time.time() * 1000:
+                    return "approval_expired"
                 with self.guarded_env(env) as scoped:
                     run(*self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", manifest["region"],
                                              "ec2", "release-address", "--allocation-id", allocation), env=scoped, timeout=30)
@@ -2070,9 +2057,6 @@ class Gate:
                     self.emit(frame, "preparing")
                 return self.prepare(frame, operation) is not False
             elif kind == "execute" and prior["phase"] in {"prepared", "waiting_for_confirmation", "recovery_required"}:
-                if prior["phase"] == "waiting_for_confirmation" and not self.config.get("teardown_parameter"):
-                    if not (operation / "teardown-confirmation.json").exists():
-                        return False
                 return self.execute(frame, operation)
             elif kind == "reconcile" and (durable_result or prior["phase"] in ACTIVE | {"prepared", "quarantined", "recovery_required"}):
                 check = str(uuid.UUID(command["check_id"]))
@@ -2249,14 +2233,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--review-teardown", type=uuid.UUID)
-    parser.add_argument("--confirm-teardown", type=uuid.UUID)
-    parser.add_argument("--manifest-sha256")
     parser.add_argument("--acknowledge-audit-event", type=uuid.UUID)
     parser.add_argument("--audit-phase", choices=("intent", "result", "denial"))
     args = parser.parse_args()
     os.umask(0o077)
     if args.acknowledge_audit_event or args.audit_phase:
-        if not args.acknowledge_audit_event or not args.audit_phase or args.review_teardown or args.confirm_teardown:
+        if not args.acknowledge_audit_event or not args.audit_phase or args.review_teardown:
             parser.error("supply the audit event UUID and phase independently of teardown commands")
         from aws_guard import AwsGuard
 
@@ -2266,20 +2248,13 @@ if __name__ == "__main__":
         except (OSError, ValueError) as error:
             parser.error(str(error))
         raise SystemExit(0)
-    if args.review_teardown or args.confirm_teardown:
-        operation = STATE / "private" / str(args.review_teardown or args.confirm_teardown)
+    if args.review_teardown:
+        operation = STATE / "private" / str(args.review_teardown)
         manifest = read(operation / "prepared.json")
         if json.loads(manifest)["action"] != "teardown":
             parser.error("expected a prepared teardown manifest")
-        if args.review_teardown:
-            print(json.dumps(json.loads(manifest), indent=2))
-            print(digest(manifest))
-        elif args.manifest_sha256 != digest(manifest) or not sys.stdin.isatty():
-            parser.error("confirmation must match the exact reviewed manifest")
-        else:
-            if input("Enter the reviewed manifest SHA-256 to confirm teardown: ").strip() != args.manifest_sha256:
-                parser.error("teardown confirmation did not match")
-            write(operation / "teardown-confirmation.json", args.manifest_sha256)
+        print(json.dumps(json.loads(manifest), indent=2))
+        print(digest(manifest))
         raise SystemExit(0)
     with (STATE / "private/gate.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

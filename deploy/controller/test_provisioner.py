@@ -312,7 +312,7 @@ class ProvisionerTests(unittest.TestCase):
     def test_guided_limits_follow_the_reviewed_trust_for_both_instance_sizes(self):
         config = {key: "fixture" for key in (
             "aws_account", "console_account", "attempt", "state_bucket", "runtime_boundary", "zone_id",
-            "stack_arn", "teardown_parameter", "host_document", "ami_owners", "audit_log",
+            "stack_arn", "host_document", "ami_owners", "audit_log",
         )}
         config.update(region="us-east-2", name="fixture-host", virtualization="nested",
                       vpc_cidr="10.50.0.0/16", zones="us-east-2a,us-east-2b", hostname="sandbox.example",
@@ -1999,8 +1999,9 @@ class ProvisionerTests(unittest.TestCase):
         self.assertLess(script.index("sha256sum --check"), script.index("dnf install"))
         self.assertLess(script.index("dnf install"), script.index("touch release/verified"))
         self.assertNotIn("ssm:PutParameter", json.dumps(document))
-        self.assertIn("ssm:GetParameter", json.dumps(result["PlanPolicy0"]))
-        self.assertIn("TeardownApprovalParameter", document["Outputs"])
+        self.assertNotIn("ssm:GetParameter", json.dumps(result["PlanPolicy0"]))
+        self.assertNotIn("TeardownApproval", result)
+        self.assertNotIn("TeardownApprovalParameter", document["Outputs"])
         self.assertEqual(document["Parameters"]["RuntimeEndpointMode"]["Default"], "managed")
         zone = result["ManagedRuntimeZone"]
         self.assertEqual(zone["Condition"], "ManagedDns")

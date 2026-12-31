@@ -97,9 +97,8 @@ fleet operation support on its existing v0 link.
 
 The controller presents a saved execution manifest for passkey approval.
 It verifies the challenge against the exact saved manifest and the locally
-pinned credential. Teardown waits after the console passkey approval until
-the customer operator reviews the same manifest on the controller and runs
-`confirm-teardown` with its SHA-256. The gate removes processed inbox frames
+pinned credential before dispatching teardown. The operator can display the
+saved manifest on the controller with `review-teardown`. The gate removes processed inbox frames
 and retains the manifest, dispatch fence, and receipt in its private state.
 Malformed or misaddressed inbox frames go into the root-only `private/rejected`
 directory. The controller retains the `destroying` event so it can deliver it
@@ -107,7 +106,6 @@ before `empty` even when teardown finishes between heartbeats.
 
 ```sh
 sudo python3 /usr/local/lib/pilot/fleet_gate.py --review-teardown "$operation_id"
-sudo python3 /usr/local/lib/pilot/fleet_gate.py --confirm-teardown "$operation_id" --manifest-sha256 "$reviewed_sha256"
 ```
 
 A dispatch interrupted after recording its fence goes to recovery. Use

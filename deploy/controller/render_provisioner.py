@@ -490,8 +490,7 @@ def role_policies(runtime_policies, pins):
         host_access.append(allow("ssm:GetParameter", f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter{private['key_parameter']}"))
     else:
         host_access.append(allow("route53:GetHostedZone", f"arn:aws:route53:::hostedzone/{ZONE}"))
-    teardown_parameter = f"arn:aws:ssm:{REGION}:{ACCOUNT}:parameter/paperplanes/{NAME}/teardown"
-    plan = plan_backend + subset(runner + endpoint, reads) + [allow("ssm:GetParameter", teardown_parameter)]
+    plan = plan_backend + subset(runner + endpoint, reads)
     destroy_actions = {
         "ec2:TerminateInstances", "ec2:CancelSpotInstanceRequests", "ec2:ReleaseAddress",
         "ec2:DetachInternetGateway", "ec2:DisassociateRouteTable", "ec2:DeleteRoute", "ec2:DeleteSubnet",
@@ -1023,9 +1022,6 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         name: True for name in ("BlockPublicAcls", "BlockPublicPolicy", "IgnorePublicAcls", "RestrictPublicBuckets")
     }, VersioningConfiguration={"Status": "Enabled"},
         OwnershipControls={"Rules": [{"ObjectOwnership": "BucketOwnerEnforced"}]})
-    resources["TeardownApproval"] = resource("SSM::Parameter",
-        Name={"Fn::Join": ["", ["/paperplanes/", installation, "/teardown"]]},
-        Type="String", Value="unapproved", Description="Customer approval for the exact fleet teardown manifest SHA-256")
     deny_http = allow("s3:*", [getatt("StateBucket", "Arn"), sub("${StateBucket.Arn}/*")],
                      {"Bool": {"aws:SecureTransport": "false"}}) | {"Effect": "Deny", "Principal": "*"}
     resources["StateBucketPolicy"] = resource("S3::BucketPolicy", Bucket=ref("StateBucket"), PolicyDocument=policy([deny_http]))
@@ -1036,7 +1032,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         "plan_role": "${PlanRole.Arn}", "apply_role": "${ApplyRole.Arn}", "host_role": "${HostRole.Arn}",
         "bootstrap_role": "${BootstrapRole.Arn}", "teardown_role": "${TeardownRole.Arn}",
         "host_document": "${RuntimeHostDocument}",
-        "runtime_boundary": "${RuntimeBoundary}", "teardown_parameter": "${TeardownApproval}", "approval_passkey": "${ApprovalPasskey}",
+        "runtime_boundary": "${RuntimeBoundary}", "approval_passkey": "${ApprovalPasskey}",
         "host_trust": "${HostedTrust}", "host_trust_sha256": "${HostedTrustSha256}", "hostname": "${RuntimeHostname}",
         "zone_id": "${RuntimePublicZoneId}", "zones": "${RuntimeZones}", "endpoint_mode": "${RuntimeEndpointMode}",
         "instance_type": "${RuntimeInstanceType}", "virtualization": "${RuntimeVirtualization}", "audit_log": "${ControllerAuditLog}",
@@ -1082,7 +1078,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     resources["Controller"]["DependsOn"] += ["ControllerAssume", "StateBucketPolicy", "ControllerAuditStream"]
     result["Outputs"].update({
         "ControllerBootstrapRevision": {"Value": REVISION}, "StateBucket": {"Value": ref("StateBucket")},
-        "Installation": {"Value": installation}, "TeardownApprovalParameter": {"Value": ref("TeardownApproval")},
+        "Installation": {"Value": installation},
         "RuntimeHostname": {"Value": ref("RuntimeHostname")},
         "RuntimeInstanceType": {"Value": ref("RuntimeInstanceType")},
         "RuntimeVpcCidr": {"Value": ref("RuntimeVpcCidr")},
