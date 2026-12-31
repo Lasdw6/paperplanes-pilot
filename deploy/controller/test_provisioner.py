@@ -45,7 +45,7 @@ from provisioner_summary import OHIO_ON_DEMAND, add_guided_prices
 import provisioner_bootstrap
 import provisioner_enrollment
 import provisioner_terraform
-from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, qualified_capacity, role_policies, supports_disk_limits, template, with_public_readiness
+from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, qualified_capacity, role_policies, template, with_public_readiness
 
 
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
@@ -314,42 +314,105 @@ class CleanupAws:
         return [event[1] for event in self.events]
 
 
+def guided_installation():
+    """The settings and host trust of one guided setup, without its size."""
+    config = {key: "fixture" for key in (
+        "aws_account", "console_account", "attempt", "state_bucket", "runtime_boundary", "zone_id",
+        "stack_arn", "host_document", "ami_owners", "audit_log",
+    )}
+    config.update(region="us-east-2", name="fixture-host", virtualization="nested",
+                  vpc_cidr="10.50.0.0/16", zones="us-east-2a,us-east-2b", hostname="sandbox.example",
+                  endpoint_mode="byo", applies_per_hour="2", mutations_per_minute="10",
+                  origin="https://console.example")
+    config.update({phase + "_role": "role/fixture" for phase in ("plan", "bootstrap", "apply", "teardown", "host")})
+    config["approval_passkey"] = base64.b64encode(json.dumps({
+        "format": "paperplanes.passkey-registration.v1", "credential_id": "fixture",
+        "public_key_cose": "fixture", "rp_id": "fixture", "origin": "https://console.example",
+    }).encode()).decode()
+    trust = {"account_id": config["console_account"], "host_id": config["name"],
+             "data_origin": "https://sandbox.example", "placement": {"region": config["region"], "zone": "us-east-2a"},
+             "profiles": [{"profile_revision": "sha256-" + "b" * 64}]}
+    return config, trust
+
+
 class ProvisionerTests(unittest.TestCase):
-    def test_disk_limits_need_a_runtime_module_that_knows_them(self):
-        for known in (True, False):
-            fields = {"max_sandboxes": {}} | ({"sandbox_disk_limits": {"type": "boolean"}} if known else {})
-            schema = json.dumps({"properties": {"deployment": {"properties": fields}}}).encode()
-            module = io.BytesIO()
-            with tarfile.open(fileobj=module, mode="w") as archive:
-                entry = tarfile.TarInfo("deploy/terraform/aws/deployment-v1.schema.json")
-                entry.size = len(schema)
-                archive.addfile(entry, io.BytesIO(schema))
-            self.assertIs(supports_disk_limits(module.getvalue()), known)
+    def rendered_release(self, root, deployment_fields):
+        """Render a bundle from a small runtime repository and return its release settings."""
+        import render_provisioner
+
+        runtime = root / "runtime"
+        files = {
+            "deploy/terraform/aws/deployment-v1.schema.json": json.dumps({"properties": {"deployment": {
+                "properties": {"guest_egress": {"enum": ["deny"]}} | deployment_fields}}}),
+            "deploy/terraform/aws/provisioning_policy.py": "policies = {}\n",
+            "deploy/terraform/aws/compute.tf": '      ], var.deployment.purchase == "spot" ? [\n',
+            "deploy/terraform/aws/host/enroll.sh": "    location /data/v1/ {\n",
+            "deploy/terraform/aws/host/sandbox-internet.sh": "",
+            "profiles/agent.json": json.dumps({"id": "agent", "start": {"mode": "warm", "pool_size": 16}}),
+        }
+        for name, content in files.items():
+            (runtime / name).parent.mkdir(parents=True, exist_ok=True)
+            (runtime / name).write_text(content, newline="\n")
+        git = ["git", "-C", str(runtime), "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]
+        for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "runtime"]):
+            subprocess.run(git + command, check=True)
+        commit = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+        archive = b"pilot archive"
+        pins = PINS | {
+            "profile_ref": "agent@1", "pilot_artifact": {"version": f"v{PILOT_VERSION}", "bytes": len(archive), "sha256": digest(archive)},
+            "starter_profile": {"profile_id": "agent", "resources": {
+                "slots": 1, "cpu_millis": 1000, "memory_bytes": 1024 ** 3, "disk_bytes": 4 * 1024 ** 3}},
+            "deployment": PINS["deployment"] | {
+                "runtime": {"tag": "v0.1.0-alpha.28", "commit": commit, "checksums_sha256": "c" * 64},
+                "pilot": {"tag": f"v{PILOT_VERSION}", "archive_sha256": digest(archive)}, "sandbox_volume_gib": 128, "host_count": 1,
+                "build_digest": "sha256:" + "a" * 64, "profile_revision": "sha256:" + "b" * 64}}
+        (root / "pins.json").write_text(json.dumps(pins))
+        (root / "plugin.rpm").write_bytes(b"plugin")
+        arguments = ["render_provisioner.py", "--runtime-tree", str(runtime), "--runtime-commit", commit,
+                     "--release-pins", str(root / "pins.json"), "--release-signing-key", "unused",
+                     "--session-plugin-rpm", str(root / "plugin.rpm"), "--bundle-url", "https://example.com/bundle",
+                     "--output-dir", str(root / "output")]
+        # Only downloads, the capacity receipts and the CloudFormation part are replaced.
+        with patch.object(sys, "argv", arguments), patch.multiple(
+            render_provisioner, download=Mock(return_value=archive), vendor_python=Mock(return_value={}),
+            release_signing_keys=Mock(return_value=["key"]), qualified_capacity=Mock(return_value={}),
+            role_policies=Mock(return_value={}), transport_operations=Mock(return_value={}), template=Mock(return_value={}),
+        ):
+            render_provisioner.main()
+        with tarfile.open(root / "output" / (REVISION + ".tar.gz")) as bundle:
+            return json.load(bundle.extractfile("release.json"))
+
+    def test_a_new_server_always_gets_disk_limits(self):
+        config, trust = guided_installation()
+        config.update(instance_type="c8i.2xlarge")
+        raw_trust = json.dumps(trust | {"max_sandboxes": 7}).encode()
+        config.update(host_trust=base64.b64encode(raw_trust).decode(), host_trust_sha256=digest(raw_trust))
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            release = self.rendered_release(root, {"sandbox_disk_limits": {"type": "boolean"}})
+            with patch.object(provisioner_bootstrap, "CONF", root), \
+                    patch.object(provisioner_bootstrap, "run", return_value=b"fixture-public-key"), \
+                    patch.object(provisioner_bootstrap.os, "fchown", create=True), \
+                    patch.object(provisioner_bootstrap.os, "chown", create=True):
+                document, _, manifest = provisioner_bootstrap.configure_installation(config, root, release, root)
+            self.assertIs(json.loads(manifest.read_text())["deployment"]["sandbox_disk_limits"], True)
+            self.assertIs(document["deployment"]["sandbox_disk_limits"], True)
+
+    def test_rendering_refuses_a_runtime_module_without_disk_limits(self):
+        errors = io.StringIO()
+        with tempfile.TemporaryDirectory() as scratch, patch.object(sys, "stderr", errors), self.assertRaises(SystemExit) as stopped:
+            self.rendered_release(Path(scratch), {})
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn("the runtime module has no sandbox_disk_limits setting; pin runtime alpha.28 or later", errors.getvalue())
 
     def test_guided_limits_follow_the_reviewed_trust_for_both_instance_sizes(self):
-        config = {key: "fixture" for key in (
-            "aws_account", "console_account", "attempt", "state_bucket", "runtime_boundary", "zone_id",
-            "stack_arn", "host_document", "ami_owners", "audit_log",
-        )}
-        config.update(region="us-east-2", name="fixture-host", virtualization="nested",
-                      vpc_cidr="10.50.0.0/16", zones="us-east-2a,us-east-2b", hostname="sandbox.example",
-                      endpoint_mode="byo", applies_per_hour="2", mutations_per_minute="10",
-                      origin="https://console.example")
-        config.update({phase + "_role": "role/fixture" for phase in ("plan", "bootstrap", "apply", "teardown", "host")})
-        config["approval_passkey"] = base64.b64encode(json.dumps({
-            "format": "paperplanes.passkey-registration.v1", "credential_id": "fixture",
-            "public_key_cose": "fixture", "rp_id": "fixture", "origin": "https://console.example",
-        }).encode()).decode()
+        config, trust = guided_installation()
         pins = PINS | {"profile_ref": "agent@1", "starter_profile": None,
                        "module_commit": "a" * 40, "aws_transport": {}}
         pins["deployment"] = pins["deployment"] | {
             "max_sandboxes": 3, "sandbox_volume_gib": 128, "host_count": 1,
             "build_digest": "sha256:" + "a" * 64, "profile_revision": "sha256:" + "b" * 64,
-            "sandbox_disk_limits": True,
         }
-        trust = {"account_id": config["console_account"], "host_id": config["name"],
-                 "data_origin": "https://sandbox.example", "placement": {"region": config["region"], "zone": "us-east-2a"},
-                 "profiles": [{"profile_revision": "sha256-" + "b" * 64}]}
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             for instance, slots in (("c8i.2xlarge", 7), ("c8i.4xlarge", 16), ("c7i.metal-24xl", 96)):
@@ -367,7 +430,6 @@ class ProvisionerTests(unittest.TestCase):
                     document, host_config, manifest = provisioner_bootstrap.configure_installation(config, root, release, root)
                     local = json.loads(manifest.read_text())["deployment"]
                     self.assertEqual((local["instance_type"], local["max_sandboxes"]), (instance, slots))
-                    self.assertIs(local["sandbox_disk_limits"], True)
                     if scaled:
                         self.assertTrue(local["pin_agent_capacity"])
                         self.assertEqual({key: local[key] for key in storage}, storage)

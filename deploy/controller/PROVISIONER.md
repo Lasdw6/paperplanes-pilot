@@ -432,10 +432,10 @@ limit create concurrency. The runtime retains disk commitments after
 sandbox retirement until authorized deletion. The node's default disk
 bandwidth policy sizes each sandbox's share for four active sandboxes.
 At higher density, provisioned EBS bandwidth and IOPS still bound
-aggregate performance. With a runtime module that has `sandbox_disk_limits`
-(alpha.28 or later), the renderer turns it on for every new deployment. The
-server then tells the runtime what its sandbox volume can do. Turning it on for
-an existing deployment replaces the server and deletes its sandbox volume.
+aggregate performance. The renderer turns on `sandbox_disk_limits` for every
+new deployment, so the server tells the runtime what its sandbox volume can do.
+It refuses a runtime module without this setting (before alpha.28). Turning it
+on for an existing deployment replaces the server and deletes its sandbox volume.
 
 For this setup flow, pin Pilot alpha.17 for both the controller and host.
 The host installer checks the ceiling Pilot writes and rejects mismatches.
