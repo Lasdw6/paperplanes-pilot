@@ -198,7 +198,14 @@ pub(super) async fn step(
         .map_err(fail("disk_mount_failed"))?;
     }
     Ok(match operation.step {
-        Step::Accept => (Phase::Staging, Step::StageArtifacts),
+        Step::Accept => {
+            // Checked again right before the disk step. Failing here, not in the
+            // approval request, shows the owner the reason and lets them resume.
+            prepare::verify_certificate(field(&plan["data"], "hostname")?)
+                .await
+                .map_err(refused("tls_invalid"))?;
+            (Phase::Staging, Step::StageArtifacts)
+        }
         Step::StageArtifacts => {
             stage_artifacts(plan).await?;
             (Phase::Staging, Step::InstallPackages)

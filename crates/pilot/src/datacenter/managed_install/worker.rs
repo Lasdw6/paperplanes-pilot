@@ -694,18 +694,6 @@ fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
                 &verified.value,
                 &pending,
             )?;
-            // Checked here and again right before the disk step. Packages and the
-            // disk are rechecked by their own steps, before anything is written.
-            tokio::runtime::Handle::current().block_on(async {
-                timeout(
-                    Duration::from_secs(10),
-                    super::prepare::verify_certificate(super::text(
-                        &verified.value["data"]["hostname"],
-                    )?),
-                )
-                .await
-                .map_err(|_| ErrorCode::DeadlineExceeded)?
-            })?;
             debug_assert!(!verified.hosted_trust.is_empty());
             operation.plan = Some(verified.value);
             operation.plan_sha256 = Some(digest);
