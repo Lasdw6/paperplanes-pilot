@@ -148,6 +148,12 @@ def failed(saved):
     return saved["error_code"]
 
 
+def registered(saved):
+    """The step after the account failed. Now and then the test CA refuses every try to make an
+    account, and Pilot tries again a minute later."""
+    return saved["step"] != "checking_address" and failed(saved)
+
+
 def removed(saved):
     return saved["phase"] == "removed"
 
@@ -904,7 +910,7 @@ def case_acme_a_certificate_and_a_confirmed_check_come_before_the_disk():
     again("checking_address")
     with worker() as run:
         # The next step needs the internet, which is not here. The account is already saved.
-        saved = run.until(failed)
+        saved = run.until(registered)
         url = saved["managed"]["account_url"]
         assert saved["step"] == "stage_artifacts" and url.startswith("https://ca.example.test:14000/"), saved
         proof = run.ask(v2(proof_request(prep)))
@@ -917,7 +923,7 @@ def case_acme_a_certificate_and_a_confirmed_check_come_before_the_disk():
     write(JOURNAL, json.dumps(saved), 0o600)
     again("checking_address")
     with worker() as run:
-        assert run.until(failed)["managed"]["account_url"] == url
+        assert run.until(registered)["managed"]["account_url"] == url
     # Its own resolver already shows the right records. Without the Console's word no order starts.
     visible("CAA", name, *caa_records(url))
     write("/var/dns-A", "9.9.9.9\n")
@@ -992,7 +998,7 @@ def case_acme_a_certificate_and_a_confirmed_check_come_before_the_disk():
 def case_acme_a_refused_order_waits_and_tries_again():
     prep, plan = accepted_address("checking_address")
     with worker() as run:
-        url = run.until(failed)["managed"]["account_url"]
+        url = run.until(registered)["managed"]["account_url"]
         # Setup is still downloading here. The Console does not have to wait for that.
         assert "Ok" in run.ask(v2(publication(plan, url)))
     # The records are right here, but the CA reaches another address.
