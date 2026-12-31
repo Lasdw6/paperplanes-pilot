@@ -1623,6 +1623,12 @@ impl Operation {
     }
 }
 
+/// What the owner should know about this server when they ask for its status.
+pub(in crate::datacenter) fn notice() -> Option<&'static str> {
+    let operation = current().ok()??;
+    operation.waits_for_receipt().then_some(WAITS_FOR_CONSOLE)
+}
+
 const WAITS_FOR_CONSOLE: &str = "\
 Waiting to tell the Paperplanes Console that this server was removed. Until then the server stays \
 connected, for up to 24 hours that it is on.

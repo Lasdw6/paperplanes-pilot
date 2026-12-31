@@ -1260,22 +1260,62 @@ def case_receipt(lab):
     whats_left(server, "after pilot disconnect")
 
 
+def waited(server, minutes):
+    """Pretend that the hosted Pilot has already waited this long."""
+    server.run("systemctl stop pilot-datacenter-install")
+    server.run(f"""python3 - <<'END'
+import json
+saved = json.load(open("{JOURNAL}"))
+saved["waited_ms"] = {minutes} * 60 * 1000
+open("{JOURNAL}", "w").write(json.dumps(saved))
+END
+systemctl start pilot-datacenter-install""")
+
+
+def case_ended(lab):
+    """No receipt arrives. The server says what it waits for, and the owner ends the wait."""
+    install, _ = removed_in_silence(lab)
+    server = install.server
+    server.cut_power()
+    server.start()
+    wait(lambda: server.out("systemctl is-active pilot", check=False) == "active", 60, "the hosted Pilot after a power cut")
+    told = server.out("pilot status 2>&1", check=False)
+    say(told)
+    assert "Waiting to tell the Paperplanes Console" in told and "sudo pilot disconnect --remove" in told
+    whats_left(server, "while the hosted Pilot waits")
+    waited(server, 23 * 60)
+    time.sleep(60)
+    assert not server.journal()["pilot_removed"] and server.out("systemctl is-active pilot") == "active"
+    say("the hosted Pilot still waits after 23 hours")
+    disconnected(lab, install)
+
+
 def case_silent(lab):
-    """No receipt ever arrives. The hosted Pilot gives up after 15 minutes."""
+    """No receipt ever arrives. The hosted Pilot gives up after a day, also after a power cut."""
     install, _ = removed_in_silence(lab)
     server, gateway = install.server, lab.gateway
-    since = server.journal()["removed_at_ms"]
-    whats_left(server, "while the hosted Pilot waits")
     say(server.out("openssl x509 -noout -subject -enddate -in /etc/pilot/pilot-client.pem", check=False))
-    wait(lambda: server.journal()["pilot_removed"], 1100, "the end of the hosted Pilot")
-    say("the hosted Pilot gave up after", (now() - since) // 1000, "seconds")
+    waited(server, 24 * 60 - 3)
+    server.cut_power()
+    server.start()
+    assert not server.journal()["pilot_removed"], "the wait ended too early"
+    wait(lambda: server.journal()["pilot_removed"], 300, "the end of the hosted Pilot")
     gateway.down = False
     time.sleep(45)
     assert gateway.live is None, "something still connects"
     assert server.journal()["receipt_at_ms"] is None
-    whats_left(server, "after 15 minutes without the Console")
+    whats_left(server, "after a day without the Console")
     assert install.status()["phase"] == "removed"
+    disconnected(lab, install)
+
+
+def disconnected(lab, install):
+    server, gateway = install.server, lab.gateway
     say(server.out("pilot disconnect --remove 2>&1"))
+    assert server.run("systemctl is-active pilot pilot-datacenter-install", check=False).returncode
+    gateway.down = False
+    time.sleep(45)
+    assert gateway.live is None, "something still connects"
     whats_left(server, "after pilot disconnect")
 
     # The owner clears the empty filesystem and sets the same server up again.

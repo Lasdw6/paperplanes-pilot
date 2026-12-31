@@ -1056,6 +1056,11 @@ pub(crate) async fn remove_install(plan_sha256: &str, disk_lost: bool) -> Result
     managed_install::remove_locally(plan_sha256, disk_lost).await
 }
 
+/// What the owner should know about a server that Paperplanes installed. Only root can see it.
+pub(crate) fn notice() -> Option<&'static str> {
+    managed_install::notice()
+}
+
 pub(crate) fn disconnect() -> Result<(), Error> {
     install::root()?;
     let _lock = install::lock()?;
