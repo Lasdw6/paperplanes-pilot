@@ -473,7 +473,7 @@ pub enum ErrorCode {
     TypeTooLarge,
     #[error("sandbox type exceeds a server limit")]
     TypeLimitExceeded,
-    #[error("sandbox type sleep is unavailable")]
+    #[error("sleep settings are not supported by this server version")]
     TypeSleepUnavailable,
     #[error("sandbox type catalog is full")]
     TypeTooMany,
