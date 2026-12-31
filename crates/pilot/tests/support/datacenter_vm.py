@@ -1269,6 +1269,7 @@ saved = json.load(open("{JOURNAL}"))
 saved["waited_ms"] = {minutes} * 60 * 1000
 open("{JOURNAL}", "w").write(json.dumps(saved))
 END
+sync
 systemctl start pilot-datacenter-install""")
 
 
@@ -1405,7 +1406,8 @@ def case_silent(lab):
     waited(server, 24 * 60 - 3)
     server.cut_power()
     server.start()
-    assert not server.journal()["pilot_removed"], "the wait ended too early"
+    saved = server.journal()
+    assert not saved["pilot_removed"] and saved["waited_ms"] >= (24 * 60 - 3) * 60 * 1000, saved["waited_ms"]
     wait(lambda: server.journal()["pilot_removed"], 300, "the end of the hosted Pilot")
     gateway.down = False
     time.sleep(45)
