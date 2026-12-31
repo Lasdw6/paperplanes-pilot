@@ -465,9 +465,12 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
     let packages = plan["packages"]
         .as_array()
         .ok_or_else(|| denied("package_plan_changed", "missing packages"))?;
+    // Files that a package wrote while it was set up can be torn by a power cut, and dpkg still
+    // calls it installed. So a repeat installs every approved package again.
+    let repeated = operation.packages_started;
     let mut missing = Vec::new();
     for package in packages {
-        if !installed(package).await {
+        if repeated || !installed(package).await {
             missing.push(package);
         }
     }
@@ -476,7 +479,7 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
     }
     // Once the approved transaction started, the simulation naturally differs.
     // Only the exact approved files may finish it.
-    if !operation.packages_started
+    if !repeated
         && Value::Array(
             prepare::package_plan()
                 .await
@@ -511,10 +514,16 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
             let Some(fetched) = fetched.filter(|_| done.success()) else {
                 return Err(denied("package_plan_changed", &request));
             };
-            fs::rename(fetched, &path).map_err(fail("package_plan_changed"))?;
+            File::open(&fetched)
+                .and_then(|file| file.sync_all())
+                .and_then(|()| fs::rename(fetched, &path))
+                .map_err(fail("package_plan_changed"))?;
         }
         files.push(path);
     }
+    File::open(&directory)
+        .and_then(|folder| folder.sync_all())
+        .map_err(fail("package_plan_changed"))?;
     check_formatter(&directory)
         .await
         .map_err(fail("package_plan_changed"))?;
@@ -542,6 +551,7 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
         "-o",
         "Dpkg::Options::=--force-confold",
     ])
+    .args(repeated.then_some("--reinstall"))
     .args(&files);
     // The worker's private umask must not leak into packaged files.
     unsafe {
@@ -551,7 +561,7 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
         });
     }
     // Only repair a transaction this install started.
-    let configured = if operation.packages_started {
+    let configured = if repeated {
         run(
             "/usr/bin/dpkg",
             &["--configure", "--pending"],

@@ -455,6 +455,8 @@ async fn drive() {
 
 /// Everything a finished step wrote reaches the disk before the journal says that it is finished.
 /// A power cut would otherwise leave a saved step with empty files, and nothing repeats that step.
+/// A failed or interrupted step needs no flush. It runs again from its start, and replaces or
+/// refuses what the earlier attempt left.
 async fn flush(finished: bool) -> io::Result<()> {
     if finished {
         tokio::task::spawn_blocking(rustix::fs::sync).await?;

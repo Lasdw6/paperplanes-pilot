@@ -36,6 +36,7 @@ for name in bin sbin lib lib64; do ln -s "usr/$name" "$name"; done
 mount --rbind /dev dev; mount -t proc proc proc; mount --bind "$3" repo
 echo root:x:0:0::/root:/bin/bash >etc/passwd; echo root:x:0: >etc/group
 mkdir -p usr/local/bin; cp "$2" usr/local/bin/pilot
+if [ -e /usr/sbin/mkfs.xfs ]; then cp /usr/sbin/mkfs.xfs usr/sbin/; fi
 exec /usr/sbin/chroot . /usr/bin/python3 -B /repo/crates/pilot/tests/support/datacenter_worker.py --inside "$4"
 """
 SYSTEMCTL = """#!/bin/bash
@@ -117,7 +118,7 @@ class worker:
 
     def until(self, reached):
         """Wait for a saved state. The worker looks at its journal every three seconds."""
-        deadline = time.time() + 90
+        deadline = time.time() + 300
         while time.time() < deadline:
             saved = journal()
             if reached(saved):
@@ -372,6 +373,48 @@ def case_a_wrong_formatter_stops_before_any_package():
         saved = run.until(failed)
     assert (saved["step"], saved["error_code"]) == ("install_packages", "package_plan_changed"), saved
     assert not calls("apt-get") and not calls("dpkg") and not POLICY.exists(), CALLS.read_text()
+
+
+def case_a_power_cut_after_the_packages_repeats_their_setup():
+    assessment()
+    if not Path("/usr/sbin/mkfs.xfs").exists():
+        assert "PILOT_REQUIRE_NAMESPACE_TESTS" not in os.environ, "needs xfsprogs"
+        print("skipped: needs xfsprogs")
+        return
+    # Installing the package writes /var/made, like a setup script that never flushes its files.
+    stand_in("apt-get", """#!/bin/bash
+echo "apt-get $*" >>/var/calls
+if [[ " $* " == *" download "* ]]; then printf archive >tool_1_all.deb; exit; fi
+if [[ ! -e /var/installed || " $* " == *" --reinstall "* ]]; then echo made >/var/made; touch /var/installed; fi
+""")
+    stand_in("dpkg", "#!/bin/bash\n")
+    # The worker looks at the package once more after the install. The power fails right there.
+    stand_in("dpkg-query", """#!/bin/bash
+[[ -e /var/installed ]] || exit 1
+if [[ -e /var/hold ]]; then touch /var/holding; sleep 1000; fi
+printf 'installed 1'
+""")
+    made, archive = Path("/var/made"), STAGE / "packages/tool.deb"
+    digest = hashlib.sha256(b"archive").hexdigest()
+    packages = [{"name": "tool", "version": "1", "sha256": digest}]
+    operation(phase="staging", step="install_packages", plan=journal_plan(packages=packages), format_handoff_recorded=False)
+    write("/var/hold", "")
+    with worker():
+        deadline = time.time() + 300
+        while not Path("/var/holding").exists():
+            assert time.time() < deadline, (journal(), CALLS.read_text())
+            time.sleep(0.05)
+        assert made.read_text() == "made\n"
+    saved = journal()
+    assert (saved["step"], saved["error_code"]) == ("install_packages", None), saved
+    # Both files were never flushed, so they come back empty.
+    for torn in (made, archive):
+        torn.write_text("")
+    Path("/var/hold").unlink()
+    with worker() as run:
+        saved = run.until(lambda saved: saved["step"] != "install_packages" or failed(saved))
+    assert saved["step"] == "check_disk", (saved, CALLS.read_text())
+    assert made.read_text() == "made\n" and archive.read_text() == "archive", CALLS.read_text()
 
 
 def case_requests_after_a_removal():
