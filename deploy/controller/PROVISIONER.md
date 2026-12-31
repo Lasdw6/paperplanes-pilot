@@ -223,10 +223,8 @@ and Ubuntu or `bind-utils` on Amazon Linux). Update your Pilot checkout
 before running the cleanup tool so it can read `PPR_CLEANUP_TOKEN`.
 
 Empty the runtime and prepare a Fleet teardown in the console. Review the
-exact manifest and approve it with the owner passkey. Write the SHA-256 of the
-exact reviewed manifest to the stack's `TeardownApprovalParameter` using your
-AWS identity. The controller can read that parameter. Only the customer's
-AWS identity can write it. Keep the controller enrolled while the gate acquires
+resources, type `DELETE` followed by the installation ID, and approve the
+exact manifest with the owner passkey. Keep the controller enrolled while the gate acquires
 the runtime teardown fence, destroys the approved resources, verifies the
 original cleanup receipt, and revokes the runtime host certificate. If the
 Runtime reports tagged volumes or interfaces, Fleet confirms that each one is

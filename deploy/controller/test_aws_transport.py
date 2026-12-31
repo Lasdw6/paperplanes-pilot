@@ -515,12 +515,14 @@ class GuardedTransportTests(unittest.TestCase):
     def test_private_runtime_key_is_scoped_to_decrypted_read_by_host_role(self):
         transport = self.transport
         name = "/paperplanes/acceptance/ppr-accept-12345678/tls-key"
+        old_teardown = "/paperplanes/test/teardown"
         transport.config["test_runtime_key_parameter"] = name
-        transport.config["teardown_parameter"] = "/paperplanes/test/teardown"
+        transport.config["teardown_parameter"] = old_teardown
         transport.config["aws_transport"]["host"] = ["ssm:GetParameter"]
         transport.config["aws_transport"]["apply"].append("ssm:GetParameter")
         headers = {"x-amz-target": "AmazonSSM.GetParameter"}
-        for phase, requested, decrypt in (("apply", name, True), ("host", name, False), ("host", name + "x", True)):
+        for phase, requested, decrypt in (("apply", name, True), ("host", name, False), ("host", name + "x", True),
+                                           ("apply", old_teardown, False)):
             transport.phase = phase
             with self.assertRaises(GuardDenied):
                 transport.dispatch("ssm", "POST", "/", headers,

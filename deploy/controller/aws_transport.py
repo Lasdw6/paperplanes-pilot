@@ -684,7 +684,7 @@ class GuardedTransport:
             name = parameters.get("Name")
             is_test_key = (self.phase == "host" and name and name == self.config.get("test_runtime_key_parameter")
                            and parameters.get("WithDecryption") is True)
-            if not is_test_key and name != self.config["teardown_parameter"]:
+            if not is_test_key:
                 raise GuardDenied("resource", "The SSM parameter is outside this installation.")
         elif service == "route53" and self.config.get("early_stack"):
             return self.authorize_early_dns(operation, parameters["path"], body)

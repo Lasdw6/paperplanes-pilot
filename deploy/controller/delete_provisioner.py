@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Remove a v2 connection after its independently approved fleet teardown."""
+"""Remove a v2 connection after its approved and verified fleet teardown."""
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
