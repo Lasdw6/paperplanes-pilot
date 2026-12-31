@@ -60,6 +60,7 @@ cases! {
     another_pilot_is_left_alone
     the_wait_for_a_receipt_counts_only_time_with_the_server_on
     a_receipt_starts_its_own_wait
+    the_owner_can_end_the_wait_for_a_receipt
     the_owner_is_told_what_to_do
     a_lost_disk_is_left_alone
     a_damaged_sandbox_folder_is_named
