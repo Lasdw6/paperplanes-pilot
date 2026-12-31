@@ -17,6 +17,8 @@ pub enum HostedCredential {
 pub enum HostedHttpError {
     Status(StatusCode),
     TypeRefusal(StatusCode, Value),
+    /// The runtime itself said that it does not have this sandbox.
+    SandboxNotFound,
     Transport,
     InvalidResponse,
 }
@@ -99,11 +101,24 @@ impl HostedHttp {
             .map_err(|_| HostedHttpError::Transport)?;
         if !response.status().is_success() {
             let status = response.status();
-            if method_is_type_put
-                && (status.is_client_error() || status == StatusCode::SERVICE_UNAVAILABLE)
-                && let Ok(error) = decode(response, 4096).await
+            let type_refusal = method_is_type_put
+                && (status.is_client_error() || status == StatusCode::SERVICE_UNAVAILABLE);
+            let sandbox_lookup = status == StatusCode::NOT_FOUND
+                && matches!(
+                    path,
+                    "/hosted/v1/placements/confirm" | "/hosted/v1/sandboxes/get"
+                );
+            if (type_refusal || sandbox_lookup)
+                && let Ok(error) = decode::<Value>(response, 4096).await
             {
-                return Err(HostedHttpError::TypeRefusal(status, error));
+                if type_refusal {
+                    return Err(HostedHttpError::TypeRefusal(status, error));
+                }
+                // A missing route has the same code with another message, and a proxy
+                // answers with a body of its own.
+                if error["code"] == "not_found" && error["message"] == "sandbox not found" {
+                    return Err(HostedHttpError::SandboxNotFound);
+                }
             }
             return Err(HostedHttpError::Status(status));
         }

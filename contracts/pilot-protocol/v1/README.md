@@ -171,8 +171,8 @@ access is independent of telemetry and quota messaging.
 
 ## Runtime feature discovery
 
-Pilot checks `GET /hosted/v1/features` before connecting and during inventory
-refresh. A missing route leaves the existing hello unchanged. If the offers
+Pilot checks `GET /hosted/v1/features?placement=1` before connecting and during
+inventory refresh. Runtimes that do not know the query ignore it. A missing route leaves the existing hello unchanged. If the offers
 change, Pilot reconnects and negotiates them again.
 
 The placement and power offers are off by default. For protocol integration,
