@@ -805,7 +805,7 @@ class Own(Install):
 
 
 FILES = ("find /etc /usr/local /var/lib/paperplanes* /var/lib/private/paperplanes* /opt /srv -xdev -printf '%p %y %m %u %g %l\\n' 2>/dev/null | "
-         "grep -vE '^/etc/(apt|ssl|fwupd/fwupd.conf|ld.so.cache|resolv.conf|alternatives|systemd/system/[^ ]*wants[^ ]* d|mtab|.pwd.lock|(passwd|group|shadow|gshadow|subuid|subgid)-? )' | sort")
+         "grep -vE '^/etc/(fwupd/fwupd[.]conf |apt|ssl|ld.so.cache|resolv.conf|alternatives|systemd/system/[^ ]*wants[^ ]* d|mtab|.pwd.lock|(passwd|group|shadow|gshadow|subuid|subgid)-? )' | sort")
 
 
 def installed(lab, on_step=None, kind=Install, **extra):
@@ -1989,6 +1989,21 @@ def case_power(lab):
 
     wait(removed, 600, "the removal")
     check_removed(install)
+
+
+def case_plain(lab):
+    """What Ubuntu changes by itself in the compared folders, on a server that never had Pilot."""
+    server = Server(lab)
+    server.start()
+    server.run("cloud-init status --wait >/dev/null; systemctl is-system-running --wait || :", check=False, limit=180)
+    every = FILES.replace("fwupd/fwupd[.]conf |", "")
+    before = set(server.out(every).splitlines())
+    timers = server.out("systemctl list-unit-files --type=timer --state=enabled --no-legend | cut -d' ' -f1").split()
+    for timer in timers:
+        done = server.run(f"systemctl start $(systemctl show -p Unit --value {timer})", check=False, limit=300)
+        after = set(server.out(every).splitlines())
+        say(timer, "exit", done.returncode, "| gone:", sorted(before - after), "| new:", sorted(after - before))
+        before = after
 
 
 def main():
