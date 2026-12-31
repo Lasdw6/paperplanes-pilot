@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import socket
 import subprocess
+import time
 from urllib.parse import urlencode
 from uuid import UUID
 from xml.etree import ElementTree
@@ -245,9 +246,22 @@ def scan(gate, env, vpc, *more):
     return {kind: network_rows(gate, env, kind, "attachment.vpc-id" if kind == "aws_internet_gateway" else "vpc-id", [vpc]) for kind in kinds}
 
 
-def network_facts(gate, env, vpc):
-    """Changes when anything in the network does that could have blocked a deletion."""
-    return digest(encoded(scan(gate, env, vpc, "aws_network_interface")))
+def network_facts(gate, env, targets):
+    """Changes when anything does that could have blocked the deletion of these targets."""
+    named = lambda prefix: [target["id"] for target in targets if target["id"].startswith(prefix)]
+    facts = [scan(gate, env, vpc, "aws_network_interface") for vpc in named("vpc-")]
+    if addresses := named("eipalloc-"):
+        facts.append(network_rows(gate, env, "aws_eip", "allocation-id", addresses))
+    if hosts := named("i-"):
+        reply = gate.aws(env, "ec2", "describe-instances", "--filters", "Name=instance-id,Values=" + ",".join(hosts), "--output", "json",
+                         timeout=30, check=True)
+        facts.append([(row["InstanceId"], row["State"]["Name"]) for group in json.loads(reply.stdout)["Reservations"] for row in group["Instances"]])
+    return digest(encoded(facts))
+
+
+def address_user(row):
+    """What the Elastic IP is associated with, if anything."""
+    return row.get("AssociationId") and (row.get("InstanceId") or row.get("NetworkInterfaceId") or row["AssociationId"])
 
 
 def owned(gate, row, vpc):
@@ -290,14 +304,31 @@ def unsaved_network(gate, env, ids, limits, record):
     live = scan(gate, env, vpc)
     found = {kind: {name: row for name, row in rows.items() if owned(gate, row, vpc)} for kind, rows in live.items()}
     strange = []
-    # These two are not found through the network: an address never is, and a gateway only until this removal detached it.
-    addresses = {row["AllocationId"] for name, gateway in found["aws_nat_gateway"].items() if name not in saved["aws_nat_gateway"]
-                 for row in gateway.get("NatGatewayAddresses", []) if row.get("AllocationId")}
-    for kind, name, more in (("aws_eip", "allocation-id", addresses), ("aws_internet_gateway", "internet-gateway-id", set())):
-        wanted = (known[kind] | more) - found.get(kind, {}).keys() - saved[kind]
-        rows = network_rows(gate, env, kind, name, wanted) if wanted else {}
-        found.setdefault(kind, {}).update((name, row) for name, row in rows.items() if owned(gate, row, vpc))
-        strange += rows.keys() - found[kind].keys()
+    # An address is not found through the network. The IDs on a NAT gateway stay on record, whatever this check then finds.
+    in_use = {row["AllocationId"] for gateway in found["aws_nat_gateway"].values()
+              for row in gateway.get("NatGatewayAddresses", []) if row.get("AllocationId")}
+    record["addresses"] = sorted({*record.get("addresses", []), *in_use})
+    known["aws_eip"] |= {*record["addresses"]} - saved["aws_eip"]
+    for attempt in range(6):
+        rows = network_rows(gate, env, "aws_eip", "tag:PaperplanesDeployment", [required_tags(gate)["PaperplanesDeployment"]])
+        rows = {name: row for name, row in rows.items() if owned(gate, row, vpc)}
+        if known["aws_eip"] - rows.keys():
+            rows |= network_rows(gate, env, "aws_eip", "allocation-id", known["aws_eip"])
+        if not (missing := in_use - saved["aws_eip"] - rows.keys()):
+            break
+        time.sleep(5)
+    else:
+        raise GuardDenied("aws_unavailable", f"AWS shows Elastic IP {listed(sorted(missing))} on the NAT gateway of this launch, but "
+                          "does not show the address itself yet. Nothing more is deleted until it does. Try again in a few minutes.")
+    found["aws_eip"] = {name: row for name, row in rows.items() if owned(gate, row, vpc)}
+    strange += rows.keys() - found["aws_eip"].keys()
+    strange += [f"{name} ({address_user(row)} uses it)" for name, row in found["aws_eip"].items()
+                if address_user(row) and name not in known["aws_eip"] | saved["aws_eip"]]
+    # A gateway is found through the network only until this removal detached it.
+    if detached := known["aws_internet_gateway"] - found["aws_internet_gateway"].keys() - saved["aws_internet_gateway"]:
+        rows = network_rows(gate, env, "aws_internet_gateway", "internet-gateway-id", detached)
+        found["aws_internet_gateway"] |= {name: row for name, row in rows.items() if owned(gate, row, vpc)}
+        strange += rows.keys() - found["aws_internet_gateway"].keys()
     subnets = saved["aws_subnet"] | found["aws_subnet"].keys()
     found["aws_route_table_association"] = {}
     for table in found["aws_route_table"].values():

@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -123,9 +124,15 @@ class InterruptedLaunchTests(unittest.TestCase):
         for name in {ADDRESS, GATEWAY} & gate.cloud.keys():
             del gate.cloud[name]["VpcId"]
         gate.sent, gate.refused, gate.rules, gate.ours, gate.uses_group = [], {}, [], ours, {"IpPermissions": [permission]}
+        gate.silent, gate.hidden, gate.host = set(), 0, "running"  # Commands without an answer, and reads that miss the address.
 
         def aws(_env, _service, command, *args, **_options):
             reply = lambda value="", error="": subprocess.CompletedProcess([], int(bool(error)), json.dumps(value), error)
+            if command in gate.silent:
+                gate.sent.append(command)
+                raise subprocess.TimeoutExpired(command, 30)
+            if command == "describe-instances":
+                return reply({"Reservations": [{"Instances": [{"InstanceId": INSTANCE, "State": {"Name": gate.host}}]}]})
             if command == "describe-security-group-rules":
                 return reply({"SecurityGroupRules": gate.rules})
             if command.startswith("describe"):
@@ -133,9 +140,13 @@ class InterruptedLaunchTests(unittest.TestCase):
                 name, values = re.fullmatch("Name=(.+),Values=(.+)", args[1]).groups()
                 prefix = {"aws_eip": "eipalloc"}.get(kind) or {"RouteTableId": "rtb", "GroupId": "sg", "NatGatewayId": "nat", "SubnetId": "subnet",
                                                               "InternetGatewayId": "igw", "NetworkInterfaceId": "eni"}[key]
+                if kind == "aws_eip" and gate.hidden:
+                    gate.hidden -= name == by_id
+                    return reply({collection: []})
                 found = [{key: identifier} | row for identifier, row in gate.cloud.items() if identifier.startswith(prefix + "-") and (
                     identifier in values.split(",") if name == by_id else
                     any(link["RouteTableAssociationId"] == values for link in row["Associations"]) if name.startswith("association") else
+                    {"Key": name[4:], "Value": values} in row["Tags"] if name.startswith("tag:") else
                     VPC in {row.get("VpcId"), *(link["VpcId"] for link in row.get("Attachments", []))})]
                 return reply({collection: found})
             identifier = args[1]
@@ -164,7 +175,8 @@ class InterruptedLaunchTests(unittest.TestCase):
 
     def list(self, gate, **saved):
         """The removal list, as the owner would see it."""
-        gate.recovery["network"] = gate.recovered_network({}, gate.recovery, {"aws_vpc": [VPC]} | saved)
+        with patch("time.sleep"):
+            gate.recovery["network"] = gate.recovered_network({}, gate.recovery, {"aws_vpc": [VPC]} | saved)
         return [*network_targets(gate.recovery), {"address": "module.host.aws_vpc.host[0]", "id": VPC}]
 
     def remove(self, gate, step=5):
@@ -175,6 +187,23 @@ class InterruptedLaunchTests(unittest.TestCase):
     def check(self, gate, targets, **saved):
         write(gate.private / "receipt.json", {"ids": {"aws_vpc": [VPC]} | saved, "interrupted_launch": gate.recovery})
         gate.check_unsaved_network({}, gate.private / "receipt.json", {"delete_targets": targets})
+
+    def finish(self, gate, targets):
+        """Run the approved removal of `targets`."""
+        operation = gate.private / LOCK_ID
+        operation.mkdir(exist_ok=True)
+        write(operation / "receipt.json", {"ids": {"aws_vpc": [VPC], "aws_key_pair": ["key-0123456789abcdef0"]}, "interrupted_launch": gate.recovery | {
+            "plan": PLAN, "drain_required": True, "orphan": False, "attachments": {}, "instance_id": None}})
+        (operation / "plan.tfplan").write_bytes(b"plan")
+        manifest = {"receipt_sha256": digest((operation / "receipt.json").read_bytes()), "plan_sha256": digest(b"plan"), "delete_targets": targets}
+        for name, value in (("prepared", encoded(manifest)), ("dispatch", digest(encoded(manifest))), ("original-teardown", encoded(manifest))):
+            write(operation / f"{name}.json", value)
+        gate.config["aws_transport"] = {"on": 1}
+        gate.check_interrupted_instance = gate.complete_approved_teardown = Mock()
+        clock = iter(range(0, 100_000, 5))
+        with (patch("interrupted_launch.discover", return_value=(None, None)), patch("time.sleep"),
+              patch("fleet_gate.time.monotonic", side_effect=lambda: next(clock))):
+            gate.finish_teardown({}, operation, manifest, {"AWS_PROFILE": "teardown"}, True)
 
     def test_the_list_has_every_unsaved_resource_in_the_order_of_deletion(self):
         gate = self.network()
@@ -267,8 +296,118 @@ class InterruptedLaunchTests(unittest.TestCase):
         gate = self.network()
         self.list(gate)
         del gate.cloud[NAT]
+        gate.cloud[ADDRESS] = gate.cloud[ADDRESS] | {"Tags": []}  # With its tags, it is found again.
         gate.recovery["approval"] = "c" * 64
         self.assertNotIn(ADDRESS, str(self.list(gate)))
+
+    def test_an_address_that_something_else_uses_is_not_released(self):
+        for user, name in (({"InstanceId": OTHER, "NetworkInterfaceId": "eni-1"}, OTHER), ({"NetworkInterfaceId": "eni-1"}, "eni-1")):
+            gate = self.network()
+            self.list(gate)
+            gate.cloud[ADDRESS] |= {"AssociationId": "eipassoc-1"} | user  # After the approval.
+            with self.assertRaisesRegex(GuardDenied, f"Elastic IP {ADDRESS}. {name} uses it, so it was not released"):
+                self.remove(gate)
+            self.assertEqual(gate.sent, [f"delete-nat-gateway {NAT}"])
+        # A moment after the NAT gateway is gone, AWS can still show its association.
+        gate = self.network()
+        self.list(gate)
+        gate.cloud[ADDRESS]["AssociationId"] = "eipassoc-1"
+        clock = iter(range(0, 100_000, 5))
+        with patch("time.sleep", side_effect=lambda _: gate.sent.count(f"delete-nat-gateway {NAT}") and gate.cloud.get(ADDRESS, {}).pop("AssociationId", None)), \
+                patch("fleet_gate.time.monotonic", side_effect=lambda: next(clock)):
+            gate.delete_unsaved_network({}, gate.recovery)
+        self.assertNotIn(ADDRESS, gate.cloud)
+
+    def test_a_deletion_that_aws_accepts_late_is_not_called_a_refusal(self):
+        gate = self.network()
+        self.list(gate)
+        clock = iter([0, 61, *range(62, 100_000)])
+        aws = gate.aws.side_effect
+
+        def lingering(env, service, command, *args, **options):
+            if command == "delete-nat-gateway" and not gate.sent:
+                gate.sent.append(f"{command} {NAT}")
+                gate.cloud[NAT]["State"] = "deleting"
+                return subprocess.CompletedProcess([], 0, "{}", "")
+            if gate.cloud.get(NAT, {}).get("State") == "deleting" and command == "describe-nat-gateways" and gate.sent.count("read") < 2:
+                gate.sent.append("read")
+            elif "read" in gate.sent:
+                gate.cloud.pop(NAT, None)
+            return aws(env, service, command, *args, **options)
+
+        gate.aws.side_effect = lingering
+        with patch("time.sleep"), patch("fleet_gate.time.monotonic", side_effect=lambda: next(clock)):
+            gate.delete_unsaved_network({}, gate.recovery)
+        self.assertFalse({NAT, ADDRESS} & gate.cloud.keys())
+
+    def test_a_gateway_is_not_listed_before_aws_shows_its_address(self):
+        gate = self.network()
+        gate.hidden = 2
+        self.assertIn(ADDRESS, str(self.list(gate)), "it reads again")
+        gate = self.network()
+        gate.hidden = 99
+        with self.assertRaisesRegex(GuardDenied, f"{ADDRESS} .* does not show the address itself yet"):
+            self.list(gate)
+        self.assertEqual((read(gate.private / "recovered-network.json")["addresses"], gate.sent), ([ADDRESS], []))
+        # The gateway is gone, however that happened. Its address is still found by ID, even without tags.
+        del gate.cloud[NAT]
+        gate.hidden = 0
+        self.assertIn(ADDRESS, str(self.list(gate)))
+        gate.cloud[ADDRESS]["Tags"] = []
+        with self.assertRaisesRegex(GuardDenied, f"Elastic IP {ADDRESS}"):
+            self.list(gate)
+
+    def test_an_address_without_a_gateway_is_found_by_its_tags(self):
+        gate = self.network(NAT)
+        self.assertIn({"address": "recovery.aws_eip.host", "id": ADDRESS}, self.list(gate))
+        self.assertEqual(self.network(NAT).recovered_network({}, gate.recovery, {}), [], "tags alone prove nothing without a recorded network")
+        gate = self.network(NAT)
+        gate.cloud["eipalloc-1123456789abcdef0"] = gate.cloud[ADDRESS]
+        with self.assertRaisesRegex(GuardDenied, f"Elastic IP {ADDRESS}, Elastic IP eipalloc-1123456789abcdef0"):
+            self.list(gate)
+        gate = self.network(NAT)
+        gate.cloud[ADDRESS] |= {"AssociationId": "eipassoc-1", "InstanceId": OTHER}
+        with self.assertRaisesRegex(GuardDenied, f"{ADDRESS} \\({OTHER} uses it\\)"):
+            self.list(gate)
+        gate = self.network(NAT)
+        gate.cloud[ADDRESS]["Tags"] = gate.cloud[ADDRESS]["Tags"][:-1]
+        self.assertNotIn(ADDRESS, str(self.list(gate)))
+
+    def test_a_deletion_without_an_answer_is_held_back_like_a_refusal(self):
+        gate = self.network()
+        targets = self.list(gate)
+        gate.silent.add("delete-nat-gateway")
+        with self.assertRaisesRegex(GuardDenied, rf"NAT gateway {NAT}. AWS refused to delete it \(no answer in 30 seconds\)"):
+            self.remove(gate)
+
+        def finish(**refused):
+            """The rest of an approved removal, with these commands or steps failing."""
+            gate = self.network()
+            gate.silent, gate.host = refused.get("silent", set()), "running"
+            targets = [*self.list(gate), {"address": "recovery.aws_instance.host", "id": INSTANCE}]
+            gate.terminate_interrupted_instance = Mock(side_effect=refused.get("terminate"))
+            gate.runtime_with_fence_renew = Mock(side_effect=refused.get("terraform"))
+            with self.assertRaises((GuardDenied, subprocess.TimeoutExpired)):
+                self.finish(gate, targets)
+            return gate, targets
+
+        late = subprocess.TimeoutExpired("aws", 45)
+        for case in ({"silent": {"delete-nat-gateway"}}, {"terminate": late}, {"terminate": subprocess.CalledProcessError(254, "aws")}, {"terraform": late}):
+            with self.subTest(case):
+                gate, targets = finish(**case)
+                at = read(gate.private / "recovered-network.json")["refused"]["until"]
+                with self.assertRaisesRegex(GuardDenied, "Nothing in this network has changed since"):
+                    gate.check_refusal({}, gate.recovery, targets)
+                self.assertAlmostEqual(at, time.time() + 600, delta=5)  # Shorter than for a refusal: AWS may answer again.
+                gate.host = "shutting-down"
+                gate.check_refusal({}, gate.recovery, targets)
+        # The same if AWS does not answer the reads either.
+        gate = self.network()
+        self.list(gate)
+        gate.silent.add("describe-nat-gateways")
+        gate.note_refusal({}, {"delete_targets": targets}, gate.recovery, "AWS did not answer.", hold=600)
+        with self.assertRaisesRegex(GuardDenied, "AWS did not answer. Try again in a few minutes"):
+            gate.check_refusal({}, gate.recovery, targets)
 
     def test_a_refused_list_is_not_offered_again_until_the_network_changes(self):
         gate = self.network()
@@ -286,9 +425,12 @@ class InterruptedLaunchTests(unittest.TestCase):
         with self.assertRaisesRegex(GuardDenied, "has a dependent object.* Nothing in this network has changed since"):
             gate.check_refusal({}, gate.recovery, again)
         gate.check_refusal({}, gate.recovery, [*again, {"address": "new", "id": "new"}])
-        with patch("fleet_gate.time.time", return_value=read(gate.private / "recovered-network.json")["refused"]["at"] + 3601):
+        with patch("fleet_gate.time.time", return_value=read(gate.private / "recovered-network.json")["refused"]["until"] + 1):
             gate.check_refusal({}, gate.recovery, again)
         gate.cloud["eni-0123456789abcdef0"] = {"VpcId": VPC}
+        gate.check_refusal({}, gate.recovery, again)
+        gate.note_refusal({}, {"delete_targets": targets}, gate.recovery, message)
+        gate.cloud[ADDRESS] = gate.ours  # An address is not in the network, but it can be the cause.
         gate.check_refusal({}, gate.recovery, again)
 
     def test_a_refusal_never_repeats_a_role_or_account(self):
@@ -310,6 +452,8 @@ class InterruptedLaunchTests(unittest.TestCase):
     def test_empty_is_impossible_while_a_recovered_address_exists(self):
         gate = self.network()
         self.list(gate)
+        record = read(gate.private / "recovered-network.json")
+        write(gate.private / "recovered-network.json", record | {"addresses": [*record["addresses"], "eipalloc-unresolved"]})
         gate.config["deployment"] |= {"region": "us-east-2", "endpoint": {"mode": "private", "hostname": "box.test"}, "vpc_cidr": "10.0.0.0/16"}
         gate.config["stack_arn"] = "stack"
         outputs = {"ControllerBootstrapRevision": "pilot-controller-v2", "Installation": "demo", "RuntimeHostname": "box.test",
@@ -325,28 +469,18 @@ class InterruptedLaunchTests(unittest.TestCase):
               patch("fleet_gate.resource_ids", return_value=tracked), patch("fleet_gate.backend_versions"), patch("fleet_gate.inspect_backend"),
               patch("fleet_gate.assert_inventory_empty") as inventory):
             gate.verify_teardown_inventory({"AWS_PROFILE": "teardown"}, {"instance_id": None})
-        self.assertEqual(inventory.call_args.args[5], {("aws_eip", ADDRESS), ("aws_internet_gateway", GATEWAY)})
+        self.assertEqual(inventory.call_args.args[5], {("aws_eip", ADDRESS), ("aws_eip", "eipalloc-unresolved"), ("aws_internet_gateway", GATEWAY)})
 
     def test_a_removal_hands_the_guard_its_list_and_remembers_a_refusal(self):
         gate = self.network()
-        targets, operation = self.list(gate), gate.private / LOCK_ID
-        operation.mkdir()
-        write(operation / "receipt.json", {"ids": {"aws_vpc": [VPC], "aws_key_pair": ["key-0123456789abcdef0"]}, "interrupted_launch": gate.recovery | {
-            "plan": PLAN, "drain_required": True, "orphan": False, "attachments": {}, "instance_id": None}})
-        (operation / "plan.tfplan").write_bytes(b"plan")
-        manifest = {"receipt_sha256": digest((operation / "receipt.json").read_bytes()), "plan_sha256": digest(b"plan"), "delete_targets": targets}
-        write(operation / "prepared.json", encoded(manifest))
-        write(operation / "dispatch.json", digest(encoded(manifest)))
-        write(operation / "original-teardown.json", encoded(manifest))
-        gate.config["aws_transport"] = {"on": 1}
-        gate.check_interrupted_instance = gate.complete_approved_teardown = gate.runtime_with_fence_renew = Mock()
-        with patch("interrupted_launch.discover", return_value=(None, None)), patch("fleet_gate.time.sleep"):
-            gate.finish_teardown({}, operation, manifest, {"AWS_PROFILE": "teardown"}, True)
-            approved = {"AWS_PROFILE": "teardown", "PPR_AWS_APPROVED_DELETES": [*(target["id"] for target in targets), "key-0123456789abcdef0"]}
-            self.assertEqual(gate.runtime_with_fence_renew.call_args_list[1].args[1], approved)
-            gate.delete_unsaved_network = Mock(side_effect=GuardDenied("recovery_identity", "AWS said no."))
-            with self.assertRaisesRegex(GuardDenied, "AWS said no"):
-                gate.finish_teardown({}, operation, manifest, {"AWS_PROFILE": "teardown"}, True)
+        targets = self.list(gate)
+        gate.runtime_with_fence_renew = Mock()
+        self.finish(gate, targets)
+        self.assertEqual(gate.runtime_with_fence_renew.call_args.args[1], {
+            "AWS_PROFILE": "teardown", "PPR_AWS_APPROVED_DELETES": [*(target["id"] for target in targets), "key-0123456789abcdef0"]})
+        gate.delete_unsaved_network = Mock(side_effect=GuardDenied("recovery_identity", "AWS said no."))
+        with self.assertRaisesRegex(GuardDenied, "AWS said no"):
+            self.finish(gate, targets)
         self.assertEqual(read(gate.private / "recovered-network.json")["refused"]["message"], "AWS said no.")
 
     def recovery(self, scratch, *, active, tracked=INSTANCE, outputs=(), live=True, local=(), original=None, matched=True):

@@ -1172,10 +1172,13 @@ class Gate:
         from interrupted_launch import unsaved_network
 
         path, record = self.network_record(recovery)
-        found = unsaved_network(self, env, ids, recovery.get("limits", {"planned": {}, "from": 0, "to": 0}), record)
-        # Saved before anything is deleted: nothing else still names an address or gateway once it is detached.
-        write(path, record | {"ids": record["ids"] or ids, "network": record["network"] + [item for item in found if item not in record["network"]]})
-        return found
+        found = []
+        try:
+            found = unsaved_network(self, env, ids, recovery.get("limits", {"planned": {}, "from": 0, "to": 0}), record)
+            return found
+        finally:
+            # Saved before anything is deleted: nothing else still names an address or gateway once it is detached.
+            write(path, record | {"ids": record["ids"] or ids, "network": record["network"] + [item for item in found if item not in record["network"]]})
 
     def check_unsaved_network(self, env, receipt, manifest):
         """Nothing is deleted while AWS shows more of this launch than the approved list."""
@@ -1188,17 +1191,16 @@ class Gate:
             raise GuardDenied("recovery_identity", f"AWS now also shows {listed(late)} from this launch. "
                               "Approve the new list, which includes it.")
 
-    def note_refusal(self, env, manifest, recovery, message):
-        """Remember what AWS refused, and what the network looked like."""
+    def note_refusal(self, env, manifest, recovery, message, hold=3600):
+        """Remember what AWS did not delete, and what the network looked like."""
         from interrupted_launch import network_facts
 
         path, record = self.network_record(recovery)
-        targets = manifest["delete_targets"]
         try:
-            facts = network_facts(self, env, next(target["id"] for target in targets if target["id"].startswith("vpc-")))
-        except (StopIteration, *INVENTORY_ERRORS):
-            return
-        write(path, record | {"refused": {"targets": targets, "facts": facts, "message": message, "at": time.time()}})
+            facts = network_facts(self, env, manifest["delete_targets"])
+        except INVENTORY_ERRORS:
+            facts, hold = None, min(hold, 600)
+        write(path, record | {"refused": {"targets": manifest["delete_targets"], "facts": facts, "message": message, "until": time.time() + hold}})
 
     def check_refusal(self, env, recovery, targets):
         """Don't ask the owner to approve again what AWS just refused, while nothing in the network changed."""
@@ -1206,10 +1208,14 @@ class Gate:
         from interrupted_launch import network_facts
 
         refused = self.network_record(recovery)[1].get("refused")
-        # After an hour the owner can try anyway: a cause outside this network does not show here.
-        if refused and time.time() - refused["at"] < 3600 and all(target in refused["targets"] for target in targets) and (
-                network_facts(self, env, next(target["id"] for target in refused["targets"] if target["id"].startswith("vpc-"))) == refused["facts"]):
-            raise GuardDenied("recovery_identity", refused["message"] + " Nothing in this network has changed since. Resolve this in AWS, then try again.")
+        # The hold ends by itself: a cause outside this network does not show here.
+        if not refused or time.time() >= refused["until"] or any(target not in refused["targets"] for target in targets):
+            return
+        if refused["facts"] is None:
+            raise GuardDenied("recovery_identity", refused["message"] + " Try again in a few minutes.")
+        if network_facts(self, env, refused["targets"]) == refused["facts"]:
+            raise GuardDenied("recovery_identity", refused["message"] + " Nothing in this network has changed since. "
+                              "Resolve this in AWS, or try again later.")
 
     def release_security_groups(self, env, manifest, saved):
         """Two groups that refer to each other can't be deleted. Drop such rules between approved groups that Terraform never saved."""
@@ -1224,13 +1230,21 @@ class Gate:
                 self.aws(env, "ec2", "revoke-security-group-" + ("egress" if rule["IsEgress"] else "ingress"), "--group-id", rule["GroupId"],
                          "--security-group-rule-ids", rule["SecurityGroupRuleId"], timeout=30)
 
+    def send_delete(self, env, *args):
+        """Why AWS did not accept a deletion, or None."""
+        try:
+            reply = self.aws(env, "ec2", *args, timeout=30)
+        except subprocess.TimeoutExpired:
+            return " (no answer in 30 seconds)"
+        return None if reply.returncode == 0 else aws_refusal(reply.stderr)
+
     def delete_unsaved_network(self, env, recovery):
         """Delete the approved resources that Terraform never saved, checking the tags and network again each time."""
         from aws_guard import GuardDenied
-        from interrupted_launch import NETWORK, associations, owned_item
+        from interrupted_launch import NETWORK, address_user, associations, owned_item
 
         for item in recovery.get("network", []):
-            identifier, started, accepted, refusal = item["id"], time.monotonic(), False, ""
+            identifier, started, accepted = item["id"], time.monotonic(), False
             command, flag = NETWORK[item["kind"]]
             left = still_in_aws([identifier]).removesuffix(" Delete it.")
             while row := owned_item(self, env, item):
@@ -1240,14 +1254,19 @@ class Gate:
                         raise GuardDenied("recovery_identity", left + f" It now also has {listed(sorted(late))}. Nothing more was deleted. "
                                           "Review the new list.")
                     if item["kind"] == "aws_internet_gateway" and row["Attachments"]:
-                        self.aws(env, "ec2", "detach-internet-gateway", flag, identifier, "--vpc-id", item["vpc"], timeout=30)
-                    reply = self.aws(env, "ec2", command, flag, identifier, timeout=30)
-                    accepted, refusal = reply.returncode == 0, aws_refusal(reply.stderr)
+                        self.send_delete(env, "detach-internet-gateway", flag, identifier, "--vpc-id", item["vpc"])
+                    if user := address_user(row):
+                        # AWS can release an address that a customer's server uses by now.
+                        refusal, reason = "", f" {user} uses it, so it was not released."
+                    else:
+                        refusal = self.send_delete(env, command, flag, identifier)
+                        deleting = accepted = refusal is None
+                        reason = f" AWS refused to delete it{refusal}."
                 # AWS can refuse while it still creates a NAT gateway. A deletion that it accepted takes a minute or two.
                 waited = time.monotonic() - started
                 if waited > (240 if deleting else 60):
-                    raise GuardDenied("recovery_identity", left + (" AWS has not finished deleting it." if deleting else
-                                                                   f" AWS refused to delete it{refusal}."))
+                    raise GuardDenied("aws_unavailable" if not deleting and "no answer" in refusal else "recovery_identity",
+                                      left + (" AWS has not finished deleting it." if deleting else reason))
                 if waited > 60:
                     write(self.private / "aws-guard-denial.json", {"code": "remaining", "operation_id": self.current["operation_id"],
                                                                    "message": left + " AWS is still deleting it."})
@@ -1466,13 +1485,16 @@ class Gate:
                 raise ValueError("the recovery resources were not reviewed")
             original = read(operation / "original-teardown.json")
             write(operation / "interrupted-teardown-dispatched.json", digest(original))
-            self.terminate_interrupted_instance(approved, recovery, live)
             try:
+                self.terminate_interrupted_instance(approved, recovery, live)
                 self.release_security_groups(approved, manifest, {name for names in (ids or {}).values() for name in names})
                 self.delete_unsaved_network(approved, recovery)
-            except GuardDenied as error:
-                self.note_refusal(env, manifest, recovery, str(error))
-                raise
+            except (GuardDenied, subprocess.SubprocessError) as error:
+                if not isinstance(error, GuardDenied):
+                    error = GuardDenied("aws_unavailable", "AWS did not answer or refused a request, so the removal is not complete.")
+                # AWS may answer again soon, but the owner must not sign the same list in a loop.
+                self.note_refusal(env, manifest, recovery, str(error), 600 if error.code == "aws_unavailable" else 3600)
+                raise error
             run_destroy = any(target not in supplemental for target in manifest["delete_targets"])
         if run_destroy:
             try:
@@ -1481,6 +1503,10 @@ class Gate:
                     approved, "destroy", saved, "--sha256", manifest["plan_sha256"],
                     "--receipt", plan_receipt, "--receipt-sha256", manifest["receipt_sha256"], host_gone=host_gone,
                 )
+            except subprocess.TimeoutExpired:
+                if recovery:
+                    self.note_refusal(env, manifest, recovery, "AWS did not finish the removal in time.", 600)
+                raise
             except subprocess.CalledProcessError:
                 if not self.finish_detached_address(approved, plan_receipt, manifest):
                     denial = self.private / "aws-guard-denial.json"
@@ -1864,7 +1890,9 @@ class Gate:
             if recovery:
                 recorded.update((kind, identifier) for kind, ids in recovery["attachments"].items() for identifier in ids)
             # Only their ID still finds these if they lost their tags. Everything else is found through the network.
-            recorded.update((item["kind"], item["id"]) for item in self.network_record()[1].get("network", [])
+            record = self.network_record()[1]
+            recorded.update(("aws_eip", identifier) for identifier in record.get("addresses", []))
+            recorded.update((item["kind"], item["id"]) for item in record.get("network", [])
                             if item["kind"] in {"aws_eip", "aws_internet_gateway"})
             prefix = state["key"].rsplit("/", 1)[0] + "/"
             incomplete = None

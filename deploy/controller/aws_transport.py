@@ -545,11 +545,6 @@ class GuardedTransport:
             identifier = parameters.get(APPROVED_DELETES[operation], "")
             raise GuardDenied("resource", "The approved removal does not list this resource" + (
                 f": {identifier}." if re.fullmatch(r"[\w-]{1,80}", identifier) else "."))
-        elif service == "ec2" and self.approved_deletes is not None and operation == "DeleteKeyPair":
-            # EC2 deletes a key pair by name, and somebody can create another one under the approved name.
-            name = parameters["KeyName"]
-            if self.ec2_inventory("DescribeKeyPairs", "KeyName.1", name, "keySet/item").findtext("keyPairId") not in self.approved_deletes:
-                raise GuardDenied("resource", f"The key pair {name[:80]} was replaced after the launch. Delete it in AWS, then try again.")
         elif service == "ec2" and operation == "CreateVpcEndpoint":
             if (not self.config.get("sandbox_backup") or parameters.get("VpcEndpointType") != "Gateway"
                     or parameters.get("ServiceName") != f"com.amazonaws.{self.deployment['region']}.s3"):
@@ -946,6 +941,10 @@ class GuardedTransport:
             dry_run = supports_dry_run and parameters.get("DryRun") == "true"
             before_dispatch, complete = self.authorize(service, operation, parameters, headers, body,
                                                        dry_run=dry_run) or (None, None)
+            if operation == "DeleteKeyPair" and self.approved_deletes is not None:
+                # Terraform deletes by name. Somebody can reuse the name at any moment, but never the ID.
+                target, body = "/", urlencode({key: value for key, value in parameters.items() if key != "KeyName"} | {
+                    "Action": operation, "Version": "2016-11-15", "KeyPairId": self.approved_key_pair(parameters.get("KeyName", ""))}).encode()
         except GuardDenied as error:
             self.deny(service, operation, error, ids)
             raise
@@ -1004,6 +1003,12 @@ class GuardedTransport:
             command_id = json.loads(response[2])["Command"]["CommandId"]
             self.ssm_commands[command_id] = parameters["InstanceIds"][0]
         return response
+
+    def approved_key_pair(self, name):
+        identifier = self.ec2_inventory("DescribeKeyPairs", "KeyName.1", name, "keySet/item").findtext("keyPairId")
+        if identifier not in self.approved_deletes:
+            raise GuardDenied("resource", f"The key pair {name[:80]} was replaced after the launch. Delete it in AWS, then try again.")
+        return identifier
 
     def try_query(self, *args, **parameters):
         try:

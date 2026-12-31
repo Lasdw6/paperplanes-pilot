@@ -455,7 +455,10 @@ class GuardedTransportTests(unittest.TestCase):
             self.upstream.return_value = (200, {}, f'<r><keySet><item><keyPairId>{live}</keyPairId><keyName>demo-operator</keyName>'
                                                    f'<tagSet>{tags}</tagSet></item></keySet></r>'.encode())
             with self.subTest(live), (nullcontext() if allowed else self.assertRaisesRegex(GuardDenied, "demo-operator was replaced")):
-                self.transport.authorize("ec2", "DeleteKeyPair", {"KeyName": "demo-operator"}, {}, b"")
+                self.transport.dispatch("ec2", "POST", "/", {}, b"Action=DeleteKeyPair&Version=2016-11-15&KeyName=demo-operator")
+            deletes = [body for body in (parse_qs(call.args[-1].decode()) for call in self.upstream.call_args_list) if body["Action"] == ["DeleteKeyPair"]]
+            # By ID: the name can be reused between the check and the deletion.
+            self.assertEqual(deletes, [{"Action": ["DeleteKeyPair"], "Version": ["2016-11-15"], "KeyPairId": [live]}] if allowed else [])
 
     def test_the_expected_address_refusal_is_not_shown_as_a_permission_problem(self):
         for action, shown in (("DisassociateAddress", False), ("DeleteSnapshot", True)):
