@@ -512,6 +512,14 @@ pub enum Outcome {
     Error {
         code: ErrorCode,
     },
+    /// An error that also says why. A Console that does not know these fields ignores them.
+    #[serde(rename = "error", skip_deserializing)]
+    Refused {
+        code: ErrorCode,
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filesystem_uuid: Option<String>,
+    },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -628,6 +636,34 @@ impl<'de> Deserialize<'de> for FromConsole {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reason_only_adds_fields_to_an_error() {
+        let refused = |filesystem_uuid| Response {
+            id: Some("one".into()),
+            outcome: Outcome::Refused {
+                code: ErrorCode::RuntimeConflict,
+                reason: "disk_used_before".into(),
+                filesystem_uuid,
+            },
+        };
+        let whole = serde_json::to_value(refused(Some("uuid".into()))).unwrap();
+        assert_eq!(
+            whole,
+            serde_json::json!({"id": "one", "status": "error", "code": "runtime_conflict",
+                "reason": "disk_used_before", "filesystem_uuid": "uuid"})
+        );
+        // Whoever does not know the fields reads the same error as before.
+        let known: Response = serde_json::from_value(whole).unwrap();
+        assert!(matches!(
+            known.outcome,
+            Outcome::Error {
+                code: ErrorCode::RuntimeConflict
+            }
+        ));
+        let short = serde_json::to_string(&refused(None)).unwrap();
+        assert!(!short.contains("filesystem_uuid"), "{short}");
+    }
 
     #[test]
     fn delete_parameter_hash_matches_v0_canonical_json() {

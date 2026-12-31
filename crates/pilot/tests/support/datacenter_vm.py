@@ -1440,6 +1440,43 @@ def isolation(lab, internet):
     assert check(look("after a power cut"))
 
 
+def case_used_disk(lab):
+    """The owner sets a server up again and forgot that its disk still holds the old filesystem."""
+    install = installed(lab, kind=Install)
+    server, uuid = install.server, install.plan["disk"]["filesystem_uuid"]
+    install.activate()
+    wait(lambda: server.journal()["cutover_done"], 60, "the cutover")
+    # The owner does everything on the server itself.
+    say(server.out(f"pilot datacenter-remove --plan-sha256 {install.plan_sha} 2>&1 && pilot disconnect --remove 2>&1", limit=300))
+    say("the disk now:", server.out("blkid -p -o export /dev/nvme0n1").split())
+    lab.name = f"p-{os.urandom(16).hex()}.run.paperplanes.sh"
+    again = Install(server)
+    again.connect()
+    ask = lambda: server.whole(again.v2("prepare", catalog_sha256=again.catalog_sha, data_mode="managed_public",
+                                        hostname=lab.name, addresses=[Server.ADDRESS]))
+    answer = ask()
+    say("prepare with a used disk:", answer)
+    assert answer == {"result": {"Err": "runtime_conflict"}, "reason": "disk_used_before", "filesystem_uuid": uuid}, answer
+    # Somebody else's filesystem gets no such reason.
+    server.run("xfs_admin -L other /dev/nvme0n1; udevadm settle")
+    time.sleep(62)
+    answer = ask()
+    assert answer == {"result": {"Err": "runtime_conflict"}}, answer
+    server.run("wipefs --all /dev/nvme0n1; udevadm settle")
+
+    # The owner's own firewall rules, and then only the empty tables that they leave behind.
+    server.run("nft 'add table inet mine; add chain inet mine in { type filter hook input priority 0; policy accept; }; add rule inet mine in accept'")
+    time.sleep(62)
+    answer = ask()
+    say("prepare with firewall rules:", answer)
+    assert answer == {"result": {"Err": "runtime_conflict"}, "reason": "firewall_rules"}, answer
+    server.run("nft flush chain inet mine in; apt-get install -y iptables; iptables -A OUTPUT -d 192.0.2.1 -j DROP; iptables -D OUTPUT -d 192.0.2.1 -j DROP", limit=200)
+    say(server.out("nft list ruleset").replace("\n", " "))
+    time.sleep(62)
+    again.prepare()
+    say("the wiped disk is offered")
+
+
 def case_ufw(lab):
     """The owner's ufw with the one rule that sandboxes need opens nothing else."""
     isolation(lab, True)

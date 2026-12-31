@@ -709,7 +709,11 @@ async fn check_disk(operation: &Operation, plan: &Value, pending: &Pending) -> R
     let selected = &plan["disk"];
     let observed = disk::eligible(&report(operation)?, &pending.label_key)
         .await
-        .map_err(fail("disk_ineligible"))?;
+        .or_else(|refusal| match refusal.code {
+            // The approved disk is no longer among the empty ones.
+            ErrorCode::RuntimeConflict => Ok(Vec::new()),
+            _ => Err(denied("disk_ineligible", "a disk could not be read")),
+        })?;
     if !observed.iter().any(|disk| disk::same(disk, selected)) {
         return Err(denied("disk_changed", "no disk matches the approved one"));
     }

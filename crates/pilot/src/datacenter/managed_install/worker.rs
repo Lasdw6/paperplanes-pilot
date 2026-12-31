@@ -5,7 +5,7 @@ use super::{
     executor,
 };
 use crate::datacenter::{Error, install, invalid};
-use pilot_proto::{ErrorCode, MAX_MESSAGE_BYTES, unix_ms};
+use pilot_proto::{ErrorCode, MAX_MESSAGE_BYTES, Outcome, unix_ms};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -32,6 +32,48 @@ const JOURNAL_BYTES: usize = 768 * 1024;
 #[serde(deny_unknown_fields)]
 struct Reply {
     result: Result<Value, ErrorCode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filesystem_uuid: Option<String>,
+}
+
+/// Why a request was refused, with more detail than the code where the owner can act on it.
+#[derive(Debug)]
+pub(in crate::datacenter) struct Refusal {
+    pub(in crate::datacenter) code: ErrorCode,
+    pub(in crate::datacenter) reason: Option<String>,
+    pub(in crate::datacenter) filesystem_uuid: Option<String>,
+}
+
+impl Refusal {
+    pub(super) fn new(code: ErrorCode, reason: &str) -> Self {
+        Self {
+            reason: Some(reason.to_owned()),
+            ..code.into()
+        }
+    }
+
+    pub(in crate::datacenter) fn outcome(self) -> Result<Outcome, ErrorCode> {
+        let Some(reason) = self.reason else {
+            return Err(self.code);
+        };
+        Ok(Outcome::Refused {
+            code: self.code,
+            reason,
+            filesystem_uuid: self.filesystem_uuid,
+        })
+    }
+}
+
+impl From<ErrorCode> for Refusal {
+    fn from(code: ErrorCode) -> Self {
+        Self {
+            code,
+            reason: None,
+            filesystem_uuid: None,
+        }
+    }
 }
 
 /// The durable record of one install. Every status answer comes from here.
@@ -536,13 +578,13 @@ pub(in crate::datacenter) async fn relay_v2(
     request_id: &str,
     params: &str,
     deadline_ms: u64,
-) -> Result<Value, ErrorCode> {
+) -> Result<Value, Refusal> {
     let request_id = json!(request_id);
     let raw = format!(r#"{{"verb":"v2","request_id":{request_id},"params":{params}}}"#);
     relay(&raw, deadline_ms).await
 }
 
-pub(in crate::datacenter) async fn relay(raw: &str, deadline_ms: u64) -> Result<Value, ErrorCode> {
+pub(in crate::datacenter) async fn relay(raw: &str, deadline_ms: u64) -> Result<Value, Refusal> {
     let remaining =
         Duration::from_millis(deadline_ms.saturating_sub(unix_ms())).min(Duration::from_secs(90));
     timeout(remaining, async {
@@ -564,11 +606,15 @@ pub(in crate::datacenter) async fn relay(raw: &str, deadline_ms: u64) -> Result<
             .await
             .map_err(|_| ErrorCode::RuntimeUnavailable)?;
         if bytes.len() > MAX_MESSAGE_BYTES {
-            return Err(ErrorCode::ResultUnavailable);
+            return Err(ErrorCode::ResultUnavailable.into());
         }
-        serde_json::from_slice::<Reply>(&bytes)
-            .map_err(|_| ErrorCode::ResultUnavailable)?
-            .result
+        let reply: Reply =
+            serde_json::from_slice(&bytes).map_err(|_| ErrorCode::ResultUnavailable)?;
+        reply.result.map_err(|code| Refusal {
+            code,
+            reason: reply.reason,
+            filesystem_uuid: reply.filesystem_uuid,
+        })
     })
     .await
     .map_err(|_| ErrorCode::DeadlineExceeded)?
@@ -596,12 +642,21 @@ pub(in crate::datacenter) async fn serve() -> Result<(), Error> {
     tokio::spawn(drive());
     loop {
         let (mut stream, _) = listener.accept().await?;
-        let reply = Reply {
-            result: receive(&mut stream).await,
+        let reply = match receive(&mut stream).await {
+            Ok(value) => Reply {
+                result: Ok(value),
+                reason: None,
+                filesystem_uuid: None,
+            },
+            Err(refusal) => {
+                tracing::warn!(code = ?refusal.code, reason = refusal.reason, "data center request refused");
+                Reply {
+                    result: Err(refusal.code),
+                    reason: refusal.reason,
+                    filesystem_uuid: refusal.filesystem_uuid,
+                }
+            }
         };
-        if let Err(code) = &reply.result {
-            tracing::warn!(?code, "data center request refused");
-        }
         if let Ok(bytes) = serde_json::to_vec(&reply)
             && bytes.len() <= MAX_MESSAGE_BYTES
         {
@@ -861,7 +916,7 @@ async fn watch(operation: &Operation) -> io::Result<()> {
     })
 }
 
-async fn receive(stream: &mut UnixStream) -> Result<Value, ErrorCode> {
+async fn receive(stream: &mut UnixStream) -> Result<Value, Refusal> {
     let mut bytes = Vec::new();
     timeout(
         Duration::from_secs(5),
@@ -874,9 +929,8 @@ async fn receive(stream: &mut UnixStream) -> Result<Value, ErrorCode> {
     .map_err(|_| ErrorCode::InvalidRequest)?;
     let envelope = pilot::strict_json(&bytes).unwrap_or_default();
     if envelope["verb"] == "managed" {
-        return tokio::task::spawn_blocking(move || managed_request(&envelope))
-            .await
-            .map_err(|_| ErrorCode::Internal)?;
+        let answer = tokio::task::spawn_blocking(move || managed_request(&envelope)).await;
+        return Ok(answer.map_err(|_| ErrorCode::Internal)??);
     }
     let (wire, request_id, input) = if envelope["verb"] == "v2" {
         super::check(Wire::V2, &envelope["params"])?;
@@ -914,7 +968,7 @@ fn dispatch(
     request_id: &str,
     input: &Value,
     journal: PathBuf,
-) -> Result<Value, ErrorCode> {
+) -> Result<Value, Refusal> {
     use super::{Context, Preparation, sha256, verify_install, verify_remove};
 
     let lock = install::lock().map_err(|_| ErrorCode::Internal)?;
@@ -927,7 +981,7 @@ fn dispatch(
     let verb = input["verb"].as_str().ok_or(ErrorCode::InvalidParams)?;
     if verb == "address-candidates" {
         drop(lock);
-        return install::wait(endpoint::candidates());
+        return Ok(install::wait(endpoint::candidates())?);
     }
     let previous = read_operation(&journal).map_err(|_| ErrorCode::Internal)?;
     if verb == "prepare"
@@ -941,7 +995,7 @@ fn dispatch(
             .as_ref()
             .is_some_and(|existing| existing.phase == Phase::Removed && !existing.pilot_removed)
         {
-            return Err(ErrorCode::Busy);
+            return Err(ErrorCode::Busy.into());
         }
         let spki = assessment_spki()?;
         let before = record(&pending, previous.as_ref())?;
@@ -963,7 +1017,7 @@ fn dispatch(
             .ok_or(ErrorCode::Forbidden)?;
         let saved = read_operation(&journal).map_err(|_| ErrorCode::Internal)?;
         if record(&pending, saved.as_ref())? != before {
-            return Err(ErrorCode::Busy);
+            return Err(ErrorCode::Busy.into());
         }
         let (prep, keys, managed) = collected?;
         let operation = Operation {
@@ -994,7 +1048,7 @@ fn dispatch(
     }
     let mut operation = previous.ok_or(ErrorCode::NotFound)?;
     if input["operation_id"] != operation.operation_id || operation.wire() != wire {
-        return Err(ErrorCode::NotFound);
+        return Err(ErrorCode::NotFound.into());
     }
     let update = match verb {
         "prepare" if operation.phase == Phase::Prepared => {
@@ -1004,16 +1058,16 @@ fn dispatch(
                 .into_iter()
                 .any(|field| input[field] != prep.value[field])
             {
-                return Err(ErrorCode::RuntimeConflict);
+                return Err(ErrorCode::RuntimeConflict.into());
             }
             return Ok(operation.prep);
         }
         "status" => false,
         "endpoint-proof" => {
-            return prove_address(lock, operation, input, request_id, &journal);
+            return Ok(prove_address(lock, operation, input, request_id, &journal)?);
         }
         "endpoint-published" => confirm_records(&mut operation, input)?,
-        "endpoint-confirm" => return confirm_address(lock, operation, input, &journal),
+        "endpoint-confirm" => return Ok(confirm_address(lock, operation, input, &journal)?),
         "cancel" => operation.cancel(),
         "stop" => operation.stop(&input["plan_sha256"])?,
         "resume" => operation.resume(&input["plan_sha256"])?,
@@ -1022,12 +1076,12 @@ fn dispatch(
             let digest = sha256(raw);
             if let Some(accepted) = &operation.plan_sha256 {
                 if *accepted != digest {
-                    return Err(ErrorCode::ApprovalReplayed);
+                    return Err(ErrorCode::ApprovalReplayed.into());
                 }
                 return Ok(operation.status());
             }
             if operation.phase != Phase::Prepared {
-                return Err(ErrorCode::Forbidden);
+                return Err(ErrorCode::Forbidden.into());
             }
             let prep = Preparation::from_response(wire, &operation.prep)?;
             let spki = assessment_spki()?;
@@ -1045,7 +1099,7 @@ fn dispatch(
                     .proofs
                     .signed(&verified["data"]["reachability_sha256"])
             }) {
-                return Err(ErrorCode::ApprovalInvalid);
+                return Err(ErrorCode::ApprovalInvalid.into());
             }
             super::prepare::verify_managed_credentials(
                 input,
@@ -1068,7 +1122,7 @@ fn dispatch(
             let digest = sha256(manifest);
             if let Some(previous) = &operation.removal_sha256 {
                 if *previous != digest {
-                    return Err(ErrorCode::ApprovalReplayed);
+                    return Err(ErrorCode::ApprovalReplayed.into());
                 }
                 return Ok(operation.status());
             }
@@ -1090,13 +1144,13 @@ fn dispatch(
             )?;
             // Clearing the filesystem needs its own approval, which this release does not offer.
             if approved["storage"] != "keep_xfs" {
-                return Err(ErrorCode::UnsupportedOp);
+                return Err(ErrorCode::UnsupportedOp.into());
             }
             operation.remove(Some(digest))?;
             executor::close_admission();
             true
         }
-        _ => return Err(ErrorCode::Forbidden),
+        _ => return Err(ErrorCode::Forbidden.into()),
     };
     if update {
         save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
@@ -1700,10 +1754,14 @@ pub(in crate::datacenter) async fn remove_locally(
                     "A virtual machine or sandbox files are left. The next try normally clears them. \
                      If this message stays, restart the server. Removal then continues by itself."
                 );
+            }
+            // The runtime may not start with such a folder. Then nobody can delete its sandbox.
+            if operation.step == Step::Drain && operation.error_code.is_some() {
                 for folder in executor::damaged_sandboxes() {
                     println!(
                         "This sandbox folder is damaged: {}\n\
-                         Restart the server, then move the folder to another disk or delete it.",
+                         Restart the server, then move the folder to another disk or delete it. \
+                         After that you can delete its sandbox.",
                         folder.display()
                     );
                 }

@@ -819,13 +819,7 @@ pub(super) async fn network(errors: &mut Errors) -> Value {
             "/usr/sbin/ip",
             &["-json", "-6", "route", "show", "table", "all"]
         ),
-        async {
-            if Path::new("/sys/module/nf_tables").exists() {
-                tool("/usr/sbin/nft", &["list", "tables"]).await
-            } else {
-                Ok((true, Vec::new()))
-            }
-        },
+        nft_tables(),
     );
     let addresses = command_json(addresses, errors).unwrap_or_default();
     let (interfaces, addresses_known, address_conflict) = network_interfaces(&addresses, errors);
@@ -1029,6 +1023,39 @@ fn overlaps_transit(address: Ipv4Addr, prefix: u8) -> bool {
     (u32::from(address) & mask) == (u32::from(Ipv4Addr::new(198, 18, 0, 0)) & mask)
 }
 
+/// The tables of a firewall. Tables that let everything pass are left out, because tools leave
+/// them behind when their last rule is deleted.
+async fn nft_tables() -> io::Result<(bool, Vec<u8>)> {
+    let nothing = Ok((true, Vec::new()));
+    if !Path::new("/sys/module/nf_tables").exists() {
+        return nothing;
+    }
+    let tables = tool("/usr/sbin/nft", &["list", "tables"]).await;
+    if !matches!(&tables, Ok((true, found)) if !found.is_empty()) {
+        return tables;
+    }
+    match tool("/usr/sbin/nft", &["--json", "list", "ruleset"]).await {
+        Ok((true, rules)) if passes_everything(&rules) => nothing,
+        _ => tables,
+    }
+}
+
+/// No rule, and no chain that drops what it does not know. Anything unclear is a firewall.
+fn passes_everything(rules: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(rules)
+        .ok()
+        .and_then(|rules| rules["nftables"].as_array().cloned())
+        .is_some_and(|items| {
+            !items.is_empty()
+                && items.iter().all(|item| match item["chain"].as_object() {
+                    Some(chain) => chain.get("policy").is_none_or(|policy| policy == "accept"),
+                    None => ["metainfo", "table", "set", "map", "counter"]
+                        .iter()
+                        .any(|known| item.get(known).is_some()),
+                })
+        })
+}
+
 fn firewall(nft: io::Result<(bool, Vec<u8>)>, errors: &mut Errors) -> Option<&'static str> {
     let legacy = match read("/proc/net/ip_tables_names", 4096) {
         Ok(value) => Some(!value.trim().is_empty()),
@@ -1090,6 +1117,43 @@ mod tests {
         assert_eq!(required_controllers("cpu memory io", None), None);
         assert_eq!(usable_memory(16384, 8192), 8192);
         assert_eq!(usable_memory(10, 20), 0);
+    }
+
+    #[test]
+    fn only_tables_that_pass_everything_are_no_firewall() {
+        let rules = |items: Value| json!({"nftables": items}).to_string();
+        let table = json!({"table": {"family": "ip", "name": "filter", "handle": 1}});
+        let chain = |policy: &str| {
+            json!({"chain": {"family": "ip", "table": "filter", "name": "OUTPUT", "handle": 1,
+                "type": "filter", "hook": "output", "prio": 0, "policy": policy}})
+        };
+        let own =
+            json!({"chain": {"family": "ip", "table": "filter", "name": "mine", "handle": 2}});
+        let rule =
+            json!({"rule": {"family": "ip", "table": "filter", "chain": "mine", "expr": []}});
+        let version = json!({"metainfo": {"json_schema_version": 1}});
+        for empty in [
+            json!([version, table]),
+            json!([version, table, chain("accept"), own]),
+        ] {
+            assert!(
+                passes_everything(rules(empty.clone()).as_bytes()),
+                "{empty}"
+            );
+        }
+        for firewall in [
+            json!([version, table, chain("drop")]),
+            json!([version, table, chain("accept"), own, rule]),
+            json!([version, table, {"flowtable": {}}]),
+            json!([]),
+        ] {
+            assert!(
+                !passes_everything(rules(firewall.clone()).as_bytes()),
+                "{firewall}"
+            );
+        }
+        assert!(!passes_everything(b"table ip filter"));
+        assert!(!passes_everything(b""));
     }
 
     #[test]

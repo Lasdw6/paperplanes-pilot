@@ -1,4 +1,6 @@
+use super::worker::Refusal;
 use crate::assessment::{self, LabelKey};
+use pilot_proto::ErrorCode;
 use ring::hmac;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -13,6 +15,11 @@ use std::{
 };
 use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
+/// Lets a later setup tell the owner where a filesystem came from.
+pub(super) const LABEL: &str = "paperplanes";
+/// The Console shows its own text for each of these.
+const DISK_USED_BEFORE: &str = "disk_used_before";
+const DISK_UNREADABLE: &str = "disk_unreadable";
 const PROBE_LIMIT: usize = 64 * 1024;
 const SAMPLE_BYTES: usize = 64 * 1024;
 const MIN_DISK_BYTES: u64 = 300 * 1024 * 1024;
@@ -74,6 +81,11 @@ impl Block {
     }
 
     fn candidate(&self) -> bool {
+        self.whole() && self.fstype.is_none()
+    }
+
+    /// A drive of the right kind without partitions or mounts. It can still hold a filesystem.
+    fn whole(&self) -> bool {
         (1..=64).contains(&self.kname.len())
             && self.kname.bytes().all(|byte| byte.is_ascii_alphanumeric())
             && self.kind == "disk"
@@ -81,7 +93,6 @@ impl Block {
             && self.ro == Some(false)
             && self.rm == Some(false)
             && self.children.is_empty()
-            && self.fstype.is_none()
             && self
                 .mountpoints
                 .as_ref()
@@ -109,9 +120,16 @@ async fn inventory() -> io::Result<Inventory> {
     serde_json::from_slice(&stdout).map_err(io::Error::other)
 }
 
-pub(super) async fn eligible(report: &Value, key: &LabelKey) -> io::Result<Vec<Value>> {
-    let inventory = inventory().await?;
+/// The disks that can be offered. Without one, the refusal says when a disk could not be read or
+/// was used by Paperplanes before.
+pub(super) async fn eligible(report: &Value, key: &LabelKey) -> Result<Vec<Value>, Refusal> {
+    let unreadable = |error: io::Error| {
+        tracing::warn!(%error, "no disk could be read");
+        Refusal::new(ErrorCode::ResultUnavailable, DISK_UNREADABLE)
+    };
+    let inventory = inventory().await.map_err(unreadable)?;
     let mut eligible = Vec::new();
+    let mut unread = None;
     for item in &inventory.blockdevices {
         if !item.candidate()
             || inventory
@@ -132,15 +150,89 @@ pub(super) async fn eligible(report: &Value, key: &LabelKey) -> io::Result<Vec<V
         let Some(reported) = reported else {
             continue;
         };
-        match inspect(item, &alias, &reported["model"], key, false).await {
-            Ok((evidence, _)) => eligible.push(evidence),
-            Err(error) => tracing::info!(disk = alias, %error, "disk not offered"),
+        let mut tries = 0;
+        loop {
+            match inspect(item, &alias, &reported["model"], key, false).await {
+                Ok((evidence, _)) => eligible.push(evidence),
+                Err(error) if error.kind() == ErrorKind::InvalidData => {
+                    tracing::info!(disk = alias, %error, "disk not offered");
+                }
+                // The server is busy, or something changed while it was read.
+                Err(error) if tries < 3 && error.kind() != ErrorKind::TimedOut => {
+                    tracing::info!(disk = alias, %error, "disk could not be read, trying again");
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(disk = alias, %error, "disk could not be read");
+                    unread = Some(error);
+                }
+            }
+            break;
+        }
+    }
+    if eligible.is_empty() {
+        if let Some(error) = unread {
+            return Err(unreadable(error));
+        }
+        let mut used = Vec::new();
+        for item in inventory.blockdevices.iter().filter(|item| item.whole()) {
+            used.extend(used_before(item).await.map_err(unreadable)?);
+        }
+        if !used.is_empty() {
+            let mut refusal = Refusal::new(ErrorCode::RuntimeConflict, DISK_USED_BEFORE);
+            // With several of them, one of the names could be taken for the only one.
+            refusal.filesystem_uuid = used.pop().filter(|_| used.is_empty());
+            return Err(refusal);
         }
     }
     if eligible.len() > 64 {
-        return Err(io::Error::other("too many eligible disks"));
+        tracing::warn!("too many eligible disks");
+        return Err(ErrorCode::ResultUnavailable.into());
     }
     Ok(eligible)
+}
+
+/// Why the check of this server found no usable disk, when that is known.
+pub(super) async fn explain(report: &Value, key: &LabelKey) -> Result<(), Refusal> {
+    let unread = report["errors"]
+        .as_array()
+        .is_some_and(|errors| errors.iter().any(|error| error["area"] == "disk"));
+    if unread {
+        return Err(Refusal::new(ErrorCode::ResultUnavailable, DISK_UNREADABLE));
+    }
+    eligible(report, key).await.map(drop)
+}
+
+/// The UUID of a filesystem that an earlier setup made on this disk. Nothing uses the disk now.
+async fn used_before(item: &Block) -> io::Result<Option<String>> {
+    if item.fstype.as_deref() != Some("xfs") {
+        return Ok(None);
+    }
+    let path = Path::new("/dev").join(&item.kname);
+    let meta = fs::symlink_metadata(&path)?;
+    let device = format!("{}:{}", libc::major(meta.rdev()), libc::minor(meta.rdev()));
+    if !meta.file_type().is_block_device() || mounted(&device)? || configured(&path, meta.rdev())? {
+        return Ok(None);
+    }
+    let path = path.to_str().ok_or(ErrorKind::InvalidData)?;
+    let (status, found) = probe("/usr/sbin/blkid", &["-p", "-o", "export", "--", path]).await?;
+    Ok((status == 0)
+        .then(|| made_by_setup(&String::from_utf8_lossy(&found)))
+        .flatten())
+}
+
+fn made_by_setup(found: &str) -> Option<String> {
+    let value = |name: &str| {
+        found
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix('='))
+    };
+    (value("TYPE") == Some("xfs") && value("LABEL") == Some(LABEL))
+        .then(|| uuid::Uuid::parse_str(value("UUID")?).ok())
+        .flatten()
+        .map(|uuid| uuid.to_string())
 }
 
 async fn inspect(
@@ -467,21 +559,8 @@ fn mounted(device: &str) -> io::Result<bool> {
         {
             continue;
         }
-        let pid = entry.path();
-        let namespace = match fs::read_link(pid.join("ns/mnt")) {
-            Ok(namespace) => namespace,
-            Err(error) if error.kind() == ErrorKind::NotFound && no_mount_namespace(&pid)? => {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        if checked.contains(&namespace) {
+        let Some((namespace, table)) = mounts(&entry.path(), &checked)? else {
             continue;
-        }
-        let table = match assessment::read(pid.join("mountinfo"), 1024 * 1024) {
-            Ok(table) => table,
-            Err(error) if error.kind() == ErrorKind::NotFound && !pid.try_exists()? => continue,
-            Err(error) => return Err(error),
         };
         if table
             .lines()
@@ -489,15 +568,42 @@ fn mounted(device: &str) -> io::Result<bool> {
         {
             return Ok(true);
         }
-        match fs::read_link(pid.join("ns/mnt")) {
-            Ok(current) if current == namespace => {
-                checked.insert(namespace);
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound && no_mount_namespace(&pid)? => {}
-            _ => return Err(ErrorKind::InvalidData.into()),
-        }
+        checked.insert(namespace);
     }
     Ok(false)
+}
+
+/// The mounts that a process sees and the namespace they belong to. Nothing for a process that has
+/// none or whose namespace is already checked.
+fn mounts(pid: &Path, checked: &HashSet<PathBuf>) -> io::Result<Option<(PathBuf, String)>> {
+    let look = || {
+        let namespace = fs::read_link(pid.join("ns/mnt"))?;
+        if checked.contains(&namespace) {
+            return Ok(None);
+        }
+        let table = assessment::read(pid.join("mountinfo"), 1024 * 1024)?;
+        if fs::read_link(pid.join("ns/mnt"))? != namespace {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(Some((namespace, table)))
+    };
+    let mut tries = 0;
+    loop {
+        let error: io::Error = match look() {
+            Ok(found) => return Ok(found),
+            Err(error) => error,
+        };
+        if no_mount_namespace(pid)? {
+            return Ok(None);
+        }
+        // A process that is ending loses its mounts a moment before it counts as ended.
+        tries += 1;
+        if tries == 20 {
+            tracing::info!(process = %pid.display(), %error, "cannot read the mounts of a process");
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn no_mount_namespace(pid: &Path) -> io::Result<bool> {
@@ -509,8 +615,10 @@ fn no_mount_namespace(pid: &Path) -> io::Result<bool> {
                     .strip_prefix("State:")
                     .is_some_and(|value| value.trim().starts_with('Z'))
         })),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(!pid.try_exists()?),
-        Err(error) => Err(error),
+        Err(error) => match pid.try_exists()? {
+            true => Err(error),
+            false => Ok(true),
+        },
     }
 }
 
@@ -587,6 +695,43 @@ async fn probe_within(limit: Duration, program: &str, args: &[&str]) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Processes start and end all the time while the disks are checked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_is_ending_does_not_fail_the_check() {
+        for _ in 0..1500 {
+            let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+            let pid = PathBuf::from(format!("/proc/{}", child.id()));
+            for _ in 0..40 {
+                mounts(&pid, &HashSet::new()).unwrap();
+            }
+            child.wait().unwrap();
+            assert!(mounts(&pid, &HashSet::new()).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn only_a_filesystem_that_setup_labelled_was_used_before() {
+        let uuid = "0b7ab7a4-6f0c-4f0e-9d0b-6f2b0a4c7d11";
+        let found = |label: &str, kind: &str| {
+            format!(
+                "DEVNAME=/dev/nvme0n1\nLABEL={label}\nUUID={uuid}\nBLOCK_SIZE=512\nTYPE={kind}\n"
+            )
+        };
+        assert_eq!(
+            made_by_setup(&found("paperplanes", "xfs")).as_deref(),
+            Some(uuid)
+        );
+        for other in [
+            found("data", "xfs"),
+            found("paperplanes", "ext4"),
+            found("paperplanes2", "xfs"),
+        ] {
+            assert_eq!(made_by_setup(&other), None);
+        }
+        assert_eq!(made_by_setup(&format!("UUID={uuid}\nTYPE=xfs\n")), None);
+    }
 
     #[test]
     fn partitions_are_found_among_plain_sysfs_files() {
