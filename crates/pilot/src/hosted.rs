@@ -45,6 +45,8 @@ use tokio::sync::Mutex as AsyncMutex;
 const AUTHORIZATION_CLOCK_SKEW: u64 = 5;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Only a data center server with a Paperplanes address offers this.
+const ENDPOINT_CAPABILITY: &str = "datacenter_endpoint_v1";
 const CAPABILITIES: &[&str] = &[
     pilot_link::TYPES_CAPABILITY,
     "hosted.lifecycle.v1",
@@ -298,6 +300,10 @@ impl Hosted {
         }
         if self.power_enabled() {
             capabilities.push(pilot_link::POWER_CAPABILITY);
+        }
+        #[cfg(unix)]
+        if self.datacenter && datacenter::managed_address() {
+            capabilities.push(ENDPOINT_CAPABILITY);
         }
         HostedHello {
             host_id: &self.enrollment.host_id,

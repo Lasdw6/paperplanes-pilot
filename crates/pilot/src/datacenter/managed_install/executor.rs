@@ -279,7 +279,7 @@ pub(super) async fn step(
             (Phase::Staging, next)
         }
         Step::PublishingDns => {
-            certificate::published(operation).await?;
+            certificate::published(operation, &plan["data"]).await?;
             (Phase::Staging, Step::IssuingCertificate)
         }
         Step::IssuingCertificate => {
@@ -990,6 +990,7 @@ pub(super) async fn renew_guard(operation: &Operation) -> Result<bool, Failure> 
 /// Serve a certificate the owner renewed. The old one stays in use while the new files are not valid.
 pub(super) async fn renew_certificate(operation: &Operation) -> Result<(), Failure> {
     if operation.wire() == Wire::V2 {
+        certificate::load(operation, !operation.cutover_done).await?;
         // The proxy renews by itself. This only looks at the result.
         return certificate::observe(operation).await.map(drop);
     }

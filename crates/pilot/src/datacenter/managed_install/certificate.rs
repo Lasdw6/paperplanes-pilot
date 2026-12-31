@@ -29,7 +29,7 @@ use std::{
     fs, io,
     net::IpAddr,
     path::Path,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use url::Url;
@@ -260,8 +260,7 @@ fn caa(account_url: &str) -> [String; 2] {
 }
 
 /// Wait until this server's own resolver sees exactly the approved records.
-pub(super) async fn published(operation: &Operation) -> Result<(), Failure> {
-    let data = &executor::plan(operation)?["data"];
+pub(super) async fn published(operation: &Operation, data: &Value) -> Result<(), Failure> {
     let hostname = field(data, "hostname")?;
     let approved = endpoint::addresses(&data["addresses"])
         .map_err(executor::refused("local_recovery_required"))?;
@@ -368,19 +367,32 @@ async fn unpack(operation: &Operation) -> Result<(), Failure> {
 fn config(operation: &Operation, probe: bool) -> Result<Value, Failure> {
     let plan = executor::plan(operation)?;
     let managed = managed(operation)?;
-    let data = &plan["data"];
-    let hostname = field(data, "hostname")?;
+    let hostname = field(&plan["data"], "hostname")?;
     let key = managed
         .keys
         .as_ref()
         .ok_or_else(|| denied("local_recovery_required", "missing ACME account key"))?;
-    let addresses = endpoint::addresses(&data["addresses"])
-        .map_err(executor::refused("local_recovery_required"))?;
-    // Caddy only opens a family the owner approved.
-    let listen = match addresses.as_slice() {
-        [IpAddr::V4(_)] => "tcp4/:443",
-        [IpAddr::V6(_)] => "tcp6/:443",
-        _ => ":443",
+    // Caddy only opens a family that is in use, or that a change is being checked on.
+    let mut addresses = Vec::new();
+    let change = managed.change.as_ref().filter(|change| change.open());
+    for data in [
+        operation.endpoint().map(|current| current.data),
+        change.map(|change| change.data.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        addresses.extend(
+            endpoint::addresses(&data["addresses"])
+                .map_err(executor::refused("local_recovery_required"))?,
+        );
+    }
+    let listen = if addresses.iter().all(IpAddr::is_ipv4) {
+        "tcp4/:443"
+    } else if addresses.iter().all(IpAddr::is_ipv6) {
+        "tcp6/:443"
+    } else {
+        ":443"
     };
     let host = json!([hostname]);
     let mut routes = vec![json!({
@@ -431,7 +443,7 @@ fn config(operation: &Operation, probe: bool) -> Result<Value, Failure> {
                     "key_type": "p256",
                     "issuers": [{
                         "module": "acme",
-                        "ca": data["ca_directory"],
+                        "ca": plan["data"]["ca_directory"],
                         // Caddy only looks this account up. It never makes another one.
                         "account_key": key.account_pem,
                         "trusted_roots_pem_files":
@@ -477,6 +489,23 @@ pub(super) async fn retire_probe(operation: &Operation) -> Result<(), Failure> {
     systemctl(&["reload", UNIT]).await
 }
 
+/// Give the running proxy the settings that belong to the saved state. Loading the same ones
+/// again changes nothing, so a restart of this worker only repeats it once.
+pub(super) async fn load(operation: &Operation, probe: bool) -> Result<(), Failure> {
+    static LOADED: Mutex<Option<String>> = Mutex::new(None);
+    let config = config(operation, probe)?.to_string();
+    let digest = Some(super::sha256(&config));
+    if LOADED.lock().is_ok_and(|loaded| *loaded == digest) {
+        return Ok(());
+    }
+    executor::put(&staged("caddy.json"), config.as_bytes()).map_err(fail("https_unreachable"))?;
+    systemctl(&["reload", UNIT]).await?;
+    if let Ok(mut loaded) = LOADED.lock() {
+        *loaded = digest;
+    }
+    Ok(())
+}
+
 /// Put the proxy in place. Every part can run again after a power cut.
 async fn install(operation: &Operation) -> Result<(), Failure> {
     let failed = "local_recovery_required";
@@ -499,7 +528,7 @@ async fn systemctl(args: &[&str]) -> Result<(), Failure> {
 
 /// Order the certificate. Nothing runs on this server yet, so the proxy may be restarted.
 pub(super) async fn issue(operation: &Operation) -> Result<(), Failure> {
-    let plan = executor::plan(operation)?;
+    let data = &executor::plan(operation)?["data"];
     // The address check and the proxy need the same port. No new check starts in this step.
     endpoint::close().await;
     install(operation).await?;
@@ -507,7 +536,7 @@ pub(super) async fn issue(operation: &Operation) -> Result<(), Failure> {
     systemctl(&["restart", UNIT]).await?;
     let started = Instant::now();
     let failure = loop {
-        if served(plan, managed(operation)?)
+        if served(data, managed(operation)?)
             .await
             .is_ok_and(|found| found.trusted)
         {
@@ -579,9 +608,9 @@ pub(super) struct Found {
 }
 
 /// Look at port 443 like a visitor and check the certificate against the roots of the CA.
-pub(super) async fn served(plan: &Value, managed: &Managed) -> io::Result<Found> {
-    let hostname = plan["data"]["hostname"].as_str().ok_or_else(invalid)?;
-    let addresses = endpoint::addresses(&plan["data"]["addresses"]).map_err(|_| invalid())?;
+pub(super) async fn served(data: &Value, managed: &Managed) -> io::Result<Found> {
+    let hostname = data["hostname"].as_str().ok_or_else(invalid)?;
+    let addresses = endpoint::addresses(&data["addresses"]).map_err(|_| invalid())?;
     let mut found = None;
     for address in addresses {
         let next = endpoint::look(hostname, address.is_ipv4()).await?;
@@ -622,7 +651,18 @@ fn trusts(roots: &str, hostname: &str, chain: &[CertificateDer<'_>]) -> io::Resu
 
 /// The certificate in use, checked right now. A problem is reported, and nothing restarts.
 pub(super) async fn check(operation: &Operation) -> Result<Found, Failure> {
-    let found = served(executor::plan(operation)?, managed(operation)?)
+    trusted(&in_use(operation)?, managed(operation)?).await
+}
+
+fn in_use(operation: &Operation) -> Result<Value, Failure> {
+    operation
+        .endpoint()
+        .map(|current| current.data)
+        .ok_or_else(|| denied("local_recovery_required", "missing plan"))
+}
+
+pub(super) async fn trusted(data: &Value, managed: &Managed) -> Result<Found, Failure> {
+    let found = served(data, managed)
         .await
         .map_err(fail("https_unreachable"))?;
     if !found.trusted {
@@ -645,7 +685,7 @@ pub(super) async fn check_started(operation: &Operation) -> Result<Found, Failur
 /// Check the certificate and save what the Console may show about it.
 pub(super) async fn observe(operation: &Operation) -> Result<Found, Failure> {
     let managed = managed(operation)?;
-    let found = served(executor::plan(operation)?, managed)
+    let found = served(&in_use(operation)?, managed)
         .await
         .map_err(fail("https_unreachable"))?;
     let renewal_error = if renewal_is_late(found.not_after_ms, unix_ms()) {
@@ -694,7 +734,7 @@ pub(super) async fn confirmed(operation: &Operation) -> Result<bool, Failure> {
     let found = observe(operation)
         .await
         .map_err(|failure| waits(failure.code, &failure.detail, RECHECK_MS))?;
-    let Some(confirmed) = &managed(operation)?.confirmed else {
+    let Some(confirmed) = &managed(operation)?.proofs.confirmed else {
         return Ok(false);
     };
     if confirmed.spki == found.spki {
@@ -705,11 +745,12 @@ pub(super) async fn confirmed(operation: &Operation) -> Result<bool, Failure> {
     update(|saved| {
         if let Some(managed) = &mut saved.managed
             && managed
+                .proofs
                 .confirmed
                 .as_ref()
                 .is_some_and(|saved| saved.proof_sha256 == old)
         {
-            managed.confirmed = None;
+            managed.proofs.confirmed = None;
         }
     })
     .map_err(fail("local_recovery_required"))?;

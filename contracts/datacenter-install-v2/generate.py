@@ -227,6 +227,7 @@ def schemas():
     out["endpoint-prep"] = closed({
         "schema": {"const": "paperplanes.datacenter-endpoint-prep.v1"}, **base, **selection,
         "ca_directory": nullable(CA), "acme_account_spki_sha256": nullable(SHA), "served_spki_sha256": SHA})
+    out["endpoint-prepare-result"] = closed({"prep_bytes": {**B64, "maxLength": 5462}})
     out["endpoint-change"] = closed({
         "schema": {"const": "paperplanes.datacenter-endpoint-change.v1"}, **base,
         "purpose": {"enum": ["address_change", "own_to_managed", "managed_to_own"]},
@@ -386,6 +387,7 @@ def fixtures():
     out["endpoint-prep"] = compact({"schema": "paperplanes.datacenter-endpoint-prep.v1", **base, **selection,
                                     "ca_directory": STAGING, "acme_account_spki_sha256": account_spki,
                                     "served_spki_sha256": sha("fixture serving key")})
+    out["endpoint-prepare-result"] = compact({"prep_bytes": b64(out["endpoint-prep"])})
     proof("change", "b8f0c7d4-7f0a-45a1-8a41-5b9e2d6c3e14", host_id=plan["host_id"], pilot_id=plan["managed_pilot_id"],
           operation_id=change_id, revision=2, plan_sha256=sha(out["endpoint-prep"]), session_nonce=session,
           addresses=NEXT_ADDRESSES, served_spki_sha256=sha("fixture serving key"),

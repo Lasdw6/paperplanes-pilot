@@ -18,6 +18,7 @@ macro_rules! wire_v2 {
 }
 
 mod certificate;
+mod change;
 mod disk;
 mod endpoint;
 mod executor;
@@ -103,6 +104,11 @@ static SCHEMAS: LazyLock<BTreeMap<(Wire, &'static str), Validator>> = LazyLock::
             "endpoint-confirm-claims",
             wire_v2!("endpoint-confirm-claims.schema.json"),
         ),
+        ("endpoint-prepare", wire_v2!("endpoint-prepare.schema.json")),
+        ("endpoint-prep", wire_v2!("endpoint-prep.schema.json")),
+        ("endpoint-apply", wire_v2!("endpoint-apply.schema.json")),
+        ("endpoint-change", wire_v2!("endpoint-change.schema.json")),
+        ("endpoint-status", wire_v2!("endpoint-status.schema.json")),
         ("install-plan", wire_v2!("install-plan.schema.json")),
         (
             "activation-evidence",
@@ -125,6 +131,16 @@ static SCHEMAS: LazyLock<BTreeMap<(Wire, &'static str), Validator>> = LazyLock::
         (
             "endpoint-proof-result",
             wire_v2!("endpoint-proof-result.schema.json"),
+        ),
+        #[cfg(test)]
+        (
+            "endpoint-prepare-result",
+            wire_v2!("endpoint-prepare-result.schema.json"),
+        ),
+        #[cfg(test)]
+        (
+            "endpoint-status-result",
+            wire_v2!("endpoint-status-result.schema.json"),
         ),
         #[cfg(test)]
         (
@@ -637,15 +653,17 @@ fn check_endpoint(data: &Value) -> Result<(), ErrorCode> {
     Ok(())
 }
 
-pub(super) fn verify_remove(
-    wire: Wire,
+fn verify_remove(
     input: &Value,
     accepted: &Value,
     accepted_sha256: &str,
     footprint_sha256: &str,
+    endpoint: Option<&change::Endpoint>,
     pin: &Pin,
     now: u64,
 ) -> Result<Value, ErrorCode> {
+    // Only the second version has an address to name.
+    let wire = endpoint.map_or(Wire::V1, |_| Wire::V2);
     let raw = text(&input["manifest"])?;
     let plan = document_in(wire, "remove-manifest", raw.as_bytes(), REMOVE_BYTES)?;
     freshness(&plan, now)?;
@@ -666,10 +684,11 @@ pub(super) fn verify_remove(
         || plan["install_pin_sha256"] != pin.digest
         || plan["footprint_sha256"] != footprint_sha256
         || plan["filesystem_uuid"] != accepted["disk"]["filesystem_uuid"]
-        || (wire == Wire::V2
-            && (plan["endpoint_revision"] != 1
-                || plan["endpoint_sha256"] != accepted_sha256
-                || plan["hostname"] != accepted["data"]["hostname"]))
+        || endpoint.is_some_and(|current| {
+            plan["endpoint_revision"] != current.revision
+                || plan["endpoint_sha256"] != current.sha256
+                || plan["hostname"] != current.data["hostname"]
+        })
     {
         return Err(ErrorCode::ApprovalInvalid);
     }
@@ -769,14 +788,14 @@ mod tests {
         let manifest: Value = serde_json::from_str(wire!("fixtures/remove-manifest.json")).unwrap();
         let digest = sha256(wire!("fixtures/install-plan.json"));
         let footprint = text(&manifest["footprint_sha256"]).unwrap();
-        assert!(verify_remove(Wire::V1, &remove, &verified, &digest, footprint, &pin, now).is_ok());
+        assert!(verify_remove(&remove, &verified, &digest, footprint, None, &pin, now).is_ok());
         assert!(
             verify_remove(
-                Wire::V1,
                 &remove,
                 &verified,
                 &digest,
                 &"a".repeat(64),
+                None,
                 &pin,
                 now
             )
@@ -826,13 +845,27 @@ mod tests {
         let manifest = read(wire_v2!("fixtures/remove-manifest.json"));
         let digest = sha256(wire_v2!("fixtures/install-plan.json"));
         let footprint = text(&manifest["footprint_sha256"]).unwrap();
-        let removes = |accepted: &Value, digest: &str| {
-            verify_remove(Wire::V2, &remove, accepted, digest, footprint, &pin, now).is_ok()
+        let removes = |change: &dyn Fn(&mut change::Endpoint)| {
+            let mut current = change::Endpoint::first(&verified, &digest);
+            change(&mut current);
+            verify_remove(
+                &remove,
+                &verified,
+                &digest,
+                footprint,
+                Some(&current),
+                &pin,
+                now,
+            )
+            .is_ok()
         };
-        assert!(removes(&verified, &digest));
-        let mut other = verified.clone();
-        other["data"]["hostname"] = json!("p-other.example.test");
-        assert!(!removes(&other, &digest));
+        assert!(removes(&|_| {}));
+        // It has to name the address in use, also after a change.
+        assert!(!removes(&|current| current.revision = 2));
+        assert!(!removes(&|current| current.sha256 = "a".repeat(64)));
+        assert!(!removes(
+            &|current| current.data["hostname"] = json!("p-other.example.test")
+        ));
         // The approved values have to be the prepared ones.
         for field in [
             "hostname",

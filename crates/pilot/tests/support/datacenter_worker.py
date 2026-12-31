@@ -470,7 +470,7 @@ def prepared_address():
         operation_id=prep["operation_id"], phase="prepared", step="prepare", plan=None, plan_sha256=None,
         prep=response | {"prep_bytes": b64(raw)}, activation=None, cutover_done=False, local_removal=False,
         keys={"management_pem": "key", "authority_der": b64(authority)},
-        managed={"keys": {"proof_pem": proof.decode(), "account_pem": account.decode()}, "nonces": [], "signed": []},
+        managed={"keys": {"proof_pem": proof.decode(), "account_pem": account.decode()}, "nonces": [], "proofs": {"signed": []}},
     )
     write("/tmp/authority.pem", openssl("pkey", "-inform", "DER", "-pubout", data=authority).decode())
     return prep, hashlib.sha256(raw).hexdigest()
@@ -535,7 +535,7 @@ def case_an_address_is_proven_on_port_443_only():
             raise AssertionError(f"served {other}")
         assert run.ask(v2(request)) == {"Err": "approval_replayed"}
         saved = journal()["managed"]
-        assert saved["signed"] == [hashlib.sha256(answer["body"].encode()).hexdigest()], saved
+        assert saved["proofs"]["signed"] == [hashlib.sha256(answer["body"].encode()).hexdigest()], saved
     # The port closes with the worker, and a used nonce stays used.
     with worker() as run:
         assert run.ask(v2(request)) == {"Err": "approval_replayed"}
@@ -556,7 +556,7 @@ def case_a_used_port_is_left_alone():
         other.listen()
         assert run.ask(v2(proof_request(prep))) == {"Err": "runtime_conflict"}
         assert listening() == [443], listening()
-        assert journal()["phase"] == "prepared" and journal()["managed"]["signed"] == []
+        assert journal()["phase"] == "prepared" and journal()["managed"]["proofs"]["signed"] == []
 
 
 def case_addresses_come_from_the_servers_own_interfaces():

@@ -3,7 +3,11 @@
 //! The listener exists only for a direct check of TCP 443. It knows one name, serves one
 //! throwaway key, has no application behind it and closes by itself.
 
-use super::{certificate::Certificate, sha256, text};
+use super::{
+    certificate::Certificate,
+    change::{Change, Endpoint},
+    sha256, text,
+};
 use crate::{assessment, datacenter::invalid};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pilot_proto::{ErrorCode, unix_ms};
@@ -54,8 +58,6 @@ pub(super) struct Managed {
     pub(super) keys: Option<Keys>,
     /// Every nonce until it expires. One works once, also after a restart.
     nonces: Vec<(String, u64)>,
-    /// Digests of the proofs signed for this preparation. The plan has to name one of them.
-    signed: Vec<String>,
     /// The roots that certificates of the approved CA lead to.
     pub(super) ca_root_pem: String,
     pub(super) account_url: Option<String>,
@@ -63,6 +65,22 @@ pub(super) struct Managed {
     /// A step that waits for something outside this server runs again at this time.
     pub(super) retry_at_ms: Option<u64>,
     pub(super) certificate: Option<Certificate>,
+    /// The checks behind the address in use.
+    pub(super) proofs: Proofs,
+    /// The address in use. Nothing here means the one in the approved plan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) current: Option<Endpoint>,
+    /// The last requested change of the address, whatever became of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) change: Option<Change>,
+}
+
+/// What this server signed about one address, and which of it the Console confirmed.
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(super) struct Proofs {
+    /// Digests of the proofs signed for the preparation. The approval has to name one of them.
+    signed: Vec<String>,
     /// Proofs of the real certificate. The Console confirms one of them.
     issued: Vec<Issued>,
     pub(super) confirmed: Option<Issued>,
@@ -123,12 +141,34 @@ impl Managed {
         self.nonces.push((nonce.to_owned(), expires));
         Ok(())
     }
+}
 
-    fn remember(&mut self, body: &str) {
+impl Proofs {
+    /// The address in use only needs the check that was confirmed.
+    pub(super) fn settled(&self) -> Self {
+        Self {
+            confirmed: self.confirmed.clone(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn remember(&mut self, body: &str) {
         if self.signed.len() >= REMEMBERED {
             self.signed.remove(0);
         }
         self.signed.push(sha256(body));
+    }
+
+    fn issue(&mut self, body: &str, spki: String, request_id: &str) {
+        if self.issued.len() >= REMEMBERED {
+            self.issued.remove(0);
+        }
+        self.issued.push(Issued {
+            proof_sha256: sha256(body),
+            spki,
+            request_id: request_id.to_owned(),
+            at_ms: unix_ms(),
+        });
     }
 
     /// Whether the plan names a check of the address that this server signed.
@@ -539,22 +579,30 @@ async fn look_at(name: &str, at: SocketAddr) -> io::Result<Served> {
     })
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Stage {
     Prepared,
     Accepted,
     Issued,
+    Active,
 }
 
 /// Everything a proof says that does not come from the request itself.
 pub(super) struct Subject<'a> {
     pub(super) stage: Stage,
+    /// Whether this is about a saved change and not about the address in use.
+    pub(super) change: bool,
+    pub(super) revision: u64,
     pub(super) account_id: &'a Value,
     pub(super) host_id: &'a Value,
     pub(super) pilot_id: &'a Value,
     pub(super) digest: String,
-    pub(super) prep: &'a Value,
+    /// The name and addresses.
+    pub(super) data: &'a Value,
+    pub(super) session_nonce: &'a Value,
+    /// The key of the temporary listener. Without it, the proxy already has the port.
+    pub(super) proof_spki: Option<&'a Value>,
     pub(super) authority_der: &'a str,
 }
 
@@ -568,29 +616,30 @@ pub(super) async fn prove(
 ) -> Result<Value, ErrorCode> {
     let nonce = text(&input["nonce"])?;
     let expires = super::number(&input["expires_at_ms"])?;
-    if input["revision"] != 1 {
+    if input["revision"] != subject.revision {
         return Err(ErrorCode::NotFound);
     }
     let certificate = managed.certificate.as_ref().map(|found| found.not_after_ms);
     managed.spend(nonce, expires, unix_ms())?;
-    let hostname = text(&subject.prep["hostname"])?;
-    let addresses = addresses(&subject.prep["addresses"])?;
+    let hostname = text(&subject.data["hostname"])?;
+    let addresses = addresses(&subject.data["addresses"])?;
     let conflict = |error: io::Error| {
         tracing::warn!(%error, "port 443 cannot be used for the address check");
         ErrorCode::RuntimeConflict
     };
-    if subject.stage != Stage::Issued {
+    if subject.proof_spki.is_some() {
         let key = &managed.keys.as_ref().ok_or(ErrorCode::Forbidden)?.proof_pem;
         open(hostname, key, &addresses).await.map_err(conflict)?;
     }
     let mut spki = None;
     for address in &addresses {
         let served = look(hostname, address.is_ipv4()).await.map_err(conflict)?;
-        let expected = if subject.stage == Stage::Issued {
-            Some(served.not_after_ms) == certificate
-                && spki.as_ref().is_none_or(|first| *first == served.spki)
-        } else {
-            subject.prep["tls_proof_spki_sha256"] == served.spki
+        let expected = match subject.proof_spki {
+            Some(key) => *key == served.spki,
+            None => {
+                Some(served.not_after_ms) == certificate
+                    && spki.as_ref().is_none_or(|first| *first == served.spki)
+            }
         };
         if !expected {
             return Err(conflict(io::Error::other("another program answered")));
@@ -605,11 +654,11 @@ pub(super) async fn prove(
         "operation_id": input["operation_id"],
         "revision": input["revision"],
         "plan_sha256": subject.digest,
-        "session_nonce": null,
+        "session_nonce": subject.session_nonce,
         "nonce": nonce,
         "expires_at_ms": expires,
         "hostname": hostname,
-        "addresses": subject.prep["addresses"],
+        "addresses": subject.data["addresses"],
         "served_spki_sha256": spki,
         "cert_not_after_ms": certificate,
         "acme_account_url": managed.account_url,
@@ -618,20 +667,14 @@ pub(super) async fn prove(
     super::schema_in(super::Wire::V2, "endpoint-proof-body", &body)?;
     let body = body.to_string();
     let answer = signed(subject.authority_der, &body, request_id, unix_ms() / 1000)?;
+    let proofs = match &mut managed.change {
+        Some(change) if subject.change => &mut change.proofs,
+        _ => &mut managed.proofs,
+    };
     match subject.stage {
-        Stage::Prepared => managed.remember(&body),
-        Stage::Accepted => {}
-        Stage::Issued => {
-            if managed.issued.len() >= REMEMBERED {
-                managed.issued.remove(0);
-            }
-            managed.issued.push(Issued {
-                proof_sha256: sha256(&body),
-                spki,
-                request_id: request_id.to_owned(),
-                at_ms: unix_ms(),
-            });
-        }
+        Stage::Prepared => proofs.remember(&body),
+        Stage::Accepted | Stage::Active => {}
+        Stage::Issued => proofs.issue(&body, spki, request_id),
     }
     Ok(answer)
 }
@@ -773,7 +816,7 @@ mod tests {
     fn one_outside_check_is_accepted_once() {
         let mut managed = Managed::default();
         for number in 1..=2 {
-            managed.issued.push(Issued {
+            managed.proofs.issued.push(Issued {
                 proof_sha256: format!("proof {number}"),
                 spki: "key".into(),
                 request_id: format!("request {number}"),
@@ -792,18 +835,24 @@ mod tests {
             (claims(1, 1), Some("new"), 1000, ErrorCode::RuntimeConflict),
             (claims(1, 1), None, 1000, ErrorCode::RuntimeConflict),
         ] {
-            assert_eq!(managed.confirm(&claims, served, now), Err(code));
-            assert!(managed.confirmed.is_none());
+            assert_eq!(managed.proofs.confirm(&claims, served, now), Err(code));
+            assert!(managed.proofs.confirmed.is_none());
         }
-        assert_eq!(managed.confirm(&claims(2, 2), Some("key"), 1000), Ok(true));
+        assert_eq!(
+            managed.proofs.confirm(&claims(2, 2), Some("key"), 1000),
+            Ok(true)
+        );
         let mut restarted: Managed = serde_json::from_value(json!(managed)).unwrap();
         // The same answer may arrive late and again, and another proof never replaces it.
-        assert_eq!(restarted.confirm(&claims(2, 2), None, late), Ok(false));
         assert_eq!(
-            restarted.confirm(&claims(1, 1), Some("key"), 1000),
+            restarted.proofs.confirm(&claims(2, 2), None, late),
+            Ok(false)
+        );
+        assert_eq!(
+            restarted.proofs.confirm(&claims(1, 1), Some("key"), 1000),
             Err(ErrorCode::ApprovalReplayed)
         );
-        assert_eq!(restarted.confirmed.unwrap().proof_sha256, "proof 2");
+        assert_eq!(restarted.proofs.confirmed.unwrap().proof_sha256, "proof 2");
     }
 
     #[test]
