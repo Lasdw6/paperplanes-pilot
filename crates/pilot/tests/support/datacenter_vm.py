@@ -343,7 +343,11 @@ class Server:
             subprocess.run([*self.ssh(), f"install -D -m {mode} /dev/stdin {target}"], stdin=data, check=True, timeout=300)
 
     def journal(self):
-        done = self.run(f"cat {JOURNAL}", check=False, limit=15)
+        # A server that is busy with its disk can be slow to answer. One without power never does.
+        for _ in range(6):
+            done = self.run(f"cat {JOURNAL}", check=False, limit=15)
+            if done.returncode != 255 or self.process.poll() is not None:
+                break
         return json.loads(done.stdout) if done.returncode == 0 and done.stdout else None
 
     def ask(self, request):
