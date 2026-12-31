@@ -822,6 +822,58 @@ class GateTests(unittest.TestCase):
                 self.assertFalse(pending.exists())
                 self.assertFalse(request.exists())
 
+    def test_new_check_reads_aws_and_reports_a_resource_recreated_after_removal(self):
+        from test_provisioner import CleanupAws
+
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+            fixture = CleanupAws()
+            config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40,
+                      "host_id": "fixture-host", "stack_arn": fixture.arn, "deployment": {
+                          "account_id": fixture.account, "region": fixture.region, "name": fixture.name,
+                          "vpc_cidr": fixture.cidr, "state": {"bucket": fixture.bucket, "key": fixture.state_key},
+                          "endpoint": {"mode": "public", "hostname": fixture.hostname, "public_zone_id": "ZFIXTURE"},
+                      }}
+            gate = Gate(config, base, verify_paths=False)
+            operation_id, check_id = str(uuid.uuid4()), str(uuid.uuid4())
+            frame = {"type": "fleet.operation.request", "account_id": config["account_id"], "pilot_id": config["pilot_id"],
+                     "operation_id": operation_id, "revision_sha256": "b" * 64}
+            operation = gate.private / operation_id
+            operation.mkdir()
+            receipt = operation / "receipt.json"
+            write(receipt, {"instance_id": None})
+            write(operation / "original-teardown.json", encoded({
+                "operation_id": operation_id, "revision_sha256": frame["revision_sha256"], "action": "teardown",
+                "receipt_sha256": digest(receipt.read_bytes()),
+            }))
+            gate.emit(frame, "empty", inventory_verified=True)
+            gate = Gate(config, base, verify_paths=False)
+            gate.environment = Mock(return_value={"AWS_PROFILE": "teardown"})
+            gate.runtime = Mock(return_value="{}")
+            gate.hook = Mock()
+
+            interface = "eni-0123456789abcdef0"
+            fixture.network[("describe-network-interfaces", f"Name=vpc-id,Values={fixture.management_vpc}")] = [
+                {"NetworkInterfaceId": interface},
+            ]
+            request = gate.inbox / f"{operation_id}.reconcile-{check_id}.json"
+            write(request, {**frame, "command": {"kind": "reconcile", "check_id": check_id, "durable_result": True}})
+
+            def cli(*argv, **_options):
+                return encoded(fixture("test", fixture.region, *argv[7:]))
+
+            with patch("fleet_gate.run", side_effect=cli):
+                gate.process_inbox(request)
+            self.assertIn("describe-network-interfaces", fixture.actions())
+            self.assertTrue(request.exists())
+            self.assertFalse((gate.results / f"{check_id}.json").exists())
+            finding = read(operation / "verify-empty-retry.json")
+            self.assertEqual(finding["check"], check_id)
+            self.assertIn(interface, finding["detail"])
+            gate.hook.assert_not_called()
+
     def test_unsnapshotted_empty_result_is_rechecked_on_restart_and_before_replay(self):
         for boundary in ("restart", "unreadable snapshot", "inbox replay"):
             with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as scratch:

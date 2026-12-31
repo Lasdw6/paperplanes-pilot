@@ -1871,7 +1871,24 @@ class Gate:
             def call(*args):
                 command = self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", region,
                                               "--output", "json", *args)
-                response = json.loads(run(*command, env=scoped, timeout=45, stderr=subprocess.PIPE))
+                deadline = time.monotonic() + 45
+                for attempt in range(2):
+                    try:
+                        output = run(*command, env=scoped, timeout=min(20, max(0, deadline - time.monotonic())),
+                                     stderr=subprocess.PIPE)
+                        break
+                    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+                        if attempt or error.stdout or (args[:2] == ("s3api", "get-object") and Path(args[-1]).exists()):
+                            raise
+                        if isinstance(error, subprocess.TimeoutExpired):
+                            if error.stderr:
+                                raise
+                        elif not re.fullmatch(
+                            r'(?:aws: \[ERROR\]: )?(?:Could not connect to the endpoint URL|(?:Connect|Read) timeout on endpoint URL)'
+                            r': "http://127\.0\.0\.1:[0-9]+(?:/[^"\r\n]*)?"', (error.stderr or "").strip(),
+                        ):
+                            raise
+                response = json.loads(output)
                 if not isinstance(response, dict):
                     raise ValueError("AWS returned an invalid inventory response.")
                 return response
