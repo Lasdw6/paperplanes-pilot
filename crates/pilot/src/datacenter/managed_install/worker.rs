@@ -328,6 +328,13 @@ pub(super) fn current() -> io::Result<Option<Operation>> {
     read_operation(Path::new(JOURNAL))
 }
 
+/// Whether the saved record still says that this install is finished. The caller holds the lock.
+pub(super) fn still_ready(operation: &Operation) -> io::Result<bool> {
+    Ok(read_operation(Path::new(JOURNAL))?.is_some_and(|saved| {
+        saved.operation_id == operation.operation_id && saved.phase == Phase::Ready
+    }))
+}
+
 /// Change the saved operation under the install lock. A change the Console can
 /// see always gets a new sequence number, and nothing else does.
 pub(super) fn update(change: impl FnOnce(&mut Operation)) -> io::Result<()> {
@@ -453,6 +460,17 @@ async fn drive() {
     }
 }
 
+/// Everything a finished step wrote reaches the disk before the journal says that it is finished.
+/// A power cut would otherwise leave a saved step with empty files, and nothing repeats that step.
+/// A failed or interrupted step needs no flush. It runs again from its start, and replaces or
+/// refuses what the earlier attempt left.
+async fn flush(finished: bool) -> io::Result<()> {
+    if finished {
+        tokio::task::spawn_blocking(rustix::fs::sync).await?;
+    }
+    Ok(())
+}
+
 /// Returns true when the next step can start right away.
 async fn advance(check: bool) -> io::Result<bool> {
     let Some(operation) = current()? else {
@@ -473,6 +491,7 @@ async fn advance(check: bool) -> io::Result<bool> {
         | Phase::Verifying => {
             let pending = install::load_pending()?.ok_or_else(invalid)?;
             let result = executor::step(&operation, &pending).await;
+            flush(result.is_ok()).await?;
             if let Err(failure) = &result {
                 executor::log(failure, &json!(operation.step));
             }
@@ -506,6 +525,7 @@ async fn advance(check: bool) -> io::Result<bool> {
         Phase::LocalComplete | Phase::Ready if check => watch(&operation).await?,
         Phase::Removing if check => {
             let result = executor::removal_step(&operation).await;
+            flush(result.is_ok()).await?;
             if let Err(failure) = &result {
                 executor::log(failure, &json!(operation.step));
             }
@@ -667,7 +687,7 @@ async fn receive(stream: &mut UnixStream) -> Result<Value, ErrorCode> {
 fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
     use super::{Context, Pin, Preparation, sha256, verify_install, verify_remove};
 
-    let _lock = install::lock().map_err(|_| ErrorCode::Internal)?;
+    let lock = install::lock().map_err(|_| ErrorCode::Internal)?;
     let pending = install::load_pending()
         .map_err(|_| ErrorCode::Internal)?
         .ok_or(ErrorCode::Forbidden)?;
@@ -696,19 +716,32 @@ fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
     {
         // The record of a removal has to outlive the Pilot it still has to delete.
         if previous
+            .as_ref()
             .is_some_and(|existing| existing.phase == Phase::Removed && !existing.pilot_removed)
         {
             return Err(ErrorCode::Busy);
         }
         let spki = assessment_spki()?;
-        let (prep, keys) = tokio::runtime::Handle::current().block_on(async {
+        let before = record(&pending, previous.as_ref())?;
+        drop(lock);
+        let collected = install::wait(async {
             timeout(
                 Duration::from_secs(85),
                 super::prepare::collect(input, &pending, enrollment, &spki),
             )
             .await
             .map_err(|_| ErrorCode::DeadlineExceeded)?
-        })?;
+        });
+        let _lock = install::lock().map_err(|_| ErrorCode::Internal)?;
+        // Another command may have changed this server while the checks ran.
+        let pending = install::load_pending()
+            .map_err(|_| ErrorCode::Internal)?
+            .ok_or(ErrorCode::Forbidden)?;
+        let saved = read_operation(&journal).map_err(|_| ErrorCode::Internal)?;
+        if record(&pending, saved.as_ref())? != before {
+            return Err(ErrorCode::Busy);
+        }
+        let (prep, keys) = collected?;
         let operation = Operation {
             operation_id: input["operation_id"]
                 .as_str()
@@ -828,6 +861,14 @@ fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
     Ok(operation.status())
 }
 
+/// Everything saved about this server, to notice a change by another command.
+fn record(
+    pending: &crate::datacenter::Pending,
+    operation: Option<&Operation>,
+) -> Result<Vec<u8>, ErrorCode> {
+    serde_json::to_vec(&(pending, operation)).map_err(|_| ErrorCode::Internal)
+}
+
 /// Preparation can fail before anything is saved, and the owner can still cancel it.
 /// Returns that cancelled operation and whether it may take the place of the saved record.
 /// The record of a removal stays, because it still guards the disconnect.
@@ -848,7 +889,7 @@ fn cancel_unsaved(id: &str, saved: Option<&Operation>) -> Option<(Operation, boo
 
 /// Requests from the hosted Pilot on this server. The socket admits only its group.
 fn managed_request(input: &Value) -> Result<Value, ErrorCode> {
-    let _lock = install::lock().map_err(|_| ErrorCode::Internal)?;
+    let lock = install::lock().map_err(|_| ErrorCode::Internal)?;
     let journal = Path::new(JOURNAL);
     let mut operation = read_operation(journal)
         .map_err(|_| ErrorCode::Internal)?
@@ -882,12 +923,11 @@ fn managed_request(input: &Value) -> Result<Value, ErrorCode> {
             operation.activate(&claims, &input["session_epoch"], &input["session_nonce"])?;
             // Record activation before anything opens.
             save_operation(journal, &operation).map_err(|_| ErrorCode::Internal)?;
-            tokio::runtime::Handle::current()
-                .block_on(executor::open_admission(&operation))
-                .map_err(|failure| {
-                    executor::log(&failure, &json!("activate"));
-                    ErrorCode::RuntimeUnavailable
-                })?;
+            drop(lock);
+            install::wait(executor::open_admission(&operation)).map_err(|failure| {
+                executor::log(&failure, &json!("activate"));
+                ErrorCode::RuntimeUnavailable
+            })?;
             Ok(operation.status())
         }
         Some("receipt") => {
