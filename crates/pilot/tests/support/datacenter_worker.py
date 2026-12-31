@@ -1178,11 +1178,18 @@ def case_nobody_waits_for_the_lock_while_an_activation_is_checked():
 def case_nobody_waits_for_the_lock_while_a_server_is_prepared():
     assessment()
     request = json.loads((FIXTURES / "prepare.json").read_text())
-    catalog = json.dumps({
-        "pilot": {}, "runtime": {}, "profiles_sha256": "", "profiles_off_sha256": "", "profiles_bytes": "",
-        "profiles_off_bytes": "", "guard_sha256": "", "proxy_sha256": "", "runtime_reserve_bytes": "1"})
-    request["catalog_sha256"] = hashlib.sha256(catalog.encode()).hexdigest()
-    write(f"/etc/paperplanes/datacenter-install-catalogs/{request['catalog_sha256']}.json", catalog)
+
+    def catalog(tag):
+        body = json.dumps({
+            "pilot": {"tag": tag}, "runtime": {}, "profiles_sha256": "", "profiles_off_sha256": "", "profiles_bytes": "",
+            "profiles_off_bytes": "", "guard_sha256": "", "proxy_sha256": "", "runtime_reserve_bytes": "1"})
+        digest = hashlib.sha256(body.encode()).hexdigest()
+        write(f"/etc/paperplanes/datacenter-install-catalogs/{digest}.json", body)
+        return digest
+
+    version = subprocess.run(["/usr/local/bin/pilot", "--version"], check=True, capture_output=True, text=True).stdout.split()[-1]
+    other = request | {"catalog_sha256": catalog("v0.1.0-alpha.1")}
+    request["catalog_sha256"] = catalog(f"v{version}")
     key = openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256")
     write("/var/lib/pilot-assess/client.key", key.decode(), 0o600)
     # The check of this server is slow to answer.
@@ -1190,6 +1197,8 @@ def case_nobody_waits_for_the_lock_while_a_server_is_prepared():
         collector.bind("/run/pilot-assess-trigger.sock")
         collector.listen(1)
         collector.settimeout(30)
+        # A catalog of another Pilot release is refused before anything is checked.
+        assert run.ask(other) == {"Err": "runtime_unavailable"}
         for changed, expected in ((False, "result_unavailable"), (True, "busy")):
             answer = pool.submit(run.ask, request)
             connection = collector.accept()[0]

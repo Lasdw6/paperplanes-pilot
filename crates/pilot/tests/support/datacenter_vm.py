@@ -533,8 +533,9 @@ class Install:
         on = wire.compact([agent | {"egress": {"mode": "internet", "allowlist": []}}])
         off = wire.compact([agent | {"egress": {"mode": "deny_by_default", "allowlist": []}}])
         digest = lambda path: wire.sha(Path(path).read_bytes())
+        version = subprocess.run([self.pilot, "--version"], check=True, capture_output=True, text=True).stdout.split()[-1]
         body = {
-            "pilot": {"tag": "v0.1.0-alpha.14", "archive_sha256": digest(options.pilot)},
+            "pilot": {"tag": f"v{version}", "archive_sha256": digest(options.pilot)},
             "runtime": {"tag": options.tag, "installer_sha256": digest(runtime / "install/install.sh"),
                         "checksums_sha256": digest(release / "SHA256SUMS"), "source_archive_sha256": digest(archive)},
             "profiles_sha256": wire.sha(on), "profiles_off_sha256": wire.sha(off),
