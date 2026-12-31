@@ -76,4 +76,8 @@ cases! {
     addresses_come_from_the_servers_own_interfaces
     acme_a_certificate_and_a_confirmed_check_come_before_the_disk
     acme_a_refused_order_waits_and_tries_again
+    an_activation_and_the_regular_check_never_wait_for_each_other
+    nobody_waits_for_the_lock_while_an_activation_is_checked
+    nobody_waits_for_the_lock_while_a_server_is_prepared
+    a_restart_finishes_a_saved_activation
 }

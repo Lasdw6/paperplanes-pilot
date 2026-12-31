@@ -132,6 +132,28 @@ impl Managed {
         Ok(())
     }
 
+    /// Remember a signed proof, if a later step has to name it.
+    pub(super) fn record(&mut self, stage: Stage, answer: &Value) -> Result<(), ErrorCode> {
+        let body = text(&answer["body"])?;
+        match stage {
+            Stage::Prepared => self.remember(body),
+            Stage::Accepted => {}
+            Stage::Issued => {
+                let served: Value = serde_json::from_str(body).map_err(|_| ErrorCode::Internal)?;
+                if self.issued.len() >= REMEMBERED {
+                    self.issued.remove(0);
+                }
+                self.issued.push(Issued {
+                    proof_sha256: sha256(body),
+                    spki: text(&served["served_spki_sha256"])?.to_owned(),
+                    request_id: text(&answer["request_id"])?.to_owned(),
+                    at_ms: unix_ms(),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn remember(&mut self, body: &str) {
         if self.signed.len() >= REMEMBERED {
             self.signed.remove(0);
@@ -567,9 +589,9 @@ pub(super) struct Subject<'a> {
 }
 
 /// Look at what port 443 serves, and sign that for one fresh nonce. The port is opened for
-/// this until the proxy with the real certificate has it.
+/// this until the proxy with the real certificate has it. The caller remembers the proof.
 pub(super) async fn prove(
-    managed: &mut Managed,
+    managed: &Managed,
     input: &Value,
     request_id: &str,
     subject: &Subject<'_>,
@@ -625,21 +647,6 @@ pub(super) async fn prove(
     super::schema_in(super::Wire::V2, "endpoint-proof-body", &body)?;
     let body = body.to_string();
     let answer = signed(subject.authority_der, &body, request_id, unix_ms() / 1000)?;
-    match subject.stage {
-        Stage::Prepared => managed.remember(&body),
-        Stage::Accepted => {}
-        Stage::Issued => {
-            if managed.issued.len() >= REMEMBERED {
-                managed.issued.remove(0);
-            }
-            managed.issued.push(Issued {
-                proof_sha256: sha256(&body),
-                spki,
-                request_id: request_id.to_owned(),
-                at_ms: unix_ms(),
-            });
-        }
-    }
     Ok(answer)
 }
 
