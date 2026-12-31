@@ -170,7 +170,15 @@ def assessment():
     }), 0o600)
 
 
+def disk_works():
+    folder = Path("/var/lib/paperplanes-sandboxes")
+    folder.mkdir(parents=True)
+    stand_in("findmnt", f"#!/bin/bash\necho 'xfs {DISK} /'\n")
+    return folder
+
+
 def case_a_refused_drain_deletes_nothing():
+    disk_works()
     for status, count, code in ((3, 2, "workloads_active"), (3, 0, "cleanup_unconfirmed"),
                                 (1, 0, "cleanup_unconfirmed"), (4, 0, "disk_mount_failed")):
         write("/var/exit-drain", str(status))
@@ -327,10 +335,14 @@ def case_a_lost_disk_is_left_alone():
         finally:
             command.kill()
         assert "remove-runtime" not in CALLS.read_text(), CALLS.read_text()
+    # The records of sandboxes on a lost disk are no reason to ask for their deletion.
+    write("/var/exit-drain", "3")
+    operation()
+    with worker() as run:
+        saved = run.until(lambda saved: saved["error_code"])
+    assert saved["error_code"] == "disk_mount_failed", saved
     # A disk that works keeps the normal checks, whatever the owner says.
-    folder = Path("/var/lib/paperplanes-sandboxes")
-    folder.mkdir(parents=True)
-    stand_in("findmnt", f"#!/bin/bash\necho 'xfs {DISK} /'\n")
+    folder = disk_works()
     refused = subprocess.run([*remove, "--disk-lost"], capture_output=True, text=True)
     assert refused.returncode and "The sandbox disk works" in refused.stderr, refused
     assert "disk_lost" not in journal() and not list(folder.iterdir())

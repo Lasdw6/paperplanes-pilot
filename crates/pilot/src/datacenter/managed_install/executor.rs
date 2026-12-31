@@ -1529,7 +1529,10 @@ pub(super) async fn removal_step(operation: &Operation) -> Result<(Phase, Step),
                     update(|saved| saved.active_sandboxes = Some(count))
                         .map_err(fail(unconfirmed))?;
                     // Without a record it is a leftover, which the restarted runtime clears itself.
-                    let code = if count > 0 {
+                    let code = if count > 0 && disk_is_lost(operation).await.unwrap_or(false) {
+                        // Nobody can delete a sandbox whose disk is gone.
+                        "disk_mount_failed"
+                    } else if count > 0 {
                         "workloads_active"
                     } else {
                         unconfirmed
