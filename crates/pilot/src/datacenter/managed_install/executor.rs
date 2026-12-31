@@ -1446,6 +1446,9 @@ pub(super) fn disk_is_missing(operation: &Operation) -> bool {
     uuid.is_some_and(|uuid| connected(uuid).is_ok_and(|connected| !connected))
 }
 
+/// A busy disk can need a minute for one flush. That is slow, not lost.
+const DISK_ANSWERS: Duration = Duration::from_secs(300);
+
 /// Whether the approved disk is missing, cannot be mounted, or fails to save a file.
 pub(super) async fn disk_is_lost(operation: &Operation) -> io::Result<bool> {
     let uuid = operation
@@ -1458,14 +1461,14 @@ pub(super) async fn disk_is_lost(operation: &Operation) -> io::Result<bool> {
             return Ok(true);
         }
         let start = ["start", UNITS[0]];
-        let _ = run("/usr/bin/systemctl", &start, Duration::from_secs(120)).await;
+        let _ = run("/usr/bin/systemctl", &start, DISK_ANSWERS).await;
         if !disk::mounted_as_approved(uuid).await? {
             return Ok(true);
         }
     }
     let save = r#"file="$(mktemp -p "$1" .check.XXXXXX)" && sync "$file" && rm -f "$file""#;
     let args = ["-c", save, "check", SANDBOXES];
-    Ok(run("/usr/bin/bash", &args, Duration::from_secs(30))
+    Ok(run("/usr/bin/bash", &args, DISK_ANSWERS)
         .await
         .is_err())
 }

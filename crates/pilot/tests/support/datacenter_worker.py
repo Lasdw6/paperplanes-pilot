@@ -370,7 +370,7 @@ def case_a_damaged_sandbox_folder_is_named():
             run.until(lambda _: f"damaged: {jails}/bad" in Path("/var/shown").read_text())
         finally:
             command.kill()
-    assert "good" not in Path("/var/shown").read_text()
+    assert f"{jails}/good" not in Path("/var/shown").read_text()
 
 
 def case_setup_saves_the_digest_of_its_settings():
