@@ -1039,7 +1039,7 @@ async fn configure_https(operation: &Operation, plan: &Value) -> Result<(), Fail
         Wire::V1 => prepare::verify_certificate(hostname)
             .await
             .map_err(refused("tls_invalid"))?,
-        Wire::V2 => certificate::check(operation).await.map(drop)?,
+        Wire::V2 => certificate::check_started(operation).await.map(drop)?,
     }
     host(&["start"]).await.map_err(fail("https_unreachable"))?;
     let prep = Preparation::from_response(operation.wire(), &operation.prep)

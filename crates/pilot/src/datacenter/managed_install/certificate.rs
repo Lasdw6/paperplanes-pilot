@@ -53,6 +53,8 @@ const ISSUE_RETRY_MS: u64 = 15 * 60 * 1000;
 const RATE_LIMIT_RETRY_MS: u64 = 60 * 60 * 1000;
 pub(super) const LONGEST_WAIT_MS: u64 = RATE_LIMIT_RETRY_MS;
 const NEARLY_EXPIRED_MS: u64 = 4 * 60 * 1000;
+/// How long the proxy may take to answer after a restart.
+const START: Duration = Duration::from_secs(30);
 const RECHECK_MS: u64 = 5_000;
 
 /// The proxy starts before the sandbox disk and the runtime, so it depends on neither.
@@ -627,6 +629,17 @@ pub(super) async fn check(operation: &Operation) -> Result<Found, Failure> {
         return Err(denied("tls_invalid", "expired or not from the approved CA"));
     }
     Ok(found)
+}
+
+/// The same check for a setup step. After a restart it can run before the proxy is up.
+pub(super) async fn check_started(operation: &Operation) -> Result<Found, Failure> {
+    let started = Instant::now();
+    loop {
+        match check(operation).await {
+            Err(_) if started.elapsed() < START => tokio::time::sleep(Duration::from_secs(1)).await,
+            found => return found,
+        }
+    }
 }
 
 /// Check the certificate and save what the Console may show about it.
