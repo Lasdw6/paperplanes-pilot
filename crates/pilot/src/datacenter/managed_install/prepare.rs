@@ -351,8 +351,18 @@ fn read_catalog(digest: &str) -> Result<Catalog, ErrorCode> {
     if sha256(&raw) != digest {
         return Err(ErrorCode::ApprovalInvalid);
     }
+    parse_catalog(&raw)
+}
+
+fn parse_catalog(raw: &str) -> Result<Catalog, ErrorCode> {
     let value = strict_json(raw.as_bytes()).ok_or(ErrorCode::InvalidParams)?;
-    serde_json::from_value(value).map_err(|_| ErrorCode::InvalidParams)
+    let catalog: Catalog = serde_json::from_value(value).map_err(|_| ErrorCode::InvalidParams)?;
+    // A catalog belongs to one Pilot release. For any other Pilot there is none.
+    if catalog.pilot["tag"] != concat!("v", env!("CARGO_PKG_VERSION")) {
+        tracing::warn!(tag = %catalog.pilot["tag"], "the install catalog is for another Pilot release");
+        return Err(ErrorCode::RuntimeUnavailable);
+    }
+    Ok(catalog)
 }
 
 /// Whether a release catalog on this server offers a Paperplanes address. None does yet.
@@ -899,6 +909,31 @@ mod tests {
         let mut unread = report;
         unread["errors"] = json!([{"area": "disk"}]);
         assert!(only_disks_refused(&unread));
+    }
+
+    #[test]
+    fn a_catalog_works_only_with_its_own_pilot() {
+        let catalog = |pilot: Value| {
+            let raw = json!({
+                "pilot": pilot, "runtime": {}, "profiles_sha256": "", "profiles_off_sha256": "",
+                "profiles_bytes": "", "profiles_off_bytes": "", "runtime_reserve_bytes": "0",
+                "guard_sha256": "", "proxy_sha256": "",
+            });
+            parse_catalog(&raw.to_string()).map(|_| ())
+        };
+        let own = env!("CARGO_PKG_VERSION");
+        assert_eq!(catalog(json!({"tag": format!("v{own}")})), Ok(()));
+        for other in [
+            json!({"tag": own}),
+            json!({"tag": format!("v{own}0")}),
+            json!({"tag": "v0.1.0-alpha.14"}),
+            json!({"tag": null}),
+            json!({}),
+            json!("text"),
+        ] {
+            let refused = Err(ErrorCode::RuntimeUnavailable);
+            assert_eq!(catalog(other.clone()), refused, "{other}");
+        }
     }
 
     #[test]
