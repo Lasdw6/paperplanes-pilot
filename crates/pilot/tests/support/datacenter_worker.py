@@ -332,6 +332,16 @@ def case_the_owner_can_end_the_wait_for_a_receipt():
                 assert answer.result() in ({"Ok": {"accepted": True}}, {"Err": "not_found"}), answer.result()
             time.sleep(4)
         assert not CONFIG.exists() and not JOURNAL.exists(), list(CONFIG.glob("*"))
+    # Before that, the answer depends on whether waiting helps. No worker runs here.
+    STAGE.mkdir(exist_ok=True)
+    STAGE.chmod(0o700)
+    assessment()
+    for state, answer in (({"phase": "removing", "step": "drain"}, "Wait a minute and try again."),
+                          ({"phase": "removing", "step": "drain", "error_code": "workloads_active"}, "Finish the approved"),
+                          ({"phase": "ready", "removed_at_ms": None}, "Finish the approved")):
+        operation(**done | state)
+        ended = subprocess.run(disconnect, check=False, capture_output=True, text=True)
+        assert ended.returncode and answer in ended.stderr and JOURNAL.exists(), (state, ended)
 
 
 def case_a_receipt_starts_its_own_wait():

@@ -495,6 +495,14 @@ pub(in crate::datacenter) fn end_receipt_wait() -> io::Result<Vec<String>> {
     Ok(kept)
 }
 
+/// Whether a removal goes on by itself. One that stopped needs the owner.
+pub(in crate::datacenter) fn cleaning() -> io::Result<bool> {
+    Ok(
+        current()?
+            .is_some_and(|saved| saved.phase == Phase::Removing && saved.error_code.is_none()),
+    )
+}
+
 /// Whether nothing is left of an install and the Console confirmed that it knows.
 pub(in crate::datacenter) fn finished() -> io::Result<bool> {
     Ok(current()?.is_some_and(|saved| {

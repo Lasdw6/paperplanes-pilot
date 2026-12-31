@@ -839,9 +839,11 @@ pub(super) fn remove_managed() -> Result<(), Error> {
         }
     }
     if !super::managed_install::can_unpair()? {
-        return Err(Error::Message(
-            "Finish the approved data center cleanup before disconnecting this Pilot.",
-        ));
+        return Err(Error::Message(if super::managed_install::cleaning()? {
+            "Cleanup is still running. Wait a minute and try again."
+        } else {
+            "Finish the approved data center cleanup before disconnecting this Pilot."
+        }));
     }
     for (name, contents) in WORKER_UNITS {
         let path = unit(name);
