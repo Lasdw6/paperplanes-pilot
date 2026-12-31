@@ -447,20 +447,15 @@ class Gate:
         self.remember_verified_apply(progress)
         if prior and prior["operation_id"] != frame["operation_id"] and (self.private / prior["operation_id"]).is_dir():
             write(self.private / prior["operation_id"] / "superseded.json", frame["operation_id"])
+        self.save_progress(progress)
         if pending and phase == "empty":
-            self.publish_empty_result(pending, progress)
-        else:
-            self.save_progress(progress)
+            # Preserve per-check proof even when a later check advances progress.
+            write(pending.with_suffix(".snapshot"), progress, mode=0o640, group=self.group)
+            write(pending, progress, mode=0o640, group=self.group)
         if phase in {"prepared", "applying", "verifying", "verified", "quarantined", "recovery_required"}:
             milestone = "failed" if phase in {"quarantined", "recovery_required"} else phase
             self.onboarding_time(frame, milestone)
         print(encoded({"operation_id": progress["operation_id"], "phase": phase, "time_ms": int(time.time() * 1000)}), flush=True)
-
-    def publish_empty_result(self, pending, progress):
-        self.save_progress(progress)
-        # Preserve per-check proof even when a later check advances progress.
-        write(pending.with_suffix(".snapshot"), progress, mode=0o640, group=self.group)
-        write(pending, progress, mode=0o640, group=self.group)
 
     def environment(self, phase):
         role = self.config["authority"][phase]
@@ -501,7 +496,7 @@ class Gate:
             raise ValueError("apply credentials did not use the approved manifest session")
         return bound
 
-    def guarded_env(self, env, *, inventory=False):
+    def guarded_env(self, env, *, inventory=None):
         if not self.config.get("aws_transport"):
             if self.config.get("aws_guard"):
                 from aws_guard import GuardDenied
@@ -510,7 +505,7 @@ class Gate:
             return nullcontext(env)
         from aws_transport import guarded_environment
 
-        return guarded_environment(self.config, self.private, env, self.aws_caller(), inventory_reads=inventory)
+        return guarded_environment(self.config, self.private, env, self.aws_caller(), inventory=inventory)
 
     def aws_caller(self):
         return self.caller or (self.current["operation_id"] if self.current else "controller")
@@ -1704,15 +1699,24 @@ class Gate:
         return False
 
     def verify_teardown_inventory(self, env, receipt, *, for_removal=True):
+        from aws_transport import InventoryRequests
+
         deployment = self.config["deployment"]
         stack_arn = self.config["stack_arn"]
         account, region, name = (deployment[key] for key in ("account_id", "region", "name"))
         endpoint, state = deployment["endpoint"], deployment["state"]
-        with self.guarded_env(env, inventory=True) as scoped:
+        requests = InventoryRequests() if self.config.get("aws_transport") else None
+        with self.guarded_env(env, inventory=requests) as scoped:
             def call(*args, cancel=None):
+                if cancel is not None and cancel.is_set():
+                    raise InterruptedError("AWS inventory read interrupted.")
                 command = self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", region,
                                               "--output", "json", *args)
-                response = json.loads(run(*command, env=scoped, timeout=25, stderr=subprocess.PIPE))
+                deadline = time.monotonic() + 25
+                client = requests.cli(scoped, deadline) if requests is not None else nullcontext(scoped)
+                with client as cli_env:
+                    response = json.loads(run(*command, env=cli_env, timeout=max(0, deadline - time.monotonic()),
+                                              stderr=subprocess.PIPE))
                 if not isinstance(response, dict):
                     raise ValueError("AWS returned an invalid inventory response.")
                 return response
@@ -1783,6 +1787,7 @@ class Gate:
                 recorded.update((kind, identifier) for kind, ids in recovery["attachments"].items() for identifier in ids)
             prefix = state["key"].rsplit("/", 1)[0] + "/"
             incomplete = None
+            # S3 version snapshots bracket both the version downloads and the live inventory.
             try:
                 versions = backend_versions(call, state["bucket"], account, prefix=prefix)
                 read_versions = partial(inventory_reads, call, max_workers=3)
@@ -2145,13 +2150,6 @@ class Gate:
                         if result["phase"] != "empty" or self.empty_result_snapshotted(pending, result):
                             return True
                         pending.unlink(missing_ok=True)
-                    elif self.saved_removal_matches(prior, operation):
-                        # The matching empty progress is durable and came from a
-                        # completed teardown. Launch and AWS cleanup still check live inventory.
-                        self.publish_empty_result(pending, {
-                            **prior, "sequence": prior["sequence"] + 1, "check_id": check,
-                        })
-                        return True
                 if not durable_result and done.exists():
                     return True
                 if prior["phase"] == "empty":
@@ -2197,17 +2195,6 @@ class Gate:
                 self.emit(frame, "quarantined" if self.current and self.current["phase"] == "applying" else "recovery_required",
                           reason=error.code if isinstance(error, HostOperationsSetupError) else None)
         return True
-
-    def saved_removal_matches(self, progress, operation):
-        if (progress["phase"] != "empty" or not (operation / "original-teardown.json").is_file()
-                or any((operation / name).exists() for name in ("verify-empty-retry.json", "teardown-complete-retry.json"))):
-            return False
-        try:
-            original = self.approved_teardown(operation)
-            return original is not None and original["action"] == "teardown" and all(
-                original[key] == progress[key] for key in ("operation_id", "revision_sha256"))
-        except INVENTORY_ERRORS:
-            return False
 
     def validate_acknowledgment(self, path, frame):
         if (not isinstance(frame, dict) or not isinstance(frame.get("check_id"), str)

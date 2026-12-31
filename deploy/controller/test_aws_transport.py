@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 from copy import deepcopy
 from http.client import HTTPConnection
@@ -13,12 +14,15 @@ from threading import Event, Thread
 import time
 import unittest
 from unittest.mock import Mock, patch
-from urllib.parse import parse_qs, urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 from uuid import UUID
 from xml.etree import ElementTree
 
-from aws_guard import AuditExpired, AwsGuard
-from aws_transport import DeadlineConnection, GuardDenied, GuardedTransport, deadline_addresses, http_exchange, metadata_request, request_deadline
+from aws_guard import AuditExpired, AwsGuard, remaining_request_time
+from aws_transport import (
+    DeadlineConnection, GuardDenied, GuardedTransport, InventoryRequests, deadline_addresses, guarded_environment,
+    http_exchange, metadata_request, request_deadline,
+)
 from fleet_gate import read, write
 
 
@@ -78,6 +82,73 @@ class GuardedTransportTests(unittest.TestCase):
                 self.assertEqual([item.args[-1] for item in self.transport.guard.finish.call_args_list],
                                  {"retry": ["transport_error", "error"], "exhausted": ["transport_error"] * 2,
                                   "denied": ["error"], "unexpected": ["response"]}[label])
+
+    def test_paginated_cli_shares_its_deadline_and_broker_joins_the_expired_page(self):
+        self.transport.inventory_reads = True
+        self.transport.config["authority"] = {"apply": {"profile": "apply"}}
+        requests = InventoryRequests()
+        page_started, finish_page, pass_closing = Event(), Event(), Event()
+        deadlines, outcomes = [], []
+        finish = self.transport.guard.finish
+
+        def audit_result(event, request_id, outcome):
+            finish(event, request_id, outcome)
+            outcomes.append(outcome)
+
+        def aws_page(_service, _region, _credentials, _method, _target, _headers, body):
+            deadlines.append(request_deadline.get())
+            if parse_qs(body.decode()).get("NextToken") == ["page-2"]:
+                page_started.set()
+                if not finish_page.wait(5):
+                    raise AssertionError("The test did not release the last page.")
+                remaining_request_time()
+            return 200, {}, b"<DescribeInstancesResponse><nextToken>page-2</nextToken></DescribeInstancesResponse>"
+
+        self.upstream.side_effect = aws_page
+        self.transport.guard.finish = audit_result
+
+        def read_page(endpoint, key, **parameters):
+            address = urlsplit(endpoint)
+            connection = HTTPConnection(address.hostname, address.port, timeout=5)
+            try:
+                connection.request("POST", "/", urlencode({"Action": "DescribeInstances", **parameters}), {
+                    "Authorization": f"AWS4-HMAC-SHA256 Credential={key}/fixture",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                })
+                with connection.getresponse() as response:
+                    return response.status, response.read()
+            finally:
+                connection.close()
+
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            def run_pass():
+                with guarded_environment(self.transport.config, self.private, {"AWS_PROFILE": "apply"},
+                                         "test-console-id", transport=self.transport, inventory=requests) as scoped:
+                    deadline = time.monotonic() + 1.25
+                    with requests.cli(scoped, deadline) as cli_env:
+                        credentials = Path(cli_env["AWS_SHARED_CREDENTIALS_FILE"]).read_text().splitlines()
+                        key = credentials[1].partition(" = ")[2]
+                        endpoint = cli_env["AWS_ENDPOINT_URL_EC2"]
+                        status, body = read_page(endpoint, key)
+                        self.assertEqual(status, 200)
+                        next_page = ElementTree.fromstring(body).findtext("nextToken")
+                        last_page = workers.submit(read_page, endpoint, key, NextToken=next_page)
+                        self.assertTrue(page_started.wait(3))
+                    pass_closing.set()
+                return deadline, list(outcomes), last_page.result(timeout=3)[0]
+
+            passed = workers.submit(run_pass)
+            try:
+                self.assertTrue(pass_closing.wait(3))
+                # The client has gone away. The last page still owns its original deadline.
+                time.sleep(max(0, deadlines[-1] - time.monotonic()) + 0.02)
+                self.assertFalse(passed.done(), "the broker left an inventory handler behind")
+            finally:
+                finish_page.set()
+            deadline, when_closed, status = passed.result(timeout=4)
+        self.assertEqual(deadlines, [deadline, deadline])
+        self.assertEqual(when_closed, ["response", "transport_error"])
+        self.assertEqual(status, 502)
 
     def test_pinned_gateway_and_inline_policy_provider_calls(self):
         from render_provisioner import role_policies, template, transport_operations

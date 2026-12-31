@@ -32,7 +32,10 @@ from xml.etree import ElementTree
 from fleet_diagnostics import Handler, candidate_for, checks, elastic_ip_inventory, network_checks, network_quota, network_request, state_backend, supported
 from aws_guard import GuardDenied
 from aws_transport import request_deadline
-from cleanup_inventory import CONTROLLER_STACK_TAG, RemainingResources, assert_inventory_empty, inspect_backend, live_inventory
+from cleanup_inventory import (
+    CONTROLLER_STACK_TAG, RemainingResources, assert_inventory_empty, inspect_backend,
+    inventory_reads as schedule_inventory_reads, live_inventory,
+)
 from delete_provisioner import (
     JOURNAL_SCHEMA_VERSION, cleanup, console_teardown, console_teardown_status, inventory_reads, journal_digest,
     main as delete_provisioner,
@@ -2263,6 +2266,41 @@ class ProvisionerTests(unittest.TestCase):
                 self.assertEqual(old.count(dns), 3)
                 self.assertEqual(new.count(dns), 1)
 
+    def test_parallel_inventory_checks_both_instance_scopes_before_looking_for_untagged_interfaces(self):
+        fixture = CleanupAws()
+        interface = "eni-0123456789abcdef0"
+        scopes = {f"Name=vpc-id,Values={fixture.management_vpc}",
+                  f"Name=subnet-id,Values={fixture.management_subnet}"}
+        created = Event()
+        early_scans = Event()
+        observed = []
+
+        def aws(service, action, *args, cancel=None):
+            scope = args[-1] if args else None
+            if action == "describe-instances" and scope in scopes:
+                response = fixture("test", fixture.region, service, action, *args)
+                if scope.startswith("Name=subnet-id"):
+                    # Simulate an untagged ENI appearing before the last instance read has returned.
+                    early_scans.wait(0.4)
+                    created.set()
+                observed.append(("instances finished", scope))
+                return response
+            if action == "describe-network-interfaces" and scope in scopes:
+                observed.append(("interfaces started", scope))
+                if created.is_set():
+                    return {"NetworkInterfaces": [{"NetworkInterfaceId": interface}]}
+                if sum(step == "interfaces started" for step, _ in observed) == 2:
+                    early_scans.set()
+            return fixture("test", fixture.region, service, action, *args)
+
+        with schedule_inventory_reads(aws, max_workers=3, share=False) as (read, defer):
+            with self.assertRaises(RemainingResources) as failure:
+                assert_inventory_empty(read, fixture.name, fixture.hostname, fixture.cidr, fixture.resources,
+                                       set(), None, stack_arn=fixture.arn, before_stack_removal=True, defer=defer)
+        self.assertEqual(failure.exception.remaining, [interface])
+        self.assertEqual({step for label, step in observed[:2] if label == "instances finished"}, scopes)
+        self.assertEqual({step for label, step in observed[2:] if label == "interfaces started"}, scopes)
+
     def test_parallel_inventory_failure_waits_for_slow_read_and_keeps_deterministic_evidence(self):
         errors = []
         for slow_action in ("get-resources", "list-certificates"):
@@ -3565,6 +3603,7 @@ except KeyboardInterrupt:
                         return live_inventory(*args, **kwargs)
 
                     with (patch("fleet_gate.run", side_effect=cli),
+                          patch("aws_transport.InventoryRequests.cli", return_value=nullcontext(env)),
                           patch("fleet_gate.time.time", return_value=100) as clock,
                           patch("cleanup_inventory.live_inventory", side_effect=observed_inventory) as inventory):
                         if attempt == "initial":
