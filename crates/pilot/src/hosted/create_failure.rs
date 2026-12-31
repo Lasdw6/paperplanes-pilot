@@ -6,11 +6,15 @@ use serde_json::{Value, json};
 /// Released runtimes save `deadline_exceeded`, which is not in the contract.
 /// The create has failed either way, so an unknown reason becomes the general
 /// `creation_failed`. Everything else in the reply must still be valid.
-pub(super) fn generalize(result: &mut Value) {
+///
+/// With `placement`, a placement that another snapshot stopped keeps its reason.
+/// The Console needs the snapshot's ID to place the sandbox again.
+pub(super) fn generalize(result: &mut Value, placement: bool) {
     if result["state"] != "failed"
         || !result["reason"].is_string()
         || valid("CreateOutcome", result)
         || valid("RestoreDiskSizeMismatchOutcome", result)
+        || (placement && valid("PlacementSnapshotFailure", result))
     {
         return;
     }
@@ -50,8 +54,46 @@ mod tests {
     }
 
     fn generalized(mut result: Value) -> Value {
-        generalize(&mut result);
+        generalize(&mut result, false);
         result
+    }
+
+    #[test]
+    fn a_snapshot_reason_is_kept_only_for_placement_and_only_in_its_exact_form() {
+        const ID: &str = "0192f0c1-2b3c-7d4e-8f50-a1b2c3d4e5f6";
+        let placed = |reason: &str| {
+            let mut result = failed(reason);
+            generalize(&mut result, true);
+            result
+        };
+        for kind in ["newer_snapshot", "unreadable_snapshot"] {
+            let reason = format!("{kind}:{ID}");
+            assert_eq!(placed(&reason), failed(&reason));
+            assert_eq!(generalized(failed(&reason)), failed("creation_failed"));
+            for wrong in [
+                kind.to_owned(),
+                format!("{kind}:"),
+                format!("{kind}:note.txt"),
+                format!("{kind}:{}", ID.to_uppercase()),
+                format!("{kind}:{}", ID.replace('-', "")),
+                format!("{kind}: {ID}"),
+                format!("{kind}:{ID}0"),
+                format!("{kind}:{ID}\n"),
+                format!("{kind}:{ID}:{ID}"),
+                format!(" {kind}:{ID}"),
+                format!("other_snapshot:{ID}"),
+            ] {
+                assert_eq!(placed(&wrong), failed("creation_failed"), "{wrong:?}");
+            }
+        }
+        assert_eq!(placed("deadline_exceeded"), failed("creation_failed"));
+        // Nothing else in the reply may be off.
+        let mut extra = failed(&format!("newer_snapshot:{ID}"));
+        extra["detail"] = json!("text");
+        let sent = extra.clone();
+        generalize(&mut extra, true);
+        assert_eq!(extra, sent);
+        assert!(!valid("PlacementSnapshotFailure", &extra));
     }
 
     #[test]
