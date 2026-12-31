@@ -565,7 +565,8 @@ pub(in crate::datacenter) fn finished() -> io::Result<bool> {
 
 const ROUTES_CHANGED: &str = "\
 Sandboxes have no internet access because this server's network changed after setup, for example \
-because Docker was installed. Access returns when the change is undone.";
+because Docker was installed. Undo the change, for example by removing Docker and its network, and \
+restart the server if needed. Access then returns by itself.";
 const UFW_BLOCKS: &str = "\
 The ufw firewall on this server blocks internet access for sandboxes. To allow it, run: \
 sudo ufw route allow in on ppv+";

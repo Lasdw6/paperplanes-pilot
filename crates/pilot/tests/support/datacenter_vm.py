@@ -1779,6 +1779,12 @@ def case_neighbours(lab):
     server.run("apt-get update -qq && apt-get install -y docker.io", limit=400)
     wait(told, 60, "the reason why the sandbox is offline")
     assert "network changed after setup" in told()[0], told()
+    # The way back that the status names.
+    server.run("apt-get purge -y docker.io && ip link delete docker0", limit=200)
+    wait(lambda: told() == [] and online(), 60, "internet access after Docker was removed")
+    say("without Docker, the sandbox is online again")
+    server.run("apt-get install -y docker.io", limit=400)
+    wait(told, 60, "the reason why the sandbox is offline")
     say("with Docker, the sandbox is online:", online(), "forward policy:", server.out("iptables -S FORWARD | head -1"))
     check_running(install)
     server.cut_power()

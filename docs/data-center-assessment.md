@@ -31,7 +31,7 @@ Choose **Disconnect** in the Console and run `sudo pilot disconnect --remove` on
 
 Setup needs a server without a firewall of its own. If you turn on ufw afterwards, it blocks sandbox internet access and new connections to this server. Allow both with `sudo ufw allow 443/tcp` and `sudo ufw route allow in on ppv+`. The second rule does not open private, local or metadata addresses, or other sandboxes. Pilot never changes your firewall.
 
-Software that adds a network to this server after setup, such as Docker, also turns sandbox internet access off, because the new network was not part of your approval. Keep such software on another server. `sudo pilot status` shows the reason.
+Software that adds a network to this server after setup, such as Docker, also turns sandbox internet access off, because the new network was not part of your approval. To get it back, remove that software and its network, and restart the server if needed. `sudo pilot status` shows the reason.
 
 **Stopped installs.** An approval can start formatting for 24 hours. After that, remove the install and approve a new plan.
 
