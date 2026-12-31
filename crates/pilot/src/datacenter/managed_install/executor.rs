@@ -3,7 +3,7 @@
 //! once its handoff is recorded, the disk is only ever checked, never written.
 
 use super::worker::{Operation, Phase, Step, current, update};
-use super::{Preparation, disk, prepare, sha256, text};
+use super::{Preparation, Wire, certificate, disk, prepare, sha256, text};
 use crate::datacenter::{Pending, install, invalid};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pilot_proto::{ErrorCode, unix_ms};
@@ -45,34 +45,39 @@ pub(super) struct Failure {
     pub(super) code: &'static str,
     /// Needs a person on the server. Resume must not repeat this step.
     pub(super) recovery: bool,
-    detail: String,
+    /// Waits for something outside this server. The step runs again by itself at this time.
+    pub(super) retry_at_ms: Option<u64>,
+    pub(super) detail: String,
 }
 
-fn fail(code: &'static str) -> impl FnOnce(io::Error) -> Failure {
+pub(super) fn fail(code: &'static str) -> impl FnOnce(io::Error) -> Failure {
     move |error| Failure {
         code,
         recovery: false,
+        retry_at_ms: None,
         detail: error.to_string(),
     }
 }
 
-fn refused(code: &'static str) -> impl FnOnce(ErrorCode) -> Failure {
+pub(super) fn refused(code: &'static str) -> impl FnOnce(ErrorCode) -> Failure {
     move |error| Failure {
         code,
         recovery: false,
+        retry_at_ms: None,
         detail: format!("{error:?}"),
     }
 }
 
-fn denied(code: &'static str, detail: &str) -> Failure {
+pub(super) fn denied(code: &'static str, detail: &str) -> Failure {
     Failure {
         code,
         recovery: false,
+        retry_at_ms: None,
         detail: detail.into(),
     }
 }
 
-fn staged(name: &str) -> PathBuf {
+pub(super) fn staged(name: &str) -> PathBuf {
     Path::new(STAGE).join(name)
 }
 
@@ -91,7 +96,7 @@ fn command(program: &str) -> Command {
 }
 
 /// Output goes to the worker's own system journal, never to the Console.
-async fn run(program: &str, args: &[&str], limit: Duration) -> io::Result<()> {
+pub(super) async fn run(program: &str, args: &[&str], limit: Duration) -> io::Result<()> {
     let status = timeout(limit, command(program).args(args).status())
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
@@ -101,7 +106,7 @@ async fn run(program: &str, args: &[&str], limit: Duration) -> io::Result<()> {
     Ok(())
 }
 
-async fn output(program: &str, args: &[&str]) -> io::Result<Vec<u8>> {
+pub(super) async fn output(program: &str, args: &[&str]) -> io::Result<Vec<u8>> {
     let output = timeout(
         Duration::from_secs(30),
         command(program).args(args).output(),
@@ -162,7 +167,7 @@ fn file_sha256(path: &Path) -> io::Result<String> {
 }
 
 /// Replace a worker input. The content is private until a step publishes it.
-fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(invalid)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
@@ -198,14 +203,14 @@ fn secret(name: &str) -> io::Result<String> {
     Ok(value.to_owned())
 }
 
-fn plan(operation: &Operation) -> Result<&Value, Failure> {
+pub(super) fn plan(operation: &Operation) -> Result<&Value, Failure> {
     operation
         .plan
         .as_ref()
         .ok_or_else(|| denied("local_recovery_required", "missing plan"))
 }
 
-fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str, Failure> {
+pub(super) fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str, Failure> {
     value[name]
         .as_str()
         .ok_or_else(|| denied("local_recovery_required", name))
@@ -241,6 +246,7 @@ pub(super) async fn step(
         .map_err(fail("disk_mount_failed"))?;
     }
     Ok(match operation.step {
+        Step::Accept if operation.wire() == Wire::V2 => (Phase::Staging, Step::CheckingAddress),
         Step::Accept => {
             // Checked again right before the disk step. Failing here, not in the
             // approval request, shows the owner the reason and lets them resume.
@@ -249,13 +255,51 @@ pub(super) async fn step(
                 .map_err(refused("tls_invalid"))?;
             (Phase::Staging, Step::StageArtifacts)
         }
+        Step::CheckingAddress => {
+            certificate::register(operation).await?;
+            (Phase::Staging, Step::StageArtifacts)
+        }
         Step::StageArtifacts => {
             stage_artifacts(plan).await?;
+            if operation.wire() == Wire::V2 {
+                certificate::download(plan).await?;
+                // A release that cannot use this proxy stops here, long before the disk.
+                host(&["managed-address"])
+                    .await
+                    .map_err(fail("release_mismatch"))?;
+            }
             (Phase::Staging, Step::InstallPackages)
         }
         Step::InstallPackages => {
             install_packages(operation, plan).await?;
-            (Phase::Staging, Step::CheckDisk)
+            let next = match operation.wire() {
+                Wire::V1 => Step::CheckDisk,
+                Wire::V2 => Step::PublishingDns,
+            };
+            (Phase::Staging, next)
+        }
+        Step::PublishingDns => {
+            certificate::published(operation).await?;
+            (Phase::Staging, Step::IssuingCertificate)
+        }
+        Step::IssuingCertificate => {
+            certificate::issue(operation).await?;
+            (Phase::Staging, Step::CheckingHttps)
+        }
+        Step::CheckingHttps => {
+            let done = certificate::confirmed(operation).await?;
+            let next = if done {
+                Step::CheckDisk
+            } else {
+                Step::CheckingHttps
+            };
+            (Phase::Staging, next)
+        }
+        // Another key than the confirmed one needs a new outside check first.
+        Step::CheckDisk
+            if operation.wire() == Wire::V2 && !certificate::confirmed(operation).await? =>
+        {
+            (Phase::Staging, Step::CheckingHttps)
         }
         Step::CheckDisk => {
             check_disk(operation, plan, pending).await?;
@@ -311,7 +355,7 @@ fn too_old(plan: &Value, now: u64) -> bool {
         .is_none_or(|issued| now.saturating_sub(issued) > PLAN_AGE_MS)
 }
 
-async fn download(url: &str, path: &Path, digest: &str) -> Result<(), Failure> {
+pub(super) async fn download(url: &str, path: &Path, digest: &str) -> Result<(), Failure> {
     // A file with the approved digest is good wherever it came from, so a
     // server without a route to the release host can be given the files.
     if path.try_exists().map_err(fail("release_unavailable"))? {
@@ -478,7 +522,7 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
     // Only the exact approved files may finish it.
     if !operation.packages_started
         && Value::Array(
-            prepare::package_plan()
+            prepare::package_plan(operation.wire())
                 .await
                 .map_err(refused("package_plan_changed"))?,
         ) != plan["packages"]
@@ -643,9 +687,11 @@ fn report(operation: &Operation) -> Result<Value, Failure> {
 }
 
 async fn check_disk(operation: &Operation, plan: &Value, pending: &Pending) -> Result<(), Failure> {
-    prepare::verify_certificate(field(&plan["data"], "hostname")?)
-        .await
-        .map_err(refused("tls_invalid"))?;
+    if operation.wire() == Wire::V1 {
+        prepare::verify_certificate(field(&plan["data"], "hostname")?)
+            .await
+            .map_err(refused("tls_invalid"))?;
+    }
     #[cfg(target_arch = "x86_64")]
     super::formatter::qualified().map_err(fail("package_plan_changed"))?;
     let selected = &plan["disk"];
@@ -666,6 +712,7 @@ async fn format_disk(
     let uncertain = |error: io::Error| Failure {
         code: "disk_format_uncertain",
         recovery: true,
+        retry_at_ms: None,
         detail: error.to_string(),
     };
     let key = pending.label_key.clone();
@@ -830,7 +877,7 @@ async fn install_runtime(
     .map_err(fail(bad))
 }
 
-fn probe_digest(token: &str, plan_sha256: &str) -> String {
+pub(super) fn probe_digest(token: &str, plan_sha256: &str) -> String {
     sha256(format!(
         "paperplanes.datacenter-install-probe.v1\n{token}\n{plan_sha256}"
     ))
@@ -939,6 +986,10 @@ pub(super) async fn renew_guard(operation: &Operation) -> Result<bool, Failure> 
 
 /// Serve a certificate the owner renewed. The old one stays in use while the new files are not valid.
 pub(super) async fn renew_certificate(operation: &Operation) -> Result<(), Failure> {
+    if operation.wire() == Wire::V2 {
+        // The proxy renews by itself. This only looks at the result.
+        return certificate::observe(operation).await.map(drop);
+    }
     if !Path::new(PROXY_STATE).exists() {
         return Ok(());
     }
@@ -1369,6 +1420,13 @@ pub(super) async fn open_admission(operation: &Operation) -> Result<bool, Failur
         };
         return Err(denied(code, unit));
     }
+    if operation.wire() == Wire::V2
+        && let Err(error) = certificate::check(operation).await
+    {
+        // Running sandboxes go on. Only new ones wait for a good certificate.
+        close_admission();
+        return Err(error);
+    }
     if fs::read(READY).ok().as_deref() != Some(operation.operation_id.as_bytes()) {
         let write = || -> io::Result<()> {
             let mut temp = tempfile::NamedTempFile::new_in("/run")?;
@@ -1481,6 +1539,10 @@ pub(super) async fn removal_step(operation: &Operation) -> Result<(Phase, Step),
                 host_keeps("remove-runtime")
                     .await
                     .map_err(fail(unconfirmed))?;
+            }
+            if operation.wire() == Wire::V2 {
+                let kept = certificate::remove(operation).await;
+                kept.and_then(remember_kept).map_err(fail(unconfirmed))?;
             }
             (Phase::Removing, Step::HandBackDisk)
         }

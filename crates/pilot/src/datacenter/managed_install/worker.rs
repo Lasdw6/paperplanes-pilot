@@ -1,6 +1,6 @@
 use super::{
-    Wire,
-    endpoint::{self, Managed},
+    Wire, certificate,
+    endpoint::{self, Managed, Stage},
     executor,
 };
 use crate::datacenter::{Error, install, invalid};
@@ -111,8 +111,12 @@ pub(super) enum Step {
     #[default]
     Prepare,
     Accept,
+    CheckingAddress,
     StageArtifacts,
     InstallPackages,
+    PublishingDns,
+    IssuingCertificate,
+    CheckingHttps,
     CheckDisk,
     FormatDisk,
     MountDisk,
@@ -171,6 +175,21 @@ impl Operation {
             let (bytes, digest) = executor::encode_completion(completion);
             status["completion_bytes"] = json!(bytes);
             status["completion_sha256"] = json!(digest);
+        }
+        if let Some(managed) = &self.managed
+            && let Some(digest) = &self.plan_sha256
+        {
+            status["endpoint_revision"] = json!(1);
+            status["endpoint_sha256"] = json!(digest);
+            if let Some(at) = managed.retry_at_ms {
+                status["retry_at_ms"] = json!(at);
+            }
+            if let Some(certificate) = &managed.certificate {
+                status["certificate"] = json!(certificate);
+            }
+            if let Some(confirmed) = &managed.confirmed {
+                status["https_proof_sha256"] = json!(confirmed.proof_sha256);
+            }
         }
         if let Some(enabled) = self.internet_enabled {
             status["internet_enabled"] = json!(enabled);
@@ -240,6 +259,21 @@ impl Operation {
         true
     }
 
+    fn wait_until(&mut self, at_ms: Option<u64>) {
+        if let Some(managed) = &mut self.managed {
+            managed.retry_at_ms = at_ms;
+        }
+    }
+
+    /// Whether the running step waits for something outside this server. A clock that was
+    /// set back cannot make this longer than the longest wait there is.
+    fn waits(&self, now: u64) -> bool {
+        self.managed
+            .as_ref()
+            .and_then(|managed| managed.retry_at_ms)
+            .is_some_and(|at| at > now && at - now <= certificate::LONGEST_WAIT_MS)
+    }
+
     fn stop(&mut self, plan_sha256: &Value) -> Result<bool, ErrorCode> {
         self.require_plan(plan_sha256)?;
         if self.stop_at_boundary || self.phase == Phase::Stopped {
@@ -281,11 +315,17 @@ impl Operation {
         }
         self.stop_at_boundary = false;
         self.error_code = None;
+        self.wait_until(None);
         self.phase = match self.step {
             Step::Prepare | Step::Accept => Phase::Accepted,
-            Step::StageArtifacts | Step::InstallPackages | Step::CheckDisk | Step::FormatDisk => {
-                Phase::Staging
-            }
+            Step::CheckingAddress
+            | Step::StageArtifacts
+            | Step::InstallPackages
+            | Step::PublishingDns
+            | Step::IssuingCertificate
+            | Step::CheckingHttps
+            | Step::CheckDisk
+            | Step::FormatDisk => Phase::Staging,
             Step::MountDisk => Phase::Mounted,
             Step::InstallRuntime | Step::ConfigureGuard | Step::ConfigureHttps => Phase::Installing,
             Step::RunCanary | Step::EnrollManaged | Step::Activate => Phase::Verifying,
@@ -293,6 +333,43 @@ impl Operation {
         };
         self.seq += 1;
         Ok(true)
+    }
+
+    /// Which key an address proof is about now, and whether there is one at all.
+    fn proof_stage(&self) -> Result<Stage, ErrorCode> {
+        let managed = self.managed.as_ref().ok_or(ErrorCode::NotFound)?;
+        match (self.phase, self.step) {
+            (Phase::Prepared, _) => Ok(Stage::Prepared),
+            (
+                Phase::Accepted
+                | Phase::Staging
+                | Phase::Stopping
+                | Phase::Stopped
+                | Phase::Retryable,
+                step,
+            ) => match step {
+                Step::Accept
+                | Step::CheckingAddress
+                | Step::StageArtifacts
+                | Step::InstallPackages
+                | Step::PublishingDns
+                    if managed.account_url.is_some() =>
+                {
+                    Ok(Stage::Accepted)
+                }
+                Step::CheckingHttps
+                    if self.error_code.is_none() && managed.certificate.is_some() =>
+                {
+                    Ok(Stage::Issued)
+                }
+                Step::Accept
+                | Step::CheckingAddress
+                | Step::IssuingCertificate
+                | Step::CheckingHttps => Err(ErrorCode::Busy),
+                _ => Err(ErrorCode::Forbidden),
+            },
+            _ => Err(ErrorCode::Forbidden),
+        }
     }
 
     /// The first connection carries the result, so the hosted one can go right away.
@@ -500,18 +577,29 @@ async fn advance(check: bool) -> io::Result<bool> {
         | Phase::Mounted
         | Phase::Installing
         | Phase::Verifying => {
+            if operation.waits(unix_ms()) {
+                return Ok(false);
+            }
             let pending = install::load_pending()?.ok_or_else(invalid)?;
             let result = executor::step(&operation, &pending).await;
             if let Err(failure) = &result {
                 executor::log(failure, &json!(operation.step));
             }
-            let next = result.is_ok();
+            // This step repeats until the Console confirmed its outside check.
+            let next = match &result {
+                Ok((_, step)) => *step != Step::CheckingHttps || operation.step != *step,
+                Err(_) => false,
+            };
             update(|saved| {
                 saved.footprint_sha256 = executor::footprint(saved)
                     .ok()
                     .or(saved.footprint_sha256.take());
                 match result {
                     Ok((phase, step)) => {
+                        if saved.managed.is_some() {
+                            saved.error_code = None;
+                            saved.wait_until(None);
+                        }
                         saved.step = step;
                         saved.phase = if saved.stop_at_boundary {
                             Phase::Stopped
@@ -521,7 +609,14 @@ async fn advance(check: bool) -> io::Result<bool> {
                     }
                     Err(failure) => {
                         saved.error_code = Some(failure.code.into());
-                        saved.phase = if failure.recovery {
+                        saved.wait_until(failure.retry_at_ms);
+                        saved.phase = if failure.retry_at_ms.is_some() {
+                            if saved.stop_at_boundary {
+                                Phase::Stopped
+                            } else {
+                                saved.phase
+                            }
+                        } else if failure.recovery {
                             Phase::OperatorRecovery
                         } else {
                             Phase::Retryable
@@ -552,6 +647,9 @@ async fn advance(check: bool) -> io::Result<bool> {
                         // Nothing may use these again.
                         saved.keys = None;
                         saved.enrollment = None;
+                        if let Some(managed) = &mut saved.managed {
+                            managed.keys = None;
+                        }
                     }
                 }
                 Err(failure) => saved.error_code = Some(failure.code.into()),
@@ -688,7 +786,7 @@ async fn receive(stream: &mut UnixStream) -> Result<Value, ErrorCode> {
             .map_err(|_| ErrorCode::Internal)?;
     }
     let (wire, request_id, input) = if envelope["verb"] == "v2" {
-        super::request_v2(&envelope["params"])?;
+        super::check(Wire::V2, &envelope["params"])?;
         let id = super::text(&envelope["request_id"])?.to_owned();
         (Wire::V2, id, envelope["params"].clone())
     } else {
@@ -785,105 +883,114 @@ fn dispatch(
     if input["operation_id"] != operation.operation_id || operation.wire() != wire {
         return Err(ErrorCode::NotFound);
     }
-    let update = match verb {
-        "prepare" if operation.phase == Phase::Prepared => {
-            let prep = Preparation::from_response(wire, &operation.prep)?;
-            // The hostname and addresses are absent on both sides in version 1.
-            if ["catalog_sha256", "data_mode", "hostname", "addresses"]
-                .into_iter()
-                .any(|field| input[field] != prep.value[field])
-            {
-                return Err(ErrorCode::RuntimeConflict);
-            }
-            return Ok(operation.prep);
-        }
-        "status" => false,
-        "endpoint-proof" => {
-            let answer = prove_address(&mut operation, input, request_id);
-            // A refused request can still have used its nonce up.
-            save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
-            return answer;
-        }
-        "cancel" => {
-            let cancelled = operation.cancel();
-            if cancelled {
-                tokio::runtime::Handle::current().block_on(endpoint::close());
-            }
-            cancelled
-        }
-        "stop" => operation.stop(&input["plan_sha256"])?,
-        "resume" => operation.resume(&input["plan_sha256"])?,
-        "apply" => {
-            let raw = input["manifest"].as_str().ok_or(ErrorCode::InvalidParams)?;
-            let digest = sha256(raw);
-            if let Some(accepted) = &operation.plan_sha256 {
-                if *accepted != digest {
-                    return Err(ErrorCode::ApprovalReplayed);
+    let update =
+        match verb {
+            "prepare" if operation.phase == Phase::Prepared => {
+                let prep = Preparation::from_response(wire, &operation.prep)?;
+                // The hostname and addresses are absent on both sides in version 1.
+                if ["catalog_sha256", "data_mode", "hostname", "addresses"]
+                    .into_iter()
+                    .any(|field| input[field] != prep.value[field])
+                {
+                    return Err(ErrorCode::RuntimeConflict);
                 }
-                return Ok(operation.status());
+                return Ok(operation.prep);
             }
-            if operation.phase != Phase::Prepared {
-                return Err(ErrorCode::Forbidden);
+            "status" => false,
+            "endpoint-proof" => {
+                let answer = prove_address(&mut operation, input, request_id);
+                // A refused request can still have used its nonce up.
+                save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
+                return answer;
             }
-            let prep = Preparation::from_response(wire, &operation.prep)?;
-            let spki = assessment_spki()?;
-            let context = Context {
-                pin: &pin,
-                assessment: &identity,
-                spki: &spki,
-                console: &pending.console,
-                gateway_override: pending.gateway_override.as_ref(),
-            };
-            let verified = verify_install(input, &prep, &context, unix_ms())?;
-            super::prepare::verify_managed_credentials(
-                input,
-                operation.keys.as_ref().ok_or(ErrorCode::NotFound)?,
-                &verified,
-                &pending,
-            )?;
-            operation.plan = Some(verified);
-            operation.plan_sha256 = Some(digest);
-            operation.enrollment = Some(input["enrollment"].clone());
-            operation.active_sandboxes = Some(0);
-            operation.footprint_sha256 = executor::footprint(&operation).ok();
-            operation.phase = Phase::Accepted;
-            operation.step = Step::Accept;
-            operation.seq += 1;
-            true
-        }
-        "remove" => {
-            let manifest = input["manifest"].as_str().ok_or(ErrorCode::InvalidParams)?;
-            let digest = sha256(manifest);
-            if let Some(previous) = &operation.removal_sha256 {
-                if *previous != digest {
-                    return Err(ErrorCode::ApprovalReplayed);
+            "endpoint-confirm" => confirm_address(&mut operation, input)?,
+            "cancel" => {
+                let cancelled = operation.cancel();
+                if cancelled {
+                    tokio::runtime::Handle::current().block_on(endpoint::close());
                 }
-                return Ok(operation.status());
+                cancelled
             }
-            let approved = verify_remove(
-                input,
-                operation.plan.as_ref().ok_or(ErrorCode::NotFound)?,
-                operation
-                    .plan_sha256
-                    .as_deref()
-                    .ok_or(ErrorCode::NotFound)?,
-                operation
-                    .footprint_sha256
-                    .as_deref()
-                    .ok_or(ErrorCode::NotFound)?,
-                &pin,
-                unix_ms(),
-            )?;
-            // Clearing the filesystem needs its own approval, which this release does not offer.
-            if approved["storage"] != "keep_xfs" {
-                return Err(ErrorCode::UnsupportedOp);
+            "stop" => operation.stop(&input["plan_sha256"])?,
+            "resume" => operation.resume(&input["plan_sha256"])?,
+            "apply" => {
+                let raw = input["manifest"].as_str().ok_or(ErrorCode::InvalidParams)?;
+                let digest = sha256(raw);
+                if let Some(accepted) = &operation.plan_sha256 {
+                    if *accepted != digest {
+                        return Err(ErrorCode::ApprovalReplayed);
+                    }
+                    return Ok(operation.status());
+                }
+                if operation.phase != Phase::Prepared {
+                    return Err(ErrorCode::Forbidden);
+                }
+                let prep = Preparation::from_response(wire, &operation.prep)?;
+                let spki = assessment_spki()?;
+                let context = Context {
+                    pin: &pin,
+                    assessment: &identity,
+                    spki: &spki,
+                    console: &pending.console,
+                    gateway_override: pending.gateway_override.as_ref(),
+                };
+                let verified = verify_install(wire, input, &prep, &context, unix_ms())?;
+                // The plan has to rest on an address check that this server took part in.
+                if operation.managed.as_ref().is_some_and(|managed| {
+                    !managed.signed(&verified["data"]["reachability_sha256"])
+                }) {
+                    return Err(ErrorCode::ApprovalInvalid);
+                }
+                super::prepare::verify_managed_credentials(
+                    input,
+                    operation.keys.as_ref().ok_or(ErrorCode::NotFound)?,
+                    &verified,
+                    &pending,
+                )?;
+                operation.plan = Some(verified);
+                operation.plan_sha256 = Some(digest);
+                operation.enrollment = Some(input["enrollment"].clone());
+                operation.active_sandboxes = Some(0);
+                operation.footprint_sha256 = executor::footprint(&operation).ok();
+                operation.phase = Phase::Accepted;
+                operation.step = Step::Accept;
+                operation.seq += 1;
+                true
             }
-            operation.remove(Some(digest))?;
-            executor::close_admission();
-            true
-        }
-        _ => return Err(ErrorCode::Forbidden),
-    };
+            "remove" => {
+                let manifest = input["manifest"].as_str().ok_or(ErrorCode::InvalidParams)?;
+                let digest = sha256(manifest);
+                if let Some(previous) = &operation.removal_sha256 {
+                    if *previous != digest {
+                        return Err(ErrorCode::ApprovalReplayed);
+                    }
+                    return Ok(operation.status());
+                }
+                let approved = verify_remove(
+                    wire,
+                    input,
+                    operation.plan.as_ref().ok_or(ErrorCode::NotFound)?,
+                    operation
+                        .plan_sha256
+                        .as_deref()
+                        .ok_or(ErrorCode::NotFound)?,
+                    operation
+                        .footprint_sha256
+                        .as_deref()
+                        .ok_or(ErrorCode::NotFound)?,
+                    &pin,
+                    unix_ms(),
+                )?;
+                // Clearing the filesystem needs its own approval, which this release does not offer.
+                if approved["storage"] != "keep_xfs" {
+                    return Err(ErrorCode::UnsupportedOp);
+                }
+                operation.remove(Some(digest))?;
+                executor::close_admission();
+                true
+            }
+            _ => return Err(ErrorCode::Forbidden),
+        };
     if update {
         save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
     }
@@ -902,16 +1009,23 @@ fn prove_address(
     {
         return Err(ErrorCode::InvalidParams);
     }
-    if operation.phase != Phase::Prepared {
-        return Err(ErrorCode::Forbidden);
-    }
+    let stage = operation.proof_stage()?;
     let prep = super::Preparation::from_response(Wire::V2, &operation.prep)?;
     let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
     let keys = operation.keys.as_ref().ok_or(ErrorCode::NotFound)?;
+    let none = Value::Null;
     let subject = endpoint::Subject {
+        stage,
+        host_id: operation
+            .plan
+            .as_ref()
+            .map_or(&none, |plan| &plan["host_id"]),
         account_id: &prep.value["account_id"],
         pilot_id: &prep.value["assessment_id"],
-        digest: super::sha256(&prep.raw),
+        digest: operation
+            .plan_sha256
+            .clone()
+            .unwrap_or_else(|| super::sha256(&prep.raw)),
         prep: &prep.value,
         authority_der: &keys.authority_der,
     };
@@ -923,6 +1037,50 @@ fn prove_address(
         .await
         .map_err(|_| ErrorCode::DeadlineExceeded)?
     })
+}
+
+/// The Console checked the address from outside. Its signature is checked against the trust
+/// that the owner approved, like an activation, because the next step touches the disk.
+fn confirm_address(operation: &mut Operation, input: &Value) -> Result<bool, ErrorCode> {
+    let plan = operation.plan.as_ref().ok_or(ErrorCode::Forbidden)?;
+    let enrollment = operation.enrollment.as_ref().ok_or(ErrorCode::Forbidden)?;
+    let trust = super::decode(super::text(&enrollment["hosted_trust_bytes"])?, 96 * 1024)?;
+    let identity = pilot_proto::Identity {
+        account_id: super::text(&plan["account_id"])?.to_owned(),
+        pilot_id: super::text(&plan["managed_pilot_id"])?.to_owned(),
+    };
+    let claims = pilot::Hosted::endpoint_claims(
+        &trust,
+        &identity,
+        super::text(&input["signed_set"])?,
+        super::text(&input["authorization"])?,
+        unix_ms(),
+    )?;
+    super::schema_in(Wire::V2, "endpoint-confirm-claims", &claims)?;
+    if ["account_id", "host_id", "managed_pilot_id", "operation_id"]
+        .into_iter()
+        .any(|field| claims[field] != plan[field])
+        || claims["endpoint_revision"] != 1
+        || claims["endpoint_sha256"] != json!(operation.plan_sha256)
+    {
+        return Err(ErrorCode::ApprovalInvalid);
+    }
+    let waiting =
+        operation.step == Step::CheckingHttps && !matches!(operation.phase, Phase::Removing);
+    let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
+    if !waiting && managed.confirmed.is_none() {
+        return Err(ErrorCode::Forbidden);
+    }
+    let served = tokio::runtime::Handle::current()
+        .block_on(certificate::served(plan, managed))
+        .ok()
+        .filter(|found| found.trusted);
+    let key = served.as_ref().map(|found| found.spki.as_str());
+    let changed = managed.confirm(&claims, key, unix_ms())?;
+    if changed {
+        operation.seq += 1;
+    }
+    Ok(changed)
 }
 
 /// Preparation can fail before anything is saved, and the owner can still cancel it.
@@ -955,7 +1113,7 @@ fn managed_request(input: &Value) -> Result<Value, ErrorCode> {
         Some("prove") => {
             let evidence = pilot::strict_json(super::text(&input["body"])?.as_bytes())
                 .ok_or(ErrorCode::InvalidParams)?;
-            super::schema("activation-evidence", &evidence)?;
+            super::schema_in(operation.wire(), "activation-evidence", &evidence)?;
             operation.prove(&evidence, &input["request_id"], now)?;
             save_operation(journal, &operation).map_err(|_| ErrorCode::Internal)?;
             Ok(json!({"accepted": true}))
@@ -975,7 +1133,7 @@ fn managed_request(input: &Value) -> Result<Value, ErrorCode> {
                 super::text(&input["authorization"])?,
             )
             .ok_or(ErrorCode::ApprovalInvalid)?;
-            super::schema("activation-ack-claims", &claims)?;
+            super::schema_in(operation.wire(), "activation-ack-claims", &claims)?;
             operation.activate(&claims, &input["session_epoch"], &input["session_nonce"])?;
             // Record activation before anything opens.
             save_operation(journal, &operation).map_err(|_| ErrorCode::Internal)?;
@@ -1012,6 +1170,17 @@ fn managed_request(input: &Value) -> Result<Value, ErrorCode> {
 
 impl Operation {
     /// Remember one activation challenge, only if it names exactly this finished install.
+    /// An activation has to rest on the one outside check that the Console confirmed.
+    fn names_endpoint(&self, document: &Value) -> bool {
+        self.managed.as_ref().is_none_or(|managed| {
+            managed.confirmed.as_ref().is_some_and(|confirmed| {
+                document["https_proof_sha256"] == confirmed.proof_sha256
+                    && document["endpoint_revision"] == 1
+                    && document["endpoint_sha256"] == json!(self.plan_sha256)
+            })
+        })
+    }
+
     fn prove(&mut self, evidence: &Value, request: &Value, now: u64) -> Result<(), ErrorCode> {
         let plan = self.plan.as_ref().ok_or(ErrorCode::NotFound)?;
         let completion = self
@@ -1025,6 +1194,7 @@ impl Operation {
             .any(|field| evidence[field] != plan[field])
             || evidence["plan_sha256"] != json!(self.plan_sha256)
             || evidence["completion_bytes"] != executor::encode_completion(completion).0
+            || !self.names_endpoint(evidence)
         {
             return Err(ErrorCode::ApprovalInvalid);
         }
@@ -1059,6 +1229,7 @@ impl Operation {
             || claims["completion_sha256"] != executor::encode_completion(completion).1
             || claims["session_epoch"] != *epoch
             || claims["session_nonce"] != *nonce
+            || !self.names_endpoint(claims)
         {
             return Err(ErrorCode::ApprovalInvalid);
         }
@@ -1256,6 +1427,66 @@ mod tests {
             "operation_id": "fixture", "plan_sha256": "plan", "session_epoch": 4,
             "session_nonce": "n", "proof_request_id": "r",
             "completion_sha256": state.status()["completion_sha256"]})
+    }
+
+    #[test]
+    fn activation_names_the_one_confirmed_outside_check() {
+        let digest = "d".repeat(64);
+        let mut state = finished();
+        let mut managed = serde_json::to_value(Managed::default()).unwrap();
+        let issued = |proof: &str| json!({"proof_sha256": proof, "spki": "k", "request_id": "q", "at_ms": 1});
+        managed["issued"] = json!([issued("another"), issued(&digest)]);
+        state.managed = Some(serde_json::from_value(managed.clone()).unwrap());
+        let endpoint = |mut document: Value, proof: &str| {
+            document["endpoint_revision"] = json!(1);
+            document["endpoint_sha256"] = json!("plan");
+            document["https_proof_sha256"] = json!(proof);
+            document
+        };
+        // A proof this server signed is not enough. The Console has to have confirmed it.
+        let good = endpoint(evidence(&state), &digest);
+        assert_eq!(
+            state.prove(&good, &json!("r"), 1),
+            Err(ErrorCode::ApprovalInvalid)
+        );
+        managed["confirmed"] = issued(&digest);
+        state.managed = Some(serde_json::from_value(managed).unwrap());
+        for bad in [evidence(&state), endpoint(evidence(&state), "another")] {
+            assert_eq!(
+                state.prove(&bad, &json!("r"), 1),
+                Err(ErrorCode::ApprovalInvalid)
+            );
+        }
+        state.prove(&good, &json!("r"), 1).unwrap();
+        let (epoch, nonce) = (json!(4), json!("n"));
+        let bad = endpoint(claims(&state), "another");
+        assert_eq!(
+            state.activate(&bad, &epoch, &nonce),
+            Err(ErrorCode::ApprovalInvalid)
+        );
+        let good = endpoint(claims(&state), &digest);
+        state.activate(&good, &epoch, &nonce).unwrap();
+        assert_eq!(state.status()["https_proof_sha256"], json!(digest));
+    }
+
+    #[test]
+    fn a_waiting_step_goes_on_by_itself_and_a_changed_clock_cannot_hold_it() {
+        let mut state = finished();
+        state.managed = Some(Managed::default());
+        state.phase = Phase::Staging;
+        state.step = Step::PublishingDns;
+        state.wait_until(Some(10_000));
+        assert!(state.waits(9_999) && !state.waits(10_000));
+        state.wait_until(Some(certificate::LONGEST_WAIT_MS + 2));
+        assert!(!state.waits(1));
+        assert_eq!(
+            state.status()["retry_at_ms"],
+            certificate::LONGEST_WAIT_MS + 2
+        );
+        assert!(state.stop(&json!("plan")).unwrap());
+        state.phase = Phase::Stopped;
+        assert!(state.resume(&json!("plan")).unwrap());
+        assert!(state.phase == Phase::Staging && state.status().get("retry_at_ms").is_none());
     }
 
     #[test]

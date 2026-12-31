@@ -17,6 +17,7 @@ macro_rules! wire_v2 {
     };
 }
 
+mod certificate;
 mod disk;
 mod endpoint;
 mod executor;
@@ -97,6 +98,25 @@ static SCHEMAS: LazyLock<BTreeMap<(Wire, &'static str), Validator>> = LazyLock::
             "endpoint-proof-body",
             wire_v2!("endpoint-proof-body.schema.json"),
         ),
+        ("endpoint-confirm", wire_v2!("endpoint-confirm.schema.json")),
+        (
+            "endpoint-confirm-claims",
+            wire_v2!("endpoint-confirm-claims.schema.json"),
+        ),
+        ("install-plan", wire_v2!("install-plan.schema.json")),
+        (
+            "activation-evidence",
+            wire_v2!("activation-evidence.schema.json"),
+        ),
+        (
+            "activation-ack-claims",
+            wire_v2!("activation-ack-claims.schema.json"),
+        ),
+        ("remove-manifest", wire_v2!("remove-manifest.schema.json")),
+        ("apply", wire_v2!("apply.schema.json")),
+        ("stop", wire_v2!("stop.schema.json")),
+        ("resume", wire_v2!("resume.schema.json")),
+        ("remove", wire_v2!("remove.schema.json")),
         ("status", wire_v2!("status.schema.json")),
         ("cancel", wire_v2!("cancel.schema.json")),
         #[cfg(test)]
@@ -249,10 +269,21 @@ pub(super) fn request(raw: &[u8]) -> Result<Value, ErrorCode> {
         return Err(ErrorCode::InvalidParams);
     }
     let value = strict_json(raw).ok_or(ErrorCode::InvalidParams)?;
-    schema(text(&value["verb"])?, &value)?;
-    match text(&value["verb"])? {
+    check(Wire::V1, &value)?;
+    Ok(value)
+}
+
+/// Check the shape of a request that is not signed, and of the signed parts inside it.
+pub(super) fn check(wire: Wire, value: &Value) -> Result<(), ErrorCode> {
+    let verb = text(&value["verb"])?;
+    schema_in(wire, verb, value)?;
+    match verb {
+        "prepare" if wire == Wire::V2 => {
+            endpoint::addresses(&value["addresses"])?;
+        }
         "apply" => {
-            document(
+            document_in(
+                wire,
                 "install-plan",
                 text(&value["manifest"])?.as_bytes(),
                 PLAN_BYTES,
@@ -266,7 +297,8 @@ pub(super) fn request(raw: &[u8]) -> Result<Value, ErrorCode> {
             decode(text(&enrollment["hosted_trust_bytes"])?, 96 * 1024)?;
         }
         "remove" => {
-            document(
+            document_in(
+                wire,
                 "remove-manifest",
                 text(&value["manifest"])?.as_bytes(),
                 REMOVE_BYTES,
@@ -274,33 +306,16 @@ pub(super) fn request(raw: &[u8]) -> Result<Value, ErrorCode> {
         }
         _ => {}
     }
-    Ok(value)
+    Ok(())
 }
 
-/// Whether a request is well formed. A message this Pilot cannot carry out yet still
-/// reaches the worker, which names the reason.
+/// Whether a request is well formed.
 pub(super) fn accepts(op: Op, raw: &[u8]) -> bool {
     if op == Op::HostInstall {
         return request(raw).is_ok();
     }
     raw.len() <= MAX_MESSAGE_BYTES
-        && strict_json(raw).is_some_and(|value| {
-            matches!(request_v2(&value), Ok(()) | Err(ErrorCode::UnsupportedOp))
-        })
-}
-
-/// A version 2 request. Messages this Pilot cannot carry out yet are refused by name.
-pub(super) fn request_v2(value: &Value) -> Result<(), ErrorCode> {
-    match text(&value["verb"])? {
-        "apply" | "stop" | "resume" | "remove" => Err(ErrorCode::UnsupportedOp),
-        verb => {
-            schema_in(Wire::V2, verb, value)?;
-            if verb == "prepare" {
-                endpoint::addresses(&value["addresses"])?;
-            }
-            Ok(())
-        }
-    }
+        && strict_json(raw).is_some_and(|value| check(Wire::V2, &value).is_ok())
 }
 
 fn text(value: &Value) -> Result<&str, ErrorCode> {
@@ -412,13 +427,14 @@ pub(super) struct Context<'a> {
 }
 
 pub(super) fn verify_install(
+    wire: Wire,
     input: &Value,
     prep: &Preparation,
     context: &Context<'_>,
     now: u64,
 ) -> Result<Value, ErrorCode> {
     let raw = text(&input["manifest"])?;
-    let plan = document("install-plan", raw.as_bytes(), PLAN_BYTES)?;
+    let plan = document_in(wire, "install-plan", raw.as_bytes(), PLAN_BYTES)?;
     freshness(&plan, now)?;
     context.pin.approves(raw, assertion(input)?)?;
     if plan["operation_id"] != input["operation_id"]
@@ -475,7 +491,22 @@ pub(super) fn verify_install(
     {
         return Err(ErrorCode::ApprovalInvalid);
     }
-    check_endpoint(&plan["data"])?;
+    match wire {
+        Wire::V1 => check_endpoint(&plan["data"])?,
+        Wire::V2 => {
+            let same = [
+                "hostname",
+                "addresses",
+                "ca_directory",
+                "acme_account_spki_sha256",
+            ]
+            .into_iter()
+            .all(|field| plan["data"][field] == prep.value[field]);
+            if !same || plan["caddy"] != prep.value["caddy"] {
+                return Err(ErrorCode::ApprovalInvalid);
+            }
+        }
+    }
     let enrollment = &input["enrollment"];
     let ca = text(&enrollment["client_ca_pem"])?;
     let hosted_trust = decode(text(&enrollment["hosted_trust_bytes"])?, 96 * 1024)?;
@@ -602,6 +633,7 @@ fn check_endpoint(data: &Value) -> Result<(), ErrorCode> {
 }
 
 pub(super) fn verify_remove(
+    wire: Wire,
     input: &Value,
     accepted: &Value,
     accepted_sha256: &str,
@@ -610,7 +642,7 @@ pub(super) fn verify_remove(
     now: u64,
 ) -> Result<Value, ErrorCode> {
     let raw = text(&input["manifest"])?;
-    let plan = document("remove-manifest", raw.as_bytes(), REMOVE_BYTES)?;
+    let plan = document_in(wire, "remove-manifest", raw.as_bytes(), REMOVE_BYTES)?;
     freshness(&plan, now)?;
     pin.approves(raw, assertion(input)?)?;
     for field in [
@@ -629,6 +661,10 @@ pub(super) fn verify_remove(
         || plan["install_pin_sha256"] != pin.digest
         || plan["footprint_sha256"] != footprint_sha256
         || plan["filesystem_uuid"] != accepted["disk"]["filesystem_uuid"]
+        || (wire == Wire::V2
+            && (plan["endpoint_revision"] != 1
+                || plan["endpoint_sha256"] != accepted_sha256
+                || plan["hostname"] != accepted["data"]["hostname"]))
     {
         return Err(ErrorCode::ApprovalInvalid);
     }
@@ -697,9 +733,9 @@ mod tests {
         assert!(matches_preparation(&plan, &prep.value));
 
         let apply = request(wire!("fixtures/apply.json").as_bytes()).unwrap();
-        let verified = verify_install(&apply, &prep, &context, now).unwrap();
+        let verified = verify_install(Wire::V1, &apply, &prep, &context, now).unwrap();
         assert!(matches!(
-            verify_install(&apply, &prep, &context, now + APPROVAL_MS),
+            verify_install(Wire::V1, &apply, &prep, &context, now + APPROVAL_MS),
             Err(ErrorCode::ApprovalExpired)
         ));
         for vector in vectors["negative_assertions"].as_array().unwrap() {
@@ -709,7 +745,7 @@ mod tests {
                 rejected["manifest"] = manifest.clone();
             }
             assert!(
-                verify_install(&rejected, &prep, &context, now).is_err(),
+                verify_install(Wire::V1, &rejected, &prep, &context, now).is_err(),
                 "{}",
                 vector["name"]
             );
@@ -718,7 +754,7 @@ mod tests {
             let mut rejected = apply.clone();
             rejected["enrollment"][text(&vector["field"]).unwrap()] = vector["value"].clone();
             assert!(
-                verify_install(&rejected, &prep, &context, now).is_err(),
+                verify_install(Wire::V1, &rejected, &prep, &context, now).is_err(),
                 "{}",
                 vector["field"]
             );
@@ -728,8 +764,85 @@ mod tests {
         let manifest: Value = serde_json::from_str(wire!("fixtures/remove-manifest.json")).unwrap();
         let digest = sha256(wire!("fixtures/install-plan.json"));
         let footprint = text(&manifest["footprint_sha256"]).unwrap();
-        assert!(verify_remove(&remove, &verified, &digest, footprint, &pin, now).is_ok());
-        assert!(verify_remove(&remove, &verified, &digest, &"a".repeat(64), &pin, now).is_err());
+        assert!(verify_remove(Wire::V1, &remove, &verified, &digest, footprint, &pin, now).is_ok());
+        assert!(
+            verify_remove(
+                Wire::V1,
+                &remove,
+                &verified,
+                &digest,
+                &"a".repeat(64),
+                &pin,
+                now
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn version_2_approvals_cover_the_address_and_the_ca() {
+        let read = |raw: &str| serde_json::from_str::<Value>(raw).unwrap();
+        let vectors = read(wire_v2!("vectors.json"));
+        let now = vectors["now_ms"].as_u64().unwrap();
+        let words = read(wire!("vectors.json"));
+        let spki = hex::decode(words["words"]["spki_der_hex"].as_str().unwrap()).unwrap();
+        let identity = Identity {
+            pilot_id: "fixture-assessment".into(),
+            account_id: "fixture-account".into(),
+        };
+        let console = Url::parse("https://console.example.test").unwrap();
+        let raw_pin = wire_v2!("fixtures/pin.json");
+        let pin = Pin::read(raw_pin, &sha256(raw_pin), &identity, &console, Some(now)).unwrap();
+        let context = Context {
+            pin: &pin,
+            assessment: &identity,
+            spki: &spki,
+            console: &console,
+            gateway_override: None,
+        };
+        let response = read(wire_v2!("fixtures/prepare-result.json"));
+        let mut prep = Preparation::from_response(Wire::V2, &response).unwrap();
+        let apply = read(wire_v2!("fixtures/apply.json"));
+        let verified = verify_install(Wire::V2, &apply, &prep, &context, now).unwrap();
+        assert!(verify_install(Wire::V1, &apply, &prep, &context, now).is_err());
+        let negative = vectors["negative_approvals"].as_array().unwrap();
+        assert_eq!(negative.len(), 6);
+        for vector in negative {
+            let mut rejected = apply.clone();
+            rejected["manifest"] = vector["manifest"].clone();
+            rejected["assertion"] = vector["assertion"].clone();
+            assert!(
+                verify_install(Wire::V2, &rejected, &prep, &context, now).is_err(),
+                "{}",
+                vector["name"]
+            );
+        }
+        let remove = read(wire_v2!("fixtures/remove.json"));
+        let manifest = read(wire_v2!("fixtures/remove-manifest.json"));
+        let digest = sha256(wire_v2!("fixtures/install-plan.json"));
+        let footprint = text(&manifest["footprint_sha256"]).unwrap();
+        let removes = |accepted: &Value, digest: &str| {
+            verify_remove(Wire::V2, &remove, accepted, digest, footprint, &pin, now).is_ok()
+        };
+        assert!(removes(&verified, &digest));
+        let mut other = verified.clone();
+        other["data"]["hostname"] = json!("p-other.example.test");
+        assert!(!removes(&other, &digest));
+        // The approved values have to be the prepared ones.
+        for field in [
+            "hostname",
+            "addresses",
+            "ca_directory",
+            "acme_account_spki_sha256",
+            "caddy",
+        ] {
+            let right = prep.value[field].take();
+            assert!(
+                verify_install(Wire::V2, &apply, &prep, &context, now).is_err(),
+                "{field}"
+            );
+            prep.value[field] = right;
+        }
     }
 
     #[test]
@@ -762,10 +875,14 @@ mod tests {
         let response = read(wire_v2!("fixtures/prepare-result.json"));
         assert!(Preparation::from_response(Wire::V2, &response).is_ok());
         assert!(Preparation::from_response(Wire::V1, &response).is_err());
-        assert_eq!(
-            request_v2(&read(wire_v2!("fixtures/apply.json"))),
-            Err(ErrorCode::UnsupportedOp)
-        );
+        for raw in [
+            wire_v2!("fixtures/apply.json"),
+            wire_v2!("fixtures/remove.json"),
+            wire_v2!("fixtures/endpoint-confirm.json"),
+        ] {
+            assert_eq!(check(Wire::V2, &read(raw)), Ok(()));
+            assert!(check(Wire::V1, &read(raw)).is_err());
+        }
         for (name, raw) in [
             (
                 "endpoint-proof-result",
