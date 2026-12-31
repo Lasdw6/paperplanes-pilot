@@ -15,6 +15,14 @@ A server gets a Paperplanes address, and gets and renews its own certificate. Th
 
 `pilot.host.install.v2` uses the same v0 envelope, size limits and strict JSON rules as v1. For `endpoint-proof` the envelope `id` must be a fresh lowercase UUIDv4.
 
+`managed_address` in the catalog holds `caddy`, `ca_directory` and `ca_root_pem`. The server ignores a catalog with any other pair:
+
+| `ca_directory` | `ca_root_pem` |
+| --- | --- |
+| `https://acme-v02.api.letsencrypt.org/directory` | ISRG Root X1, optionally ISRG Root X2, and nothing else |
+| `https://acme-staging-v02.api.letsencrypt.org/directory` | ISRG Root X1 for the API itself, and the staging roots for its certificates |
+| A private test CA | Its own roots |
+
 ## Messages
 
 | Verb | Request | Result |
@@ -61,7 +69,7 @@ A change of the address goes through `prepared`, `accepted` and `issued` again, 
 
 ## Install
 
-The plan adds `data`, `caddy` and `endpoint_verifier`. `endpoint_verifier` is the public half of the key that signs `endpoint-published` and `endpoint-confirm`. Only the job that checks addresses from outside may hold its private half. It must not be the trust root, a hosted data signer or a customer delete key, and its `kid` must not be one of theirs, because the gateway can sign with some of those. The server refuses such a plan with `approval_invalid`. `data.ca_directory` must equal the one in the preparation. The server refuses the Let's Encrypt production directory for now, whoever signs it.
+The plan adds `data`, `caddy` and `endpoint_verifier`. `endpoint_verifier` is the public half of the key that signs `endpoint-published` and `endpoint-confirm`. Only the job that checks addresses from outside may hold its private half. It must not be the trust root, a hosted data signer or a customer delete key, and its `kid` must not be one of theirs, because the gateway can sign with some of those. The server refuses such a plan with `approval_invalid`. `data.ca_directory` must equal the one in the preparation, which comes from the release catalog on the server. So no plan can choose another CA.
 
 | Step | What the server does | What the Console does |
 | --- | --- | --- |
@@ -73,7 +81,7 @@ The plan adds `data`, `caddy` and `endpoint_verifier`. `endpoint_verifier` is th
 | `checking_https` | Checks the chain, name, expiry and key from this server, then waits for `endpoint-confirm`. | Asks for an `issued` proof, checks each address from outside, and confirms that proof. |
 | `check_disk`, `format_disk` and later | As in v1. The disk is never touched before the outside check is confirmed. | |
 
-The waiting steps keep `phase=staging` and report `error_code` with `retry_at_ms`. They go on by themselves and do not need `resume`. The limit of 24 hours from `issued_at_ms` to the disk step includes the wait. After that the step stops with `disk_changed`, as in v1.
+The waiting steps keep `phase=staging` and report `error_code` with `retry_at_ms`. They go on by themselves and do not need `resume`. A failed order runs again after 15 minutes, and after the fourth one every hour. At a limit of the CA the server waits as long as the CA says, at most 6 hours before it asks again. The limit of 24 hours from `issued_at_ms` to the disk step includes the wait. After that the step stops with `disk_changed`, as in v1.
 
 ### Confirming the records
 
@@ -113,7 +121,7 @@ An address change orders no certificate, and a renewal uses the records that wer
 
 While the server waits, the status is `checking_https` without an `error_code`. A stop, a restart or a power cut keeps the confirmation. If the served key changes before the disk is formatted, the server drops the confirmation, `https_proof_sha256` goes away and the step is `checking_https` again.
 
-Losing the ACME account key or its files stops with `local_recovery_required`. The server never registers a second account for the same approval.
+Losing the ACME account key or its files stops with `local_recovery_required`. The server never registers a second account for the same approval. Every server has its own account and key.
 
 ## After the install
 

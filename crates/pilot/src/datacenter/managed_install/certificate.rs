@@ -14,7 +14,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pilot_proto::unix_ms;
 use reqwest::StatusCode;
 use ring::{
-    rand::SystemRandom,
+    rand::{SecureRandom as _, SystemRandom},
     signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _},
 };
 use rustls::{
@@ -48,10 +48,15 @@ const DOWNLOADS: &str = "https://github.com/caddyserver/caddy/releases/download"
 /// Room for one attempt, including the checks of the CA from several places.
 const ATTEMPT: Duration = Duration::from_secs(90);
 const DNS_RETRY_MS: u64 = 15 * 1000;
-/// Let's Encrypt allows five failed checks of a name per hour.
+/// Let's Encrypt allows five failed checks of a name per hour, and stops a name that fails for
+/// weeks. So the first hour has four orders, and every hour after that has one.
 const ISSUE_RETRY_MS: u64 = 15 * 60 * 1000;
+const QUICK_ORDERS: u32 = 4;
 const RATE_LIMIT_RETRY_MS: u64 = 60 * 60 * 1000;
-pub(super) const LONGEST_WAIT_MS: u64 = RATE_LIMIT_RETRY_MS;
+/// The CA can name a time that is days away. Asking it again a few times a day does no harm.
+pub(super) const LONGEST_WAIT_MS: u64 = 6 * 60 * 60 * 1000;
+/// Servers that wait for the same limit should not all come back at the same moment.
+const SPREAD_MS: u64 = 5 * 60 * 1000;
 const NEARLY_EXPIRED_MS: u64 = 4 * 60 * 1000;
 /// How long the proxy may take to answer after a restart.
 const START: Duration = Duration::from_secs(30);
@@ -138,7 +143,12 @@ pub(super) async fn register(operation: &Operation) -> Result<(), Failure> {
     .map_err(|error| {
         let limited = error.to_string().contains("rateLimited");
         if limited {
-            waits("acme_rate_limited", &error.to_string(), RATE_LIMIT_RETRY_MS)
+            let detail = error.to_string();
+            waits(
+                "acme_rate_limited",
+                &detail,
+                limit_pause(&detail, unix_ms()),
+            )
         } else {
             waits("https_unreachable", &error.to_string(), 60 * 1000)
         }
@@ -456,6 +466,9 @@ fn config(operation: &Operation, probe: bool) -> Result<Value, Failure> {
                     "issuers": [{
                         "module": "acme",
                         "ca": plan["data"]["ca_directory"],
+                        // Without this, Caddy sends every retry to the staging system of Let's
+                        // Encrypt first. This account does not exist there.
+                        "test_ca": plan["data"]["ca_directory"],
                         // Caddy only looks this account up. It never makes another one.
                         "account_key": key.account_pem,
                         "trusted_roots_pem_files":
@@ -565,12 +578,62 @@ pub(super) async fn issue(operation: &Operation) -> Result<(), Failure> {
     };
     // Caddy has its own retries. Stopped, it cannot use up the limits of the CA.
     systemctl(&["stop", UNIT]).await?;
+    let mut failed = 0;
+    update(|saved| {
+        if let Some(managed) = &mut saved.managed {
+            managed.failed_orders = managed.failed_orders.saturating_add(1);
+            failed = managed.failed_orders;
+        }
+    })
+    .map_err(fail("local_recovery_required"))?;
     let wait = if failure.0 == "acme_rate_limited" {
-        RATE_LIMIT_RETRY_MS
-    } else {
+        limit_pause(&failure.1, unix_ms())
+    } else if failed < QUICK_ORDERS {
         ISSUE_RETRY_MS
+    } else {
+        RATE_LIMIT_RETRY_MS
     };
     Err(waits(failure.0, &failure.1, wait))
+}
+
+/// How long to leave the CA alone. It says when a limit ends, in words like
+/// `retry after 2026-08-05 12:00:00 UTC`.
+fn limit_pause(detail: &str, now: u64) -> u64 {
+    let named = detail
+        .split_once("retry after ")
+        .and_then(|(_, rest)| rest.split_once(" UTC"))
+        .and_then(|(at, _)| utc_ms(at));
+    let mut random = [0; 4];
+    // Without a random number all servers only come back together.
+    let _ = SystemRandom::new().fill(&mut random);
+    let spread = u64::from(u32::from_ne_bytes(random)) % SPREAD_MS;
+    named
+        .map_or(RATE_LIMIT_RETRY_MS, |at| at.saturating_sub(now))
+        .saturating_add(spread)
+        .clamp(ISSUE_RETRY_MS, LONGEST_WAIT_MS)
+}
+
+fn utc_ms(text: &str) -> Option<u64> {
+    let (date, clock) = text.split_once(' ')?;
+    let three = |text: &str, by| {
+        let mut parts = text.split(by).map(|part| part.parse::<u16>().ok());
+        let found = (parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(found)
+    };
+    let ((year, month, day), (hour, minute, second)) = (three(date, '-')?, three(clock, ':')?);
+    let small = |number: u16| u8::try_from(number).ok();
+    let date = time::Date::from_calendar_date(
+        year.into(),
+        time::Month::try_from(small(month)?).ok()?,
+        small(day)?,
+    )
+    .ok()?;
+    let at = date
+        .with_hms(small(hour)?, small(minute)?, small(second)?)
+        .ok()?;
+    u64::try_from(at.assume_utc().unix_timestamp())
+        .ok()?
+        .checked_mul(1000)
 }
 
 /// The last thing the CA refused, from the proxy's own log.
@@ -616,6 +679,7 @@ fn problem(line: &str) -> Option<(&'static str, String)> {
 
 pub(super) struct Found {
     pub(super) spki: String,
+    not_before_ms: u64,
     pub(super) not_after_ms: u64,
     pub(super) trusted: bool,
 }
@@ -640,6 +704,7 @@ pub(super) async fn served(data: &Value, managed: &Managed) -> io::Result<Found>
         && found.not_after_ms > unix_ms() + NEARLY_EXPIRED_MS;
     Ok(Found {
         spki: found.spki,
+        not_before_ms: found.not_before_ms,
         not_after_ms: found.not_after_ms,
         trusted,
     })
@@ -701,7 +766,7 @@ pub(super) async fn observe(operation: &Operation) -> Result<Found, Failure> {
     let found = served(&in_use(operation)?, managed)
         .await
         .map_err(fail("https_unreachable"))?;
-    let renewal_error = if renewal_is_late(found.not_after_ms, unix_ms()) {
+    let renewal_error = if renewal_is_late(found.not_before_ms, found.not_after_ms, unix_ms()) {
         last_problem("-24h").await.map(|(code, _)| shown(code))
     } else {
         None
@@ -725,9 +790,10 @@ pub(super) async fn observe(operation: &Operation) -> Result<Found, Failure> {
     Ok(found)
 }
 
-/// Caddy renews with a third of the 90 days left. A log line before that is old news.
-fn renewal_is_late(not_after_ms: u64, now: u64) -> bool {
-    not_after_ms.saturating_sub(now) < 29 * 24 * 60 * 60 * 1000
+/// Caddy renews with a third of the lifetime left. A log line before that is old news. The
+/// lifetime gets shorter over the years: 90 days, then 64, then 45.
+fn renewal_is_late(not_before_ms: u64, not_after_ms: u64, now: u64) -> bool {
+    not_after_ms.saturating_sub(now) < not_after_ms.saturating_sub(not_before_ms) / 10 * 3
 }
 
 /// The Console knows fewer reasons for a renewal than for the first order.
@@ -891,8 +957,52 @@ mod tests {
     #[test]
     fn an_old_problem_is_not_shown_while_the_certificate_is_new() {
         let day = 24 * 60 * 60 * 1000;
-        assert!(!renewal_is_late(90 * day, 0));
-        assert!(renewal_is_late(28 * day, 0));
-        assert!(renewal_is_late(0, day));
+        for lifetime in [90, 64, 45] {
+            let late =
+                |left: u64| renewal_is_late(day, (lifetime + 1) * day, (lifetime + 1 - left) * day);
+            assert!(!late(lifetime) && !late(lifetime / 3));
+            assert!(late(lifetime / 4) && late(0));
+        }
+        assert!(renewal_is_late(0, day, 2 * day));
+    }
+
+    #[tokio::test]
+    #[ignore = "makes one account at the staging system of Let's Encrypt"]
+    async fn lets_encrypt_gives_the_same_key_the_same_account() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+        let roots = include_str!("../../../tests/fixtures/isrg-roots.pem");
+        let (staging, key) = (
+            "https://acme-staging-v02.api.letsencrypt.org/directory",
+            key.serialize_pem(),
+        );
+        let url = account(staging, roots, &key).await.unwrap();
+        assert!(url.starts_with("https://acme-staging-v02.api.letsencrypt.org/acme/acct/"));
+        assert_eq!(account(staging, roots, &key).await.unwrap(), url);
+    }
+
+    #[test]
+    fn the_pause_ends_when_the_ca_says_so() {
+        let (minute, now) = (60_000, utc_ms("2026-08-05 12:00:00").unwrap());
+        assert_eq!(now, 1_785_931_200_000);
+        let pause = |at: &str| {
+            let said =
+                format!("rateLimited :: too many certificates, retry after {at}: see the docs");
+            limit_pause(&said, now)
+        };
+        let spread = |least: u64| least..least + SPREAD_MS;
+        assert!(spread(180 * minute).contains(&pause("2026-08-05 15:00:00 UTC")));
+        assert!(spread(60 * minute).contains(&pause("soon")));
+        assert_eq!(pause("2026-08-07 12:00:00 UTC"), LONGEST_WAIT_MS);
+        assert_eq!(pause("2026-08-05 11:00:00 UTC"), ISSUE_RETRY_MS);
+        for bad in [
+            "2026-13-05 12:00:00",
+            "2026-08-05 25:00:00",
+            "2026-08-05",
+            "",
+            "x y",
+        ] {
+            assert!(utc_ms(bad).is_none(), "{bad}");
+        }
     }
 }

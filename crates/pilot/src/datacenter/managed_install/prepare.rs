@@ -16,6 +16,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
     signature::{Ed25519KeyPair, KeyPair as _},
 };
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Duration};
@@ -70,19 +71,43 @@ struct ManagedAddress {
     ca_root_pem: String,
 }
 
+const PUBLIC_CA: &str = "https://acme-v02.api.letsencrypt.org/directory";
 const STAGING_CA: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
+/// ISRG Root X1 and X2, the SHA-256 of each whole certificate.
+const PUBLIC_ROOTS: [&str; 2] = [
+    "96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6",
+    "69729b8e15a86efc177a57afb7171dfc64add28c2fca8cf1507e34453ccb1470",
+];
 
 impl ManagedAddress {
-    /// Staging only for now. Another directory is a private test CA.
+    /// Let's Encrypt, its staging system or a private test CA, each with the right roots. Wrong
+    /// roots would only show after an order, which counts against the limits of the CA.
     fn allowed(&self) -> bool {
-        self.ca_root_pem.contains("BEGIN CERTIFICATE")
-            && url::Url::parse(&self.ca_directory).is_ok_and(|url| {
-                self.ca_directory == STAGING_CA
-                    || (url.scheme() == "https"
-                        && url.host_str().is_some_and(|host| {
-                            !host.trim_end_matches('.').ends_with("letsencrypt.org")
-                        }))
-            })
+        let Ok(roots) = CertificateDer::pem_slice_iter(self.ca_root_pem.as_bytes())
+            .map(|root| root.map(|root| sha256(root.as_ref())))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return false;
+        };
+        let public = |root: &String| PUBLIC_ROOTS.contains(&root.as_str());
+        match self.ca_directory.as_str() {
+            PUBLIC_CA => {
+                roots.iter().any(|root| root == PUBLIC_ROOTS[0]) && roots.iter().all(public)
+            }
+            // Its own address has a public certificate. Those that it issues have test roots.
+            STAGING_CA => {
+                roots.iter().any(|root| root == PUBLIC_ROOTS[0]) && !roots.iter().all(public)
+            }
+            other => {
+                !roots.is_empty()
+                    && url::Url::parse(other).is_ok_and(|url| {
+                        url.scheme() == "https"
+                            && url.host_str().is_some_and(|host| {
+                                !host.trim_end_matches('.').ends_with("letsencrypt.org")
+                            })
+                    })
+            }
+        }
     }
 }
 
@@ -877,28 +902,47 @@ mod tests {
     }
 
     #[test]
-    fn production_certificates_stay_off() {
-        let allowed = |directory: &str, root: &str| {
+    fn each_ca_needs_its_own_roots() {
+        let allowed = |directory: &str, roots: &str| {
             let address = ManagedAddress {
                 caddy: json!({}),
                 ca_directory: directory.into(),
-                ca_root_pem: root.into(),
+                ca_root_pem: roots.into(),
             };
             address.allowed()
         };
-        let root = "-----BEGIN CERTIFICATE-----";
-        assert!(allowed(STAGING_CA, root));
-        assert!(allowed("https://ca.example.test/dir", root));
+        let public = include_str!("../../../tests/fixtures/isrg-roots.pem");
+        let second = &public[public.rfind("-----BEGIN").unwrap()..];
+        let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let other = rcgen::CertificateParams::default()
+            .self_signed(&key)
+            .unwrap()
+            .pem();
+        let both = format!("{public}{other}");
+        assert!(allowed(PUBLIC_CA, public));
+        assert!(allowed(STAGING_CA, &both));
+        assert!(allowed("https://ca.example.test/dir", &other));
+        for (directory, roots) in [
+            (PUBLIC_CA, both.as_str()),
+            (PUBLIC_CA, &other),
+            (PUBLIC_CA, second),
+            (STAGING_CA, public),
+            (STAGING_CA, &other),
+        ] {
+            assert!(!allowed(directory, roots), "{directory}");
+        }
         for directory in [
-            "https://acme-v02.api.letsencrypt.org/directory",
             "https://ACME-V02.api.letsencrypt.org/directory",
             "https://acme-v02.api.letsencrypt.org./directory",
+            "https://acme-v02.api.letsencrypt.org:443/directory",
             "http://ca.example.test/dir",
             "not a directory",
         ] {
-            assert!(!allowed(directory, root), "{directory}");
+            assert!(!allowed(directory, public), "{directory}");
         }
-        assert!(!allowed(STAGING_CA, ""));
+        for directory in [PUBLIC_CA, STAGING_CA, "https://ca.example.test/dir"] {
+            assert!(!allowed(directory, ""));
+        }
     }
 
     #[test]
