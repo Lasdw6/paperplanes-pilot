@@ -1296,16 +1296,16 @@ pub(super) async fn finish_cutover() -> Result<(), Failure> {
 }
 
 pub(super) async fn active_sandboxes() -> io::Result<u64> {
-    if output(
-        "/usr/bin/systemctl",
-        &["is-active", "paperplanes-server.service"],
-    )
-    .await
-    .is_err()
-    {
+    let script = staged("source/install/datacenter-host.sh");
+    if !script.try_exists()? {
         return Err(io::ErrorKind::NotConnected.into());
     }
-    Api::new()?.active().await
+    let script = script.to_str().ok_or_else(invalid)?;
+    let count = output("/usr/bin/bash", &[script, "sandboxes"]).await?;
+    std::str::from_utf8(&count)
+        .ok()
+        .and_then(|count| count.trim().parse().ok())
+        .ok_or_else(invalid)
 }
 
 /// Digest of everything this install recorded creating.

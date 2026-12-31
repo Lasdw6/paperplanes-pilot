@@ -135,10 +135,13 @@ impl Hosted {
                 if self.bound(&frame) && frame["session_epoch"] == epoch =>
             {
                 let ask = json!({"verb": "managed", "action": "receipt", "receipt": frame});
-                if let Err(code) = worker(ask.to_string()).await {
-                    tracing::warn!(%code, "data center removal receipt was not recorded");
+                match worker(ask.to_string()).await {
+                    Ok(_) => self.authority.receipt_saved(&frame),
+                    Err(code) => {
+                        tracing::warn!(%code, "data center removal receipt was not recorded");
+                        None
+                    }
                 }
-                None
             }
             _ => None,
         }

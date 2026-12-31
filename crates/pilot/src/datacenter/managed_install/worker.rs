@@ -61,7 +61,7 @@ pub(super) struct Operation {
     /// Removal started on the server, so no receipt will arrive from the Console.
     local_removal: bool,
     removed_at_ms: Option<u64>,
-    receipt: bool,
+    receipt_at_ms: Option<u64>,
     pilot_removed: bool,
 }
 
@@ -495,8 +495,11 @@ async fn advance(check: bool) -> io::Result<bool> {
         }
         Phase::Removed if check && !operation.pilot_removed => {
             // The receipt can be lost. The Console revokes this connection either way.
-            let waited = unix_ms().saturating_sub(operation.removed_at_ms.unwrap_or(0));
-            if operation.receipt || waited > RECEIPT_WAIT_MS {
+            let (since, wait) = match operation.receipt_at_ms {
+                Some(saved) => (saved, RECEIPT_REPLY_MS),
+                None => (operation.removed_at_ms.unwrap_or(0), RECEIPT_WAIT_MS),
+            };
+            if unix_ms().saturating_sub(since) > wait {
                 match executor::remove_managed_pilot(&operation).await {
                     Ok(()) => update(|saved| saved.pilot_removed = true)?,
                     Err(failure) => executor::log(&failure, &json!("remove_pilot")),
@@ -509,6 +512,8 @@ async fn advance(check: bool) -> io::Result<bool> {
 }
 
 const RECEIPT_WAIT_MS: u64 = 15 * 60 * 1000;
+/// Long enough for the Console to ask again when the signed answer was lost.
+const RECEIPT_REPLY_MS: u64 = 60 * 1000;
 
 /// Keep a finished install safe: recheck the disk, guard and routes, and close
 /// customer creates as soon as one of them can no longer be proven.
@@ -799,7 +804,7 @@ fn managed_request(input: &Value) -> Result<Value, ErrorCode> {
             {
                 return Err(ErrorCode::RuntimeConflict);
             }
-            operation.receipt = true;
+            operation.receipt_at_ms.get_or_insert(now);
             save_operation(journal, &operation).map_err(|_| ErrorCode::Internal)?;
             Ok(json!({"accepted": true}))
         }

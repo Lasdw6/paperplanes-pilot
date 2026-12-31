@@ -93,6 +93,27 @@ impl Authority {
             .then(|| self.answer(request))
     }
 
+    /// Tell the Console that the root install worker saved this cleanup receipt.
+    #[cfg(unix)]
+    pub(super) fn receipt_saved(&self, receipt: &Value) -> Option<Value> {
+        let text = |name: &str| receipt[name].as_str();
+        let number = |name: &str| receipt[name].as_u64();
+        let input = format!(
+            "paperplanes.datacenter.cleanup-receipt-saved.v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            text("account_id")?,
+            text("host_id")?,
+            number("session_epoch")?,
+            text("operation_id")?,
+            text("plan_sha256")?,
+            text("remove_sha256")?,
+            number("seq")?,
+        );
+        let mut saved = receipt.clone();
+        saved["type"] = json!("host.operation.datacenter.receipt_saved.v1");
+        saved["signature"] = json!(self.sign_bytes(input.as_bytes()));
+        Some(saved)
+    }
+
     fn well_formed(request: &HostAuthorityChallenge) -> bool {
         request.body.len() <= 4096
             && Uuid::parse_str(&request.request_id).is_ok_and(|id| {
@@ -154,6 +175,28 @@ mod tests {
             Authority(key).sign(&request, fixture["issued_at"].as_u64().unwrap()),
             field("signature")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signs_the_shared_cleanup_receipt_vector() {
+        let read = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let vector = read(include_str!(
+            "../../../../contracts/pilot-protocol/v1/authority-proof.json"
+        ));
+        let seed = hex::decode(vector["test_seed"].as_str().unwrap()).unwrap();
+        let signer = Authority(Ed25519KeyPair::from_seed_unchecked(&seed).unwrap());
+        let mut receipt = read(include_str!(
+            "../../../../contracts/datacenter-install-v1/fixtures/hosted-cleanup-receipt.json"
+        ));
+        assert_eq!(
+            signer.receipt_saved(&receipt).unwrap(),
+            read(include_str!(
+                "../../../../contracts/datacenter-install-v1/fixtures/hosted-cleanup-receipt-saved.json"
+            ))
+        );
+        receipt["seq"] = Value::Null;
+        assert!(signer.receipt_saved(&receipt).is_none());
     }
 
     #[cfg(unix)]
