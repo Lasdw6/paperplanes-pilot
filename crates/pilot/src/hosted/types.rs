@@ -2,6 +2,8 @@ use super::*;
 use std::collections::BTreeMap;
 
 const PATH: &str = "/hosted/v1/types";
+const SLEEP_SPEC: &str = "sandbox-type-spec/v2";
+const MAX_WAKE_ARG_BYTES: usize = 8 * 1024;
 use super::features::{self, Features, PROBE_TIMEOUT};
 const FIRST_CATALOG_RETRY: Duration = Duration::from_millis(100);
 // Inventory normally refreshes every 10 seconds. Keep placement available
@@ -291,6 +293,30 @@ impl Hosted {
         budget: &Budget,
         cancelled: impl FnOnce() -> bool,
     ) -> HostedOutcome {
+        if body["spec"]["schema"] == SLEEP_SPEC {
+            // The wire schema checks the command shape. The runtime's argument
+            // limit is in UTF-8 bytes across all arguments.
+            if body["spec"]["on_wake"]["argv"]
+                .as_array()
+                .is_some_and(|argv| {
+                    argv.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::len)
+                        .sum::<usize>()
+                        > MAX_WAKE_ARG_BYTES
+                })
+            {
+                return Err((ErrorCode::TypeInvalid, false));
+            }
+            let timeout = budget.remaining()?.min(PROBE_TIMEOUT);
+            match features::probe(&self.runtime, timeout).await {
+                Some(reply)
+                    if runtime_supports_types(&reply)
+                        && Features::from_runtime(&reply).type_sleep => {}
+                Some(_) => return Err((ErrorCode::TypeSleepUnavailable, false)),
+                None => return Err((ErrorCode::RuntimeUnavailable, false)),
+            }
+        }
         if cancelled() {
             return Err((ErrorCode::Cancelled, false));
         }
@@ -459,6 +485,118 @@ pub(super) mod tests {
                 preset["revision"]
             );
         }
+    }
+
+    fn sleep_fixtures() -> Value {
+        serde_json::from_str(include_str!(
+            "../../../../contracts/pilot-protocol/v1/hosted-types-v2.fixtures.json"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn runtime_feature_and_catalog_replies_cover_both_spec_versions() {
+        let fixture = sleep_fixtures();
+        for (release, sleep) in [("released_alpha27", false), ("runtime_288", true)] {
+            let row = &fixture[release];
+            assert!(runtime_supports_types(&row["features"]));
+            assert_eq!(Features::from_runtime(&row["features"]).type_sleep, sleep);
+            assert!(valid("RuntimeList", &row["catalog"]));
+        }
+        let row = &fixture["runtime_288"]["catalog"]["types"][1];
+        let spec = &row["spec"];
+        let canonical = serde_json::to_vec(spec).unwrap();
+        assert_eq!(
+            row["revision"],
+            format!("sha256-{:x}", Sha256::digest(&canonical))
+        );
+        assert!(valid("Spec", spec));
+        assert!(!valid("SpecV1", spec));
+
+        let mut never = spec.clone();
+        never["sleep"] = json!({"mode": "never"});
+        assert!(!valid("Spec", &never));
+        never["on_wake"] = Value::Null;
+        assert!(valid("Spec", &never));
+
+        let invalid = [
+            ("idle_seconds", json!(59)),
+            ("keep_memory", Value::Null),
+            ("max_sleep_seconds", json!(86401)),
+            ("extra", json!(true)),
+        ];
+        for (key, value) in invalid {
+            let mut invalid = spec.clone();
+            invalid["sleep"][key] = value;
+            assert!(!valid("Spec", &invalid));
+        }
+        for argv in [
+            json!(["-option"]),
+            json!(["A=B"]),
+            json!(["/bin/true", "bad\0arg"]),
+        ] {
+            let mut invalid = spec.clone();
+            invalid["on_wake"]["argv"] = argv;
+            assert!(!valid("Spec", &invalid));
+        }
+    }
+
+    #[tokio::test]
+    async fn sleep_spec_write_checks_current_runtime_feature_before_dispatch() {
+        use super::super::placement::relay_tests::Relay;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let relay = Relay::new(&listener).await;
+        let hosted = relay.open();
+        let fixture = sleep_fixtures();
+        let alpha = &fixture["released_alpha27"];
+        let current = &fixture["runtime_288"];
+        let receipt = current["put"].clone();
+        let mut body = fixtures()["pilot_request"]["params"].clone();
+        for key in ["type_id", "revision", "version", "active"] {
+            body[key] = receipt[key].clone();
+        }
+        body["spec"] = current["catalog"]["types"][1]["spec"].clone();
+        assert!(valid("PilotPutParams", &body));
+
+        let feature_path = "/hosted/v1/features";
+        let fake = tokio::spawn(fake_runtime_requests(
+            listener,
+            vec![
+                ("GET", feature_path, 200, alpha["features"].clone()),
+                ("GET", PATH, 200, alpha["catalog"].clone()),
+                ("GET", feature_path, 200, alpha["features"].clone()),
+                ("GET", feature_path, 503, Value::Null),
+                ("GET", feature_path, 200, current["features"].clone()),
+                ("PUT", PATH, 200, receipt.clone()),
+                ("GET", PATH, 200, current["catalog"].clone()),
+                ("GET", feature_path, 200, alpha["features"].clone()),
+            ],
+        ));
+        let put = async |body| {
+            let budget = Budget::new(&Value::Null, unix_ms(), Instant::now(), PROBE_TIMEOUT);
+            hosted.put_type(body, &budget, || false).await
+        };
+        hosted.refresh_types().await;
+        let mut too_long = body.clone();
+        too_long["spec"]["on_wake"]["argv"] = json!(["/bin/true", "\u{00e9}".repeat(4096)]);
+        assert_eq!(put(too_long).await, Err((ErrorCode::TypeInvalid, false)));
+        assert_eq!(
+            put(body.clone()).await,
+            Err((ErrorCode::TypeSleepUnavailable, false))
+        );
+        assert_eq!(
+            put(body.clone()).await,
+            Err((ErrorCode::RuntimeUnavailable, false))
+        );
+        assert_eq!(put(body.clone()).await, Ok(receipt));
+        assert_eq!(
+            put(body).await,
+            Err((ErrorCode::TypeSleepUnavailable, false))
+        );
+        fake.await.unwrap();
     }
 
     async fn fake_runtime(

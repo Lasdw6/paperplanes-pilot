@@ -4,6 +4,16 @@
   "title": "Hosted sandbox types v1",
   "$defs": {
     "Spec": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/SpecV1"
+        },
+        {
+          "$ref": "#/$defs/SpecV2"
+        }
+      ]
+    },
+    "SpecV1": {
       "type": "object",
       "required": [
         "base",
@@ -106,6 +116,225 @@
         }
       },
       "additionalProperties": false
+    },
+    "SpecV2": {
+      "type": "object",
+      "required": [
+        "base",
+        "internet",
+        "lease",
+        "max_per_server",
+        "on_wake",
+        "resources",
+        "schema",
+        "sleep"
+      ],
+      "properties": {
+        "base": {
+          "const": "agent"
+        },
+        "internet": {
+          "enum": [
+            "blocked",
+            "open"
+          ]
+        },
+        "lease": {
+          "type": "object",
+          "required": [
+            "default_seconds",
+            "maximum_seconds"
+          ],
+          "properties": {
+            "default_seconds": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 86400,
+              "multipleOf": 1
+            },
+            "maximum_seconds": {
+              "type": "integer",
+              "minimum": 60,
+              "maximum": 86400,
+              "multipleOf": 1
+            }
+          },
+          "additionalProperties": false
+        },
+        "max_per_server": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295,
+              "multipleOf": 1
+            }
+          ]
+        },
+        "on_wake": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "required": [
+                "argv",
+                "timeout_ms",
+                "wait_ms"
+              ],
+              "properties": {
+                "argv": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[^\\u0000]*$"
+                  },
+                  "minItems": 1,
+                  "maxItems": 64,
+                  "prefixItems": [
+                    {
+                      "type": "string",
+                      "pattern": "^[^-=\\u0000][^=\\u0000]*$"
+                    }
+                  ]
+                },
+                "timeout_ms": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 300000
+                },
+                "wait_ms": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "maximum": 10000
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        },
+        "resources": {
+          "type": "object",
+          "required": [
+            "disk_mb",
+            "memory_mb",
+            "shm_mb",
+            "vcpu"
+          ],
+          "properties": {
+            "disk_mb": {
+              "type": "integer",
+              "minimum": 4096,
+              "maximum": 4294967295,
+              "multipleOf": 1024
+            },
+            "memory_mb": {
+              "type": "integer",
+              "minimum": 512,
+              "maximum": 4294967295,
+              "multipleOf": 256
+            },
+            "shm_mb": {
+              "type": "integer",
+              "minimum": 64,
+              "maximum": 4294967295,
+              "multipleOf": 1
+            },
+            "vcpu": {
+              "oneOf": [
+                {
+                  "const": 1
+                },
+                {
+                  "type": "integer",
+                  "minimum": 2,
+                  "maximum": 32,
+                  "multipleOf": 2
+                }
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "schema": {
+          "const": "sandbox-type-spec/v2"
+        },
+        "sleep": {
+          "oneOf": [
+            {
+              "type": "object",
+              "required": [
+                "mode"
+              ],
+              "properties": {
+                "mode": {
+                  "const": "never"
+                }
+              },
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "required": [
+                "allow_background",
+                "allow_connections",
+                "idle_seconds",
+                "keep_memory",
+                "max_sleep_seconds",
+                "mode"
+              ],
+              "properties": {
+                "allow_background": {
+                  "type": "boolean"
+                },
+                "allow_connections": {
+                  "type": "boolean"
+                },
+                "idle_seconds": {
+                  "type": "integer",
+                  "minimum": 60,
+                  "maximum": 86400
+                },
+                "keep_memory": {
+                  "type": "boolean"
+                },
+                "max_sleep_seconds": {
+                  "type": "integer",
+                  "minimum": 60,
+                  "maximum": 86400
+                },
+                "mode": {
+                  "const": "fixed"
+                }
+              },
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "sleep": {
+            "properties": {
+              "mode": {
+                "const": "never"
+              }
+            }
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "on_wake": {
+            "type": "null"
+          }
+        }
+      }
     },
     "InternetApprovalManifest": {
       "type": "object",

@@ -1,0 +1,213 @@
+{
+  "released_alpha27": {
+    "features": {
+      "boot_id": "a4159fc7-4d03-480b-ad76-946fad3770ca",
+      "capabilities": [
+        "backup_self_test",
+        "sandbox_sleep_wake",
+        "sandbox_types",
+        "hosted.placement.v1"
+      ],
+      "sandbox_types": {
+        "restore_source_revision": true
+      }
+    },
+    "catalog": {
+      "types": [
+        {
+          "active": true,
+          "internet_closed_version": 3,
+          "revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c",
+          "spec": {
+            "base": "agent",
+            "internet": "blocked",
+            "lease": {
+              "default_seconds": 3600,
+              "maximum_seconds": 86400
+            },
+            "max_per_server": null,
+            "resources": {
+              "disk_mb": 8192,
+              "memory_mb": 2048,
+              "shm_mb": 256,
+              "vcpu": 2
+            },
+            "schema": "sandbox-type-spec/v1"
+          },
+          "type_id": "browser",
+          "version": 3
+        }
+      ],
+      "versions": [
+        {
+          "revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c",
+          "spec": {
+            "base": "agent",
+            "internet": "blocked",
+            "lease": {
+              "default_seconds": 3600,
+              "maximum_seconds": 86400
+            },
+            "max_per_server": null,
+            "resources": {
+              "disk_mb": 8192,
+              "memory_mb": 2048,
+              "shm_mb": 256,
+              "vcpu": 2
+            },
+            "schema": "sandbox-type-spec/v1"
+          },
+          "type_id": "browser"
+        }
+      ]
+    }
+  },
+  "runtime_288": {
+    "features": {
+      "boot_id": "a4159fc7-4d03-480b-ad76-946fad3770ca",
+      "capabilities": [
+        "backup_self_test",
+        "sandbox_sleep_wake",
+        "sandbox_types",
+        "sandbox_on_wake",
+        "sandbox_type_sleep",
+        "hosted.placement.v1"
+      ],
+      "sandbox_types": {
+        "restore_source_revision": true
+      }
+    },
+    "put": {
+      "active": true,
+      "result": "applied",
+      "revision": "sha256-8934297d9290372fd02551d01b552d1982d699240645122fb68c756012cc4cfe",
+      "type_id": "wake-agent",
+      "version": 3
+    },
+    "catalog": {
+      "types": [
+        {
+          "active": true,
+          "internet_closed_version": 3,
+          "revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c",
+          "spec": {
+            "base": "agent",
+            "internet": "blocked",
+            "lease": {
+              "default_seconds": 3600,
+              "maximum_seconds": 86400
+            },
+            "max_per_server": null,
+            "resources": {
+              "disk_mb": 8192,
+              "memory_mb": 2048,
+              "shm_mb": 256,
+              "vcpu": 2
+            },
+            "schema": "sandbox-type-spec/v1"
+          },
+          "type_id": "browser",
+          "version": 3
+        },
+        {
+          "active": true,
+          "internet_closed_version": 3,
+          "revision": "sha256-8934297d9290372fd02551d01b552d1982d699240645122fb68c756012cc4cfe",
+          "spec": {
+            "base": "agent",
+            "internet": "blocked",
+            "lease": {
+              "default_seconds": 3600,
+              "maximum_seconds": 86400
+            },
+            "max_per_server": null,
+            "on_wake": {
+              "argv": [
+                "/bin/true",
+                "test"
+              ],
+              "timeout_ms": 1000,
+              "wait_ms": 0
+            },
+            "resources": {
+              "disk_mb": 8192,
+              "memory_mb": 2048,
+              "shm_mb": 256,
+              "vcpu": 2
+            },
+            "schema": "sandbox-type-spec/v2",
+            "sleep": {
+              "allow_background": true,
+              "allow_connections": false,
+              "idle_seconds": 600,
+              "keep_memory": false,
+              "max_sleep_seconds": 3600,
+              "mode": "fixed"
+            }
+          },
+          "type_id": "wake-agent",
+          "version": 3
+        }
+      ],
+      "versions": [
+        {
+          "revision": "sha256-9e14d3e84978a045fa280a4e97e57d426a8ca954badaecc622b628ec04409f2c",
+          "spec": {
+            "base": "agent",
+            "internet": "blocked",
+            "lease": {
+              "default_seconds": 3600,
+              "maximum_seconds": 86400
+            },
+            "max_per_server": null,
+            "resources": {
+              "disk_mb": 8192,
+              "memory_mb": 2048,
+              "shm_mb": 256,
+              "vcpu": 2
+            },
+            "schema": "sandbox-type-spec/v1"
+          },
+          "type_id": "browser"
+        },
+        {
+          "revision": "sha256-8934297d9290372fd02551d01b552d1982d699240645122fb68c756012cc4cfe",
+          "spec": {
+            "base": "agent",
+            "internet": "blocked",
+            "lease": {
+              "default_seconds": 3600,
+              "maximum_seconds": 86400
+            },
+            "max_per_server": null,
+            "on_wake": {
+              "argv": [
+                "/bin/true",
+                "test"
+              ],
+              "timeout_ms": 1000,
+              "wait_ms": 0
+            },
+            "resources": {
+              "disk_mb": 8192,
+              "memory_mb": 2048,
+              "shm_mb": 256,
+              "vcpu": 2
+            },
+            "schema": "sandbox-type-spec/v2",
+            "sleep": {
+              "allow_background": true,
+              "allow_connections": false,
+              "idle_seconds": 600,
+              "keep_memory": false,
+              "max_sleep_seconds": 3600,
+              "mode": "fixed"
+            }
+          },
+          "type_id": "wake-agent"
+        }
+      ]
+    },
+    "head": "a1bc54a34419ec63abd179541ce90bf7537d91bc"
+  }
+}
