@@ -108,7 +108,7 @@ impl Managed {
         Ok(())
     }
 
-    fn remember(&mut self, body: &str) {
+    pub(super) fn remember(&mut self, body: &str) {
         if self.signed.len() >= REMEMBERED {
             self.signed.remove(0);
         }
@@ -470,9 +470,10 @@ pub(super) struct Subject<'a> {
     pub(super) authority_der: &'a str,
 }
 
-/// Open the port, look at what it serves, and sign that for one fresh nonce.
+/// Open the port, look at what it serves, and sign that for one fresh nonce. The caller
+/// remembers the proof.
 pub(super) async fn prove(
-    managed: &mut Managed,
+    managed: &Managed,
     input: &Value,
     request_id: &str,
     subject: &Subject<'_>,
@@ -522,7 +523,6 @@ pub(super) async fn prove(
     super::schema_in(super::Wire::V2, "endpoint-proof-body", &body)?;
     let body = body.to_string();
     let answer = signed(subject.authority_der, &body, request_id, unix_ms() / 1000)?;
-    managed.remember(&body);
     Ok(answer)
 }
 

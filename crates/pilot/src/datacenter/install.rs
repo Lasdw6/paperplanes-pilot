@@ -7,6 +7,7 @@ use pilot_proto::Identity;
 use rustls::ClientConfig;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown},
@@ -72,8 +73,21 @@ pub(super) struct InstallLock {
     file: File,
 }
 
+thread_local! {
+    static HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run async work from a blocking thread. The install worker takes the install lock on its few
+/// async threads too, so waiting here with the lock held can stop all of them for good. Save
+/// first, drop the lock, wait, and then read the record again under a new lock.
+pub(super) fn wait<T>(work: impl Future<Output = T>) -> T {
+    assert!(!HELD.get(), "waiting with the install lock held");
+    tokio::runtime::Handle::current().block_on(work)
+}
+
 impl Drop for InstallLock {
     fn drop(&mut self) {
+        HELD.set(false);
         if lock_is_current(&self.file).unwrap_or(false) {
             let _ = fs::remove_file(LOCK);
         }
@@ -109,6 +123,7 @@ pub(super) fn lock() -> io::Result<InstallLock> {
         // A waiter may still hold the inode of the lock a previous process
         // removed. It must acquire the current entry before changing anything.
         if lock_is_current(&file)? {
+            HELD.set(true);
             return Ok(InstallLock { file });
         }
     }
