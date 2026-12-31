@@ -1,5 +1,6 @@
 use super::{
     Wire, certificate,
+    change::{self, Endpoint},
     endpoint::{self, Managed, Stage},
     executor,
 };
@@ -67,7 +68,7 @@ pub(super) struct Operation {
     pub(super) pilot_settings_sha256: Option<String>,
     challenge: Option<Value>,
     activation: Option<Value>,
-    cutover_done: bool,
+    pub(super) cutover_done: bool,
     /// Removal started on the server, so no receipt will arrive from the Console.
     local_removal: bool,
     /// The owner said on the server that the sandbox disk is gone. Older Pilots never see this.
@@ -157,6 +158,18 @@ impl Operation {
         }
     }
 
+    /// The address in use and the approval behind it. Only installs with a Paperplanes
+    /// address have one.
+    pub(super) fn endpoint(&self) -> Option<Endpoint> {
+        let managed = self.managed.as_ref()?;
+        managed.current.clone().or_else(|| {
+            Some(Endpoint::first(
+                self.plan.as_ref()?,
+                self.plan_sha256.as_ref()?,
+            ))
+        })
+    }
+
     fn status(&self) -> Value {
         let mut status = json!({
             "operation_id": self.operation_id,
@@ -182,7 +195,11 @@ impl Operation {
         if let Some(managed) = &self.managed
             && let Some(digest) = &self.plan_sha256
         {
-            status["endpoint_revision"] = json!(1);
+            let (revision, digest) = managed
+                .current
+                .as_ref()
+                .map_or((1, digest), |current| (current.revision, &current.sha256));
+            status["endpoint_revision"] = json!(revision);
             status["endpoint_sha256"] = json!(digest);
             if let Some(at) = managed.retry_at_ms {
                 status["retry_at_ms"] = json!(at);
@@ -190,7 +207,7 @@ impl Operation {
             if let Some(certificate) = &managed.certificate {
                 status["certificate"] = json!(certificate);
             }
-            if let Some(confirmed) = &managed.confirmed {
+            if let Some(confirmed) = &managed.proofs.confirmed {
                 status["https_proof_sha256"] = json!(confirmed.proof_sha256);
             }
         }
@@ -245,6 +262,13 @@ impl Operation {
         self.step = Step::Drain;
         self.error_code = None;
         self.stop_at_boundary = false;
+        if let Some(change) = self
+            .managed
+            .as_mut()
+            .and_then(|managed| managed.change.as_mut())
+        {
+            change.cancel();
+        }
         self.seq += 1;
         Ok(())
     }
@@ -649,7 +673,14 @@ async fn advance(check: bool) -> io::Result<bool> {
             })?;
             return Ok(next);
         }
-        Phase::LocalComplete | Phase::Ready if check => watch(&operation).await?,
+        Phase::LocalComplete | Phase::Ready => {
+            if check {
+                watch(&operation).await?;
+            }
+            if operation.phase == Phase::Ready {
+                change::advance(&operation).await?;
+            }
+        }
         Phase::Removing if check => {
             let result = executor::removal_step(&operation).await;
             flush(result.is_ok()).await?;
@@ -821,21 +852,10 @@ async fn receive(stream: &mut UnixStream) -> Result<Value, ErrorCode> {
         .map_err(|_| ErrorCode::Internal)?
 }
 
-fn dispatch(
-    wire: Wire,
-    request_id: &str,
-    input: &Value,
-    journal: PathBuf,
-) -> Result<Value, ErrorCode> {
-    use super::{Context, Pin, Preparation, sha256, verify_install, verify_remove};
-
-    let lock = install::lock().map_err(|_| ErrorCode::Internal)?;
-    let pending = install::load_pending()
-        .map_err(|_| ErrorCode::Internal)?
-        .ok_or(ErrorCode::Forbidden)?;
+/// The owner's key, as this server saved it when it was paired.
+fn owner_pin(pending: &crate::datacenter::Pending) -> Result<super::Pin, ErrorCode> {
     let enrollment = pending.enrollment.as_ref().ok_or(ErrorCode::Forbidden)?;
-    let identity = enrollment.identity();
-    let pin = Pin::read(
+    super::Pin::read(
         enrollment
             .install_pin
             .as_deref()
@@ -844,10 +864,27 @@ fn dispatch(
             .install_pin_sha256
             .as_deref()
             .ok_or(ErrorCode::Forbidden)?,
-        &identity,
+        &enrollment.identity(),
         &pending.console,
         Some(pending.pin_verified_at.ok_or(ErrorCode::Forbidden)?),
-    )?;
+    )
+}
+
+fn dispatch(
+    wire: Wire,
+    request_id: &str,
+    input: &Value,
+    journal: PathBuf,
+) -> Result<Value, ErrorCode> {
+    use super::{Context, Preparation, sha256, verify_install, verify_remove};
+
+    let lock = install::lock().map_err(|_| ErrorCode::Internal)?;
+    let pending = install::load_pending()
+        .map_err(|_| ErrorCode::Internal)?
+        .ok_or(ErrorCode::Forbidden)?;
+    let enrollment = pending.enrollment.as_ref().ok_or(ErrorCode::Forbidden)?;
+    let identity = enrollment.identity();
+    let pin = owner_pin(&pending)?;
     let verb = input["verb"].as_str().ok_or(ErrorCode::InvalidParams)?;
     if verb == "address-candidates" {
         drop(lock);
@@ -920,108 +957,108 @@ fn dispatch(
     if input["operation_id"] != operation.operation_id || operation.wire() != wire {
         return Err(ErrorCode::NotFound);
     }
-    let update =
-        match verb {
-            "prepare" if operation.phase == Phase::Prepared => {
-                let prep = Preparation::from_response(wire, &operation.prep)?;
-                // The hostname and addresses are absent on both sides in version 1.
-                if ["catalog_sha256", "data_mode", "hostname", "addresses"]
-                    .into_iter()
-                    .any(|field| input[field] != prep.value[field])
-                {
-                    return Err(ErrorCode::RuntimeConflict);
-                }
-                return Ok(operation.prep);
+    let update = match verb {
+        "prepare" if operation.phase == Phase::Prepared => {
+            let prep = Preparation::from_response(wire, &operation.prep)?;
+            // The hostname and addresses are absent on both sides in version 1.
+            if ["catalog_sha256", "data_mode", "hostname", "addresses"]
+                .into_iter()
+                .any(|field| input[field] != prep.value[field])
+            {
+                return Err(ErrorCode::RuntimeConflict);
             }
-            "status" => false,
-            "endpoint-proof" => {
-                return prove_address(lock, operation, input, request_id, &journal);
+            return Ok(operation.prep);
+        }
+        "status" => false,
+        "endpoint-proof" => {
+            return prove_address(lock, operation, input, request_id, &journal);
+        }
+        "endpoint-published" => confirm_records(&mut operation, input)?,
+        "endpoint-confirm" => return confirm_address(lock, operation, input, &journal),
+        "cancel" => operation.cancel(),
+        "stop" => operation.stop(&input["plan_sha256"])?,
+        "resume" => operation.resume(&input["plan_sha256"])?,
+        "apply" => {
+            let raw = input["manifest"].as_str().ok_or(ErrorCode::InvalidParams)?;
+            let digest = sha256(raw);
+            if let Some(accepted) = &operation.plan_sha256 {
+                if *accepted != digest {
+                    return Err(ErrorCode::ApprovalReplayed);
+                }
+                return Ok(operation.status());
             }
-            "endpoint-published" => confirm_records(&mut operation, input)?,
-            "endpoint-confirm" => {
-                return confirm_address(lock, operation, input, &journal);
+            if operation.phase != Phase::Prepared {
+                return Err(ErrorCode::Forbidden);
             }
-            "cancel" => operation.cancel(),
-            "stop" => operation.stop(&input["plan_sha256"])?,
-            "resume" => operation.resume(&input["plan_sha256"])?,
-            "apply" => {
-                let raw = input["manifest"].as_str().ok_or(ErrorCode::InvalidParams)?;
-                let digest = sha256(raw);
-                if let Some(accepted) = &operation.plan_sha256 {
-                    if *accepted != digest {
-                        return Err(ErrorCode::ApprovalReplayed);
-                    }
-                    return Ok(operation.status());
-                }
-                if operation.phase != Phase::Prepared {
-                    return Err(ErrorCode::Forbidden);
-                }
-                let prep = Preparation::from_response(wire, &operation.prep)?;
-                let spki = assessment_spki()?;
-                let context = Context {
-                    pin: &pin,
-                    assessment: &identity,
-                    spki: &spki,
-                    console: &pending.console,
-                    gateway_override: pending.gateway_override.as_ref(),
-                };
-                let verified = verify_install(wire, input, &prep, &context, unix_ms())?;
-                // The plan has to rest on an address check that this server took part in.
-                if operation.managed.as_ref().is_some_and(|managed| {
-                    !managed.signed(&verified["data"]["reachability_sha256"])
-                }) {
-                    return Err(ErrorCode::ApprovalInvalid);
-                }
-                super::prepare::verify_managed_credentials(
-                    input,
-                    operation.keys.as_ref().ok_or(ErrorCode::NotFound)?,
-                    &verified,
-                    &pending,
-                )?;
-                operation.plan = Some(verified);
-                operation.plan_sha256 = Some(digest);
-                operation.enrollment = Some(input["enrollment"].clone());
-                operation.active_sandboxes = Some(0);
-                operation.footprint_sha256 = executor::footprint(&operation).ok();
-                operation.phase = Phase::Accepted;
-                operation.step = Step::Accept;
-                operation.seq += 1;
-                true
+            let prep = Preparation::from_response(wire, &operation.prep)?;
+            let spki = assessment_spki()?;
+            let context = Context {
+                pin: &pin,
+                assessment: &identity,
+                spki: &spki,
+                console: &pending.console,
+                gateway_override: pending.gateway_override.as_ref(),
+            };
+            let verified = verify_install(wire, input, &prep, &context, unix_ms())?;
+            // The plan has to rest on an address check that this server took part in.
+            if operation.managed.as_ref().is_some_and(|managed| {
+                !managed
+                    .proofs
+                    .signed(&verified["data"]["reachability_sha256"])
+            }) {
+                return Err(ErrorCode::ApprovalInvalid);
             }
-            "remove" => {
-                let manifest = input["manifest"].as_str().ok_or(ErrorCode::InvalidParams)?;
-                let digest = sha256(manifest);
-                if let Some(previous) = &operation.removal_sha256 {
-                    if *previous != digest {
-                        return Err(ErrorCode::ApprovalReplayed);
-                    }
-                    return Ok(operation.status());
+            super::prepare::verify_managed_credentials(
+                input,
+                operation.keys.as_ref().ok_or(ErrorCode::NotFound)?,
+                &verified,
+                &pending,
+            )?;
+            operation.plan = Some(verified);
+            operation.plan_sha256 = Some(digest);
+            operation.enrollment = Some(input["enrollment"].clone());
+            operation.active_sandboxes = Some(0);
+            operation.footprint_sha256 = executor::footprint(&operation).ok();
+            operation.phase = Phase::Accepted;
+            operation.step = Step::Accept;
+            operation.seq += 1;
+            true
+        }
+        "remove" => {
+            let manifest = input["manifest"].as_str().ok_or(ErrorCode::InvalidParams)?;
+            let digest = sha256(manifest);
+            if let Some(previous) = &operation.removal_sha256 {
+                if *previous != digest {
+                    return Err(ErrorCode::ApprovalReplayed);
                 }
-                let approved = verify_remove(
-                    wire,
-                    input,
-                    operation.plan.as_ref().ok_or(ErrorCode::NotFound)?,
-                    operation
-                        .plan_sha256
-                        .as_deref()
-                        .ok_or(ErrorCode::NotFound)?,
-                    operation
-                        .footprint_sha256
-                        .as_deref()
-                        .ok_or(ErrorCode::NotFound)?,
-                    &pin,
-                    unix_ms(),
-                )?;
-                // Clearing the filesystem needs its own approval, which this release does not offer.
-                if approved["storage"] != "keep_xfs" {
-                    return Err(ErrorCode::UnsupportedOp);
-                }
-                operation.remove(Some(digest))?;
-                executor::close_admission();
-                true
+                return Ok(operation.status());
             }
-            _ => return Err(ErrorCode::Forbidden),
-        };
+            let endpoint = operation.endpoint();
+            let approved = verify_remove(
+                input,
+                operation.plan.as_ref().ok_or(ErrorCode::NotFound)?,
+                operation
+                    .plan_sha256
+                    .as_deref()
+                    .ok_or(ErrorCode::NotFound)?,
+                operation
+                    .footprint_sha256
+                    .as_deref()
+                    .ok_or(ErrorCode::NotFound)?,
+                endpoint.as_ref(),
+                &pin,
+                unix_ms(),
+            )?;
+            // Clearing the filesystem needs its own approval, which this release does not offer.
+            if approved["storage"] != "keep_xfs" {
+                return Err(ErrorCode::UnsupportedOp);
+            }
+            operation.remove(Some(digest))?;
+            executor::close_admission();
+            true
+        }
+        _ => return Err(ErrorCode::Forbidden),
+    };
     if update {
         save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
     }
@@ -1040,12 +1077,7 @@ fn prove_address(
     request_id: &str,
     journal: &Path,
 ) -> Result<Value, ErrorCode> {
-    if uuid::Uuid::parse_str(request_id)
-        .ok()
-        .is_none_or(|id| id.get_version_num() != 4 || id.to_string() != request_id)
-    {
-        return Err(ErrorCode::InvalidParams);
-    }
+    fresh_id(request_id)?;
     let stage = operation.proof_stage()?;
     let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
     managed.begin(input, unix_ms())?;
@@ -1062,30 +1094,50 @@ fn prove_address(
             .as_ref()
             .map_or(&none, |plan| &plan["host_id"]),
         account_id: &prep.value["account_id"],
+        revision: 1,
         pilot_id: &prep.value["assessment_id"],
         digest: operation
             .plan_sha256
             .clone()
             .unwrap_or_else(|| super::sha256(&prep.raw)),
-        prep: &prep.value,
+        data: &prep.value,
+        session_nonce: &none,
+        proof_spki: (stage != Stage::Issued).then_some(&prep.value["tls_proof_spki_sha256"]),
         authority_der: &keys.authority_der,
     };
-    let answer = install::wait(async {
-        timeout(
-            Duration::from_secs(25),
-            endpoint::prove(managed, input, request_id, &subject),
-        )
-        .await
-        .map_err(|_| ErrorCode::DeadlineExceeded)?
-    })?;
+    let answer = prove_within(managed, input, request_id, &subject)?;
     let (_lock, mut saved) = read_again(journal, &operation)?;
     if saved.proof_stage() != Ok(stage) {
         return Err(ErrorCode::Busy);
     }
     let managed = saved.managed.as_mut().ok_or(ErrorCode::NotFound)?;
-    managed.record(stage, &answer)?;
+    managed.proofs.record(stage, &answer)?;
     save_operation(journal, &saved).map_err(|_| ErrorCode::Internal)?;
     Ok(answer)
+}
+
+fn fresh_id(request_id: &str) -> Result<(), ErrorCode> {
+    uuid::Uuid::parse_str(request_id)
+        .ok()
+        .filter(|id| id.get_version_num() == 4 && id.to_string() == request_id)
+        .map(drop)
+        .ok_or(ErrorCode::InvalidParams)
+}
+
+fn prove_within(
+    managed: &Managed,
+    input: &Value,
+    request_id: &str,
+    subject: &endpoint::Subject<'_>,
+) -> Result<Value, ErrorCode> {
+    install::wait(async {
+        timeout(
+            Duration::from_secs(25),
+            endpoint::prove(managed, input, request_id, subject),
+        )
+        .await
+        .map_err(|_| ErrorCode::DeadlineExceeded)?
+    })
 }
 
 /// Take the lock again after a wait without it. The record may have changed in the meantime, so
@@ -1108,6 +1160,148 @@ fn record(
     operation: Option<&Operation>,
 ) -> Result<Vec<u8>, ErrorCode> {
     serde_json::to_vec(&(pending, operation)).map_err(|_| ErrorCode::Internal)
+}
+
+/// Sign what the proxy serves, for the address in use or for a saved change. The hosted Pilot
+/// asks, so the proof names it and its session.
+fn prove_running_address(
+    lock: install::InstallLock,
+    mut operation: Operation,
+    input: &Value,
+    request_id: &str,
+    session_nonce: &Value,
+    journal: &Path,
+) -> Result<Value, ErrorCode> {
+    fresh_id(request_id)?;
+    super::text(session_nonce)?;
+    let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
+    managed.begin(input, unix_ms())?;
+    save_operation(journal, &operation).map_err(|_| ErrorCode::Internal)?;
+    drop(lock);
+    let current = operation.endpoint().ok_or(ErrorCode::NotFound)?;
+    let managed = operation.managed.as_ref().ok_or(ErrorCode::NotFound)?;
+    let (stage, digest, revision, data, of_change) =
+        if input["operation_id"] == current.operation_id {
+            let Endpoint {
+                revision,
+                sha256,
+                data,
+                ..
+            } = current;
+            (Stage::Active, sha256, revision, data, false)
+        } else {
+            let change = managed
+                .change
+                .as_ref()
+                .filter(|change| input["operation_id"] == change.operation_id)
+                .filter(|_| operation.phase == Phase::Ready)
+                .ok_or(ErrorCode::NotFound)?;
+            let (stage, digest) = change.proof_stage()?;
+            (stage, digest, change.revision, change.data.clone(), true)
+        };
+    let plan = operation.plan.as_ref().ok_or(ErrorCode::NotFound)?;
+    let subject = endpoint::Subject {
+        stage,
+        revision,
+        account_id: &plan["account_id"],
+        host_id: &plan["host_id"],
+        pilot_id: &plan["managed_pilot_id"],
+        digest: digest.clone(),
+        data: &data,
+        session_nonce,
+        proof_spki: None,
+        authority_der: &operation
+            .keys
+            .as_ref()
+            .ok_or(ErrorCode::NotFound)?
+            .authority_der,
+    };
+    let answer = prove_within(managed, input, request_id, &subject)?;
+    if of_change {
+        let (_lock, mut saved) = read_again(journal, &operation)?;
+        let ready = saved.phase == Phase::Ready;
+        let change = saved
+            .managed
+            .as_mut()
+            .and_then(|managed| managed.change.as_mut())
+            .filter(|change| ready && input["operation_id"] == change.operation_id)
+            .filter(|change| change.proof_stage() == Ok((stage, digest)))
+            .ok_or(ErrorCode::Busy)?;
+        change.proofs.record(stage, &answer)?;
+        save_operation(journal, &saved).map_err(|_| ErrorCode::Internal)?;
+    }
+    Ok(answer)
+}
+
+/// Requests about the address of a finished install, sent on by the hosted Pilot.
+fn address_request(
+    lock: install::InstallLock,
+    mut operation: Operation,
+    input: &Value,
+    journal: &Path,
+) -> Result<Value, ErrorCode> {
+    let params = &input["params"];
+    let kind = super::text(&input["kind"])?;
+    if operation.wire() != Wire::V2 {
+        return Err(ErrorCode::NotFound);
+    }
+    super::schema_in(Wire::V2, &format!("endpoint-{kind}"), params)?;
+    if !matches!(operation.phase, Phase::LocalComplete | Phase::Ready) {
+        return Err(ErrorCode::Forbidden);
+    }
+    let save =
+        |operation: &Operation| save_operation(journal, operation).map_err(|_| ErrorCode::Internal);
+    if matches!(kind, "prepare" | "apply") && operation.phase != Phase::Ready {
+        return Err(ErrorCode::Forbidden);
+    }
+    match kind {
+        "proof" => {
+            let id = super::text(&input["request_id"])?;
+            let session = &input["session_nonce"];
+            prove_running_address(lock, operation, params, id, session, journal)
+        }
+        "confirm" => confirm_address(lock, operation, params, journal),
+        "prepare" => {
+            drop(lock);
+            let current = operation.endpoint().ok_or(ErrorCode::NotFound)?;
+            let managed = operation.managed.as_ref().ok_or(ErrorCode::NotFound)?;
+            let served = install::wait(async {
+                let found = certificate::served(&current.data, managed);
+                match timeout(Duration::from_secs(8), found).await {
+                    Ok(found) => found
+                        .ok()
+                        .filter(|found| found.trusted)
+                        .ok_or(ErrorCode::RuntimeConflict),
+                    Err(_) => Err(ErrorCode::DeadlineExceeded),
+                }
+            });
+            let (lock, mut saved) = read_again(journal, &operation)?;
+            if saved.phase != Phase::Ready {
+                return Err(ErrorCode::Busy);
+            }
+            let answer = change::prepare(&mut saved, params, served)?;
+            save(&saved)?;
+            drop(lock);
+            // The check of the new address needs the proxy on it. A failure shows up there.
+            let loaded = install::wait(certificate::load(&saved, !saved.cutover_done));
+            if let Err(failure) = loaded {
+                executor::log(&failure, &json!("prepare_address"));
+                return Err(ErrorCode::RuntimeUnavailable);
+            }
+            Ok(answer)
+        }
+        "apply" => {
+            let pending = install::load_pending()
+                .map_err(|_| ErrorCode::Internal)?
+                .ok_or(ErrorCode::Forbidden)?;
+            if change::apply(&mut operation, params, &owner_pin(&pending)?, unix_ms())? {
+                save(&operation)?;
+            }
+            Ok(change::find(&operation, &params["operation_id"])?.status())
+        }
+        "status" => Ok(change::find(&operation, &params["operation_id"])?.status()),
+        _ => Err(ErrorCode::InvalidParams),
+    }
 }
 
 /// The Console saw the approved records on every name server of the address. This server alone
@@ -1160,50 +1354,80 @@ fn confirm_address(
     input: &Value,
     journal: &Path,
 ) -> Result<Value, ErrorCode> {
-    confirmed(&operation, input)?;
+    let (_, target) = confirmed(&operation, input)?;
     drop(lock);
-    let plan = operation.plan.as_ref().ok_or(ErrorCode::Forbidden)?;
     let managed = operation.managed.as_ref().ok_or(ErrorCode::NotFound)?;
-    let served = install::wait(certificate::served(plan, managed))
+    let served = install::wait(certificate::served(&target.data, managed))
         .ok()
         .filter(|found| found.trusted);
     let (_lock, mut saved) = read_again(journal, &operation)?;
-    let claims = confirmed(&saved, input)?;
+    let (claims, _) = confirmed(&saved, input)?;
     let managed = saved.managed.as_mut().ok_or(ErrorCode::NotFound)?;
     let key = served.as_ref().map(|found| found.spki.as_str());
-    if managed.confirm(&claims, key, unix_ms())? {
+    let mut change = managed
+        .change
+        .as_mut()
+        .filter(|change| input["operation_id"] == change.operation_id);
+    let proofs = match &mut change {
+        Some(change) => &mut change.proofs,
+        None => &mut managed.proofs,
+    };
+    if proofs.confirm(&claims, key, unix_ms())? {
+        if let Some(change) = change {
+            managed.proofs = change.proofs.settled();
+            managed.current = change.commit();
+        }
         saved.seq += 1;
         save_operation(journal, &saved).map_err(|_| ErrorCode::Internal)?;
     }
     Ok(saved.status())
 }
 
-/// What the Console signed about that check. The key was approved by the owner, because the
-/// next step touches the disk.
-fn confirmed(operation: &Operation, input: &Value) -> Result<Value, ErrorCode> {
+/// What the Console signed about that check, and the address it is about. The key was approved
+/// by the owner, because the next step touches the disk.
+fn confirmed(operation: &Operation, input: &Value) -> Result<(Value, Endpoint), ErrorCode> {
     let plan = operation.plan.as_ref().ok_or(ErrorCode::Forbidden)?;
+    let current = operation.endpoint().ok_or(ErrorCode::NotFound)?;
+    let managed = operation.managed.as_ref().ok_or(ErrorCode::NotFound)?;
+    // A confirmation repeated after the change took effect still finds that change.
+    let change = managed
+        .change
+        .as_ref()
+        .filter(|change| input["operation_id"] == change.operation_id);
+    let (target, verifier, ready) = match &change {
+        Some(change) => (
+            change.endpoint().ok_or(ErrorCode::Forbidden)?,
+            change.verifier.clone(),
+            change.confirmable(),
+        ),
+        None if input["operation_id"] == operation.operation_id && current.revision == 1 => {
+            let waiting =
+                operation.step == Step::CheckingHttps && operation.phase != Phase::Removing;
+            let ready = waiting || managed.proofs.confirmed.is_some();
+            (current, plan["endpoint_verifier"].clone(), ready)
+        }
+        None => return Err(ErrorCode::NotFound),
+    };
     let claims = pilot::Hosted::endpoint_claims(
         "pp-datacenter-endpoint+jwt",
-        &plan["endpoint_verifier"],
+        &verifier,
         super::text(&input["authorization"])?,
         unix_ms(),
     )?;
     super::schema_in(Wire::V2, "endpoint-confirm-claims", &claims)?;
-    if ["account_id", "host_id", "managed_pilot_id", "operation_id"]
+    if ["account_id", "host_id", "managed_pilot_id"]
         .into_iter()
         .any(|field| claims[field] != plan[field])
-        || claims["endpoint_revision"] != 1
-        || claims["endpoint_sha256"] != json!(operation.plan_sha256)
+        || claims["operation_id"] != target.operation_id
+        || claims["endpoint_revision"] != target.revision
+        || claims["endpoint_sha256"] != target.sha256
     {
         return Err(ErrorCode::ApprovalInvalid);
     }
-    let waiting =
-        operation.step == Step::CheckingHttps && !matches!(operation.phase, Phase::Removing);
-    let managed = operation.managed.as_ref().ok_or(ErrorCode::NotFound)?;
-    if !waiting && managed.confirmed.is_none() {
+    if !ready {
         return Err(ErrorCode::Forbidden);
     }
-    Ok(claims)
+    Ok((claims, target))
 }
 
 /// Preparation can fail before anything is saved, and the owner can still cancel it.
@@ -1267,6 +1491,7 @@ fn managed_request(input: &Value) -> Result<Value, ErrorCode> {
             })?;
             Ok(operation.status())
         }
+        Some("address") => address_request(lock, operation, input, journal),
         Some("receipt") => {
             let receipt = &input["receipt"];
             super::schema("hosted-cleanup-receipt", receipt)?;
@@ -1295,10 +1520,12 @@ impl Operation {
     /// An activation has to rest on the one outside check that the Console confirmed.
     fn names_endpoint(&self, document: &Value) -> bool {
         self.managed.as_ref().is_none_or(|managed| {
-            managed.confirmed.as_ref().is_some_and(|confirmed| {
-                document["https_proof_sha256"] == confirmed.proof_sha256
-                    && document["endpoint_revision"] == 1
-                    && document["endpoint_sha256"] == json!(self.plan_sha256)
+            managed.proofs.confirmed.as_ref().is_some_and(|confirmed| {
+                self.endpoint().is_some_and(|current| {
+                    document["https_proof_sha256"] == confirmed.proof_sha256
+                        && document["endpoint_revision"] == current.revision
+                        && document["endpoint_sha256"] == current.sha256
+                })
             })
         })
     }
@@ -1596,7 +1823,7 @@ mod tests {
         let mut state = finished();
         let mut managed = serde_json::to_value(Managed::default()).unwrap();
         let issued = |proof: &str| json!({"proof_sha256": proof, "spki": "k", "request_id": "q", "at_ms": 1});
-        managed["issued"] = json!([issued("another"), issued(&digest)]);
+        managed["proofs"]["issued"] = json!([issued("another"), issued(&digest)]);
         state.managed = Some(serde_json::from_value(managed.clone()).unwrap());
         let endpoint = |mut document: Value, proof: &str| {
             document["endpoint_revision"] = json!(1);
@@ -1610,7 +1837,7 @@ mod tests {
             state.prove(&good, &json!("r"), 1),
             Err(ErrorCode::ApprovalInvalid)
         );
-        managed["confirmed"] = issued(&digest);
+        managed["proofs"]["confirmed"] = issued(&digest);
         state.managed = Some(serde_json::from_value(managed).unwrap());
         for bad in [evidence(&state), endpoint(evidence(&state), "another")] {
             assert_eq!(

@@ -53,6 +53,23 @@ async fn worker(request: String) -> Result<Value, String> {
     }
 }
 
+/// An install with a Paperplanes address answers only the second version of a request, and any
+/// other install only the first. The one that does not fit changes nothing.
+async fn about_install(params: &Value, id: &Value) -> Result<Value, String> {
+    match worker(params.to_string()).await {
+        Err(code) if code == "not_found" || code == "invalid_params" => {
+            let second = json!({"verb": "v2", "request_id": id, "params": params});
+            worker(second.to_string()).await
+        }
+        answer => answer,
+    }
+}
+
+/// Whether this server runs the proxy of a Paperplanes address.
+pub(super) fn managed_address() -> bool {
+    Path::new("/usr/local/bin/paperplanes-caddy").exists()
+}
+
 impl Hosted {
     pub(crate) fn datacenter_host(&self) -> bool {
         self.datacenter
@@ -106,14 +123,18 @@ impl Hosted {
             "host.operation.request.v2" => {
                 let command = &frame["command"];
                 let verb = command["kind"].as_str()?.strip_prefix("datacenter_")?;
-                let outcome = if !self.bound(&frame)
-                    || frame["session_epoch"] != epoch
-                    || !matches!(verb, "status" | "remove")
-                    || command["params"]["verb"] != verb
-                {
+                let params = &command["params"];
+                let outcome = if !self.bound(&frame) || frame["session_epoch"] != epoch {
                     Err("invalid_request".to_owned())
+                } else if let Some(kind) = verb.strip_prefix("endpoint_") {
+                    // The worker checks the parameters and knows which kinds there are.
+                    let ask = json!({"verb": "managed", "action": "address", "kind": kind,
+                        "request_id": command["id"], "session_nonce": nonce, "params": params});
+                    worker(ask.to_string()).await
+                } else if matches!(verb, "status" | "remove") && params["verb"] == verb {
+                    about_install(params, &command["id"]).await
                 } else {
-                    worker(command["params"].to_string()).await
+                    Err("invalid_request".to_owned())
                 };
                 let mut response = json!({
                     "type": "host.operation.response.v2", "session_epoch": epoch,

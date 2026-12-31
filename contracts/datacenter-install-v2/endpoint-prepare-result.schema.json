@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "prep_bytes": {
+      "type": "string",
+      "minLength": 2,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "maxLength": 5462
+    }
+  },
+  "required": [
+    "prep_bytes"
+  ],
+  "additionalProperties": false
+}

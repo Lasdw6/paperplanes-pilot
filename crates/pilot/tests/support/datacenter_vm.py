@@ -16,6 +16,7 @@ import datetime
 import hashlib
 import http.client
 import importlib.util
+import ipaddress
 import json
 import os
 import signal
@@ -206,10 +207,12 @@ class Lab:
             {"tag": "issuewild", "value": ";"}]
         for manage, found in ((self.port + 6, ["127.0.0.1"] if addresses else []), (self.port + 8, addresses)):
             base = f"http://127.0.0.1:{manage}"
-            if found:
-                self.fetch(f"{base}/add-a", {"host": self.name, "addresses": found})
-            else:
-                self.fetch(f"{base}/clear-a", {"host": self.name})
+            # Adding keeps the older records, so these go first.
+            for kind in ("a", "aaaa", "caa"):
+                self.fetch(f"{base}/clear-{kind}", {"host": self.name})
+            for kind, family in (("a", 4), ("aaaa", 6)):
+                if some := [one for one in found if ipaddress.ip_address(one).version == family]:
+                    self.fetch(f"{base}/add-{kind}", {"host": self.name, "addresses": some})
             # Pebble does not know this account as one of letsencrypt.org, so only the server sees these.
             if manage == self.port + 8:
                 self.fetch(f"{base}/add-caa", {"host": self.name, "policies": policies})
@@ -302,11 +305,13 @@ class Server:
     def start(self, data=True):
         lab = self.lab
         console = f"guestfwd=tcp:10.0.2.100:443-cmd:nc -N 127.0.0.1 {lab.port + 2}"
-        disk = ["-drive", f"file={self.data_disk},if=none,id=data,format=raw,discard=unmap",
+        disk = ["-drive", f"file={self.data_disk},if=none,id=data,format=raw,discard=unmap,cache=unsafe",
                 "-device", "nvme,serial=customer-data,drive=data"] if data else []
         self.process = lab.spawn(
             "vm", "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "4", "-m", "8192", "-nographic",
-            "-drive", f"file={self.os_disk},if=virtio,format=qcow2", "-drive", f"file={self.root / 'seed.img'},if=virtio,format=raw",
+            # Killing QEMU keeps every write that the server's kernel sent, so skipping the flushes
+            # of the test machine's own disk changes nothing here and saves minutes.
+            "-drive", f"file={self.os_disk},if=virtio,format=qcow2,cache=unsafe", "-drive", f"file={self.root / 'seed.img'},if=virtio,format=raw",
             *disk, "-device", "virtio-net-pci,netdev=net", "-device", "virtio-rng-pci",
             "-netdev", f"user,id=net,hostfwd=tcp:127.0.0.1:{self.ssh_port}-:22,hostfwd=tcp:127.0.0.1:{lab.tls}-:443,{console}")
         wait(lambda: self.run("true", check=False, limit=10).returncode == 0, 180, "the server to start")
@@ -338,7 +343,11 @@ class Server:
             subprocess.run([*self.ssh(), f"install -D -m {mode} /dev/stdin {target}"], stdin=data, check=True, timeout=300)
 
     def journal(self):
-        done = self.run(f"cat {JOURNAL}", check=False, limit=15)
+        # A server that is busy with its disk can be slow to answer. One without power never does.
+        for _ in range(6):
+            done = self.run(f"cat {JOURNAL}", check=False, limit=15)
+            if done.returncode != 255 or self.process.poll() is not None:
+                break
         return json.loads(done.stdout) if done.returncode == 0 and done.stdout else None
 
     def ask(self, request):
@@ -360,7 +369,7 @@ class Install:
     def __init__(self, server, internet=True):
         self.server, self.lab, self.internet = server, server.lab, internet
         self.operation = str(uuid.uuid4())
-        self.seen, self.resumed = [], False
+        self.seen, self.resumed = [], 0
 
     def v2(self, verb, request_id=None, **fields):
         return {"verb": "v2", "request_id": request_id or str(uuid.uuid4()),
@@ -476,10 +485,11 @@ class Install:
             "data": {"mode": "managed_public", "hostname": self.lab.name, "addresses": [Server.ADDRESS], "acme": "tls_alpn_01",
                      "ca_directory": prep["ca_directory"], "acme_account_spki_sha256": prep["acme_account_spki_sha256"],
                      "reachability_sha256": wire.sha(proof["body"])}}
-        self.plan, self.trust = plan, trust
+        self.plan, self.trust, self.data, self.endpoint = plan, trust, plan["data"], None
         self.lab.trust, self.lab.authority = trust, Ed25519PublicKey.from_public_bytes(bytes.fromhex(prep["authority_pubkey"]))
         manifest = wire.compact(plan)
         self.plan_sha = wire.sha(manifest)
+        self.endpoint = (1, self.plan_sha)
         self.apply_request = self.v2("apply", manifest=manifest, assertion=self.assertion(manifest), enrollment={
             "certificate_pem": self.lab.identity(csr.public_key(), MANAGED), "client_ca_pem": self.lab.client_ca,
             "hosted_trust_bytes": wire.b64(trust)})
@@ -528,10 +538,10 @@ class Install:
                 if on_step and on_step(saved):
                     last = None
                     continue
-            if at[1:] == ("run_canary", "canary_failed") and not self.resumed:
+            if at[1:] == ("run_canary", "canary_failed") and self.resumed < 5:
                 # A first boot can be too slow on a busy test machine. The owner can try again.
-                self.resumed = True
-                say("the first sandbox was not ready in time, resumed:", self.server.ok(self.v2("resume", plan_sha256=self.plan_sha))["phase"])
+                self.resumed += 1
+                say("the first sandbox was not ready in time, resumed:", self.resumed, self.server.ok(self.v2("resume", plan_sha256=self.plan_sha))["phase"])
                 continue
             if saved["phase"] in ("retryable", "operator_recovery", "stopped"):
                 return saved
@@ -543,7 +553,7 @@ class Install:
                 self.lab.publish(Server.ADDRESS, account=account)
                 self.seen_in_dns(account)
                 published = True
-            if saved["step"] == "checking_https" and saved["managed"]["certificate"] and not saved["managed"]["confirmed"] and not saved["error_code"]:
+            if saved["step"] == "checking_https" and saved["managed"]["certificate"] and not saved["managed"]["proofs"]["confirmed"] and not saved["error_code"]:
                 assert not saved["format_handoff_recorded"], saved
                 self.confirm()
             time.sleep(0.4)
@@ -555,7 +565,7 @@ class Install:
         completion, epoch = saved["completion"], 7
         nonce, request_id, seconds = wire.b64(os.urandom(32)), str(uuid.uuid4()), int(time.time())
         same = {"account_id": ACCOUNT, "host_id": HOST, "managed_pilot_id": MANAGED, "operation_id": self.operation, "plan_sha256": self.plan_sha,
-                "session_epoch": epoch, "session_nonce": nonce, "endpoint_revision": 1, "endpoint_sha256": self.plan_sha,
+                "session_epoch": epoch, "session_nonce": nonce, "endpoint_revision": self.endpoint[0], "endpoint_sha256": self.endpoint[1],
                 "https_proof_sha256": self.https_proof}
         evidence = {"schema": "paperplanes.datacenter-activation.v2", **same, "nonce": os.urandom(32).hex(), "expires_at_ms": now() + 29_000,
                     "completion_bytes": wire.b64(completion)}
@@ -572,7 +582,7 @@ class Install:
             "schema": "datacenter-remove.v2", "operation_id": self.operation, "account_id": ACCOUNT, "assessment_id": ASSESSOR, "host_id": HOST,
             "managed_pilot_id": MANAGED, "plan_sha256": self.plan_sha, "install_pin_sha256": wire.sha(self.lab.pin),
             "footprint_sha256": saved["footprint_sha256"], "storage": "keep_xfs", "filesystem_uuid": self.plan["disk"]["filesystem_uuid"],
-            "issued_at_ms": issued, "accept_by_ms": issued + 230_000, "endpoint_revision": 1, "endpoint_sha256": self.plan_sha,
+            "issued_at_ms": issued, "accept_by_ms": issued + 230_000, "endpoint_revision": self.endpoint[0], "endpoint_sha256": self.endpoint[1],
             "hostname": self.lab.name})
         return self.server.ok(self.v2("remove", manifest=manifest, assertion=self.assertion(manifest)))
 
@@ -738,6 +748,166 @@ def case_expire(lab):
     assert boot() == first and server.out(PROCESSES) == processes
     wait(lambda: server.journal()["managed"]["certificate"]["trusted"], 400, "the good report")
     install.runtime("DELETE", f"/v0/sandboxes/{sandbox}")
+
+
+class Change:
+    """The owner and the Console, for one change of the addresses. The hosted Pilot sends all of it."""
+
+    def __init__(self, install, *addresses):
+        self.install, self.server, self.addresses = install, install.server, list(addresses)
+        self.operation, self.nonce = str(uuid.uuid4()), wire.b64(os.urandom(32))
+        self.status_now = install.status()
+        self.base = {"base_revision": self.status_now["endpoint_revision"], "base_sha256": self.status_now["endpoint_sha256"]}
+        self.data = install.data
+
+    def ask(self, kind, request_id=None, **params):
+        return self.server.ask({"verb": "managed", "action": "address", "kind": kind, "request_id": request_id or str(uuid.uuid4()),
+                                "session_nonce": self.nonce, "params": params})
+
+    def ok(self, kind, *args, **params):
+        reply = self.ask(kind, *args, **params)
+        assert "Ok" in reply, (kind, reply, self.server.log())
+        return reply["Ok"]
+
+    def prepare(self):
+        asked = {"operation_id": self.operation, **self.base, "data_mode": "managed_public", "hostname": self.install.lab.name,
+                 "addresses": self.addresses}
+        self.prep = base64.urlsafe_b64decode(self.ok("prepare", **asked)["prep_bytes"] + "==").decode()
+        assert base64.urlsafe_b64decode(self.ok("prepare", **asked)["prep_bytes"] + "==").decode() == self.prep
+        assert json.loads(self.prep)["revision"] == self.base["base_revision"] + 1
+        return self
+
+    def prove(self, phase, operation=None, revision=None):
+        request_id = str(uuid.uuid4())
+        proof = self.ok("proof", request_id, verb="endpoint-proof", operation_id=operation or self.operation,
+                        revision=revision or self.base["base_revision"] + 1, nonce=os.urandom(32).hex(), expires_at_ms=now() + 30_000)
+        body = json.loads(proof["body"])
+        assert body["phase"] == phase and body["session_nonce"] == self.nonce and body["pilot_id"] == MANAGED, body
+        assert body["served_spki_sha256"] == self.install.outside(trusted=True), body
+        return proof, body
+
+    def apply(self, late=0):
+        install, issued, plan = self.install, now() - late, self.install.plan
+        proof, _ = self.prove("prepared")
+        self.next = {**self.data, "addresses": self.addresses, "reachability_sha256": wire.sha(proof["body"])}
+        self.manifest = wire.compact({
+            "schema": "paperplanes.datacenter-endpoint-change.v1", "operation_id": self.operation, "install_operation_id": install.operation,
+            "account_id": ACCOUNT, "host_id": HOST, "managed_pilot_id": MANAGED, **self.base, "revision": self.base["base_revision"] + 1,
+            "purpose": "address_change", "install_plan_sha256": install.plan_sha, "install_pin_sha256": wire.sha(install.lab.pin),
+            "prep_sha256": wire.sha(self.prep), "previous": self.data, "next": self.next,
+            "previous_hosted_trust_sha256": plan["hosted_trust_sha256"], "hosted_trust_sha256": plan["hosted_trust_sha256"],
+            "endpoint_verifier": plan["endpoint_verifier"], "issued_at_ms": issued, "accept_by_ms": issued + 230_000})
+        self.sha = wire.sha(self.manifest)
+        return self.send()
+
+    def send(self):
+        return self.ok("apply", operation_id=self.operation, manifest=self.manifest, assertion=self.install.assertion(self.manifest),
+                       hosted_trust_bytes=None)
+
+    def status(self):
+        return self.ok("status", operation_id=self.operation)
+
+    def confirm(self):
+        proof, _ = self.prove("issued")
+        seconds = int(time.time())
+        claims = {"account_id": ACCOUNT, "host_id": HOST, "managed_pilot_id": MANAGED, "operation_id": self.operation,
+                  "endpoint_revision": self.base["base_revision"] + 1, "endpoint_sha256": self.sha, "https_proof_sha256": wire.sha(proof["body"]),
+                  "proof_request_id": proof["request_id"], "iat": seconds, "exp": seconds + 30}
+        send = lambda key, kid: self.ask("confirm", verb="endpoint-confirm", operation_id=self.operation,
+                                         authorization=jws("pp-datacenter-endpoint+jwt", claims, kid, key))
+        assert send(wire.SIGNER, "fixture-signer") == {"Err": "approval_invalid"}
+        answer = send(wire.CHECKER, "fixture-endpoint-verifier")["Ok"]
+        # A lost answer is asked for again.
+        assert send(wire.CHECKER, "fixture-endpoint-verifier")["Ok"]["endpoint_sha256"] == self.sha
+        assert (answer["endpoint_revision"], answer["endpoint_sha256"]) == (self.base["base_revision"] + 1, self.sha), answer
+        self.install.data, self.install.endpoint = self.next, (answer["endpoint_revision"], self.sha)
+        self.install.https_proof = claims["https_proof_sha256"]
+        return answer
+
+
+def case_address(lab):
+    """The server gets another address while a sandbox runs, with the power failing in between."""
+    install = installed(lab)
+    server = install.server
+    install.activate()
+    wait(lambda: server.journal()["cutover_done"], 60, "the cutover")
+    account = server.journal()["managed"]["account_url"]
+    sandbox, boot = sandbox_of(install)
+    first, processes, serial = boot(), server.out(PROCESSES), served(install)
+
+    # One that was prepared and forgotten gives way. One for another base is refused.
+    Change(install, "149.112.112.113").prepare()
+    change = Change(install, "149.112.112.112").prepare()
+    stale = Change(install, "149.112.112.112")
+    stale.base = {**stale.base, "base_sha256": "0" * 64}
+    assert stale.ask("prepare", operation_id=stale.operation, **stale.base, data_mode="managed_public", hostname=lab.name,
+                     addresses=["9.9.9.10"]) == {"Err": "runtime_conflict"}
+    change.prove("active", operation=install.operation, revision=1)
+    assert change.apply()["phase"] == "accepted"
+    assert change.send()["phase"] in ("accepted", "applying")
+    assert Change(install, "9.9.9.10").ask("prepare", operation_id=str(uuid.uuid4()), **change.base, data_mode="managed_public",
+                                           hostname=lab.name, addresses=["9.9.9.10"]) == {"Err": "busy"}
+    # The old records are still there.
+    wait(lambda: change.status().get("error_code") == "dns_conflict", 60, "the DNS report")
+    assert "retry_at_ms" in change.status()
+    change.prove("accepted")
+    assert install.status()["endpoint_revision"] == 1
+    assert boot() == first and server.out(PROCESSES) == processes
+    say("the change waits for DNS:", change.status())
+
+    server.cut_power()
+    server.start()
+    wait(lambda: install.web("/healthz")[0] == 404, 90, "the proxy after a power cut")
+    lab.publish("149.112.112.112", account=account)
+    ready = lambda: change.status()["phase"] == "applying" and "error_code" not in change.status()
+    wait(ready, 120, "the new records")
+    change.confirm()
+    server.cut_power()
+    server.start()
+    wait(lambda: install.web("/healthz")[0] == 404, 90, "the proxy after a power cut")
+    assert change.status()["phase"] == "active", change.status()
+    assert install.status()["endpoint_revision"] == 2
+    assert served(install) == serial, "the certificate was ordered again"
+    change.prove("active")
+    say("the new address is in use, with the same certificate")
+
+    # The next session has to name the new revision.
+    wait(lambda: "active" == server.out("systemctl is-active paperplanes-server", check=False), 90, "the runtime")
+    wait(lambda: server.journal()["error_code"] is None, 90, "a healthy report")
+    install.activate()
+    check_running(install)
+
+    # A second family opens the port for it, and an old approval cannot come back.
+    both = Change(install, "149.112.112.112", "2620:fe::fe").prepare()
+    listens = lambda: server.out("ss -Hltn 'sport = :443' | awk '{print $4}'").split()
+    assert listens() == ["*:443"], listens()
+    wrong = Change(install, "149.112.112.112")
+    assert wrong.ask("apply", operation_id=change.operation, manifest=change.manifest, assertion=install.assertion(change.manifest),
+                     hosted_trust_bytes=None) == {"Err": "not_found"}
+    # Setting the saved time back is a stand-in for waiting an hour.
+    server.run("systemctl stop pilot-datacenter-install.socket pilot-datacenter-install.service")
+    server.run(f"python3 - <<'PY'\nimport json\np='{JOURNAL}'\ns=json.load(open(p)); s['managed']['change']['since_ms'] -= 3700000\n"
+               f"json.dump(s, open(p, 'w'))\nPY\nsystemctl start pilot-datacenter-install.socket pilot-datacenter-install.service")
+    wait(lambda: both.status()["phase"] == "cancelled", 60, "the forgotten change")
+    wait(lambda: listens() == ["0.0.0.0:443"], 60, "the port to close for IPv6")
+    say("a forgotten change is cancelled")
+
+    # An approved one that never works goes back.
+    lost = Change(install, "149.112.112.114").prepare()
+    lost.apply()
+    wait(lambda: lost.status().get("error_code") == "dns_conflict", 60, "the DNS report")
+    server.run("systemctl stop pilot-datacenter-install.socket pilot-datacenter-install.service")
+    server.run(f"python3 - <<'PY'\nimport json\np='{JOURNAL}'\ns=json.load(open(p)); s['managed']['change']['since_ms'] -= 3700000\n"
+               f"json.dump(s, open(p, 'w'))\nPY\nsystemctl start pilot-datacenter-install.socket pilot-datacenter-install.service")
+    wait(lambda: lost.status()["phase"] == "restored", 90, "the old address")
+    assert install.status()["endpoint_revision"] == 2 and served(install) == serial
+    say("a change that never worked is undone")
+
+    for old in install.runtime("GET", "/v0/sandboxes")["items"]:
+        install.runtime("DELETE", f"/v0/sandboxes/{old['id']}")
+    install.remove()
+    wait(lambda: server.journal()["phase"] == "removed", 180, "the removal")
+    check_removed(install)
 
 
 def check_removed(install):

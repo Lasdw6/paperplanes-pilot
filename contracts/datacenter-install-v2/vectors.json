@@ -395,6 +395,7 @@
     "endpoint-confirm-claims.json": "f8f413dbffb19d6f3bc9fd19544f668a1c09b4e0a42c4989e9f3b9f7b70a43c5",
     "endpoint-prep.json": "078d4c12a8a908c9d704aa69dad6d57b08b28b1d0201a904c4b67351e5199cfe",
     "endpoint-prepare.json": "63e61dbe64e22e912662c4bd8c58924734fb9d84177162f34b65281a1eb0e669",
+    "endpoint-prepare-result.json": "80d928e05c21ccbe097797adf0095401c90f47217de3a36a0bf7b63ba2f40245",
     "endpoint-proof-accepted.json": "85f56f9c94f7274bb24a737cacd74e936b6c76f488c6882f7eff45a41dd159b7",
     "endpoint-proof-accepted-body.json": "91cc00aadd428588f4ae1ab7441499693825ed9b36a93abab034dce9bcbbe9aa",
     "endpoint-proof-accepted-result.json": "97a679d461dc1d5f0e676036b464ac1c4081505d4bc0437b4505ff8772377296",
