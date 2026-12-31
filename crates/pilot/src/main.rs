@@ -78,6 +78,9 @@ enum Command {
         /// Plan digest shown in the Console for this install
         #[arg(long)]
         plan_sha256: String,
+        /// The sandbox disk is broken or gone. Remove everything else and leave the disk alone
+        #[arg(long)]
+        disk_lost: bool,
     },
     /// Start the outbound Pilot link
     Run {
@@ -295,8 +298,11 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         #[cfg(target_os = "linux")]
         Command::DatacenterCheckDiskInternal => datacenter::check_disk().await?,
         #[cfg(target_os = "linux")]
-        Command::DatacenterRemove { plan_sha256 } => {
-            datacenter::remove_install(&plan_sha256).await?;
+        Command::DatacenterRemove {
+            plan_sha256,
+            disk_lost,
+        } => {
+            datacenter::remove_install(&plan_sha256, disk_lost).await?;
         }
         #[cfg(unix)]
         Command::Setup(options) => setup::install(*options)?,

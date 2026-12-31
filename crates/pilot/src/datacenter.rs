@@ -1046,9 +1046,9 @@ pub(crate) async fn check_disk() -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) async fn remove_install(plan_sha256: &str) -> Result<(), Error> {
+pub(crate) async fn remove_install(plan_sha256: &str, disk_lost: bool) -> Result<(), Error> {
     install::root()?;
-    managed_install::remove_locally(plan_sha256).await
+    managed_install::remove_locally(plan_sha256, disk_lost).await
 }
 
 pub(crate) fn disconnect() -> Result<(), Error> {

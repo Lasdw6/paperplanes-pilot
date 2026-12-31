@@ -32,6 +32,7 @@ const PLAN_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 const PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// The staged release, its unpacked image and the installed copies on the OS disk.
 const OS_HEADROOM: u64 = 12 * 1024 * 1024 * 1024;
+const SANDBOXES: &str = "/var/lib/paperplanes-sandboxes";
 const UNITS: [&str; 5] = [
     "var-lib-paperplanes\\x2dsandboxes.mount",
     "paperplanes-datacenter-guard.service",
@@ -1432,6 +1433,72 @@ pub(super) fn footprint(operation: &Operation) -> io::Result<String> {
     Ok(sha256(record))
 }
 
+/// Whether the approved disk is missing, cannot be mounted, or fails to save a file.
+pub(super) async fn disk_is_lost(operation: &Operation) -> io::Result<bool> {
+    let uuid = operation
+        .plan
+        .as_ref()
+        .and_then(|plan| plan["disk"]["filesystem_uuid"].as_str())
+        .ok_or_else(invalid)?;
+    if !disk::mounted_as_approved(uuid).await? {
+        if !Path::new("/dev/disk/by-uuid").join(uuid).try_exists()? {
+            return Ok(true);
+        }
+        let start = ["start", UNITS[0]];
+        let _ = run("/usr/bin/systemctl", &start, Duration::from_secs(120)).await;
+        if !disk::mounted_as_approved(uuid).await? {
+            return Ok(true);
+        }
+    }
+    let save = r#"file="$(mktemp -p "$1" .check.XXXXXX)" && sync "$file" && rm -f "$file""#;
+    let args = ["-c", save, "check", SANDBOXES];
+    Ok(run("/usr/bin/bash", &args, Duration::from_secs(30))
+        .await
+        .is_err())
+}
+
+/// What the drain does, without looking at the disk.
+async fn stop_without_disk() -> Result<(), Failure> {
+    let unconfirmed = "cleanup_unconfirmed";
+    for unit in UNITS.iter().skip(2).rev() {
+        // A unit that setup never reached cannot be stopped, and does not have to be.
+        let _ = output("/usr/bin/systemctl", &["stop", unit]).await;
+        if output("/usr/bin/systemctl", &["is-active", unit])
+            .await
+            .is_ok()
+        {
+            return Err(denied(unconfirmed, unit));
+        }
+    }
+    for _ in 0..20 {
+        match fs::read_to_string("/sys/fs/cgroup/paperplanes-vms/cgroup.events") {
+            Ok(events) if events.lines().any(|line| line == "populated 0") => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            _ => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    }
+    Err(denied(unconfirmed, "a virtual machine is still running"))
+}
+
+/// Sandbox folders whose own record cannot be read. The runtime never deletes these.
+pub(super) fn damaged_sandboxes() -> Vec<PathBuf> {
+    let list = |folder: PathBuf| {
+        let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+        entries.map(|entry| entry.path()).collect::<Vec<_>>()
+    };
+    [SANDBOXES, "/var/lib/paperplanes/node"]
+        .into_iter()
+        .flat_map(|root| list(Path::new(root).join("jails")))
+        .flat_map(list)
+        .filter(|jail| {
+            fs::read(jail.join("vm.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                .is_none_or(|record| !record["owner"].is_string())
+        })
+        .collect()
+}
+
 pub(super) async fn removal_step(operation: &Operation) -> Result<(Phase, Step), Failure> {
     let unconfirmed = "cleanup_unconfirmed";
     let unpacked = staged("source").try_exists().map_err(fail(unconfirmed))?
@@ -1441,6 +1508,14 @@ pub(super) async fn removal_step(operation: &Operation) -> Result<(Phase, Step),
     Ok(match operation.step {
         Step::Drain => {
             close_admission();
+            if unpacked
+                && operation.disk_lost
+                && disk_is_lost(operation).await.map_err(fail(unconfirmed))?
+            {
+                stop_without_disk().await?;
+                // Nothing on the disk is touched, so its files are still there if it comes back.
+                return Ok((Phase::Removing, Step::RemoveRuntime));
+            }
             if unpacked {
                 let uuid = field(&plan(operation)?["disk"], "filesystem_uuid")?;
                 let (code, _) = host_answer(&["drain", uuid])
