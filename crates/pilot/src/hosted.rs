@@ -292,6 +292,7 @@ impl Hosted {
         let placement_boot_id = self.placement_boot_id();
         if placement_boot_id.is_some() {
             capabilities.push(pilot_link::PLACEMENT_CAPABILITY);
+            capabilities.push(pilot_link::PLACEMENT_CONFIRMATION_CAPABILITY);
         }
         if self.power_enabled() {
             capabilities.push(pilot_link::POWER_CAPABILITY);
@@ -1141,7 +1142,7 @@ async fn forward(
         .send(method, path, credential, body, timeout)
         .await
         .map_err(|error| match error {
-            HostedHttpError::Status(StatusCode::NOT_FOUND)
+            HostedHttpError::Status(StatusCode::NOT_FOUND) | HostedHttpError::SandboxNotFound
                 if matches!(op, HostedOp::Get | HostedOp::SnapshotGet) =>
             {
                 (ErrorCode::NotFound, false)

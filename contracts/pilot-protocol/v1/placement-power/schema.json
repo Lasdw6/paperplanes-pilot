@@ -162,6 +162,9 @@
           "type": "string",
           "format": "uuid"
         },
+        "placement_confirmation": {
+          "$ref": "#/$defs/PlacementConfirmation"
+        },
         "active_signer_set": {
           "type": "string",
           "maxLength": 8192,
@@ -1412,6 +1415,27 @@
         },
         "result": {
           "$ref": "#/$defs/WakeResult"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PlacementConfirmation": {
+      "type": "object",
+      "required": [
+        "boot_id",
+        "waits_for_confirmation"
+      ],
+      "properties": {
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "database_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "waits_for_confirmation": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false

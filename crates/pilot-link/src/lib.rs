@@ -42,8 +42,9 @@ mod renewal;
 pub use hosted::{
     BACKUP_CAPABILITY, CAPACITY_CAPABILITY, HEALTH_CAPABILITY, HealthReport,
     HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
-    OPERATIONS_CAPABILITY, PLACEMENT_CAPABILITY, POWER_CAPABILITY, SIGNED_RELEASES_CAPABILITY,
-    SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY, TYPE_SLEEP_CAPABILITY, TYPES_CAPABILITY,
+    OPERATIONS_CAPABILITY, PLACEMENT_CAPABILITY, PLACEMENT_CONFIRMATION_CAPABILITY,
+    POWER_CAPABILITY, SIGNED_RELEASES_CAPABILITY, SIGNER_FENCE_CAPABILITY,
+    SIGNER_REPORT_CAPABILITY, TYPE_SLEEP_CAPABILITY, TYPES_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -420,6 +421,12 @@ pub trait Handler: Sync {
     }
 
     fn hosted_signer_set(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the runtime waits for a confirmation after a reboot, with the
+    /// `boot_id` that the answer is about. `None` while that is unknown.
+    fn hosted_placement_confirmation(&self) -> Option<Value> {
         None
     }
 
@@ -1059,6 +1066,21 @@ impl HostedSession {
             .any(|feature| feature == capability)
     }
 
+    fn add_placement(&self, snapshot: &mut Value, confirmation: Option<Value>) {
+        let Some(boot) = self.placement_boot_id else {
+            return;
+        };
+        snapshot["placement_boot_id"] = json!(boot);
+        // A Console that did not accept the capability closes the connection over
+        // a field it does not know.
+        if self.has_capability(PLACEMENT_CONFIRMATION_CAPABILITY)
+            && let Some(confirmation) = confirmation
+            && confirmation["boot_id"] == snapshot["placement_boot_id"]
+        {
+            snapshot["placement_confirmation"] = confirmation;
+        }
+    }
+
     fn placement_reconciliation_matches(&self, ack: &hosted::ReconcileAck) -> bool {
         match (
             &self.placement_boot_id,
@@ -1554,9 +1576,7 @@ async fn session<'a>(
                 }) {
                     return Err(ConnectionError::HostedCapabilitiesChanged);
                 }
-                if let Some(boot) = session.placement_boot_id {
-                    snapshot["placement_boot_id"] = json!(boot);
-                }
+                session.add_placement(&mut snapshot, handler.hosted_placement_confirmation());
                 if session.has_capability(SIGNER_REPORT_CAPABILITY)
                     && let Some(active) = handler.hosted_signer_set()
                 {
@@ -1714,6 +1734,56 @@ mod tests {
         }
         assert!(put.requires_reconciliation());
         assert!(!list.requires_reconciliation());
+    }
+
+    #[test]
+    fn only_a_console_that_accepts_it_gets_the_placement_confirmation() {
+        let boot = Uuid::from_u128(1);
+        let hello = HostedHello {
+            placement_boot_id: Some(boot),
+            capabilities: vec![
+                hosted::AUTHORITY_CAPABILITY,
+                PLACEMENT_CAPABILITY,
+                PLACEMENT_CONFIRMATION_CAPABILITY,
+            ],
+            ..Default::default()
+        };
+        let session = |accepted: &[&str]| {
+            let ack = serde_json::from_value(json!({
+                "type":"hello_ack","version":"v1","session_epoch":1,"capabilities":accepted,
+                "create_credit":1,"usage_event_credit":32,
+            }))
+            .unwrap();
+            HostedSession::negotiated(&hello, ack, "test-session".into())
+        };
+        let answer = json!({"boot_id": boot, "waits_for_confirmation": true});
+        let both = [PLACEMENT_CAPABILITY, PLACEMENT_CONFIRMATION_CAPABILITY];
+        for (accepted, answer, expected) in [
+            (&[][..], Some(answer.clone()), json!({})),
+            (
+                &both[..1],
+                Some(answer.clone()),
+                json!({"placement_boot_id": boot}),
+            ),
+            (
+                &both,
+                Some(answer.clone()),
+                json!({"placement_boot_id": boot, "placement_confirmation": answer}),
+            ),
+            (&both, None, json!({"placement_boot_id": boot})),
+            (
+                &both,
+                Some(json!({"boot_id": Uuid::from_u128(2), "waits_for_confirmation": true})),
+                json!({"placement_boot_id": boot}),
+            ),
+        ] {
+            let mut snapshot = json!({});
+            session(accepted)
+                .unwrap()
+                .add_placement(&mut snapshot, answer);
+            assert_eq!(snapshot, expected);
+        }
+        assert!(session(&both[1..]).is_err());
     }
 
     #[test]

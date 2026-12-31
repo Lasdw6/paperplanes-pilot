@@ -195,7 +195,7 @@ mod tests {
             vec![
                 (
                     "GET",
-                    "/hosted/v1/features",
+                    "/hosted/v1/features?placement=1",
                     200,
                     release_features("00000000-0000-4000-8000-000000000003"),
                 ),

@@ -46,6 +46,19 @@ itself stale. Pilot reports the earlier dispatch as uncertain. Reissue the
 same logical order with current authorization to recover its outcome. Pilot
 checks any ready place receipt against the currently running generation.
 
+A confirm can also have nothing left to confirm. Pilot then drops it from its
+journal and answers `not_found`:
+
+- The runtime answers the confirm with its own 404, `code` `not_found` and
+  `message` `sandbox not found`. It has no copy with that exact target. It never
+  existed here, or another generation took its place.
+- The runtime answers 409, and `get` for the same target then says `expired`, or
+  gives that same 404 because the sandbox was deleted.
+
+Any other 404, such as for a missing route, and any other conflict leave the
+confirm pending. A 404 never settles a supersede. `not_found` says nothing about
+other generations, and it is no fence for starting the sandbox elsewhere.
+
 A downgrade to a Pilot that reads the same journal format preserves pending
 orders and readiness checks. A placement-aware Pilot that cannot read the
 journal keeps placement readiness blocked. Older Pilot versions without
@@ -59,11 +72,56 @@ Pilot verifies placement JWS with the installed hosted signer set. The issuer
 comes from the enrollment's `bootstrap_issuer` field and defaults to its
 `delete_issuer` when both issuers use the same value.
 
-Pilot policy for cross-host snapshots requires a signed attestation of runtime
-retirement or observed instance termination for every source generation
-named by the order. Empty-server receipts do not identify individual
+Pilot policy for cross-host snapshots requires a signed attestation for every
+source generation named by the order, including each one in `fallback`:
+
+- `runtime_released`: the runtime retired its copy.
+- `instance_terminated`: the server was seen terminated.
+- `instance_stopped`: the server was seen stopped, and before that Console saw
+  `waits_for_confirmation: true` from it for its current boot. The next section
+  describes that answer.
+
+Each needs its `evidence_id`. Pilot refuses `owner_destroyed` and `unreachable`.
+
+**Console must hold that `true` before it signs an order with `instance_stopped`.**
+Pilot on the destination cannot check it, because the stopped server does not
+answer. If that server never reported `true`, it starts its old copy when it is
+started again, next to the new one.
+
+Empty-server receipts do not identify individual
 placements and cannot authorize one. Retained-disk starts remain same-host
 and require the runtime to verify the disk and stopped record.
+
+### Does this server wait for a confirmation?
+
+A runtime from 0.1.0-alpha.28 keeps its sandboxes after a reboot until the
+control plane has sent it a first valid placement order. From then on it waits
+for a signed confirmation after each reboot. Console must see `true` from a
+server before it moves or restores a sandbox away from it.
+
+Pilot offers `hosted.placement.confirmation.v1` together with
+`hosted.placement.v1`. When Console accepts both, each inventory report can
+carry one more field next to `placement_boot_id`:
+
+```json
+"placement_confirmation": {
+  "boot_id": "00000000-0000-4000-8000-000000000003",
+  "database_id": "00000000-0000-4000-8000-000000000009",
+  "waits_for_confirmation": true
+}
+```
+
+- `boot_id` is always present and equals `placement_boot_id` in the same report.
+- `database_id` names the runtime database that gave the answer. It is left out
+  when the runtime does not send one.
+- `waits_for_confirmation` is `true` only if the runtime said so for this boot.
+  Older runtimes do not say, and Pilot reports `false`.
+- If the field is missing, the last question to the runtime failed or its answer
+  could not be read. Treat that like `false`.
+
+Pilot asks again for every report. The answer belongs to that boot and database
+only, so do not carry a `true` over to another one. To change `false` to `true`,
+send any valid order and wait for a later report with `true`.
 
 ## Power
 
