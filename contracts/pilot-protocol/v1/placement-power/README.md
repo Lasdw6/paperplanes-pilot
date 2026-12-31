@@ -72,9 +72,23 @@ Pilot verifies placement JWS with the installed hosted signer set. The issuer
 comes from the enrollment's `bootstrap_issuer` field and defaults to its
 `delete_issuer` when both issuers use the same value.
 
-Pilot policy for cross-host snapshots requires a signed attestation of runtime
-retirement or observed instance termination for every source generation
-named by the order. Empty-server receipts do not identify individual
+Pilot policy for cross-host snapshots requires a signed attestation for every
+source generation named by the order, including each one in `fallback`:
+
+- `runtime_released`: the runtime retired its copy.
+- `instance_terminated`: the server was seen terminated.
+- `instance_stopped`: the server was seen stopped, and before that Console saw
+  `waits_for_confirmation: true` from it for its current boot. The next section
+  describes that answer.
+
+Each needs its `evidence_id`. Pilot refuses `owner_destroyed` and `unreachable`.
+
+**Console must hold that `true` before it signs an order with `instance_stopped`.**
+Pilot on the destination cannot check it, because the stopped server does not
+answer. If that server never reported `true`, it starts its old copy when it is
+started again, next to the new one.
+
+Empty-server receipts do not identify individual
 placements and cannot authorize one. Retained-disk starts remain same-host
 and require the runtime to verify the disk and stopped record.
 

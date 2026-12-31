@@ -385,6 +385,46 @@
           "confirm-1"
         ]
       }
+    },
+    {
+      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/PlaceClaims",
+      "value": {
+        "iss": "https://keys.example",
+        "aud": "paperplanes-runtime-placement",
+        "iat": 1798473600,
+        "exp": 1798473900,
+        "boot_id": "00000000-0000-4000-8000-000000000003",
+        "target": {
+          "account_id": "account",
+          "host_id": "dest",
+          "sandbox_id": "00000000-0000-4000-8000-000000000001",
+          "generation": 2
+        },
+        "order": {
+          "operation_id": "place-2",
+          "profile_id": "agent",
+          "profile_revision": "rev-1",
+          "source": {
+            "kind": "snapshot",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1
+          },
+          "predecessor": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "fence": {
+            "kind": "instance_stopped",
+            "evidence_id": "evidence-1"
+          },
+          "revision_floor": 4,
+          "lease_expires_at": "2026-12-28T16:00:00Z",
+          "lease_maximum_at": "2026-12-28T16:05:00Z",
+          "metadata": {}
+        }
+      }
     }
   ],
   "invalid": [
@@ -774,6 +814,45 @@
           "boot_id": "00000000-0000-4000-8000-000000000003",
           "waits_for_confirmation": true,
           "unknown": 1
+        }
+      }
+    },
+    {
+      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/PlaceClaims",
+      "value": {
+        "iss": "https://keys.example",
+        "aud": "paperplanes-runtime-placement",
+        "iat": 1798473600,
+        "exp": 1798473900,
+        "boot_id": "00000000-0000-4000-8000-000000000003",
+        "target": {
+          "account_id": "account",
+          "host_id": "dest",
+          "sandbox_id": "00000000-0000-4000-8000-000000000001",
+          "generation": 2
+        },
+        "order": {
+          "operation_id": "place-2",
+          "profile_id": "agent",
+          "profile_revision": "rev-1",
+          "source": {
+            "kind": "snapshot",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1
+          },
+          "predecessor": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "fence": {
+            "kind": "instance_stopped"
+          },
+          "revision_floor": 4,
+          "lease_expires_at": "2026-12-28T16:00:00Z",
+          "lease_maximum_at": "2026-12-28T16:05:00Z",
+          "metadata": {}
         }
       }
     }

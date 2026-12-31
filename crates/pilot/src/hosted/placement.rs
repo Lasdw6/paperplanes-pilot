@@ -545,10 +545,14 @@ fn next_generation(first: &Value, second: &Value) -> bool {
             == second["generation"].as_u64()
 }
 
+/// Whether the control plane attests that the earlier copy cannot run again by itself.
+/// A stopped server can be started again. It keeps its old copy asleep then only if it
+/// waits for a confirmation, which the control plane must have seen it report. Nothing
+/// on this server can check that.
 fn released(fence: &Value) -> bool {
     matches!(
         fence["kind"].as_str(),
-        Some("runtime_released" | "instance_terminated")
+        Some("runtime_released" | "instance_stopped" | "instance_terminated")
     )
 }
 
@@ -625,17 +629,63 @@ mod tests {
             placement_order_valid(Operation::Place, &claims["target"], &claims["order"])
         };
         assert!(applies(&claims));
-        for kind in ["instance_stopped", "owner_destroyed", "unreachable"] {
+        for kind in ["owner_destroyed", "unreachable"] {
             claims["order"]["fence"]["kind"] = json!(kind);
             assert!(!applies(&claims));
         }
-        claims["order"]["fence"]["kind"] = json!("runtime_released");
-        assert!(applies(&claims));
+        for kind in ["runtime_released", "instance_stopped"] {
+            claims["order"]["fence"]["kind"] = json!(kind);
+            assert!(applies(&claims));
+        }
         claims["target"]["generation"] = json!(3);
         assert!(!applies(&claims));
         claims["target"]["generation"] = json!(2);
         claims["target"]["account_id"] = json!("another-account");
         assert!(!applies(&claims));
+    }
+
+    #[test]
+    fn every_fence_of_a_fallback_follows_the_same_rule() {
+        let mut claims = claims();
+        let target = |host: &str, generation: u64| {
+            let mut target = claims["target"].clone();
+            target["host_id"] = json!(host);
+            target["generation"] = json!(generation);
+            target
+        };
+        let fence = json!({"kind":"instance_stopped","evidence_id":"evidence"});
+        let snapshot = claims["order"]["source"]["snapshot_id"].clone();
+        let (first, second, third) = (target("first", 1), target("second", 2), target("dest", 3));
+        claims["target"] = third;
+        claims["order"]["predecessor"] = second.clone();
+        claims["order"]["fence"] = fence.clone();
+        claims["order"]["fallback"] = json!({
+            "latest_confirmed_snapshot_id": snapshot,
+            "snapshot_release": {"target": first, "fence": fence},
+            "superseded": [{
+                "target": second, "fence": fence,
+                "started_from": {"kind":"snapshot","snapshot_id":snapshot},
+            }],
+        });
+        let applies = |claims: &Value| {
+            valid("PlaceClaims", claims)
+                && placement_order_valid(Operation::Place, &claims["target"], &claims["order"])
+        };
+        assert!(applies(&claims));
+        for place in [
+            "/order/fence",
+            "/order/fallback/snapshot_release/fence",
+            "/order/fallback/superseded/0/fence",
+        ] {
+            for kind in ["owner_destroyed", "unreachable"] {
+                let mut refused = claims.clone();
+                refused.pointer_mut(place).unwrap()["kind"] = json!(kind);
+                assert!(!applies(&refused), "{place} {kind}");
+            }
+            let mut unproven = claims.clone();
+            *unproven.pointer_mut(place).unwrap() = json!({"kind":"instance_stopped"});
+            assert!(!applies(&unproven), "{place} without evidence");
+        }
     }
 
     #[test]
