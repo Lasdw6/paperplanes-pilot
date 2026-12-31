@@ -744,6 +744,10 @@ pub(super) fn remove_managed_pilot(pilot_id: &str) -> io::Result<()> {
         "console-ca.pem",
         "hosted-enrollment.json",
         "hosted-enrollment.json.authority.der",
+        "datacenter-host",
+        "hosted-lifecycle.token",
+        "hosted-customer-delete.token",
+        "hosted-trust-admin.token",
     ] {
         remove_file(&config.join(name))?;
     }
