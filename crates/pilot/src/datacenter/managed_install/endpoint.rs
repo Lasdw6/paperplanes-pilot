@@ -64,6 +64,8 @@ pub(super) struct Managed {
     /// The Console saw the approved records on every name server of the address.
     pub(super) published: bool,
     pub(super) caddy_sha256: Option<String>,
+    /// Orders that gave no certificate. After a few of them the pauses get longer.
+    pub(super) failed_orders: u32,
     /// A step that waits for something outside this server runs again at this time.
     pub(super) retry_at_ms: Option<u64>,
     pub(super) certificate: Option<Certificate>,
@@ -556,6 +558,7 @@ impl ServerCertVerifier for AnyCertificate {
 /// What this server really serves for a name.
 pub(super) struct Served {
     pub(super) spki: String,
+    pub(super) not_before_ms: u64,
     pub(super) not_after_ms: u64,
     pub(super) chain: Vec<CertificateDer<'static>>,
 }
@@ -594,10 +597,13 @@ async fn look_at(name: &str, at: SocketAddr) -> io::Result<Served> {
         .collect();
     let first = chain.first().ok_or_else(invalid)?;
     let (_, leaf) = X509Certificate::from_der(first).map_err(|_| invalid())?;
-    let end = u64::try_from(leaf.validity().not_after.timestamp()).map_err(|_| invalid())?;
+    let ms = |at: x509_parser::time::ASN1Time| {
+        u64::try_from(at.timestamp()).map_or_else(|_| Err(invalid()), |seconds| Ok(seconds * 1000))
+    };
     Ok(Served {
         spki: sha256(leaf.public_key().raw),
-        not_after_ms: end * 1000,
+        not_before_ms: ms(leaf.validity().not_before)?,
+        not_after_ms: ms(leaf.validity().not_after)?,
         chain,
     })
 }
