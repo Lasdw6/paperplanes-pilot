@@ -1468,9 +1468,7 @@ pub(super) async fn disk_is_lost(operation: &Operation) -> io::Result<bool> {
     }
     let save = r#"file="$(mktemp -p "$1" .check.XXXXXX)" && sync "$file" && rm -f "$file""#;
     let args = ["-c", save, "check", SANDBOXES];
-    Ok(run("/usr/bin/bash", &args, DISK_ANSWERS)
-        .await
-        .is_err())
+    Ok(run("/usr/bin/bash", &args, DISK_ANSWERS).await.is_err())
 }
 
 /// What the drain does, without looking at the disk.
