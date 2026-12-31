@@ -1250,6 +1250,59 @@ class GateTests(unittest.TestCase):
                 host.drain(str(receipt))
             host.remote.assert_not_called()
 
+    def test_teardown_prepare_reports_http_drain_refusal_without_console_response_body(self):
+        from contextlib import redirect_stdout
+        import fleet_host
+
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            (base / "private").mkdir()
+            (base / "inbox").mkdir()
+            config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40,
+                      "host_id": "fixture", "host_helper": "fleet_host.py", "aws_guard": {"on": True}}
+            gate = Gate(config, base, verify_paths=False)
+            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": "b" * 64,
+                     "command": {"kind": "prepare", "action": "teardown"}}
+            host = Host.__new__(Host)
+            host.cache = base / "enrolled.json"
+            host.account, host.region, host.name = "123456789012", "us-east-2", "fixture"
+            host.instance = Mock()
+            host.api = Mock(side_effect=HTTPError("https://fixture.example", 409, "private fixture message", {}, None))
+            host.remote = Mock()
+            instance_id = "i-0123456789abcdef0"
+            write(host.cache, {"instance_id": instance_id, "host_key": "fixture"})
+
+            def prepare(_frame, operation):
+                receipt = operation / "receipt.json"
+                write(receipt, {"account_id": host.account, "region": host.region,
+                                "name": host.name, "instance_id": instance_id})
+                return gate.hook("drain-check", receipt)
+
+            def run_helper(*command, **_options):
+                output = io.StringIO()
+                with (patch("fleet_host.sys.argv", list(command)),
+                      patch("fleet_host.os.umask"),
+                      patch("fleet_host.protected", return_value="{}"),
+                      patch("fleet_host.Host", return_value=host), redirect_stdout(output)):
+                    try:
+                        fleet_host.main()
+                    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                        raise subprocess.CalledProcessError(1, command) from error
+                return output.getvalue()
+
+            gate.prepare = prepare
+            with patch("fleet_gate.run", side_effect=run_helper), patch("builtins.print", side_effect=print) as journal:
+                self.assertTrue(gate.step(frame))
+            self.assertEqual(gate.current["phase"], "recovery_required")
+            denial = read(gate.private / "aws-guard-denial.json")
+            self.assertEqual(denial["operation_id"], frame["operation_id"])
+            self.assertEqual(denial["code"], "teardown_drain")
+            self.assertIn("HTTP 409", denial["message"])
+            self.assertNotIn("private fixture message", denial["message"])
+            self.assertTrue(any("HTTP 409" in str(entry.args[0]) for entry in journal.call_args_list))
+            host.remote.assert_not_called()
+
+
     def test_hosted_profile_uses_the_same_digest_as_the_terraform_contract(self):
         host = Host.__new__(Host)
         host.region = 'us-east-2'

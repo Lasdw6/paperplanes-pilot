@@ -779,6 +779,16 @@ class Gate:
         if action == "internet-close" and result.get("superseded") is True:
             return result
         if result.get("verified") is not True:
+            if action == "drain-check":
+                from aws_guard import GuardDenied
+
+                status = result.get("http_status")
+                if result.get("code") == "drain_console" and type(status) is int and 300 <= status < 600:
+                    raise GuardDenied("teardown_drain", f"The Console refused the server removal check (HTTP {status}). "
+                                      "Try again. If it keeps happening, contact support.")
+                if result.get("code") == "drain_blocked":
+                    raise GuardDenied("teardown_drain", "The server still has sandboxes or retained files. "
+                                      "Remove them before preparing the server removal again.")
             if result.get("code") == HostOperationsSetupError.code:
                 raise HostOperationsSetupError("guided host operations setup failed")
             if result.get("code") == SandboxInternetCheckError.code:
@@ -2156,7 +2166,14 @@ class Gate:
                             or previous.get("operation_id") != frame["operation_id"] or not previous.get("action")):
                         write(denial, {"code": error.code, "message": str(error),
                                        "operation_id": frame["operation_id"], "removal": command.get("action") == "teardown"})
-            detail = str(error) if getattr(error, "code", None) in {"recovery_identity", "terraform_lock"} else None
+                elif kind == "prepare" and command["action"] == "teardown":
+                    denial = self.private / "aws-guard-denial.json"
+                    previous = read(denial) if denial.exists() else {}
+                    if previous.get("operation_id") != frame["operation_id"]:
+                        write(denial, {"code": "teardown_prepare", "operation_id": frame["operation_id"], "removal": True,
+                                       "message": "The manager could not prepare the AWS removal plan. "
+                                                  "Check the manager service log, then try again."})
+            detail = str(error) if getattr(error, "code", None) in {"recovery_identity", "terraform_lock", "teardown_drain"} else None
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
                            "failure": type(error).__name__, "tool": tool} | ({"detail": detail} if detail else {})), flush=True)
             if isinstance(error, SandboxInternetCheckError):
