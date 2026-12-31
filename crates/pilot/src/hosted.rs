@@ -8,6 +8,7 @@ pub(crate) mod health;
 pub(crate) mod operations;
 mod placement;
 mod power;
+pub(crate) mod recovery;
 pub(super) mod schema;
 mod state;
 mod state_authorization;
@@ -24,10 +25,6 @@ use reqwest::{Method, StatusCode};
 use runtime_client::{HostedCredential, HostedHttp, HostedHttpError, Runtime};
 use schema::strict_json;
 use schema::valid;
-
-pub(crate) fn valid_recovery(value: &Value) -> bool {
-    valid("RuntimeRecovery", value)
-}
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use state::StateFile;
@@ -1337,7 +1334,7 @@ mod tests {
 
     #[test]
     fn accepts_the_backup_coordination_report_without_storage_credentials() {
-        let recovery = json!({
+        let report = json!({
             "degraded": true,
             "reconciliation": {"status": "ok", "degraded": false, "consecutive_failures": 0},
             "backup": {
@@ -1348,15 +1345,15 @@ mod tests {
                 "settings": {"interval_seconds": 300, "on_pause": true, "on_stop": true, "retention_days": 7}
             }
         });
-        assert!(valid_recovery(&recovery));
-        let mut unconfirmed = recovery.clone();
+        assert_eq!(recovery::report(&report).as_ref(), Some(&report));
+        let mut unconfirmed = report.clone();
         unconfirmed["backup"]["coordination"]["gc_unconfirmed_write"] = json!(true);
-        assert!(valid_recovery(&unconfirmed));
+        assert_eq!(recovery::report(&unconfirmed).as_ref(), Some(&report));
         unconfirmed["backup"]["coordination"]["gc_unconfirmed_write"] = json!("true");
-        assert!(!valid_recovery(&unconfirmed));
-        let mut unexpected = recovery;
+        assert_eq!(recovery::report(&unconfirmed), None);
+        let mut unexpected = report.clone();
         unexpected["backup"]["credentials"] = json!("unexpected");
-        assert!(!valid_recovery(&unexpected));
+        assert_eq!(recovery::report(&unexpected), Some(report));
     }
 
     #[tokio::test]
@@ -1372,7 +1369,7 @@ mod tests {
         let health = runtime_client::HttpRuntime::probe_health(&legacy_origin)
             .await
             .unwrap();
-        assert!(valid_recovery(&health.recovery.expect("recovery health")));
+        assert!(recovery::report(&health.recovery.expect("recovery health")).is_some());
         let runtime = HostedHttp::new(
             management,
             &variable("PP_TEST_LIFECYCLE_TOKEN"),
