@@ -1463,6 +1463,15 @@ def case_used_disk(lab):
     answer = ask()
     assert answer == {"result": {"Err": "runtime_conflict"}}, answer
     server.run("wipefs --all /dev/nvme0n1; udevadm settle")
+
+    # The owner's own firewall rules, and then only the empty tables that they leave behind.
+    server.run("nft 'add table inet mine; add chain inet mine in { type filter hook input priority 0; policy accept; }; add rule inet mine in accept'")
+    time.sleep(62)
+    answer = ask()
+    say("prepare with firewall rules:", answer)
+    assert answer == {"result": {"Err": "runtime_conflict"}, "reason": "firewall_rules"}, answer
+    server.run("nft flush chain inet mine in; apt-get install -y iptables; iptables -A OUTPUT -d 192.0.2.1 -j DROP; iptables -D OUTPUT -d 192.0.2.1 -j DROP", limit=200)
+    say(server.out("nft list ruleset").replace("\n", " "))
     time.sleep(62)
     again.prepare()
     say("the wiped disk is offered")

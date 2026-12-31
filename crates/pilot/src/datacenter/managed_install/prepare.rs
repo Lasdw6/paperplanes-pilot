@@ -22,6 +22,7 @@ use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Duration};
 use tokio::{io::AsyncReadExt, net::UnixStream, time::timeout};
 use uuid::Uuid;
 
+const FIREWALL_RULES: &str = "firewall_rules";
 const CATALOGS: &str = "/etc/paperplanes/datacenter-install-catalogs";
 const UBUNTU_SOURCES: &str = "/etc/apt/sources.list.d/ubuntu.sources";
 pub(super) const APT_OPTIONS: &[&str] = &[
@@ -129,6 +130,9 @@ pub(super) async fn collect(
         // Without an empty disk this check already fails. The disks may tell the owner more.
         if only_disks_refused(&report) {
             disk::explain(&report, &pending.label_key).await?;
+        }
+        if only_firewall_refused(&report) {
+            return Err(Refusal::new(same("firewall")(code), FIREWALL_RULES));
         }
         return Err(same("host")(code).into());
     }
@@ -538,6 +542,14 @@ fn verify_host(report: &Value) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+/// Whether this server could be set up if it had no firewall of its own.
+fn only_firewall_refused(report: &Value) -> bool {
+    let mut open = report.clone();
+    open["network"]["firewall"] = json!("none");
+    let found = report["network"]["firewall"].as_str();
+    found.is_some_and(|firewall| firewall != "none") && verify_host(&open).is_ok()
+}
+
 /// Whether the check of this server found nothing wrong except that it has no usable disk.
 fn only_disks_refused(report: &Value) -> bool {
     let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
@@ -816,6 +828,26 @@ fn package_record(name: &str, version: &str, data: &[u8]) -> Result<Value, Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_firewall_is_named_only_when_nothing_else_is_wrong() {
+        let report = json!({
+            "verdict": {"result": "ready"}, "complete": true, "inventory_partial": false, "existing": [],
+            "network": {"firewall": "nftables", "ip_forward": false, "transit_range_conflict": false},
+        });
+        assert!(only_firewall_refused(&report));
+        for (path, value) in [
+            ("/network/firewall", json!("none")),
+            ("/network/firewall", json!(null)),
+            ("/network/ip_forward", json!(true)),
+            ("/existing", json!([{"kind": "docker"}])),
+            ("/verdict/result", json!("needs_changes")),
+        ] {
+            let mut other = report.clone();
+            *other.pointer_mut(path).unwrap() = value;
+            assert!(!only_firewall_refused(&other), "{path}");
+        }
+    }
 
     #[test]
     fn the_disks_are_explained_only_when_nothing_else_is_wrong() {
