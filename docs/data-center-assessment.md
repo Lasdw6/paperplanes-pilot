@@ -25,7 +25,7 @@ Choose **Disconnect** in the Console and run `sudo pilot disconnect --remove` on
 
 ## After an approved install
 
-**Certificate.** Replace `/etc/paperplanes/datacenter-tls/fullchain.pem` and `privkey.pem` with the renewed files at the same paths. Pilot checks them within about 15 seconds and then loads them without dropping connections. If the new files do not match the hostname, the chain or each other, the old certificate stays in use and the Console asks you to check them.
+**Certificate.** Replace `/etc/paperplanes/datacenter-tls/fullchain.pem` and `privkey.pem` with the renewed files at the same paths. Pilot checks them within about 15 seconds and then loads them without dropping connections. If the new files do not match the hostname, the chain or each other, the old certificate stays in use. `sudo journalctl -u pilot-datacenter-install` shows the reason.
 
 **Internet access.** With internet access on, sandboxes cannot reach this server's private, local or metadata addresses, or any network the server reaches without its default gateway. They can reach your own public addresses that go through the default gateway. Turn internet access off, or block those addresses on your network, if that matters.
 
