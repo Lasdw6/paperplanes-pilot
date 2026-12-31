@@ -69,6 +69,7 @@ cases! {
     a_mount_missed_at_boot_is_tried_again
     a_renewed_certificate_is_loaded
     an_address_is_proven_on_port_443_only
+    a_nonce_stays_used_when_the_power_fails_during_its_proof
     a_used_port_is_left_alone
     addresses_come_from_the_servers_own_interfaces
     acme_a_certificate_and_a_confirmed_check_come_before_the_disk

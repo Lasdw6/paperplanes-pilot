@@ -98,6 +98,14 @@ static SCHEMAS: LazyLock<BTreeMap<(Wire, &'static str), Validator>> = LazyLock::
             "endpoint-proof-body",
             wire_v2!("endpoint-proof-body.schema.json"),
         ),
+        (
+            "endpoint-published",
+            wire_v2!("endpoint-published.schema.json"),
+        ),
+        (
+            "endpoint-published-claims",
+            wire_v2!("endpoint-published-claims.schema.json"),
+        ),
         ("endpoint-confirm", wire_v2!("endpoint-confirm.schema.json")),
         (
             "endpoint-confirm-claims",
@@ -883,6 +891,7 @@ mod tests {
         for raw in [
             wire_v2!("fixtures/apply.json"),
             wire_v2!("fixtures/remove.json"),
+            wire_v2!("fixtures/endpoint-published.json"),
             wire_v2!("fixtures/endpoint-confirm.json"),
         ] {
             assert_eq!(check(Wire::V2, &read(raw)), Ok(()));

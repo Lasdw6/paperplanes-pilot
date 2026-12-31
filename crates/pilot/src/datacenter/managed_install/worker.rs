@@ -898,11 +898,11 @@ fn dispatch(
             }
             "status" => false,
             "endpoint-proof" => {
-                let answer = prove_address(&mut operation, input, request_id);
-                // A refused request can still have used its nonce up.
+                let answer = prove_address(&mut operation, input, request_id, &journal)?;
                 save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
-                return answer;
+                return Ok(answer);
             }
+            "endpoint-published" => confirm_records(&mut operation, input)?,
             "endpoint-confirm" => confirm_address(&mut operation, input)?,
             "cancel" => {
                 let cancelled = operation.cancel();
@@ -1002,6 +1002,7 @@ fn prove_address(
     operation: &mut Operation,
     input: &Value,
     request_id: &str,
+    journal: &Path,
 ) -> Result<Value, ErrorCode> {
     if uuid::Uuid::parse_str(request_id)
         .ok()
@@ -1010,6 +1011,9 @@ fn prove_address(
         return Err(ErrorCode::InvalidParams);
     }
     let stage = operation.proof_stage()?;
+    let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
+    managed.begin(input, unix_ms())?;
+    save_operation(journal, operation).map_err(|_| ErrorCode::Internal)?;
     let prep = super::Preparation::from_response(Wire::V2, &operation.prep)?;
     let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
     let keys = operation.keys.as_ref().ok_or(ErrorCode::NotFound)?;
@@ -1039,11 +1043,55 @@ fn prove_address(
     })
 }
 
+/// The Console saw the approved records on every name server of the address. This server alone
+/// only knows what its own resolver answers.
+fn confirm_records(operation: &mut Operation, input: &Value) -> Result<bool, ErrorCode> {
+    let plan = operation.plan.as_ref().ok_or(ErrorCode::Forbidden)?;
+    let claims = pilot::Hosted::endpoint_claims(
+        "pp-datacenter-dns+jwt",
+        &plan["endpoint_verifier"],
+        super::text(&input["authorization"])?,
+        unix_ms(),
+    )?;
+    super::schema_in(Wire::V2, "endpoint-published-claims", &claims)?;
+    if ["account_id", "host_id", "managed_pilot_id", "operation_id"]
+        .into_iter()
+        .any(|field| claims[field] != plan[field])
+        || ["hostname", "addresses"]
+            .into_iter()
+            .any(|field| claims[field] != plan["data"][field])
+        || claims["endpoint_revision"] != 1
+        || claims["endpoint_sha256"] != json!(operation.plan_sha256)
+    {
+        return Err(ErrorCode::ApprovalInvalid);
+    }
+    let managed = operation.managed.as_ref().ok_or(ErrorCode::NotFound)?;
+    if managed.published {
+        return Ok(false);
+    }
+    // Before that there is no account that the records could name.
+    if operation.proof_stage()? != Stage::Accepted {
+        return Err(ErrorCode::Forbidden);
+    }
+    if claims["acme_account_url"] != json!(managed.account_url) {
+        return Err(ErrorCode::ApprovalInvalid);
+    }
+    if operation.step == Step::PublishingDns {
+        operation.error_code = None;
+        operation.wait_until(None);
+    }
+    let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
+    managed.published = true;
+    operation.seq += 1;
+    Ok(true)
+}
+
 /// The Console checked the address from outside. The key that signs this was approved by the
 /// owner, because the next step touches the disk.
 fn confirm_address(operation: &mut Operation, input: &Value) -> Result<bool, ErrorCode> {
     let plan = operation.plan.as_ref().ok_or(ErrorCode::Forbidden)?;
     let claims = pilot::Hosted::endpoint_claims(
+        "pp-datacenter-endpoint+jwt",
         &plan["endpoint_verifier"],
         super::text(&input["authorization"])?,
         unix_ms(),
