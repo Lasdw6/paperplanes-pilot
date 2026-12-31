@@ -11,7 +11,6 @@ from uuid import uuid4
 from automatic_capacity_plan import FORMAT, billing_month, canonical, digest, modeled_cost, parse, uuid_text
 
 SCOPE = ("account_id", "aws_account_id", "setup_id", "manager_id", "epoch")
-PHASES = ("reserved", "launching", "verifying", "ready", "draining", "retiring")
 SCHEMA = """
 CREATE TABLE setup (id INTEGER PRIMARY KEY CHECK(id=1), scope TEXT NOT NULL,
   high_water INTEGER NOT NULL, enabled INTEGER NOT NULL DEFAULT 0);

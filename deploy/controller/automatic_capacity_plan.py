@@ -112,9 +112,11 @@ def parse(exact):
 
     limits = plan["limits"]
     fields(limits, "hourly_micros monthly_micros monthly_attempts bootstrap_seconds drain_seconds hard_lifetime_seconds")
-    number(limits["hourly_micros"], hourly_rate(plan), 3_000_000)
-    number(limits["monthly_micros"], limits["hourly_micros"], 1_000_000_000)
+    # One hour can intersect two billing months, each with its own attempt limit.
     number(limits["monthly_attempts"], 1, 12)
+    hourly_ceiling = hourly_rate(plan) + 2 * limits["monthly_attempts"] * price["usage_micros_per_attempt"]
+    number(limits["hourly_micros"], hourly_ceiling, 3_000_000)
+    number(limits["monthly_micros"], limits["hourly_micros"], 1_000_000_000)
     number(limits["bootstrap_seconds"], 60, 1800)
     number(limits["drain_seconds"], 60, 1800)
     number(limits["hard_lifetime_seconds"], 1800, 1800)

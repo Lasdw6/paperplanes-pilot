@@ -39,7 +39,8 @@
             "pilot.info",
             "pilot.host.assess",
             "fleet.capabilities.v1",
-            "fleet.preflight.v1"
+            "fleet.preflight.v1",
+            "automatic.capacity.v1"
           ]
         },
         "params": {

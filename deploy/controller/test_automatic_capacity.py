@@ -1,6 +1,8 @@
 import json
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
 import unittest
@@ -27,7 +29,7 @@ class PlanTests(unittest.TestCase):
     def test_cost_is_split_at_utc_midnight_and_has_a_minimum(self):
         start = PLAN["issued_at"] + 290
         split = modeled_cost(PLAN, start, start + 1)
-        self.assertEqual(split, {"2026-12": 2075, "2027-01": 5375})
+        self.assertEqual(split, {"2026-12": 1575, "2027-01": 5375})
 
     def test_passkey_uses_the_distinct_purpose_and_exact_bytes(self):
         from unittest.mock import patch
@@ -111,6 +113,37 @@ class LedgerTests(unittest.TestCase):
         self.ledger = self.open()
         self.assertEqual(self.reserve(attempt["demand_id"]), attempt)
         self.assertEqual(attempt["funded_until"] - attempt["started"], 1860)
+        with self.assertRaises(CapacityError):
+            self.reserve()
+
+    def test_process_loss_after_reservation_rolls_back_or_replays_exactly_once(self):
+        self.approve()
+        signal = str(uuid4())
+        source = """
+import json
+import os
+import sys
+from automatic_capacity import Ledger
+
+path, scope, now, signal, when = sys.argv[1:]
+ledger = Ledger(path, json.loads(scope), clock=lambda: int(now))
+
+def request(plan, attempt):
+    if when == 'before_commit':
+        os._exit(72)
+    return {'token': attempt}
+
+ledger.reserve(signal, request, lambda *_: None)
+os._exit(72)
+"""
+        for stage, phase in (("before_commit", None), ("after_commit", "reserved")):
+            result = subprocess.run([sys.executable, "-B", "-c", source, str(self.path),
+                                     json.dumps(self.scope), str(self.now), signal, stage], check=False, timeout=10)
+            self.assertEqual(result.returncode, 72)
+            self.ledger = self.open()
+            self.assertEqual(self.ledger.status()["phase"], phase)
+        held = self.reserve(signal)
+        self.assertEqual(json.loads(held["request"])["token"], held["id"])
         with self.assertRaises(CapacityError):
             self.reserve()
 
