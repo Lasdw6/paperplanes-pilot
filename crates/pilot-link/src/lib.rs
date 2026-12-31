@@ -43,7 +43,7 @@ pub use hosted::{
     BACKUP_CAPABILITY, CAPACITY_CAPABILITY, HEALTH_CAPABILITY, HealthReport,
     HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
     OPERATIONS_CAPABILITY, PLACEMENT_CAPABILITY, POWER_CAPABILITY, SIGNED_RELEASES_CAPABILITY,
-    SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY, TYPES_CAPABILITY,
+    SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY, TYPE_SLEEP_CAPABILITY, TYPES_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -338,6 +338,10 @@ pub trait Handler: Sync {
     fn ingress(&self, counts: IngressCounts, closed: bool) -> Result<(), HandlerError>;
 
     async fn prepare_hosted_session(&self) {}
+
+    async fn refresh_hosted_features(&self) {
+        self.prepare_hosted_session().await;
+    }
 
     fn hosted_hello(&self) -> Option<HostedHello<'_>> {
         None
@@ -1364,7 +1368,7 @@ async fn session<'a>(
     let mut feature_probe = hosted
         .as_ref()
         .filter(|session| !session.supports(HostedOp::List))
-        .map(|_| handler.prepare_hosted_session());
+        .map(|_| handler.refresh_hosted_features());
 
     loop {
         tokio::select! {
@@ -1376,7 +1380,7 @@ async fn session<'a>(
                     if session.supports(HostedOp::List) && report.is_none() {
                         report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity, power));
                     } else if !session.supports(HostedOp::List) && feature_probe.is_none() {
-                        feature_probe = Some(handler.prepare_hosted_session());
+                        feature_probe = Some(handler.refresh_hosted_features());
                     }
                 }
                 if let Some((_, sent)) = heartbeat {
@@ -1712,6 +1716,46 @@ mod tests {
         assert!(!list.requires_reconciliation());
     }
 
+    #[test]
+    fn type_sleep_is_negotiated_only_when_both_peers_support_it() {
+        let core = [
+            hosted::AUTHORITY_CAPABILITY,
+            "hosted.inventory.v1",
+            "hosted.revocation.v1",
+        ];
+        for (pilot_supports, console_supports) in [(true, false), (false, true), (true, true)] {
+            let mut offered = core.to_vec();
+            offered.push(TYPES_CAPABILITY);
+            if pilot_supports {
+                offered.push(TYPE_SLEEP_CAPABILITY);
+            }
+            let mut known = core.to_vec();
+            if console_supports {
+                known.extend([TYPES_CAPABILITY, TYPE_SLEEP_CAPABILITY]);
+            }
+            let accepted: Vec<_> = known
+                .into_iter()
+                .filter(|cap| offered.contains(cap))
+                .collect();
+            let hello = HostedHello {
+                capabilities: offered,
+                ..Default::default()
+            };
+            let ack = serde_json::from_value(json!({
+                "type":"hello_ack","version":"v1","session_epoch":1,"capabilities":accepted,
+                "create_credit":1,"usage_event_credit":32,
+            }))
+            .unwrap();
+            let session = HostedSession::negotiated(&hello, ack, "test-session".into()).unwrap();
+            assert!(session.supports(HostedOp::List));
+            assert_eq!(session.supports(HostedOp::TypeList), console_supports);
+            assert_eq!(
+                session.has_capability(TYPE_SLEEP_CAPABILITY),
+                pilot_supports && console_supports
+            );
+        }
+    }
+
     #[tokio::test]
     async fn a_report_that_discovers_runtime_features_reconnects_to_offer_them() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -1745,6 +1789,7 @@ mod tests {
                     TYPES_CAPABILITY,
                     PLACEMENT_CAPABILITY,
                     POWER_CAPABILITY,
+                    TYPE_SLEEP_CAPABILITY,
                 ];
                 Some(HostedHello {
                     host_id: "host",
@@ -1827,7 +1872,8 @@ mod tests {
         assert!(handler.hosted_hello().unwrap().capabilities.ends_with(&[
             TYPES_CAPABILITY,
             PLACEMENT_CAPABILITY,
-            POWER_CAPABILITY
+            POWER_CAPABILITY,
+            TYPE_SLEEP_CAPABILITY,
         ]));
     }
 
@@ -1888,6 +1934,8 @@ mod tests {
                 "hosted.inventory.v1",
                 CAPACITY_CAPABILITY,
                 POWER_CAPABILITY,
+                TYPES_CAPABILITY,
+                TYPE_SLEEP_CAPABILITY,
             ],
         };
         let handler = InventoryHandler;
