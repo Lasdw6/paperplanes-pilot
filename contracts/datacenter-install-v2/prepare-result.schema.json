@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "phase": {
+      "const": "prepared"
+    },
+    "report_id": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "report_bytes": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 174763,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "prep_bytes": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 43691,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "csr_pem": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 8192
+    },
+    "authority_pubkey": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "phase",
+    "report_id",
+    "report_bytes",
+    "prep_bytes",
+    "csr_pem",
+    "authority_pubkey"
+  ],
+  "additionalProperties": false
+}

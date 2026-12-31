@@ -1,4 +1,5 @@
 //! Drives the real install worker program through its saved record and its socket.
+//! Set `PILOT_REQUIRE_NAMESPACE_TESTS=1` to fail instead of skip where that is not possible.
 #![cfg(target_os = "linux")]
 
 use std::process::Command;
@@ -8,7 +9,12 @@ fn case(name: &str) {
         .args(["-rmnp", "--fork", "true"])
         .output();
     if !namespaces.is_ok_and(|output| output.status.success()) {
-        eprintln!("skipped: needs unprivileged user namespaces or root");
+        let reason = "needs unprivileged user namespaces or root";
+        assert!(
+            std::env::var_os("PILOT_REQUIRE_NAMESPACE_TESTS").is_none(),
+            "{reason}"
+        );
+        eprintln!("skipped: {reason}");
         return;
     }
     let output = Command::new("python3")
@@ -56,6 +62,10 @@ cases! {
     requests_after_a_removal
     a_mount_missed_at_boot_is_tried_again
     a_renewed_certificate_is_loaded
+    an_address_is_proven_on_port_443_only
+    a_nonce_stays_used_when_the_power_fails_during_its_proof
+    a_used_port_is_left_alone
+    addresses_come_from_the_servers_own_interfaces
     an_activation_and_the_regular_check_never_wait_for_each_other
     nobody_waits_for_the_lock_while_an_activation_is_checked
     nobody_waits_for_the_lock_while_a_server_is_prepared

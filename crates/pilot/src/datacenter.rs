@@ -832,21 +832,23 @@ pub(crate) async fn run() -> Result<(), Error> {
         .transpose()?;
     let gateway_probe_tls = renewal.server_probe_tls()?;
     let mut capabilities = ALLOWED_OPS.to_vec();
-    let install_enabled = settings.install_pin_sha256.is_some() && managed_install::available();
-    if install_enabled {
+    if settings.install_pin_sha256.is_some() && managed_install::available() {
         capabilities.push(Op::HostInstall);
+        if managed_install::managed_address_available() {
+            capabilities.push(Op::HostInstallManaged);
+        }
     }
     let link = Link {
         url: settings.gateway.clone(),
         tls,
         renewal: Some(renewal),
         identity: settings.identity.clone(),
-        capabilities,
+        capabilities: capabilities.clone(),
         allowed_profiles: Vec::new(),
         pilot_version: VERSION,
     };
     let handler = AssessHandler {
-        install_enabled,
+        allowed: capabilities,
         settings,
         ca_bytes,
         gateway_probe_tls,
@@ -863,14 +865,14 @@ pub(crate) async fn run() -> Result<(), Error> {
 }
 
 struct AssessHandler {
-    install_enabled: bool,
+    allowed: Vec<Op>,
     settings: Settings,
     ca_bytes: Option<String>,
     gateway_probe_tls: rustls::ClientConfig,
     last: Mutex<Option<Instant>>,
 }
 
-fn request(received: Received, install_enabled: bool) -> Result<(Request, Op), Response> {
+fn request(received: Received, allowed: &[Op]) -> Result<(Request, Op), Response> {
     let make_error = |id, code| Response {
         id,
         outcome: Outcome::Error { code },
@@ -880,9 +882,7 @@ fn request(received: Received, install_enabled: bool) -> Result<(Request, Op), R
     if !pilot_proto::valid_identifier(&request.id) {
         return Err(make_error(None, ErrorCode::InvalidRequest));
     }
-    let Some(op) = Op::parse(&request.op)
-        .filter(|op| ALLOWED_OPS.contains(op) || (install_enabled && *op == Op::HostInstall))
-    else {
+    let Some(op) = Op::parse(&request.op).filter(|op| allowed.contains(op)) else {
         return Err(Response {
             id: Some(request.id),
             outcome: DISALLOWED_OPERATION,
@@ -893,7 +893,7 @@ fn request(received: Received, install_enabled: bool) -> Result<(Request, Op), R
     {
         return Err(make_error(Some(request.id), ErrorCode::DeadlineExceeded));
     }
-    let valid = if op == Op::HostInstall {
+    let valid = if matches!(op, Op::HostInstall | Op::HostInstallManaged) {
         pilot::strict_json(received.request.get().as_bytes())
             .and_then(|value| {
                 value.as_object().map(|fields| {
@@ -904,7 +904,7 @@ fn request(received: Received, install_enabled: bool) -> Result<(Request, Op), R
                 })
             })
             .unwrap_or(false)
-            && managed_install::request(request.params.get().as_bytes()).is_ok()
+            && managed_install::accepts(op, request.params.get().as_bytes())
     } else {
         Params::parse(op, &request.params).is_ok()
     };
@@ -918,7 +918,7 @@ fn request(received: Received, install_enabled: bool) -> Result<(Request, Op), R
 impl Handler for AssessHandler {
     async fn handle(&self, received: Received, _: &Cancellation) -> Result<Response, HandlerError> {
         let received_at = received.unix_ms;
-        let (request, op) = match request(received, self.install_enabled) {
+        let (request, op) = match request(received, &self.allowed) {
             Ok(value) => value,
             Err(response) => return Ok(response),
         };
@@ -930,6 +930,11 @@ impl Handler for AssessHandler {
             Op::HostInstall => managed_install::relay(request.params.get(), request.deadline_ms)
                 .await
                 .map(|result| Outcome::Ok { result }),
+            Op::HostInstallManaged => {
+                managed_install::relay_v2(&request.id, request.params.get(), request.deadline_ms)
+                    .await
+                    .map(|result| Outcome::Ok { result })
+            }
             _ => unreachable!("operation was checked against the allowlist"),
         };
         Ok(Response {
@@ -939,7 +944,7 @@ impl Handler for AssessHandler {
     }
 
     fn busy(&self, received: Received) -> Response {
-        match request(received, self.install_enabled) {
+        match request(received, &self.allowed) {
             Ok((request, _)) => Response {
                 id: Some(request.id),
                 outcome: Outcome::Error {
@@ -1244,7 +1249,7 @@ mod tests {
     fn assessment_only_link_restricts_gateway_addresses_by_default() {
         let result = enrollment();
         let mut handler = AssessHandler {
-            install_enabled: false,
+            allowed: ALLOWED_OPS.to_vec(),
             settings: Settings {
                 label_key: LabelKey::generate().unwrap(),
                 console: pending().console,
@@ -1359,7 +1364,7 @@ mod tests {
                 instant: Instant::now(),
             };
             assert_eq!(
-                request(received, false).is_ok(),
+                request(received, &ALLOWED_OPS).is_ok(),
                 ALLOWED_OPS.contains(&op),
                 "{op:?}"
             );
@@ -1371,7 +1376,7 @@ mod tests {
             instant: Instant::now(),
         };
         assert!(matches!(
-            request(received, false).unwrap_err().outcome,
+            request(received, &ALLOWED_OPS).unwrap_err().outcome,
             Outcome::Error {
                 code: ErrorCode::InvalidParams
             }

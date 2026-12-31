@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "ipv4": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 39,
+              "pattern": "^[0-9a-f:.]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "enum": [
+            "found",
+            "none",
+            "several",
+            "private"
+          ]
+        }
+      },
+      "required": [
+        "address",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "ipv6": {
+      "type": "object",
+      "properties": {
+        "address": {
+          "oneOf": [
+            {
+              "type": "string",
+              "minLength": 2,
+              "maxLength": 39,
+              "pattern": "^[0-9a-f:.]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "enum": [
+            "found",
+            "none",
+            "several",
+            "private"
+          ]
+        }
+      },
+      "required": [
+        "address",
+        "reason"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "ipv4",
+    "ipv6"
+  ],
+  "additionalProperties": false
+}

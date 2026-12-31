@@ -23,6 +23,12 @@ struct Claim {
     sequence: u64,
 }
 
+/// The exact text a host authority key signs for one request.
+pub fn authority_message(path: &str, body: &str, request_id: &str, issued_at: u64) -> String {
+    let digest = hex::encode(Sha256::digest(body.as_bytes()));
+    format!("paperplanes.host-authority.v1\nPOST\n{path}\n{digest}\n{request_id}\n{issued_at}")
+}
+
 impl Authority {
     pub(super) fn read(path: &Path) -> Result<Vec<u8>, EnrollmentError> {
         let metadata = match fs::symlink_metadata(path) {
@@ -134,11 +140,7 @@ impl Authority {
     }
 
     fn sign(&self, request: &HostAuthorityChallenge, issued_at: u64) -> String {
-        let digest = hex::encode(Sha256::digest(request.body.as_bytes()));
-        let input = format!(
-            "paperplanes.host-authority.v1\nPOST\n{}\n{}\n{}\n{}",
-            request.path, digest, request.request_id, issued_at
-        );
+        let input = authority_message(&request.path, &request.body, &request.request_id, issued_at);
         self.sign_bytes(input.as_bytes())
     }
 
