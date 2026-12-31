@@ -1433,6 +1433,19 @@ pub(super) fn footprint(operation: &Operation) -> io::Result<String> {
     Ok(sha256(record))
 }
 
+fn connected(uuid: &str) -> io::Result<bool> {
+    Path::new("/dev/disk/by-uuid").join(uuid).try_exists()
+}
+
+/// A quick look. The full check can wait for the disk for more than a minute.
+pub(super) fn disk_is_missing(operation: &Operation) -> bool {
+    let uuid = operation
+        .plan
+        .as_ref()
+        .and_then(|plan| plan["disk"]["filesystem_uuid"].as_str());
+    uuid.is_some_and(|uuid| connected(uuid).is_ok_and(|connected| !connected))
+}
+
 /// Whether the approved disk is missing, cannot be mounted, or fails to save a file.
 pub(super) async fn disk_is_lost(operation: &Operation) -> io::Result<bool> {
     let uuid = operation
@@ -1441,7 +1454,7 @@ pub(super) async fn disk_is_lost(operation: &Operation) -> io::Result<bool> {
         .and_then(|plan| plan["disk"]["filesystem_uuid"].as_str())
         .ok_or_else(invalid)?;
     if !disk::mounted_as_approved(uuid).await? {
-        if !Path::new("/dev/disk/by-uuid").join(uuid).try_exists()? {
+        if !connected(uuid)? {
             return Ok(true);
         }
         let start = ["start", UNITS[0]];

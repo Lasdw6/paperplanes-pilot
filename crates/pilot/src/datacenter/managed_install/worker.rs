@@ -1045,7 +1045,9 @@ pub(in crate::datacenter) async fn remove_locally(
                 }
             }
             if operation.step == Step::Drain
-                && operation.error_code.as_deref() == Some("disk_mount_failed")
+                && !disk_lost
+                && (operation.error_code.as_deref() == Some("disk_mount_failed")
+                    || executor::disk_is_missing(&operation))
             {
                 println!(
                     "The sandbox disk cannot be opened. Connect it again and removal continues by \
