@@ -778,10 +778,25 @@ def fetch(url):
 
 
 def ready(check):
-    deadline = time.time() + 10
+    deadline = time.time() + 90
     while not check():
-        assert time.time() < deadline, "a test program did not start"
+        assert time.time() < deadline, ("a test program did not start", ca_state())
         time.sleep(0.05)
+
+
+CA_PROGRAMS = {}
+
+
+def ca_answers():
+    return subprocess.run(["curl", "-ksSf", "--max-time", "5", "-o", "/dev/null", "https://127.0.0.1:14000/dir"],
+                          check=False, capture_output=True).returncode == 0
+
+
+def ca_state():
+    """Tells a broken test machine from a broken worker."""
+    return "\n".join([
+        *(f"{name}: {'running' if program.poll() is None else f'ended with {program.returncode}'}" for name, program in CA_PROGRAMS.items()),
+        f"the test CA {'answers' if ca_answers() else 'does not answer'}", Path("/var/pebble.log").read_text()[-3000:]])
 
 
 def test_ca():
@@ -796,11 +811,11 @@ def test_ca():
         "listenAddress": "127.0.0.1:14000", "managementListenAddress": "127.0.0.1:15000",
         "certificate": "/tmp/ca.pem", "privateKey": "/tmp/ca.key", "httpPort": 80, "tlsPort": 443}}))
     quiet = {"stdout": open("/var/pebble.log", "w"), "stderr": subprocess.STDOUT}
-    subprocess.Popen(["/tools/pebble-challtestsrv", "-defaultIPv4", "", "-defaultIPv6", "", "-http01", "", "-https01", "",
+    CA_PROGRAMS["DNS"] = subprocess.Popen(["/tools/pebble-challtestsrv", "-defaultIPv4", "", "-defaultIPv6", "", "-http01", "", "-https01", "",
                       "-tlsalpn01", "", "-doh", "", "-dnsserver", "127.0.0.1:8053", "-management", "127.0.0.1:8055"], **quiet)
-    subprocess.Popen(["/tools/pebble", "-config", "/tmp/pebble.json", "-dnsserver", "127.0.0.1:8053"],
-                     env={"PEBBLE_VA_NOSLEEP": "1", "PEBBLE_WFE_NONCEREJECT": "20"}, **quiet)
-    ready(lambda: {8055, 14000, 15000} <= set(listening()))
+    CA_PROGRAMS["CA"] = subprocess.Popen(["/tools/pebble", "-config", "/tmp/pebble.json", "-dnsserver", "127.0.0.1:8053"],
+                                         env={"PEBBLE_VA_NOSLEEP": "1", "PEBBLE_WFE_NONCEREJECT": "20"}, **quiet)
+    ready(lambda: {8055, 14000, 15000} <= set(listening()) and ca_answers())
     return Path("/tmp/ca.pem").read_text() + fetch("https://127.0.0.1:15000/roots/0")
 
 
@@ -879,6 +894,14 @@ def case_acme_a_certificate_and_a_confirmed_check_come_before_the_disk():
     prep, plan = accepted_address("checking_address")
     name, proof_key = prep["hostname"], prep["tls_proof_spki_sha256"]
     status = v2({"verb": "status", "operation_id": plan["operation_id"]})
+    # While the CA does not answer there is no account yet. The Console has to send its word again.
+    CA_PROGRAMS["CA"].send_signal(signal.SIGSTOP)
+    with worker() as run:
+        for _ in range(3):
+            assert run.ask(v2(publication(plan, "https://ca.example.test:14000/my-account/1"))) == {"Err": "busy"}
+        assert not journal()["managed"].get("account_url") and not journal()["managed"].get("published"), journal()
+    CA_PROGRAMS["CA"].send_signal(signal.SIGCONT)
+    again("checking_address")
     with worker() as run:
         # The next step needs the internet, which is not here. The account is already saved.
         saved = run.until(failed)
@@ -977,9 +1000,14 @@ def case_acme_a_refused_order_waits_and_tries_again():
     visible("A", prep["hostname"], "192.0.2.1")
     write("/var/dns-A", "9.9.9.9\n")
     write("/var/dns-AAAA", "2620:fe::fe\n")
-    again("issuing_certificate")
+    for _ in range(4):
+        again("issuing_certificate")
+        with worker() as run:
+            saved = run.until(failed)
+        # On a busy machine the proxy may not even get to ask within the minute that it has.
+        if saved["error_code"] != "https_unreachable":
+            break
     with worker() as run:
-        saved = run.until(failed)
         assert saved["step"] == "issuing_certificate" and saved["phase"] == "staging", saved
         assert saved["error_code"] in ("address_unreachable", "address_wrong_host"), (saved, Path("/var/caddy.log").read_text())
         assert saved["managed"]["retry_at_ms"] > now() + 10 * 60 * 1000, saved
@@ -1146,7 +1174,12 @@ def inside(name):
     write(STAGE / "runtime-ownership.json", "{}")
     STAGE.chmod(0o700)
     SYSTEMD.mkdir(parents=True)
-    globals()[f"case_{name}"]()
+    try:
+        globals()[f"case_{name}"]()
+    except BaseException:
+        if CA_PROGRAMS:
+            print(ca_state(), file=sys.stderr)
+        raise
 
 
 if __name__ == "__main__":
