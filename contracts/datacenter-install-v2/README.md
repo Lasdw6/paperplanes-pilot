@@ -91,7 +91,7 @@ A server can only ask its own resolver, which can be out of date or wrong. So it
 | Other account URL, addresses, hostname, plan, host or Pilot, bad signature, or the `typ` of `endpoint-confirm` | `approval_invalid` |
 | Expired JWS | `approval_expired` |
 
-A renewal and an address change start no order of their own, so they need no `endpoint-published`. The CAA records for another CA than Let's Encrypt are not defined yet.
+An address change orders no certificate, and a renewal uses the records that were already checked, so neither needs `endpoint-published`. CAA records for a CA other than Let's Encrypt are not defined yet.
 
 ### Confirming the outside check
 
