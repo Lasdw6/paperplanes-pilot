@@ -60,6 +60,12 @@
       "type": "integer",
       "minimum": 1,
       "maximum": 9007199254740991
+    },
+    "https_proof_sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
     }
   },
   "required": [

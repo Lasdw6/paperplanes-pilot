@@ -11,6 +11,9 @@
       "$ref": "endpoint-proof.schema.json"
     },
     {
+      "$ref": "endpoint-confirm.schema.json"
+    },
+    {
       "$ref": "apply.schema.json"
     },
     {

@@ -11,6 +11,8 @@ import hashlib
 import json
 from pathlib import Path
 
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.asymmetric import ec, utils
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 
@@ -38,6 +40,7 @@ CA = {"type": "string", "minLength": 9, "maxLength": 256, "pattern": "^https://[
 CADDY = {"type": "object", "additionalProperties": False, "required": ["version", "archive_sha256"], "properties": {
     "version": {"type": "string", "minLength": 5, "maxLength": 32, "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
     "archive_sha256": SHA}}
+JWS = {"type": "string", "minLength": 64, "maxLength": 8192, "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"}
 B64 = {"type": "string", "minLength": 2, "pattern": "^[A-Za-z0-9_-]+$"}
 STATUS_ERRORS = ["address_unreachable", "address_wrong_host", "dns_pending", "dns_conflict", "acme_rate_limited"]
 
@@ -79,6 +82,23 @@ def test_key(name):
     return Ed25519PrivateKey.from_private_bytes(hashlib.sha256(f"paperplanes fixture {name}".encode()).digest())
 
 
+def signer_key(name):
+    return ec.derive_private_key(int(sha(f"paperplanes fixture {name}"), 16), ec.SECP256R1())
+
+
+def jwk(key):
+    point = key.public_key().public_numbers()
+    return {"kty": "EC", "crv": "P-256", "x": b64(point.x.to_bytes(32, "big")), "y": b64(point.y.to_bytes(32, "big"))}
+
+
+def jws(kind, kid, key, claims):
+    head = b64(compact({"alg": "ES256", "kid": kid, "typ": kind})) + "." + b64(compact(claims))
+    # Deterministic, so every run writes the same bytes. A real signer does not need that.
+    made = key.sign(head.encode(), ec.ECDSA(hashes.SHA256(), deterministic_signing=True))
+    return head + "." + b64(b"".join(part.to_bytes(32, "big") for part in utils.decode_dss_signature(made)))
+
+
+ROOT, SIGNER = signer_key("trust root"), signer_key("hosted signer")
 PASSKEY = test_key("passkey")
 AUTHORITY = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(
     json.loads((HERE.parent / "pilot-protocol/v1/authority-proof.json").read_text())["test_seed"]))
@@ -151,6 +171,12 @@ def schemas():
         "acme_account_url": nullable({"type": "string", "minLength": 12, "maxLength": 512, "pattern": "^https://[!-~]+$"}),
         "phase": {"enum": ["prepared", "accepted", "issued", "active"]}})
 
+    out["endpoint-confirm"] = closed({
+        "verb": {"const": "endpoint-confirm"}, "operation_id": UUID, "signed_set": JWS, "authorization": JWS})
+    out["endpoint-confirm-claims"] = closed({
+        "account_id": ID, "host_id": ID, "managed_pilot_id": ID, "operation_id": UUID, "endpoint_revision": INTEGER,
+        "endpoint_sha256": SHA, "https_proof_sha256": SHA, "proof_request_id": UUID, "iat": INTEGER, "exp": INTEGER})
+
     status = read("status-result.schema.json")
     steps = status["properties"]["step"]["enum"]
     at = steps.index("check_disk")
@@ -164,6 +190,7 @@ def schemas():
     status["properties"]["certificate"] = certificate
     status["properties"]["endpoint_revision"] = INTEGER
     status["properties"]["endpoint_sha256"] = SHA
+    status["properties"]["https_proof_sha256"] = SHA
     out["status-result"] = status
 
     evidence = read("activation-evidence.schema.json")
@@ -207,13 +234,13 @@ def schemas():
         "operation_id": UUID, "seq": INTEGER, "revision": INTEGER, "manifest_sha256": nullable(SHA),
         "phase": {"enum": ["prepared", "accepted", "applying", "active", "restoring", "restored", "operator_recovery", "cancelled"]},
         "error_code": {"enum": STATUS_ERRORS + ["tls_invalid", "https_unreachable", "workloads_active", "local_recovery_required"]},
-        "retry_at_ms": INTEGER}, optional=("error_code", "retry_at_ms"))
+        "retry_at_ms": INTEGER, "https_proof_sha256": SHA}, optional=("error_code", "retry_at_ms", "https_proof_sha256"))
     # The v0 envelope and these messages do not change. The files are copies, so one folder is enough to build from.
     for name in ("apply", "status", "stop", "resume", "cancel", "remove", "prepare-result"):
         out[name] = read(f"{name}.schema.json")
     out["request"] = {"$schema": "https://json-schema.org/draft/2020-12/schema", "oneOf": [
         {"$ref": f"{name}.schema.json"} for name in
-        ("address-candidates", "prepare", "endpoint-proof", "apply", "status", "stop", "resume", "cancel", "remove")]}
+        ("address-candidates", "prepare", "endpoint-proof", "endpoint-confirm", "apply", "status", "stop", "resume", "cancel", "remove")]}
     return out
 
 
@@ -225,6 +252,7 @@ def fixtures():
 
     pin = read("fixtures/pin.json")
     # COSE OKP key with EdDSA and Ed25519, the same shape as the v1 pin.
+    pin["approved_hosted_trust_root"] = sha(ROOT.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo))
     pin["public_key_cose"] = b64(bytes.fromhex("a4010103272006215820") + raw_public(PASSKEY))
     out["pin"] = compact(pin)
     sign = lambda manifest, **change: assertion(manifest, pin["credential_id"], pin["rp_id"], pin["console_origin"], **change)
@@ -261,7 +289,18 @@ def fixtures():
 
     proof("prepared", "0d4b2c1e-8c55-4a53-8f0e-6f1d0f5f7a10")
     trust = read("fixtures/hosted-trust.json")
-    trust["data_origin"] = f"https://{HOSTNAME}"
+    # Unlike the v1 fixture, this one passes every check of a real enrollment, so both sides can verify with it.
+    trust.update(
+        data_origin=f"https://{HOSTNAME}", root_public_jwk=jwk(ROOT),
+        customer_delete_keys={"fixture-delete": jwk(signer_key("customer delete"))},
+        initial_signer_set=jws("pp-signers+jwt", trust["trust_root_id"], ROOT, {
+            "account_id": trust["account_id"], "root_id": trust["trust_root_id"], "version": 1,
+            "signers": [{"kid": "fixture-signer", "public_jwk": jwk(SIGNER)}]}),
+        profiles=[{
+            "profile_id": "agent", "profile_revision": "sha256-" + sha("fixture profile"),
+            "lease_policy": {"default_seconds": 1800, "maximum_seconds": 86400},
+            "resources": {"slots": 1, "cpu_millis": 1000, "memory_bytes": 1 << 30, "disk_bytes": 1 << 30},
+            "warm_slots": 0, "binding_tier": "hosted", "data_operations": ["exec", "files:read", "files:write"]}])
     out["hosted-trust"] = compact(trust)
 
     plan = copy.deepcopy(old_plan)
@@ -283,18 +322,41 @@ def fixtures():
                                      "counts": {"installed_packages": len(plan["packages"]), "active_sandboxes": 0},
                                      "endpoint_revision": 1, "endpoint_sha256": digest})
 
+    issued_request = "9e6b1f0d-3c2a-4d75-8b1e-5a4f7c9d2e18"
+    proof("issued", issued_request, host_id=plan["host_id"], plan_sha256=digest,
+          served_spki_sha256=sha("fixture serving key"), cert_not_after_ms=NOW + 90 * 86_400_000,
+          acme_account_url=ACCOUNT_URL, phase="issued")
+    issued = sha(out["endpoint-proof-issued-body"])
+    confirmed = {"account_id": plan["account_id"], "host_id": plan["host_id"], "managed_pilot_id": plan["managed_pilot_id"],
+                 "operation_id": operation, "endpoint_revision": 1, "endpoint_sha256": digest,
+                 "https_proof_sha256": issued, "proof_request_id": issued_request,
+                 "iat": NOW // 1000, "exp": NOW // 1000 + 30}
+    out["endpoint-confirm-claims"] = compact(confirmed)
+    confirm = lambda claims, kind="pp-datacenter-endpoint+jwt", key=SIGNER: compact({
+        "verb": "endpoint-confirm", "operation_id": operation, "signed_set": trust["initial_signer_set"],
+        "authorization": jws(kind, "fixture-signer", key, claims)})
+    out["endpoint-confirm"] = confirm(confirmed)
+    out["status-confirmed"] = compact({"operation_id": operation, "plan_sha256": digest, "seq": 9, "phase": "staging",
+                                       "step": "check_disk", "counts": {"installed_packages": len(plan["packages"]),
+                                                                        "active_sandboxes": 0},
+                                       "certificate": {"not_after_ms": NOW + 90 * 86_400_000, "trusted": True,
+                                                       "renewal_error": None},
+                                       "endpoint_revision": 1, "endpoint_sha256": digest, "https_proof_sha256": issued})
+
     completion = read("fixtures/local-completion.json")
     completion.update(operation_id=operation, canary_id=operation, plan_sha256=digest)
     out["local-completion"] = compact(completion)
     evidence = read("fixtures/activation-evidence.json")
     evidence.update(schema="paperplanes.datacenter-activation.v2", operation_id=operation, plan_sha256=digest,
                     completion_bytes=b64(out["local-completion"]), endpoint_revision=1, endpoint_sha256=digest,
-                    https_proof_sha256=sha("fixture HTTPS evidence"))
+                    https_proof_sha256=issued)
     out["activation-evidence"] = compact(evidence)
     claims = read("fixtures/activation-ack-claims.json")
     claims.update(operation_id=operation, plan_sha256=digest, completion_sha256=sha(out["local-completion"]),
                   endpoint_revision=1, endpoint_sha256=digest, https_proof_sha256=evidence["https_proof_sha256"])
     out["activation-ack-claims"] = compact(claims)
+    out["activation-ack"] = compact({"type": "host.datacenter.activate.v1", "session_epoch": claims["session_epoch"],
+                                     "authorization": jws("pp-datacenter-activate+jwt", "fixture-signer", SIGNER, claims)})
     session = evidence["session_nonce"]
     proof("active", "7a2f8a6e-0c0b-4f73-9d4a-3a5c8e1f6d12", host_id=plan["host_id"], pilot_id=plan["managed_pilot_id"],
           plan_sha256=digest, session_nonce=session, served_spki_sha256=sha("fixture serving key"),
@@ -338,6 +400,7 @@ def fixtures():
         "type": "host.operation.request.v2", "account_id": plan["account_id"], "host_id": plan["host_id"],
         "session_epoch": 1, "command": {"kind": kind, "id": id, "params": json.loads(out[name])}})
     out["hosted-endpoint-proof"] = hosted("datacenter_endpoint_proof", "endpoint-proof-active", "7a2f8a6e-0c0b-4f73-9d4a-3a5c8e1f6d12")
+    out["hosted-endpoint-confirm"] = hosted("datacenter_endpoint_confirm", "endpoint-confirm", "a7c3d4e5-4f5a-4b6c-9d7e-8f9a0b1c2d19")
     out["hosted-endpoint-prepare"] = hosted("datacenter_endpoint_prepare", "endpoint-prepare", "d3b0f1a2-1c2d-4e3f-8a4b-5c6d7e8f9a15")
     out["hosted-endpoint-apply"] = hosted("datacenter_endpoint_apply", "endpoint-apply", "e4c1a2b3-2d3e-4f4a-9b5c-6d7e8f9a0b16")
     out["hosted-endpoint-status"] = hosted("datacenter_endpoint_status", "endpoint-status", "f5d2b3c4-3e4f-4a5b-8c6d-7e8f9a0b1c17")
@@ -354,6 +417,18 @@ def fixtures():
             {"name": "other_key", "manifest": out["install-plan"], "assertion": sign(out["install-plan"], key=test_key("other"))},
             {"name": "no_user_verification", "manifest": out["install-plan"], "assertion": sign(out["install-plan"], flags=1)},
             {"name": "remove_approval", "manifest": out["install-plan"], "assertion": sign(out["remove-manifest"])}],
+        "negative_confirmations": [
+            {"name": name, "request": json.loads(request)} for name, request in (
+                ("other_proof", confirm({**confirmed, "https_proof_sha256": sha("another proof")})),
+                ("other_request", confirm({**confirmed, "proof_request_id": "0d4b2c1e-8c55-4a53-8f0e-6f1d0f5f7a10"})),
+                ("other_endpoint", confirm({**confirmed, "endpoint_sha256": sha("another plan")})),
+                ("other_revision", confirm({**confirmed, "endpoint_revision": 2})),
+                ("other_pilot", confirm({**confirmed, "managed_pilot_id": "another-pilot"})),
+                ("other_host", confirm({**confirmed, "host_id": "another-host"})),
+                ("other_operation", confirm({**confirmed, "operation_id": "c1a4e0b7-6b0d-4c58-a0c9-8d2b7e5f4a13"})),
+                ("too_long", confirm({**confirmed, "exp": confirmed["iat"] + 31})),
+                ("activation_type", confirm(confirmed, kind="pp-datacenter-activate+jwt")),
+                ("other_signer", confirm(confirmed, key=signer_key("other"))))],
         "refused_addresses": [
             [], ["10.0.0.1"], ["100.64.0.1"], ["127.0.0.1"], ["169.254.1.1"], ["172.16.0.1"], ["192.0.0.9"], ["192.0.2.1"],
             ["192.88.99.1"], ["192.168.0.1"], ["198.18.0.1"], ["198.51.100.7"], ["203.0.113.7"], ["224.0.0.1"], ["240.0.0.1"],
@@ -370,7 +445,7 @@ def main():
     from jsonschema import Draft202012Validator
     documents = schemas()
     made, vectors = fixtures()
-    same = {"status-waiting": "status-result"}
+    same = {"status-waiting": "status-result", "status-confirmed": "status-result"}
     for name, text in made.items():
         base = same.get(name, name)
         if name.startswith("endpoint-proof-"):
@@ -378,7 +453,7 @@ def main():
             base = f"endpoint-proof-{suffix}" if suffix else "endpoint-proof"
         if base in documents:
             Draft202012Validator(documents[base]).validate(json.loads(text))
-        elif base not in ("pin", "hosted-trust", "local-completion") and not base.startswith("hosted-"):
+        elif base not in ("pin", "hosted-trust", "local-completion", "activation-ack") and not base.startswith("hosted-"):
             raise SystemExit(f"{name} has no schema")
     for name, schema in documents.items():
         Draft202012Validator.check_schema(schema)
