@@ -67,6 +67,8 @@ cases! {
     a_wrong_formatter_stops_before_any_package
     #[cfg(target_arch = "x86_64")]
     a_power_cut_after_the_packages_repeats_their_setup
+    #[cfg(target_arch = "x86_64")]
+    a_power_cut_empties_the_package_indexes
     requests_after_a_removal
     a_mount_missed_at_boot_is_tried_again
     a_renewed_certificate_is_loaded
