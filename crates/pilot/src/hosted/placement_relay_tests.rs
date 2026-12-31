@@ -583,6 +583,159 @@ async fn a_definite_runtime_refusal_unblocks_reissuing_a_previously_uncertain_or
     fake.await.unwrap();
 }
 
+/// The answers of a runtime to one order: its own, then what `get` says if Pilot asks.
+type Answers = Vec<(&'static str, &'static str, u16, Value)>;
+
+fn not_found(message: &str) -> Value {
+    json!({"code":"not_found","message":message})
+}
+
+/// Sends one order on a server that also has orders pending for another sandbox and,
+/// for a confirmation, a supersession pending for the same one. Returns the answer and
+/// whether that order is still pending after Pilot starts again.
+async fn settle(operation: Operation, schema: &str, answers: Answers) -> (HostedOutcome, bool) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let mut claims = fresh_claims(schema, RELEASE_BOOT);
+    claims["target"]["host_id"] = json!("dest");
+    let wire = fixture.wire(operation, "current", &claims);
+    let mut replies = vec![("GET", FEATURES, 200, release_features(RELEASE_BOOT))];
+    replies.extend(answers);
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(listener, replies));
+    let hosted = fixture.open();
+    let sandbox = sandbox_id(&claims["target"]).unwrap();
+    let generation = claims["target"]["generation"].as_u64().unwrap();
+    let other = |sandbox, successor: Option<&str>| Pending {
+        sandbox,
+        generation,
+        successor_host: successor.map(str::to_owned),
+        envelope: "earlier".into(),
+        boot_id: None,
+        expires_at: None,
+    };
+    let mut others = vec![
+        other(Uuid::from_u128(77), None),
+        other(Uuid::from_u128(77), Some("next")),
+    ];
+    if operation == Operation::Confirm {
+        others.push(other(sandbox, Some("next")));
+    }
+    let mut journal = hosted.placement_journal().unwrap();
+    journal.pending.extend(others.iter().cloned());
+    journal
+        .save(&hosted.placement_journal_path(), false)
+        .unwrap();
+    hosted
+        .types
+        .probe_features(&hosted.runtime, RPC_TIMEOUT)
+        .await;
+    let outcome = fixture.send(&hosted, operation, &wire).await;
+    drop(hosted);
+    let mut pending = fixture.open().placement_journal().unwrap().pending;
+    for order in &others {
+        assert!(pending.remove(order), "an unrelated order was settled");
+    }
+    fake.await.unwrap();
+    (outcome, !pending.is_empty())
+}
+
+#[tokio::test]
+async fn a_confirmation_with_nothing_left_to_confirm_is_settled() {
+    let conflict =
+        json!({"code":"conflict","message":"hosted operation conflicts with local state"});
+    let mut expired =
+        ready_placement(&fresh_claims("PlaceClaims", RELEASE_BOOT))["sandbox"].clone();
+    expired["target"] = fresh_claims("ConfirmClaims", RELEASE_BOOT)["target"].clone();
+    expired["target"]["host_id"] = json!("dest");
+    expired["state"] = json!("expired");
+    for (case, answers) in [
+        (
+            "never existed",
+            vec![("POST", CONFIRM, 404, not_found("sandbox not found"))],
+        ),
+        (
+            "expired since the reboot",
+            vec![
+                ("POST", CONFIRM, 409, conflict.clone()),
+                ("POST", GET_SANDBOX, 200, expired),
+            ],
+        ),
+        (
+            "deleted since the reboot",
+            vec![
+                ("POST", CONFIRM, 409, conflict),
+                ("POST", GET_SANDBOX, 404, not_found("sandbox not found")),
+            ],
+        ),
+    ] {
+        let (outcome, pending) = settle(Operation::Confirm, "ConfirmClaims", answers).await;
+        assert_eq!(outcome, Err((ErrorCode::NotFound, false)), "{case}");
+        assert!(!pending, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn an_unclear_answer_leaves_the_order_pending() {
+    let conflict =
+        json!({"code":"conflict","message":"hosted operation conflicts with local state"});
+    let mut stopped =
+        ready_placement(&fresh_claims("PlaceClaims", RELEASE_BOOT))["sandbox"].clone();
+    stopped["target"] = fresh_claims("ConfirmClaims", RELEASE_BOOT)["target"].clone();
+    stopped["target"]["host_id"] = json!("dest");
+    stopped["state"] = json!("stopped");
+    let mut another = stopped.clone();
+    another["target"]["generation"] = json!(9);
+    another["state"] = json!("expired");
+    let unavailable = Err((ErrorCode::RuntimeUnavailable, true));
+    let conflicting = Err((ErrorCode::RuntimeConflict, true));
+    let after_conflict = |status, body: Value| {
+        vec![
+            ("POST", CONFIRM, 409, conflict.clone()),
+            ("POST", GET_SANDBOX, status, body),
+        ]
+    };
+    for (case, answers, expected) in [
+        (
+            "bare 404",
+            vec![("POST", CONFIRM, 404, json!({}))],
+            unavailable.clone(),
+        ),
+        (
+            "missing route",
+            vec![("POST", CONFIRM, 404, not_found("route not found"))],
+            unavailable.clone(),
+        ),
+        (
+            "held by another order",
+            after_conflict(200, stopped),
+            conflicting.clone(),
+        ),
+        (
+            "another generation",
+            after_conflict(200, another),
+            conflicting.clone(),
+        ),
+        (
+            "bare 404 for the state",
+            after_conflict(404, json!({})),
+            conflicting.clone(),
+        ),
+        (
+            "no answer for the state",
+            after_conflict(503, json!({})),
+            conflicting,
+        ),
+    ] {
+        let (outcome, pending) = settle(Operation::Confirm, "ConfirmClaims", answers).await;
+        assert_eq!(outcome, expected, "{case}");
+        assert!(pending, "{case}");
+    }
+    let answers = vec![("POST", SUPERSEDE, 404, not_found("sandbox not found"))];
+    let (outcome, pending) = settle(Operation::Supersede, "SupersedeClaims", answers).await;
+    assert_eq!(outcome, unavailable);
+    assert!(pending);
+}
+
 #[tokio::test]
 async fn earlier_signer_revocations_and_the_enrolled_issuer_survive_restart() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

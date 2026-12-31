@@ -46,6 +46,19 @@ itself stale. Pilot reports the earlier dispatch as uncertain. Reissue the
 same logical order with current authorization to recover its outcome. Pilot
 checks any ready place receipt against the currently running generation.
 
+A confirm can also have nothing left to confirm. Pilot then drops it from its
+journal and answers `not_found`:
+
+- The runtime answers the confirm with its own 404, `code` `not_found` and
+  `message` `sandbox not found`. It has no copy with that exact target. It never
+  existed here, or another generation took its place.
+- The runtime answers 409, and `get` for the same target then says `expired`, or
+  gives that same 404 because the sandbox was deleted.
+
+Any other 404, such as for a missing route, and any other conflict leave the
+confirm pending. A 404 never settles a supersede. `not_found` says nothing about
+other generations, and it is no fence for starting the sandbox elsewhere.
+
 A downgrade to a Pilot that reads the same journal format preserves pending
 orders and readiness checks. A placement-aware Pilot that cannot read the
 journal keeps placement readiness blocked. Older Pilot versions without

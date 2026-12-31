@@ -368,7 +368,7 @@ impl Hosted {
         let mut result = match reply {
             Ok(result) => result,
             Err(error) => {
-                if matches!(
+                let refused = matches!(
                     error,
                     HostedHttpError::Status(
                         StatusCode::FORBIDDEN
@@ -376,14 +376,29 @@ impl Hosted {
                             | StatusCode::BAD_REQUEST
                             | StatusCode::UNPROCESSABLE_ENTITY
                     )
-                ) && let (Some(order), Some((journal, was_pending))) = (&pending, &mut journal)
+                );
+                let nothing_to_confirm = operation == Operation::Confirm
+                    && match error {
+                        HostedHttpError::SandboxNotFound => true,
+                        HostedHttpError::Status(StatusCode::CONFLICT) => {
+                            self.ended_for_good(target, &budget).await
+                        }
+                        _ => false,
+                    };
+                let code = if nothing_to_confirm {
+                    ErrorCode::NotFound
+                } else {
+                    mutation_failure(error).0
+                };
+                if (refused || nothing_to_confirm)
+                    && let (Some(order), Some((journal, was_pending))) = (&pending, &mut journal)
                 {
-                    // A definite refusal retires this envelope even on retry.
+                    // A definite answer retires this envelope even on retry.
                     journal.pending.remove(order);
                     journal.save(&journal_path, *was_pending)?;
-                    return Err((mutation_failure(error).0, *was_pending));
+                    return Err((code, *was_pending));
                 }
-                return Err(mutation_failure(error));
+                return Err((code, !refused));
             }
         };
         if operation == Operation::Place {
@@ -436,6 +451,32 @@ impl Hosted {
             }
         }
         Ok(response.as_object_mut().unwrap().remove("result").unwrap())
+    }
+
+    /// The runtime refuses to confirm an expired or deleted sandbox with the same
+    /// conflict as one that another order holds, so ask for its state. An expired
+    /// generation never runs again, and a deleted one is not found.
+    async fn ended_for_good(&self, target: &Value, budget: &Budget) -> bool {
+        let Ok(remaining) = budget.remaining() else {
+            return false;
+        };
+        let reply = self
+            .runtime
+            .send(
+                Method::POST,
+                "/hosted/v1/sandboxes/get",
+                HostedCredential::Lifecycle,
+                &json!({"target": target}),
+                remaining.min(Duration::from_secs(5)),
+            )
+            .await;
+        match reply {
+            Ok(current) => {
+                same_target(&current["target"], target)
+                    && matches!(current["state"].as_str(), Some("expired" | "deleted"))
+            }
+            Err(error) => matches!(error, HostedHttpError::SandboxNotFound),
+        }
     }
 
     pub(super) async fn check_live_placement(

@@ -1142,7 +1142,7 @@ async fn forward(
         .send(method, path, credential, body, timeout)
         .await
         .map_err(|error| match error {
-            HostedHttpError::Status(StatusCode::NOT_FOUND)
+            HostedHttpError::Status(StatusCode::NOT_FOUND) | HostedHttpError::SandboxNotFound
                 if matches!(op, HostedOp::Get | HostedOp::SnapshotGet) =>
             {
                 (ErrorCode::NotFound, false)
