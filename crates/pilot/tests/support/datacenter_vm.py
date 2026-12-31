@@ -805,7 +805,7 @@ class Own(Install):
 
 
 FILES = ("find /etc /usr/local /var/lib/paperplanes* /var/lib/private/paperplanes* /opt /srv -xdev -printf '%p %y %m %u %g %l\\n' 2>/dev/null | "
-         "grep -vE '^/etc/(apt|ssl|ld.so.cache|resolv.conf|alternatives|systemd/system/[^ ]*wants[^ ]* d|mtab|.pwd.lock|(passwd|group|shadow|gshadow|subuid|subgid)-? )' | sort")
+         "grep -vE '^/etc/(apt|ssl|fwupd/fwupd.conf|ld.so.cache|resolv.conf|alternatives|systemd/system/[^ ]*wants[^ ]* d|mtab|.pwd.lock|(passwd|group|shadow|gshadow|subuid|subgid)-? )' | sort")
 
 
 def installed(lab, on_step=None, kind=Install, **extra):
@@ -1284,9 +1284,12 @@ def case_ended(lab):
     assert "Waiting to tell the Paperplanes Console" in told and "sudo pilot disconnect --remove" in told
     whats_left(server, "while the hosted Pilot waits")
     connect = f"/root/pilot connect --console {ORIGIN} --console-ca /root/console-ca.pem --code {wire.b64(os.urandom(24))} --yes 2>&1"
+    # The read-only Pilot is off since the activation.
+    services = lambda: server.out("systemctl show -p MainPID --value pilot pilot-assess pilot-datacenter-install | xargs")
+    before = services()
     refused = server.run(connect, check=False)
     say("connect while it waits:", refused.stdout.decode())
-    assert refused.returncode and server.out("systemctl is-active pilot pilot-assess").split() == ["active"] * 2
+    assert refused.returncode and services() == before, (before, services())
     waited(server, 23 * 60)
     time.sleep(60)
     assert not server.journal()["pilot_removed"] and server.out("systemctl is-active pilot") == "active"
@@ -1883,7 +1886,8 @@ def case_neighbours(lab):
     server.run("apt-get purge -y docker.io && ip link delete docker0", limit=200)
     wait(lambda: told() == [] and online(), 60, "internet access after Docker was removed")
     say("without Docker, the sandbox is online again")
-    server.run("apt-get install -y docker.io", limit=400)
+    # Ubuntu's package does not always start Docker again after a purge.
+    server.run("apt-get install -y docker.io && systemctl daemon-reload && systemctl restart docker.socket docker", limit=400)
     wait(told, 60, "the reason why the sandbox is offline")
     say("with Docker, the sandbox is online:", online(), "forward policy:", server.out("iptables -S FORWARD | head -1"))
     check_running(install)
