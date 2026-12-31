@@ -453,6 +453,15 @@ async fn drive() {
     }
 }
 
+/// Everything a finished step wrote reaches the disk before the journal says that it is finished.
+/// A power cut would otherwise leave a saved step with empty files, and nothing repeats that step.
+async fn flush(finished: bool) -> io::Result<()> {
+    if finished {
+        tokio::task::spawn_blocking(rustix::fs::sync).await?;
+    }
+    Ok(())
+}
+
 /// Returns true when the next step can start right away.
 async fn advance(check: bool) -> io::Result<bool> {
     let Some(operation) = current()? else {
@@ -473,6 +482,7 @@ async fn advance(check: bool) -> io::Result<bool> {
         | Phase::Verifying => {
             let pending = install::load_pending()?.ok_or_else(invalid)?;
             let result = executor::step(&operation, &pending).await;
+            flush(result.is_ok()).await?;
             if let Err(failure) = &result {
                 executor::log(failure, &json!(operation.step));
             }
@@ -506,6 +516,7 @@ async fn advance(check: bool) -> io::Result<bool> {
         Phase::LocalComplete | Phase::Ready if check => watch(&operation).await?,
         Phase::Removing if check => {
             let result = executor::removal_step(&operation).await;
+            flush(result.is_ok()).await?;
             if let Err(failure) = &result {
                 executor::log(failure, &json!(operation.step));
             }
