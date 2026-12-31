@@ -176,6 +176,19 @@ impl<R: Runtime> Pilot<R> {
             .inspect_err(|_| call.guard = GuardDecision::Denied)?;
         call.guard = GuardDecision::Allowed;
 
+        if let Params::AutomaticCapacity(command) = &params {
+            if !self.fleet_operations() {
+                return Err(ErrorCode::Forbidden);
+            }
+            drop(guard);
+            return fleet::controller_socket(
+                "automatic-capacity.sock",
+                command,
+                request.deadline_ms,
+            )
+            .await;
+        }
+
         if matches!(op, Op::FleetCapabilities | Op::FleetPreflight) {
             if !self.fleet_operations() {
                 return Err(ErrorCode::Forbidden);

@@ -87,10 +87,12 @@ pub enum Op {
     FleetCapabilities,
     #[serde(rename = "fleet.preflight.v1")]
     FleetPreflight,
+    #[serde(rename = "automatic.capacity.v1")]
+    AutomaticCapacity,
 }
 
 impl Op {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Health,
         Self::SandboxesList,
         Self::SandboxesGet,
@@ -107,6 +109,7 @@ impl Op {
         Self::HostInstall,
         Self::FleetCapabilities,
         Self::FleetPreflight,
+        Self::AutomaticCapacity,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -127,6 +130,7 @@ impl Op {
             Self::HostInstall => "pilot.host.install",
             Self::FleetCapabilities => "fleet.capabilities.v1",
             Self::FleetPreflight => "fleet.preflight.v1",
+            Self::AutomaticCapacity => "automatic.capacity.v1",
         }
     }
 
@@ -253,6 +257,7 @@ pub enum Params {
     FileRead(FileRead),
     FileWrite(FileWrite),
     FleetCandidate(FleetCandidate),
+    AutomaticCapacity(serde_json::Value),
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &RawValue) -> Result<T, ErrorCode> {
@@ -336,6 +341,10 @@ impl Params {
                 }
                 Ok(Self::FleetCandidate(candidate))
             }
+            Op::AutomaticCapacity if value.get().len() <= 48 * 1024 => {
+                Ok(Self::AutomaticCapacity(decode(value)?))
+            }
+            Op::AutomaticCapacity => Err(ErrorCode::InvalidParams),
             Op::HostInstall => Err(ErrorCode::UnsupportedOp),
             _ => Ok(Self::Empty(decode(value)?)),
         }

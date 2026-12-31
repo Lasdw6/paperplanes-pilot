@@ -1,0 +1,286 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": "paperplanes.automatic-capacity.plan.v1"
+    },
+    "account_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,128}$"
+    },
+    "aws_account_id": {
+      "type": "string",
+      "pattern": "^[0-9]{12}$"
+    },
+    "setup_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "manager_id": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "epoch": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "nonce": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+      "not": {
+        "const": "00000000-0000-0000-0000-000000000000"
+      }
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "issued_at": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4102444800
+    },
+    "expires_at": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "policy_version": {
+      "const": 1
+    },
+    "runtime_version": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9._-]{1,64}$"
+    },
+    "guest_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "main_instance_id": {
+      "type": "string",
+      "pattern": "^i-[a-f0-9]{17}$"
+    },
+    "slot": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "template_id": {
+          "type": "string",
+          "pattern": "^lt-[a-f0-9]{17}$"
+        },
+        "template_version": {
+          "const": "1"
+        },
+        "template_sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "instance_type": {
+          "const": "c8i.2xlarge"
+        },
+        "region": {
+          "const": "us-east-2"
+        },
+        "zone_id": {
+          "type": "string",
+          "pattern": "^use2-az[1-9][0-9]?$"
+        },
+        "subnet_id": {
+          "type": "string",
+          "pattern": "^subnet-[a-f0-9]{17}$"
+        },
+        "interface_id": {
+          "type": "string",
+          "pattern": "^eni-[a-f0-9]{17}$"
+        },
+        "image_id": {
+          "type": "string",
+          "pattern": "^ami-[a-f0-9]{17}$"
+        },
+        "profile_arn": {
+          "type": "string",
+          "pattern": "^arn:aws:iam::[0-9]{12}:instance-profile/[A-Za-z0-9_+=,.@-]{1,128}$"
+        },
+        "private_hostname": {
+          "type": "string",
+          "pattern": "^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?$"
+        },
+        "market": {
+          "const": "on-demand"
+        }
+      },
+      "required": [
+        "template_id",
+        "template_version",
+        "template_sha256",
+        "instance_type",
+        "region",
+        "zone_id",
+        "subnet_id",
+        "interface_id",
+        "image_id",
+        "profile_arn",
+        "private_hostname",
+        "market"
+      ]
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$",
+          "not": {
+            "const": "00000000-0000-0000-0000-000000000000"
+          }
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "sandboxes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 7
+        },
+        "max_lease_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 3600
+        }
+      },
+      "required": [
+        "id",
+        "revision",
+        "sandboxes",
+        "max_lease_seconds"
+      ]
+    },
+    "pricing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "currency": {
+          "const": "USD"
+        },
+        "period": {
+          "const": "UTC-month"
+        },
+        "source_version": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$"
+        },
+        "compute_micros_per_hour": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "storage_micros_per_hour": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "usage_micros_per_attempt": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000
+        },
+        "quoted_at": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "valid_until": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "currency",
+        "period",
+        "source_version",
+        "compute_micros_per_hour",
+        "storage_micros_per_hour",
+        "usage_micros_per_attempt",
+        "quoted_at",
+        "valid_until"
+      ]
+    },
+    "limits": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "hourly_micros": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3000000
+        },
+        "monthly_micros": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000000
+        },
+        "monthly_attempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 12
+        },
+        "bootstrap_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 1800
+        },
+        "drain_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 1800
+        },
+        "hard_lifetime_seconds": {
+          "const": 1800
+        }
+      },
+      "required": [
+        "hourly_micros",
+        "monthly_micros",
+        "monthly_attempts",
+        "bootstrap_seconds",
+        "drain_seconds",
+        "hard_lifetime_seconds"
+      ]
+    }
+  },
+  "required": [
+    "format",
+    "account_id",
+    "aws_account_id",
+    "setup_id",
+    "manager_id",
+    "epoch",
+    "nonce",
+    "revision",
+    "issued_at",
+    "expires_at",
+    "policy_version",
+    "runtime_version",
+    "guest_sha256",
+    "main_instance_id",
+    "slot",
+    "profile",
+    "pricing",
+    "limits"
+  ]
+}
