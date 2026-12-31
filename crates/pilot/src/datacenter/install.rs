@@ -699,42 +699,77 @@ pub(super) fn absent_wants_dirs() -> io::Result<[bool; 2]> {
     Ok([!exists(&unit(WANTS[0].0))?, !exists(&unit(WANTS[1].0))?])
 }
 
+/// The Pilot that a settings file names, even when a mistake makes the rest unreadable.
+fn configured_pilot(raw: &str) -> Option<String> {
+    if let Ok(table) = toml::from_str::<toml::Table>(raw) {
+        return table
+            .get("identity")?
+            .get("pilot_id")?
+            .as_str()
+            .map(str::to_owned);
+    }
+    raw.lines().find_map(|line| {
+        let (name, value) = line.split_once('=')?;
+        let mut parts = value.split(['"', '\'']);
+        let (_, id, _) = (parts.next()?, parts.next()?, parts.next()?);
+        (name.trim() == "pilot_id").then(|| id.to_owned())
+    })
+}
+
 /// Remove the hosted Pilot that an approved install added. Setup refused to start
 /// on a server that already had one, so these paths belong to that install.
-pub(super) fn remove_managed_pilot(pilot_id: &str) -> io::Result<()> {
+/// Its service always stops and its credentials always go. Returns the changed files that stay.
+/// `settings` is the digest of the file that setup wrote, and `changed` lists edits already found.
+pub(super) fn remove_managed_pilot(
+    pilot_id: &str,
+    settings: Option<&str>,
+    changed: &[String],
+) -> io::Result<Vec<String>> {
     const PILOT: &str = "pilot.service";
     const UNIT: &[u8] = include_bytes!("../../../../install/pilot.service");
     let config = Path::new("/etc/pilot");
-    match fs::read_to_string(config.join("pilot.toml")) {
-        Ok(raw) => {
-            let table: toml::Table = toml::from_str(&raw).map_err(io::Error::other)?;
-            if table
-                .get("identity")
-                .and_then(|identity| identity.get("pilot_id"))
-                .and_then(toml::Value::as_str)
-                != Some(pilot_id)
-            {
+    let mut kept = Vec::new();
+    let mut keep = |path: &Path| kept.push(path.display().to_string());
+
+    let path = config.join("pilot.toml");
+    let keep_settings = match fs::read(&path) {
+        Ok(bytes) => {
+            let raw = String::from_utf8_lossy(&bytes);
+            let named = configured_pilot(&raw);
+            if named.as_deref().is_some_and(|named| named != pilot_id) {
                 return Err(io::Error::other(
                     "Another Pilot is installed on this server.",
                 ));
             }
+            named.is_none()
+                || toml::from_str::<toml::Table>(&raw).is_err()
+                || settings.is_some_and(|digest| digest != hex::encode(Sha256::digest(&bytes)))
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    };
+    if keep_settings {
+        keep(&path);
+    }
+
+    stop_unit(PILOT)?;
+    if systemctl(&["disable", PILOT]).is_err() {
+        remove_file(&unit("multi-user.target.wants").join(PILOT))?;
     }
     let path = unit(PILOT);
-    if exists(&path)? {
-        if fs::read(&path)? != UNIT {
-            return Err(io::Error::other("The Pilot unit changed."));
-        }
-        systemctl(&["disable", "--now", PILOT])?;
+    if fs::read(&path).is_ok_and(|found| found == UNIT) {
         remove_file(&path)?;
-        systemctl(&["daemon-reload"])?;
+    } else if exists(&path)? {
+        keep(&path);
     }
+    let overrides = unit("pilot.service.d/");
+    if exists(&overrides)? {
+        keep(&overrides);
+    }
+    systemctl(&["daemon-reload"])?;
+
     remove_state(Path::new("/var/lib/pilot"))?;
     remove_state(&config.join("hosted-enrollment.json.state"))?;
     for name in [
-        "pilot.toml",
         "runtime.env",
         ".setup.lock",
         ".setup-in-progress",
@@ -744,21 +779,27 @@ pub(super) fn remove_managed_pilot(pilot_id: &str) -> io::Result<()> {
         "console-ca.pem",
         "hosted-enrollment.json",
         "hosted-enrollment.json.authority.der",
-        "datacenter-host",
         "hosted-lifecycle.token",
         "hosted-customer-delete.token",
         "hosted-trust-admin.token",
     ] {
         remove_file(&config.join(name))?;
     }
+    if !keep_settings {
+        remove_file(&config.join("pilot.toml"))?;
+    }
+    let marker = config.join("datacenter-host");
+    if !changed.iter().any(|path| Path::new(path) == marker) {
+        remove_file(&marker)?;
+    }
     clear_setup_leftovers(config)?;
     match remove_empty_dir(config) {
         Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
-            tracing::warn!("/etc/pilot was kept because it holds other files");
-            Ok(())
+            keep(Path::new("/etc/pilot/"));
         }
-        result => result,
+        result => result?,
     }
+    Ok(kept)
 }
 
 pub(super) fn remove_managed() -> Result<(), Error> {
@@ -860,6 +901,22 @@ mod tests {
         fs::write(&sentinel, "normal Pilot").unwrap();
         assert!(refuse_normal_install_at(root.path()).is_err());
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "normal Pilot");
+    }
+
+    #[test]
+    fn only_a_clear_name_makes_it_another_pilot() {
+        let named = |raw| configured_pilot(raw).unwrap_or_default();
+        assert_eq!(named("[identity]\npilot_id = \"p1\"\n"), "p1");
+        assert_eq!(named("pilot_id = \"p1\" # ours\nlog = debug\n"), "p1");
+        // A half-written file, or one without an identity, proves nothing.
+        for raw in [
+            "[identity]\npilot_id = \"p",
+            "log = debug\n",
+            "[identity]\n",
+            "",
+        ] {
+            assert_eq!(configured_pilot(raw), None);
+        }
     }
 
     #[test]

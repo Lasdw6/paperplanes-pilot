@@ -11,7 +11,7 @@ use std::{
         unix::fs::{FileTypeExt, MetadataExt},
     },
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -57,7 +57,10 @@ pub(super) struct Operation {
     pub(super) active_sandboxes: Option<u64>,
     /// Changed files and folders that removal left in place.
     #[serde(default)]
-    kept: Vec<String>,
+    pub(super) kept: Vec<String>,
+    /// The hosted Pilot's settings file as setup wrote it.
+    #[serde(default)]
+    pub(super) pilot_settings_sha256: Option<String>,
     challenge: Option<Value>,
     activation: Option<Value>,
     cutover_done: bool,
@@ -430,9 +433,10 @@ pub(in crate::datacenter) async fn serve() -> Result<(), Error> {
 /// Work through the saved operation. Steps run without the install lock, so the
 /// Console can read progress and ask for a stop while a long step is running.
 async fn drive() {
+    let started = Instant::now();
     let mut idle = 0_u32;
     loop {
-        match advance(idle.is_multiple_of(5)).await {
+        match advance(idle.is_multiple_of(5), started).await {
             Ok(true) => {
                 idle = 0;
                 continue;
@@ -446,7 +450,7 @@ async fn drive() {
 }
 
 /// Returns true when the next step can start right away.
-async fn advance(check: bool) -> io::Result<bool> {
+async fn advance(check: bool, started: Instant) -> io::Result<bool> {
     let Some(operation) = current()? else {
         return Ok(false);
     };
@@ -526,7 +530,7 @@ async fn advance(check: bool) -> io::Result<bool> {
                 Some(saved) => (saved, RECEIPT_REPLY_MS),
                 None => (operation.removed_at_ms.unwrap_or(0), RECEIPT_WAIT_MS),
             };
-            if unix_ms().saturating_sub(since) > wait {
+            if waited(since, unix_ms(), started.elapsed(), wait) {
                 match executor::remove_managed_pilot(&operation).await {
                     Ok(()) => update(|saved| saved.pilot_removed = true)?,
                     Err(failure) => executor::log(&failure, &json!("remove_pilot")),
@@ -536,6 +540,12 @@ async fn advance(check: bool) -> io::Result<bool> {
         _ => {}
     }
     Ok(false)
+}
+
+/// The hosted Pilot cannot report while the server is off, so only time that this
+/// worker was running as well counts.
+fn waited(since_ms: u64, now_ms: u64, running: Duration, wait_ms: u64) -> bool {
+    now_ms.saturating_sub(since_ms) > wait_ms && running > Duration::from_millis(wait_ms)
 }
 
 const RECEIPT_WAIT_MS: u64 = 15 * 60 * 1000;
@@ -1046,6 +1056,19 @@ mod tests {
         state.keep(vec!["/b".into(), "/a".into()]);
         state.keep(vec!["/a".into()]);
         assert_eq!(state.kept, ["/a", "/b"]);
+    }
+
+    #[test]
+    fn time_with_the_server_off_is_not_time_to_report() {
+        let minute = 60 * 1000;
+        let over = |since: u64, running: u64| {
+            let running = Duration::from_millis(running * minute);
+            waited(since * minute, 1000 * minute, running, RECEIPT_WAIT_MS)
+        };
+        assert!(!over(100, 1));
+        assert!(over(100, 16));
+        assert!(!over(990, 600));
+        assert!(over(980, 600));
     }
 
     #[test]

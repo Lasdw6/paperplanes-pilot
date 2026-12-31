@@ -1,0 +1,370 @@
+"""Runs the real install worker as root of a private filesystem, with stand-ins for system tools.
+
+Usage: datacenter_worker.py PILOT_BINARY REPOSITORY CASE
+"""
+
+import hashlib
+import json
+import os
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+DISK = "0f2b8c1e-1111-4222-8333-444455556666"
+STAGE = Path("/var/lib/pilot-assess-install")
+JOURNAL = STAGE / "managed-install.json"
+CALLS = Path("/var/calls")
+CONFIG = Path("/etc/pilot")
+SYSTEMD = Path("/etc/systemd/system")
+POLICY = Path("/usr/sbin/policy-rc.d")
+SOCKET = "/run/pilot-datacenter-install.sock"
+FIXTURES = Path("/repo/contracts/datacenter-install-v1/fixtures")
+# The real /usr is read-only here, with empty folders over the places the worker writes to.
+ENTER = """
+set -eu
+mount -t tmpfs -o mode=755 none "$1"; cd "$1"
+mkdir usr proc dev run tmp var etc repo
+mount --rbind /usr usr; mount -o remount,bind,ro usr
+for name in local sbin lib/ssl; do mount -t tmpfs -o mode=755 none "usr/$name"; done
+for name in bin sbin lib lib64; do ln -s "usr/$name" "$name"; done
+mount --rbind /dev dev; mount -t proc proc proc; mount --bind "$3" repo
+echo root:x:0:0::/root:/bin/bash >etc/passwd; echo root:x:0: >etc/group
+mkdir -p usr/local/bin; cp "$2" usr/local/bin/pilot
+exec chroot . /usr/bin/python3 -B /repo/crates/pilot/tests/support/datacenter_worker.py --inside "$4"
+"""
+SYSTEMCTL = """#!/bin/bash
+echo "systemctl $*" >>/var/calls
+if [[ "$*" == show*ActiveEnterTimestampMonotonic* ]]; then cat /var/mounted-at; fi
+"""
+# Every host step prints and exits with what the case asked for.
+HOST = """#!/bin/bash
+echo "host $*" >>/var/calls
+cat "/var/print-$1" 2>/dev/null
+exit "$(cat "/var/exit-$1" 2>/dev/null || echo 0)"
+"""
+ACTIVATE = 'LISTEN_FDS=1 LISTEN_PID=$$ exec /usr/local/bin/pilot datacenter-install-worker-internal'
+
+
+def write(path, text, mode=0o644):
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text(text)
+    Path(path).chmod(mode)
+
+
+def stand_in(program, text):
+    copy = f"/var/stand-in/{program}"
+    write(copy, text, 0o755)
+    subprocess.run(["mount", "--bind", copy, f"/usr/bin/{program}"], check=True)
+
+
+def journal():
+    return json.loads(JOURNAL.read_text())
+
+
+def operation(**changes):
+    saved = {
+        "operation_id": "19c962ff-1780-43ce-a8ee-dc591a1386fa", "seq": 9, "phase": "removing", "step": "drain",
+        "prep": None, "keys": None, "enrollment": None, "plan_sha256": "a" * 64, "removal_sha256": None,
+        "plan": {"managed_pilot_id": "ours", "issued_at_ms": now(), "disk": {"filesystem_uuid": DISK},
+                 "data": {"hostname": "sandboxes.example.test"}},
+        "footprint_sha256": None, "stop_at_boundary": False, "format_handoff_recorded": True,
+        "packages_started": True, "internet_profile": None, "internet_enabled": None,
+        "internet_off_reason": None, "canary_attempt": 0, "completion": None, "error_code": None,
+        "active_sandboxes": 0, "challenge": None, "activation": {"x": 1}, "cutover_done": True,
+        "local_removal": True, "removed_at_ms": None, "receipt_at_ms": None, "pilot_removed": False,
+    }
+    write(JOURNAL, json.dumps(saved | changes), 0o600)
+    CALLS.write_text("")
+
+
+def now():
+    return int(time.time() * 1000)
+
+
+def calls(name="host"):
+    return [line for line in CALLS.read_text().splitlines() if line.startswith(name)]
+
+
+class worker:
+    """The worker as systemd starts it, stopped at the end of the block like a power cut would."""
+
+    def __enter__(self):
+        Path(SOCKET).unlink(missing_ok=True)
+        listener = socket.socket(socket.AF_UNIX)
+        listener.bind(SOCKET)
+        listener.listen(4)
+
+        def activate():
+            os.dup2(listener.fileno(), 3)
+            os.set_inheritable(3, True)
+
+        self.process = subprocess.Popen(
+            ["/bin/bash", "-c", ACTIVATE], preexec_fn=activate, close_fds=False, start_new_session=True,
+            env={"PATH": "/usr/bin:/bin", "RUST_LOG": "info"},
+        )
+        listener.close()
+        return self
+
+    def __exit__(self, *_):
+        os.killpg(self.process.pid, signal.SIGKILL)
+        self.process.wait()
+
+    def until(self, reached):
+        """Wait for a saved state. The worker looks at its journal every three seconds."""
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            saved = journal()
+            if reached(saved):
+                return saved
+            time.sleep(0.05)
+        raise AssertionError(f"never reached: {saved} {CALLS.read_text()}")
+
+    def ask(self, request):
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.connect(SOCKET)
+            stream.sendall(json.dumps(request).encode())
+            stream.shutdown(socket.SHUT_WR)
+            return json.loads(b"".join(iter(lambda: stream.recv(65536), b"")))["result"]
+
+
+def failed(saved):
+    return saved["error_code"]
+
+
+def removed(saved):
+    return saved["phase"] == "removed"
+
+
+def hosted_pilot(unit=None, settings='[identity]\npilot_id = "ours"\n'):
+    unit = unit or Path("/repo/install/pilot.service").read_text()
+    write(SYSTEMD / "pilot.service", unit)
+    write(CONFIG / "pilot.toml", settings)
+    for name in ("runtime.env", "pilot-client.key", "hosted-enrollment.json", "hosted-lifecycle.token",
+                 "hosted-customer-delete.token", "hosted-trust-admin.token", ".tmpAbC123/pilot-client.key"):
+        write(CONFIG / name, "secret")
+    write(CONFIG / "datacenter-host", "marker")
+    write("/var/lib/pilot/hosted-state.json", "state")
+
+
+def assessment():
+    """The saved approval of a paired server, from the shared contract fixtures."""
+    pin = (FIXTURES / "pin.json").read_text().strip()
+    url = "https://console.example.test/"
+    write(STAGE / "state.json", json.dumps({
+        "label_key": [0] * 32, "approved_at": 1, "code_sha256": "", "key_pem": "", "console": url,
+        "console_ca": None, "first_report": {}, "machine_key": None, "hostname": "host",
+        "hide_image_names": False, "install_pin_sha256": hashlib.sha256(pin.encode()).hexdigest(),
+        "pin_verified_at": 1, "install_started": True, "installed": True,
+        "enrollment": {
+            "schema": "", "pilot_id": "assessment", "account_id": json.loads(pin)["account_id"], "site": "",
+            "mode": "", "certificate_pem": "", "client_ca_pem": "", "gateway_url": "wss://gateway.example.test/",
+            "confirm_phrase": "", "install_pin": pin,
+        },
+    }), 0o600)
+
+
+def case_a_refused_drain_deletes_nothing():
+    for status, count, code in ((3, 2, "workloads_active"), (3, 0, "cleanup_unconfirmed"),
+                                (1, 0, "cleanup_unconfirmed"), (4, 0, "disk_mount_failed")):
+        write("/var/exit-drain", str(status))
+        write("/var/print-sandboxes", str(count))
+        operation()
+        with worker() as run:
+            saved = run.until(failed)
+        assert (saved["step"], saved["error_code"], saved["active_sandboxes"]) == ("drain", code, count), saved
+        assert calls()[0] == f"host drain {DISK}" and set(calls()[1:]) <= {"host sandboxes"}, calls()
+
+
+def case_every_removal_step_runs_and_is_saved():
+    hosted_pilot()
+    policy = "#!/bin/sh\n# Paperplanes install: keep new services stopped\nexit 101\n"
+    write(POLICY, policy, 0o755)
+    write("/var/print-remove-runtime", "/etc/paperplanes/edited.conf\n")
+    write("/var/print-hand-back-disk", "/etc/paperplanes/\n")
+    write("/var/exit-clear-disk", "1")
+    operation()
+    with worker() as run:
+        saved = run.until(failed)
+    assert (saved["step"], saved["error_code"]) == ("clear_disk", "disk_mount_failed"), saved
+    assert POLICY.exists() and (CONFIG / "pilot-client.key").exists()
+    write("/var/exit-clear-disk", "0")
+    with worker() as run:
+        saved = run.until(removed)
+    steps = [f"host drain {DISK}", f"host clear-disk {DISK}", f"host clear-disk {DISK}",
+             "host remove-runtime", "host hand-back-disk"]
+    assert calls() == steps, calls()
+    assert saved["kept"] == ["/etc/paperplanes/", "/etc/paperplanes/edited.conf"], saved
+    assert saved["pilot_removed"] and not POLICY.exists() and not CONFIG.exists()
+    assert not (SYSTEMD / "pilot.service").exists() and not Path("/var/lib/pilot").exists()
+    assert "systemctl stop pilot.service" in calls("systemctl")
+
+
+def case_changed_files_of_the_hosted_pilot_never_block_removal():
+    unit = Path("/repo/install/pilot.service").read_text().replace("[Service]", "[Service]\nEnvironment=A=b")
+    settings = '[identity]\npilot_id = "ours"\nlog = debug\n'
+    marker = str(CONFIG / "datacenter-host")
+    hosted_pilot(unit, settings)
+    write(SYSTEMD / "pilot.service.d/proxy.conf", "[Service]\n")
+    write("/var/print-remove-runtime", marker)
+    operation()
+    with worker() as run:
+        saved = run.until(removed)
+    assert saved["kept"] == ["/etc/pilot/", marker, "/etc/pilot/pilot.toml", "/etc/systemd/system/pilot.service",
+                             "/etc/systemd/system/pilot.service.d/"], saved
+    assert sorted(os.listdir(CONFIG)) == ["datacenter-host", "pilot.toml"]
+    assert (SYSTEMD / "pilot.service").read_text() == unit
+    assert {"systemctl stop pilot.service", "systemctl disable pilot.service"} <= set(calls("systemctl"))
+
+
+def case_edited_settings_are_kept_and_listed():
+    write(CONFIG / "pilot.toml", "x")
+    settings = '[identity]\npilot_id = "ours"\n'
+    for digest, kept in ((hashlib.sha256(settings.encode()).hexdigest(), []),
+                         ("b" * 64, ["/etc/pilot/", "/etc/pilot/pilot.toml"])):
+        hosted_pilot(settings=settings)
+        write(STAGE / "source/install/datacenter-host.sh", HOST)
+        write(STAGE / "baseline.json", "{}")
+        operation(pilot_settings_sha256=digest)
+        with worker() as run:
+            saved = run.until(removed)
+        assert saved["kept"] == kept, saved
+
+
+def case_another_pilot_is_left_alone():
+    hosted_pilot(settings='[identity]\npilot_id = "another"\n')
+    operation()
+    with worker() as run:
+        saved = run.until(failed)
+    assert (saved["step"], saved["error_code"]) == ("hand_back_disk", "cleanup_unconfirmed"), saved
+    assert (CONFIG / "pilot-client.key").exists() and not calls("systemctl stop"), calls("systemctl")
+
+
+def case_the_hosted_pilot_can_report_after_a_long_power_off():
+    hosted_pilot()
+    operation(phase="removed", step="complete", local_removal=False, removed_at_ms=now() - 20 * 60 * 1000)
+    with worker():
+        time.sleep(1.5)
+    assert not journal()["pilot_removed"] and (CONFIG / "pilot-client.key").exists()
+    assert not calls("systemctl"), calls("systemctl")
+
+
+def case_a_day_old_approval_changes_nothing():
+    assessment()
+    changes = {"phase": "formatting", "step": "mount_disk", "local_removal": False, "activation": None}
+    old = journal_plan(issued_at_ms=now() - 25 * 60 * 60 * 1000)
+    operation(**changes, plan=old, format_handoff_recorded=False)
+    with worker() as run:
+        saved = run.until(failed)
+    assert (saved["step"], saved["error_code"]) == ("mount_disk", "disk_changed"), saved
+    assert not calls(), calls()
+    # After the handoff the same step may finish at any age.
+    operation(**changes, plan=old)
+    write("/var/exit-start", "1")
+    with worker() as run:
+        run.until(lambda _: calls() == [f"host mount {DISK}"])
+
+
+def journal_plan(**changes):
+    operation()
+    return journal()["plan"] | changes
+
+
+def case_a_wrong_formatter_stops_before_any_package():
+    assessment()
+    write("/tmp/deb/DEBIAN/control", "Package: xfsprogs\nVersion: 1\nArchitecture: all\n"
+          "Maintainer: Test <test@example.test>\nDescription: wrong build\n")
+    write("/tmp/deb/usr/sbin/mkfs.xfs", "another build", 0o755)
+    package = STAGE / "packages/xfsprogs.deb"
+    package.parent.mkdir(mode=0o700)
+    subprocess.run(["dpkg-deb", "--build", "/tmp/deb", package], check=True, stdout=subprocess.DEVNULL)
+    for name in ("apt-get", "dpkg"):
+        stand_in(name, f'#!/bin/bash\necho "{name} $*" >>/var/calls\n')
+    digest = hashlib.sha256(package.read_bytes()).hexdigest()
+    packages = [{"name": "xfsprogs", "version": "1", "sha256": digest}]
+    operation(phase="staging", step="install_packages", plan=journal_plan(packages=packages))
+    with worker() as run:
+        saved = run.until(failed)
+    assert (saved["step"], saved["error_code"]) == ("install_packages", "package_plan_changed"), saved
+    assert not calls("apt-get") and not calls("dpkg") and not POLICY.exists(), CALLS.read_text()
+
+
+def case_requests_after_a_removal():
+    assessment()
+    request = json.loads((FIXTURES / "prepare.json").read_text())
+    cancel = json.loads((FIXTURES / "cancel.json").read_text())
+    done = {"phase": "removed", "step": "complete", "local_removal": False, "removed_at_ms": now()}
+    # The record has to outlive the Pilot that it still has to delete.
+    operation(**done)
+    with worker() as run:
+        assert run.ask(request) == {"Err": "busy"}
+        # An install that never got saved here can still be cancelled.
+        answer = run.ask(cancel)["Ok"]
+        assert (answer["operation_id"], answer["phase"]) == (cancel["operation_id"], "cancelled"), answer
+        assert journal()["phase"] == "removed"
+    operation(**done, pilot_removed=True)
+    with worker() as run:
+        answer = run.ask(request)
+        assert "Err" in answer and answer != {"Err": "busy"}, answer
+
+
+def case_a_mount_missed_at_boot_is_tried_again():
+    for since, expected in (("0", ["host start"]), ("8123456", [])):
+        write("/var/mounted-at", f"ActiveEnterTimestampMonotonic={since}\n")
+        operation(phase="ready", step="complete", local_removal=False)
+        with worker() as run:
+            run.until(failed)
+        assert [call for call in calls() if call == "host start"] == expected, calls()
+
+
+def case_a_renewed_certificate_is_loaded():
+    write("/var/mounted-at", "ActiveEnterTimestampMonotonic=5\n")
+    write("/usr/lib/ssl/openssl.cnf", "[req]\ndistinguished_name = name\n[name]\n")
+    tls, loaded = Path("/etc/paperplanes/datacenter-tls"), Path("/run/paperplanes-datacenter-proxy/certificate.sha256")
+
+    tls.mkdir(parents=True)
+
+    def issue(key):
+        subprocess.run(
+            ["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+             "-subj", "/CN=test", "-addext", "subjectAltName=DNS:sandboxes.example.test", "-days", "30",
+             "-keyout", key, "-out", tls / "fullchain.pem"], check=True, capture_output=True)
+        write("/usr/lib/ssl/cert.pem", (tls / "fullchain.pem").read_text())
+        (tls / "privkey.pem").chmod(0o600)
+
+    write(loaded, "the one from setup")
+    reload = "systemctl reload paperplanes-datacenter-proxy.service"
+    issue(tls / "privkey.pem")
+    operation(phase="ready", step="complete", local_removal=False)
+    with worker() as run:
+        run.until(failed)
+    digest = hashlib.sha256((tls / "fullchain.pem").read_bytes() + b"\0" + (tls / "privkey.pem").read_bytes())
+    assert loaded.read_text() == digest.hexdigest() and reload in calls("systemctl"), CALLS.read_text()
+    # A certificate without its key never replaces the one in use.
+    issue("/tmp/other.pem")
+    operation(phase="ready", step="complete", local_removal=False)
+    with worker() as run:
+        run.until(failed)
+    assert loaded.read_text() == digest.hexdigest() and reload not in calls("systemctl")
+
+
+def inside(name):
+    stand_in("systemctl", SYSTEMCTL)
+    write(STAGE / "source/install/datacenter-host.sh", HOST)
+    write(STAGE / "baseline.json", "{}")
+    write(STAGE / "runtime-ownership.json", "{}")
+    STAGE.chmod(0o700)
+    SYSTEMD.mkdir(parents=True)
+    globals()[f"case_{name}"]()
+
+
+if __name__ == "__main__":
+    if sys.argv[1] == "--inside":
+        inside(sys.argv[2])
+    else:
+        with tempfile.TemporaryDirectory() as root:
+            enter = ["unshare", "-rmnp", "--fork", "--kill-child", "bash", "-c", ENTER, "bash", root]
+            sys.exit(subprocess.run([*enter, *sys.argv[1:]], check=False).returncode)

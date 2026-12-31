@@ -147,6 +147,10 @@ async fn host_keeps(step: &str) -> io::Result<()> {
     if code != Some(0) {
         return Err(io::Error::other(format!("{step} stopped with {code:?}")));
     }
+    remember_kept(kept)
+}
+
+fn remember_kept(kept: Vec<String>) -> io::Result<()> {
     for item in &kept {
         tracing::info!(item, "kept on this server");
     }
@@ -1316,6 +1320,8 @@ async fn enroll(operation: &Operation, plan: &Value, pending: &Pending) -> Resul
     if !status.success() {
         return Err(denied(failed, "pilot setup failed"));
     }
+    let settings = file_sha256(Path::new("/etc/pilot/pilot.toml")).map_err(fail(failed))?;
+    update(|saved| saved.pilot_settings_sha256 = Some(settings)).map_err(fail(failed))?;
     fs::remove_dir_all(&directory).map_err(fail(failed))
 }
 
@@ -1436,7 +1442,13 @@ pub(super) async fn removal_step(operation: &Operation) -> Result<(Phase, Step),
         Step::Drain => {
             close_admission();
             if unpacked {
-                let (code, _) = host_answer(&["drain"]).await.map_err(fail(unconfirmed))?;
+                let uuid = field(&plan(operation)?["disk"], "filesystem_uuid")?;
+                let (code, _) = host_answer(&["drain", uuid])
+                    .await
+                    .map_err(fail(unconfirmed))?;
+                if code == Some(4) {
+                    return Err(denied("disk_mount_failed", "cannot look for sandboxes"));
+                }
                 if code != Some(0) {
                     let count = active_sandboxes().await.map_err(fail(unconfirmed))?;
                     update(|saved| saved.active_sandboxes = Some(count))
@@ -1500,7 +1512,9 @@ pub(super) async fn remove_managed_pilot(operation: &Operation) -> Result<(), Fa
         .as_ref()
         .and_then(|plan| plan["managed_pilot_id"].as_str())
         .unwrap_or_default();
-    install::remove_managed_pilot(owner).map_err(fail(failed))
+    let settings = operation.pilot_settings_sha256.as_deref();
+    let kept = install::remove_managed_pilot(owner, settings, &operation.kept);
+    kept.and_then(remember_kept).map_err(fail(failed))
 }
 
 pub(super) fn log(failure: &Failure, step: &Value) {

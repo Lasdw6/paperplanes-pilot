@@ -82,7 +82,7 @@ pub(super) async fn collect(
     let report = super::report_json(raw.get().as_bytes()).ok_or(ErrorCode::ResultUnavailable)?;
     let same = |stage| move |code: ErrorCode| stopped(stage, code)(code);
     verify_host(&report).map_err(same("host"))?;
-    verify_reserved_paths().map_err(same("existing paths and ports"))?;
+    verify_reserved_paths(Path::new("/")).map_err(same("existing paths and ports"))?;
     verify_tls_paths().map_err(same("certificate files"))?;
     let mut disks = disk::eligible(&report, &pending.label_key)
         .await
@@ -340,7 +340,7 @@ fn disk_limits(disks: &mut Vec<Value>, hardware_cap: u64, reserve: u64) -> Resul
     Ok(())
 }
 
-fn verify_reserved_paths() -> Result<(), ErrorCode> {
+fn verify_reserved_paths(root: &Path) -> Result<(), ErrorCode> {
     for path in [
         "/usr/local/bin/paperplanes",
         "/usr/local/bin/firecracker",
@@ -360,15 +360,15 @@ fn verify_reserved_paths() -> Result<(), ErrorCode> {
         "/etc/tmpfiles.d/paperplanes.conf",
         "/usr/local/sbin/paperplanes-datacenter-guard",
     ] {
-        match fs::symlink_metadata(path) {
+        match fs::symlink_metadata(root.join(&path[1..])) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             _ => return Err(reserved(path)),
         }
     }
-    foreign_settings(Path::new("/etc/paperplanes"))?;
-    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+    foreign_settings(&root.join("etc/paperplanes"))?;
+    for table in ["proc/net/tcp", "proc/net/tcp6"].map(|table| root.join(table)) {
         // The second one is missing when the kernel has IPv6 turned off.
-        if !Path::new(table).exists() {
+        if !table.exists() {
             continue;
         }
         let raw = assessment::read(table, 256 * 1024).map_err(|_| ErrorCode::ResultUnavailable)?;
@@ -694,15 +694,22 @@ mod tests {
 
     #[test]
     fn settings_kept_by_an_earlier_removal_are_found_before_the_disk_step() {
-        let settings = tempfile::tempdir().unwrap();
-        fs::create_dir(settings.path().join("datacenter-tls")).unwrap();
-        fs::create_dir(settings.path().join("datacenter-install-catalogs")).unwrap();
-        assert!(foreign_settings(settings.path()).is_ok());
-        fs::write(settings.path().join("server.env"), "edited").unwrap();
-        assert_eq!(
-            foreign_settings(settings.path()),
-            Err(ErrorCode::RuntimeConflict)
-        );
+        let root = tempfile::tempdir().unwrap();
+        let settings = root.path().join("etc/paperplanes");
+        fs::create_dir_all(settings.join("datacenter-tls")).unwrap();
+        fs::create_dir(settings.join("datacenter-install-catalogs")).unwrap();
+        assert!(verify_reserved_paths(root.path()).is_ok());
+        let conflict = Err(ErrorCode::RuntimeConflict);
+        fs::write(settings.join("server.env"), "edited").unwrap();
+        assert_eq!(verify_reserved_paths(root.path()), conflict);
+        fs::remove_file(settings.join("server.env")).unwrap();
+        fs::create_dir_all(root.path().join("etc/systemd/system")).unwrap();
+        fs::write(
+            root.path().join("etc/systemd/system/pilot.service"),
+            "edited",
+        )
+        .unwrap();
+        assert_eq!(verify_reserved_paths(root.path()), conflict);
     }
 
     #[test]
