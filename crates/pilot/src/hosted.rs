@@ -3,6 +3,7 @@ pub(crate) mod capacity;
 #[cfg(unix)]
 mod datacenter;
 mod enrollment;
+mod features;
 pub(crate) mod health;
 pub(crate) mod operations;
 pub(super) mod schema;
@@ -275,19 +276,30 @@ impl Hosted {
                 .expect("runtime contract revision")
                 .to_owned()
         });
+        let mut capabilities = CAPABILITIES[usize::from(!self.types.supported())
+            ..CAPABILITIES.len()
+                - if operations::signed_releases_enabled() {
+                    0
+                } else if operations::enabled() {
+                    1
+                } else {
+                    2
+                }]
+            .to_vec();
+        let features = self.types.features();
+        if std::env::var("PILOT_HOSTED_PLACEMENT").as_deref() == Ok("1")
+            && features.placement_boot.is_some()
+        {
+            capabilities.push(pilot_link::PLACEMENT_CAPABILITY);
+        }
+        if std::env::var("PILOT_HOSTED_POWER").as_deref() == Ok("1") && features.power {
+            capabilities.push(pilot_link::POWER_CAPABILITY);
+        }
         HostedHello {
             host_id: &self.enrollment.host_id,
             runtime_revision: &REVISION,
             revocation_sequence: self.revocation_sequence().unwrap_or(0),
-            capabilities: &CAPABILITIES[usize::from(!self.types.supported())
-                ..CAPABILITIES.len()
-                    - if operations::signed_releases_enabled() {
-                        0
-                    } else if operations::enabled() {
-                        1
-                    } else {
-                        2
-                    }],
+            capabilities,
         }
     }
 

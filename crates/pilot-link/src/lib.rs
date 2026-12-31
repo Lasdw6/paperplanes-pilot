@@ -42,8 +42,8 @@ mod renewal;
 pub use hosted::{
     BACKUP_CAPABILITY, CAPACITY_CAPABILITY, HEALTH_CAPABILITY, HealthReport,
     HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
-    OPERATIONS_CAPABILITY, SIGNED_RELEASES_CAPABILITY, SIGNER_FENCE_CAPABILITY,
-    SIGNER_REPORT_CAPABILITY, TYPES_CAPABILITY,
+    OPERATIONS_CAPABILITY, PLACEMENT_CAPABILITY, POWER_CAPABILITY, SIGNED_RELEASES_CAPABILITY,
+    SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY, TYPES_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -998,7 +998,7 @@ struct HostedSession {
     reconciled: bool,
     signed_watermark: bool,
     busy: [bool; 6],
-    advertised_types: bool,
+    advertised_capabilities: Vec<&'static str>,
 }
 
 impl HostedSession {
@@ -1019,7 +1019,7 @@ impl HostedSession {
             reconciled: false,
             signed_watermark: false,
             busy: [false; 6],
-            advertised_types: hello.capabilities.contains(&TYPES_CAPABILITY),
+            advertised_capabilities: hello.capabilities.clone(),
         })
     }
 
@@ -1306,6 +1306,10 @@ async fn session<'a>(
         .as_ref()
         .filter(|session| session.supports(HostedOp::List))
         .map(|session| handler.hosted_report(session.epoch, 1, health, capacity));
+    let mut feature_probe = hosted
+        .as_ref()
+        .filter(|session| !session.supports(HostedOp::List))
+        .map(|_| handler.prepare_hosted_session());
 
     loop {
         tokio::select! {
@@ -1313,8 +1317,12 @@ async fn session<'a>(
             _ = shutdown.changed() => return Ok(None),
             _ = ingress_tick.tick() => ingress.finish_window(handler)?,
             _ = tick.tick() => {
-                if let Some(session) = &hosted && session.supports(HostedOp::List) && report.is_none() {
-                    report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity));
+                if let Some(session) = &hosted {
+                    if session.supports(HostedOp::List) && report.is_none() {
+                        report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity));
+                    } else if !session.supports(HostedOp::List) && feature_probe.is_none() {
+                        feature_probe = Some(handler.prepare_hosted_session());
+                    }
                 }
                 if let Some((_, sent)) = heartbeat {
                     if Instant::now() - sent >= HEARTBEAT_TIMEOUT {
@@ -1456,13 +1464,22 @@ async fn session<'a>(
                     report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity));
                 }
             }
+            _ = async { feature_probe.as_mut().expect("pending feature probe").await }, if feature_probe.is_some() => {
+                feature_probe = None;
+                let session = hosted.as_ref().expect("hosted feature probe");
+                if handler.hosted_hello().is_some_and(|hello| {
+                    hello.capabilities != session.advertised_capabilities
+                }) {
+                    return Err(ConnectionError::HostedCapabilitiesChanged);
+                }
+            }
             message = async { report.as_mut().expect("pending report").await }, if report.is_some() => {
                 report = None;
                 let mut snapshot = message?;
                 let session = hosted.as_mut().expect("hosted report");
-                let has_types = handler.hosted_hello()
-                    .is_some_and(|hello| hello.capabilities.contains(&TYPES_CAPABILITY));
-                if has_types != session.advertised_types {
+                if handler.hosted_hello().is_some_and(|hello| {
+                    hello.capabilities != session.advertised_capabilities
+                }) {
                     return Err(ConnectionError::HostedCapabilitiesChanged);
                 }
                 if session.has_capability(SIGNER_REPORT_CAPABILITY)
@@ -1570,17 +1587,21 @@ mod tests {
 
     #[test]
     fn reconciliation_checks_the_session_bound_watermark_and_local_progress() {
-        let mut session = super::HostedSession {
-            host_id: "host".into(),
-            epoch: 3,
-            capabilities: vec![],
-            inventory_sequence: 1,
-            reconciliation_nonce: "test-session".into(),
-            reconciled: false,
-            signed_watermark: false,
-            busy: [false; 6],
-            advertised_types: false,
+        let handler_hello = super::HostedHello {
+            host_id: "host",
+            runtime_revision: "revision",
+            capabilities: vec![super::hosted::AUTHORITY_CAPABILITY],
+            ..Default::default()
         };
+        let negotiation = serde_json::from_value(serde_json::json!({
+            "type": "hello_ack", "version": "v1", "session_epoch": 3, "capabilities": [],
+            "create_credit": 1, "usage_event_credit": 32,
+        }))
+        .unwrap();
+        let mut session =
+            super::HostedSession::negotiated(&handler_hello, negotiation, "test-session".into())
+                .unwrap();
+        session.inventory_sequence = 1;
         let mut ack: super::hosted::ReconcileAck = serde_json::from_value(serde_json::json!({
             "type": "host.reconcile.ack", "host_id": "host", "session_epoch": 3,
             "inventory_sequence": 1, "revocation_sequence": 1, "revocation_watermark": "proof-of-two",
@@ -1621,7 +1642,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_report_that_discovers_types_reconnects_to_offer_the_new_capability() {
+    async fn a_report_that_discovers_runtime_features_reconnects_to_offer_them() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::net::TcpListener;
         use tokio_tungstenite::tungstenite::protocol::Role;
@@ -1651,15 +1672,17 @@ mod tests {
                     hosted::AUTHORITY_CAPABILITY,
                     "hosted.inventory.v1",
                     TYPES_CAPABILITY,
+                    PLACEMENT_CAPABILITY,
+                    POWER_CAPABILITY,
                 ];
                 Some(HostedHello {
                     host_id: "host",
                     runtime_revision: "revision",
                     revocation_sequence: 0,
                     capabilities: if self.0.load(Ordering::Acquire) {
-                        CAPS
+                        CAPS.to_vec()
                     } else {
-                        &CAPS[..2]
+                        CAPS[..2].to_vec()
                     },
                 })
             }
@@ -1728,13 +1751,11 @@ mod tests {
             result,
             Err(ConnectionError::HostedCapabilitiesChanged)
         ));
-        assert!(
-            handler
-                .hosted_hello()
-                .unwrap()
-                .capabilities
-                .contains(&TYPES_CAPABILITY)
-        );
+        assert!(handler.hosted_hello().unwrap().capabilities.ends_with(&[
+            TYPES_CAPABILITY,
+            PLACEMENT_CAPABILITY,
+            POWER_CAPABILITY
+        ]));
     }
 
     #[tokio::test]
@@ -1784,7 +1805,7 @@ mod tests {
             host_id: "host",
             runtime_revision: "revision",
             revocation_sequence: 0,
-            capabilities: &[
+            capabilities: vec![
                 hosted::AUTHORITY_CAPABILITY,
                 "hosted.inventory.v1",
                 CAPACITY_CAPABILITY,

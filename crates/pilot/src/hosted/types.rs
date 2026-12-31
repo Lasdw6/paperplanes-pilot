@@ -2,7 +2,7 @@ use super::*;
 use std::collections::BTreeMap;
 
 const PATH: &str = "/hosted/v1/types";
-const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+use super::features::{self, Features, PROBE_TIMEOUT};
 const FIRST_CATALOG_RETRY: Duration = Duration::from_millis(100);
 // Inventory normally refreshes every 10 seconds. Keep placement available
 // through a transient catalog failure, while leaving admission to the runtime.
@@ -11,6 +11,7 @@ const CATALOG_TTL: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub(super) struct Types {
     supported: AtomicBool,
+    features: Mutex<Features>,
     catalog: Mutex<Option<(Instant, Value)>>,
     refresh: AsyncMutex<()>,
 }
@@ -18,6 +19,29 @@ pub(super) struct Types {
 impl Types {
     pub(super) fn supported(&self) -> bool {
         self.supported.load(Ordering::Acquire)
+    }
+
+    pub(super) fn features(&self) -> Features {
+        self.features
+            .lock()
+            .map(|features| *features)
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn probe_features(
+        &self,
+        runtime: &HostedHttp,
+        timeout: Duration,
+    ) -> Option<bool> {
+        let reply = features::probe(runtime, timeout).await;
+        if let Ok(mut features) = self.features.lock() {
+            if let Some(reply) = &reply {
+                *features = Features::from_runtime(reply);
+            } else {
+                features.probe_failed = true;
+            }
+        }
+        reply.as_ref().map(runtime_supports_types)
     }
 
     fn cache(&self, catalog: Option<Value>) {
@@ -200,25 +224,6 @@ async fn fetch_catalog(runtime: &HostedHttp, timeout: Duration) -> Result<Value,
     Ok(catalog)
 }
 
-async fn probe_features(runtime: &HostedHttp, timeout: Duration) -> Option<bool> {
-    match runtime
-        .send(
-            Method::GET,
-            "/hosted/v1/features",
-            HostedCredential::Lifecycle,
-            &Value::Null,
-            timeout,
-        )
-        .await
-    {
-        Ok(features) => Some(runtime_supports_types(&features)),
-        Err(HostedHttpError::Status(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)) => {
-            Some(false)
-        }
-        Err(_) => None,
-    }
-}
-
 impl Types {
     async fn refresh(&self, runtime: &HostedHttp) {
         self.refresh_for(runtime, PROBE_TIMEOUT).await;
@@ -235,7 +240,7 @@ impl Types {
         };
         let deadline = Instant::now() + timeout;
         let remaining = || deadline.saturating_duration_since(Instant::now());
-        match probe_features(runtime, remaining()).await {
+        match self.probe_features(runtime, remaining()).await {
             Some(false) => {
                 self.supported.store(false, Ordering::Release);
                 self.cache(None);
@@ -265,7 +270,7 @@ impl Types {
             }
             Err(HostedHttpError::Status(StatusCode::NOT_FOUND)) if !remaining().is_zero() => {
                 // The runtime may have rolled back between the two reads.
-                if probe_features(runtime, remaining()).await == Some(false) {
+                if self.probe_features(runtime, remaining()).await == Some(false) {
                     self.supported.store(false, Ordering::Release);
                     self.cache(None);
                 }
@@ -365,10 +370,10 @@ fn refusal(error: HostedHttpError) -> (ErrorCode, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    pub(super) fn fixtures() -> Value {
+    pub(in crate::hosted) fn fixtures() -> Value {
         serde_json::from_str(include_str!(
             "../../../../contracts/pilot-protocol/v1/hosted-types.fixtures.json"
         ))
@@ -385,6 +390,22 @@ mod tests {
         assert!(!runtime_supports_types(
             &fixture["features"]["before_types"]
         ));
+    }
+
+    #[test]
+    fn released_and_current_runtime_feature_replies_keep_sandbox_types() {
+        let fixture = fixtures();
+        for version in ["runtime_alpha_27", "runtime_main"] {
+            let mut reply = fixture["features"][version].clone();
+            assert!(reply["boot_id"].is_string());
+            assert!(runtime_supports_types(&reply));
+            assert!(Features::from_runtime(&reply).placement_boot.is_some());
+            reply["some_future_field"] = json!(["anything"]);
+            reply["sandbox_types"]["some_future_option"] = json!(true);
+            assert!(runtime_supports_types(&reply));
+            reply["sandbox_types"]["restore_source_revision"] = json!(false);
+            assert!(!runtime_supports_types(&reply));
+        }
     }
 
     #[test]
@@ -454,7 +475,7 @@ mod tests {
         .await;
     }
 
-    async fn fake_runtime_requests(
+    pub(in crate::hosted) async fn fake_runtime_requests(
         listener: tokio::net::TcpListener,
         replies: Vec<(&'static str, &'static str, u16, Value)>,
     ) {
