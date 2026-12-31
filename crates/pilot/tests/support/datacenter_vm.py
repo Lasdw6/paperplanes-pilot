@@ -1294,6 +1294,106 @@ def case_ended(lab):
     disconnected(lab, install)
 
 
+def case_replaced(lab):
+    """The power fails while `connect` replaces a finished connection. The same command then works again."""
+    install = installed(lab)
+    server, gateway = install.server, lab.gateway
+    install.activate()
+    wait(lambda: server.journal()["cutover_done"], 60, "the cutover")
+    gateway.session()
+    install.remove()
+    wait(lambda: server.journal()["phase"] == "removed", 240, "the removal")
+    assert gateway.receipt(install, gateway.status(install))
+    wait(lambda: server.journal()["pilot_removed"], 100, "the end of the hosted Pilot")
+    server.out("which strace && sync")
+    server.cut_power()
+    # Every round starts from this disk, so each cut meets the same finished connection.
+    finished = server.root / "finished.qcow2"
+    server.os_disk.rename(finished)
+
+    pilot, record = "/root/pilot", f"{STATE}/state.json"
+
+    def boot(disk):
+        server.os_disk.unlink(missing_ok=True)
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", disk.resolve(), server.os_disk], check=True)
+        server.start()
+
+    def new_command():
+        return (f"{pilot} connect --console {ORIGIN} --console-ca /root/console-ca.pem --code {wire.b64(os.urandom(24))} --allow-install "
+                f"--install-pin-sha256 {wire.sha(lab.pin)}")
+
+    def connect(command, before=""):
+        return server.run(before + command, data=b"y\ny\n", tty=True, check=False, limit=120).stdout.decode()
+
+    def interrupted(command, injection):
+        """The process ends instead of making one call, and the power fails right behind it."""
+        boot(finished)
+        text = connect(command, f"strace -o /root/calls {injection} ")
+        assert "Installation requires" not in text and "+++ killed by SIGKILL +++" in server.out("cat /root/calls"), text[-2000:]
+        server.run("sync")
+        server.cut_power()
+        halfway = server.root / "halfway.qcow2"
+        server.os_disk.rename(halfway)
+        return halfway
+
+    failed = []
+
+    def expect(where, what, text, works):
+        works = works and server.out("systemctl is-active pilot-assess", check=False) == "active"
+        say("cut before", where, "|", what, "->", "works" if works else "FAILED: " + text.strip()[-400:])
+        if not works:
+            failed.append((where, what))
+
+    def approved(text):
+        return "Installation requires your passkey approval" in text
+
+    def same_command(where, disk, command):
+        boot(disk)
+        text = connect(command)
+        expect(where, "the same command", text, approved(text))
+        server.cut_power()
+
+    def other_ways(where, disk):
+        boot(disk)
+        text = connect(new_command())
+        expect(where, "a third code", text, approved(text))
+        server.cut_power()
+        boot(disk)
+        held = server.out(f"test -e {record} && echo yes", check=False)
+        done = server.run(f"{pilot} disconnect --remove 2>&1", check=False)
+        told = done.stdout.decode().strip()
+        say("disconnect says", done.returncode, told, "| the installed program is", server.out("ls /usr/local/bin/pilot 2>&1", check=False))
+        clear = told.endswith("Read-only Pilot removed.") if held else "No data center Pilot installation was found." in told
+        text = connect(new_command())
+        expect(where, "disconnect, then a third code", text, clear and approved(text))
+        server.cut_power()
+
+    # The calls that take the old connection away and save the new one, in their order.
+    boot(finished)
+    text = connect(new_command(), "strace -o /root/calls -e trace=unlink,unlinkat,rmdir,rename ")
+    assert "was replaced" in text and approved(text), text[-2000:]
+    calls = [line for line in server.out("cat /root/calls").splitlines() if re.match(r"(unlink|unlinkat|rmdir|rename)\(", line)]
+    server.cut_power()
+    marked, saved = [number for number, line in enumerate(calls) if line.startswith("rename(") and record in line][:2]
+    steps = [number for number in range(marked, saved + 1) if calls[number].endswith("= 0")]
+    say(len(steps), "steps from the mark to the new connection")
+    thorough = {steps[1], steps[len(steps) // 2], steps[-2], steps[-1]}
+    for step in steps:
+        call, name = calls[step][:100], calls[step].split("(")[0]
+        of_kind = sum(line.startswith(name + "(") for line in calls[: step + 1])
+        command = new_command()
+        disk = interrupted(command, f"-e trace={name} -e inject={name}:signal=KILL:when={of_kind}")
+        same_command(call, disk, command)
+        if step in thorough:
+            other_ways(call, disk)
+    # The same inside userdel, which writes one file after the other.
+    for file in ("shadow", "group", "gshadow"):
+        command = new_command()
+        disk = interrupted(command, f"-f -P /etc/{file}+ -e trace=rename -e inject=rename:signal=KILL:when=1")
+        same_command(f"userdel's /etc/{file}", disk, command)
+    assert not failed, failed
+
+
 def case_silent(lab):
     """No receipt ever arrives. The hosted Pilot gives up after a day, also after a power cut."""
     install, _ = removed_in_silence(lab)

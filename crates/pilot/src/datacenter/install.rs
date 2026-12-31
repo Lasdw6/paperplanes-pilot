@@ -910,6 +910,9 @@ pub(super) fn remove(binary_sha256: Option<&str>, created_wants_dirs: [bool; 2])
                 account_command("/usr/sbin/groupdel", &["pilot"])?;
             }
         }
+    } else if !normal_present && local_group()?.is_some() {
+        // The power failed after the user was deleted and before its group was.
+        account_command("/usr/sbin/groupdel", &["pilot"])?;
     }
     if normal_present && exists(Path::new(BIN))? {
         eprintln!(
@@ -1308,6 +1311,7 @@ mod tests {
             created_wants_dirs: absent_wants_dirs().unwrap(),
             install_started: true,
             installed: false,
+            replacing: false,
         };
         super::save_pending(&pending).unwrap();
         let test = (|| -> Result<(), Error> {

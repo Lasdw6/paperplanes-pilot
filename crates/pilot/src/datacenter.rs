@@ -136,6 +136,10 @@ struct Pending {
     created_wants_dirs: [bool; 2],
     install_started: bool,
     installed: bool,
+    /// A new code is taking this connection away. Saved first, so that a power cut cannot leave
+    /// a connection that is neither whole nor replaceable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    replacing: bool,
 }
 
 #[derive(Serialize)]
@@ -320,10 +324,10 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
     let previous = install::load_pending()?;
     let previous_state = previous.as_ref().map(json_bytes).transpose()?;
     // A new code replaces the connection of an install that the Console knows is gone.
-    let replaces = previous
-        .as_ref()
-        .is_some_and(|old| old.installed && old.code_sha256 != code_sha256)
-        && managed_install::finished()?;
+    let replaces = match &previous {
+        Some(old) => replaceable(old, &code_sha256, managed_install::finished)?,
+        None => false,
+    };
     let old = pending_for_code(previous, &code_sha256).filter(|_| !replaces);
     let (mut pending, _lock) = if let Some(mut pending) = old {
         if resume_pending(&mut pending, &code_sha256, &options, ca.as_deref())? {
@@ -422,6 +426,7 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
             created_wants_dirs: [false; 2],
             install_started: false,
             installed: false,
+            replacing: false,
         };
         let lock = install::lock()?;
         let saved = install::load_pending()?;
@@ -430,7 +435,9 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
                 "Another connect command changed this host. Run the command again.",
             ));
         }
-        if let Some(old) = saved.filter(|_| replaces) {
+        if let Some(mut old) = saved.filter(|_| replaces) {
+            old.replacing = true;
+            install::save_pending(&old)?;
             remove_connection(&old)?;
             println!("The finished connection of this server was replaced.");
         }
@@ -497,6 +504,14 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
     install::save_pending(&pending)?;
     show_enrollment(&enrollment);
     Ok(())
+}
+
+fn replaceable(
+    old: &Pending,
+    code: &str,
+    finished: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    Ok(old.replacing || (old.installed && old.code_sha256 != code && finished()?))
 }
 
 fn pending_for_code(old: Option<Pending>, code: &str) -> Option<Pending> {
@@ -1161,6 +1176,7 @@ mod tests {
             created_wants_dirs: [false; 2],
             install_started: false,
             installed: false,
+            replacing: false,
         }
     }
 
@@ -1215,6 +1231,19 @@ mod tests {
             true,
             br#"{"error":"Connection code was not accepted.","proxy":true}"#
         ));
+    }
+
+    #[test]
+    fn an_interrupted_replacement_goes_on_without_its_journal() {
+        let mut old = pending();
+        assert!(!replaceable(&old, "different", || Ok(true)).unwrap());
+        old.installed = true;
+        assert!(replaceable(&old, "different", || Ok(true)).unwrap());
+        assert!(!replaceable(&old, "same", || Ok(true)).unwrap());
+        assert!(!replaceable(&old, "different", || Ok(false)).unwrap());
+        old.replacing = true;
+        let saved: Pending = serde_json::from_slice(&json_bytes(&old).unwrap()).unwrap();
+        assert!(replaceable(&saved, "different", || Ok(false)).unwrap());
     }
 
     #[test]
