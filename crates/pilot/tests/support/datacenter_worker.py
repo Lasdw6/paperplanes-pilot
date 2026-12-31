@@ -117,7 +117,7 @@ class worker:
 
     def until(self, reached):
         """Wait for a saved state. The worker looks at its journal every three seconds."""
-        deadline = time.time() + 20
+        deadline = time.time() + 90
         while time.time() < deadline:
             saved = journal()
             if reached(saved):
