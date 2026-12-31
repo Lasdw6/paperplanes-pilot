@@ -292,6 +292,7 @@ def fixtures():
     # Unlike the v1 fixture, this one passes every check of a real enrollment, so both sides can verify with it.
     trust.update(
         data_origin=f"https://{HOSTNAME}", root_public_jwk=jwk(ROOT),
+        placement={"region": "data-center", "zone": "data-center", "labels": {}},
         customer_delete_keys={"fixture-delete": jwk(signer_key("customer delete"))},
         initial_signer_set=jws("pp-signers+jwt", trust["trust_root_id"], ROOT, {
             "account_id": trust["account_id"], "root_id": trust["trust_root_id"], "version": 1,

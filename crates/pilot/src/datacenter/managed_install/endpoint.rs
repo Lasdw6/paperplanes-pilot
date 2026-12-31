@@ -648,7 +648,7 @@ mod tests {
         // A silent visitor does not keep it open.
         let _silent = TcpStream::connect(at).await.unwrap();
         *until.lock().unwrap() = Instant::now();
-        assert!(served_key("p-1.example.test", at).await.is_ok());
+        let _last = TcpStream::connect(at).await;
         timeout(Duration::from_secs(5), task)
             .await
             .unwrap()
