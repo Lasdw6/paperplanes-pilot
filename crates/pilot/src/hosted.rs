@@ -15,9 +15,8 @@ mod types;
 pub use enrollment::EnrollmentError;
 use enrollment::{Enrollment, verified_claims};
 use pilot_link::{
-    BACKUP_CAPABILITY, CAPACITY_CAPABILITY, Cancellation, HEALTH_CAPABILITY,
-    HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
-    OPERATIONS_CAPABILITY, SIGNED_RELEASES_CAPABILITY,
+    BACKUP_CAPABILITY, CAPACITY_CAPABILITY, HEALTH_CAPABILITY, HostAuthorityChallenge, HostedHello,
+    HostedOp, HostedOutcome, HostedRequest, OPERATIONS_CAPABILITY, SIGNED_RELEASES_CAPABILITY,
 };
 use pilot_proto::{ErrorCode, Identity, MAX_SAFE_JSON_INTEGER, Op, Params, unix_ms};
 use reqwest::{Method, StatusCode};
@@ -602,7 +601,7 @@ impl Hosted {
         request: &HostedRequest,
         received_ms: u64,
         received_at: Instant,
-        cancellation: &Cancellation,
+        cancelled: impl Fn() -> bool,
         legacy: &impl Runtime,
         audit_dispatch: impl FnOnce(Option<String>) -> Result<(), ErrorCode>,
     ) -> HostedOutcome {
@@ -638,7 +637,7 @@ impl Hosted {
                     operation,
                     &wire,
                     Budget::new(&params["budget"], received_ms, received_at, RESTORE_TIMEOUT),
-                    || cancellation.is_cancelled(),
+                    cancelled,
                     legacy,
                     audit_dispatch,
                 )
@@ -658,9 +657,9 @@ impl Hosted {
             }
             audit_dispatch(None).map_err(|code| (code, false))?;
             if op == HostedOp::TypePut {
-                return self.put_type(params, &budget, cancellation).await;
+                return self.put_type(params, &budget, cancelled).await;
             }
-            if cancellation.is_cancelled() {
+            if cancelled() {
                 return Err((ErrorCode::Cancelled, false));
             }
             return self.types.list(&self.runtime, remaining).await;
@@ -795,7 +794,7 @@ impl Hosted {
         budget.remaining()?;
         audit_dispatch(key_id).map_err(|code| (code, false))?;
         tokio::task::yield_now().await;
-        if cancellation.is_cancelled() {
+        if cancelled() {
             return Err((ErrorCode::Cancelled, false));
         }
         if let Some(proof) = delete_authorization {

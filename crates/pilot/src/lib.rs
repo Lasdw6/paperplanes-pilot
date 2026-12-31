@@ -667,7 +667,7 @@ impl<R: Runtime> Handler for Pilot<R> {
                 &request,
                 received_ms,
                 received_at,
-                cancellation,
+                || cancellation.is_cancelled(),
                 &self.runtime,
                 |key_id| record(Event::Dispatch, key_id, None),
             )

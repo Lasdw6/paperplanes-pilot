@@ -11,10 +11,13 @@ use runtime_client::HttpRuntime;
 use std::fs;
 use tokio::net::TcpListener;
 
-const FEATURES: &str = "/hosted/v1/features";
+pub(super) const FEATURES: &str = "/hosted/v1/features";
+pub(super) const PLACE: &str = "/hosted/v1/placements";
+const CREATE_STATUS: &str = "/hosted/v1/create-status";
+const GET_SANDBOX: &str = "/hosted/v1/sandboxes/get";
 const CONFIRM: &str = "/hosted/v1/placements/confirm";
-const SUPERSEDE: &str = "/hosted/v1/placements/supersede";
-const RELEASE_BOOT: &str = "00000000-0000-4000-8000-000000000003";
+pub(super) const SUPERSEDE: &str = "/hosted/v1/placements/supersede";
+pub(super) const RELEASE_BOOT: &str = "00000000-0000-4000-8000-000000000003";
 const RESTART_BOOT: &str = "00000000-0000-4000-8000-000000000004";
 
 pub(in crate::hosted) fn fixture_entry(filename: &str, schema: &str) -> Value {
@@ -71,8 +74,8 @@ fn sign(key: &EcdsaKeyPair, kid: &str, typ: &str, claims: &Value) -> String {
 }
 
 pub(in crate::hosted) struct Relay {
-    dir: tempfile::TempDir,
-    identity: Identity,
+    pub(super) dir: tempfile::TempDir,
+    pub(super) identity: Identity,
     pub(in crate::hosted) legacy: HttpRuntime,
     keys: BTreeMap<&'static str, EcdsaKeyPair>,
 }
@@ -161,12 +164,7 @@ impl Relay {
         )
         .await
         .unwrap();
-        let legacy = HttpRuntime::new(
-            "http://127.0.0.1:1".parse().unwrap(),
-            "legacy-operator".into(),
-            "legacy-admin".into(),
-        )
-        .unwrap();
+        let legacy = test_legacy();
         let relay = Self {
             dir,
             identity,
@@ -181,17 +179,14 @@ impl Relay {
     }
 
     pub(in crate::hosted) fn open(&self) -> Hosted {
-        let mut hosted = Hosted::load(
+        open_hosted(
             &self.dir.path().join("enrollment.json"),
             &self.identity,
             &self.legacy,
         )
-        .unwrap();
-        hosted.placement_enabled = true;
-        hosted
     }
 
-    fn wire(&self, operation: Operation, kid: &'static str, claims: &Value) -> Value {
+    pub(super) fn wire(&self, operation: Operation, kid: &'static str, claims: &Value) -> Value {
         let (request, _, _, typ, _) = operation.contract();
         let mut wire = fixture_entry("placement", request);
         wire["params"]["signed_order"] = json!(sign(&self.keys[kid], kid, typ, claims));
@@ -218,13 +213,118 @@ impl Relay {
     }
 }
 
-fn fresh_claims(schema: &str, boot: &str) -> Value {
+pub(super) fn test_legacy() -> HttpRuntime {
+    HttpRuntime::new(
+        "http://127.0.0.1:1".parse().unwrap(),
+        "legacy-operator".into(),
+        "legacy-admin".into(),
+    )
+    .unwrap()
+}
+
+pub(super) fn open_hosted(enrollment: &Path, identity: &Identity, legacy: &HttpRuntime) -> Hosted {
+    let mut hosted = Hosted::load(enrollment, identity, legacy).unwrap();
+    hosted.placement_enabled = true;
+    hosted.datacenter = false;
+    hosted
+}
+
+pub(super) async fn reconcile(hosted: &Hosted, epoch: u64) {
+    assert!(hosted.begin(epoch));
+    assert_eq!(
+        hosted
+            .types
+            .probe_features(&hosted.runtime, RPC_TIMEOUT)
+            .await,
+        Some(true)
+    );
+    hosted.data_ready.store(true, Ordering::Release);
+}
+
+pub(super) async fn execute(hosted: &Hosted, legacy: &HttpRuntime, wire: &Value) -> HostedOutcome {
+    let request = serde_json::from_value::<HostedRequest>(wire.clone()).unwrap();
+    hosted
+        .execute(
+            &request,
+            unix_ms(),
+            Instant::now(),
+            || false,
+            legacy,
+            |_| Ok(()),
+        )
+        .await
+}
+
+pub(super) fn ready_placement(claims: &Value) -> Value {
+    json!({
+        "state":"ready",
+        "attempt":{
+            "account_id": claims["target"]["account_id"], "host_id": claims["target"]["host_id"],
+            "attempt_key":claims["order"]["operation_id"], "operation_id":claims["order"]["operation_id"],
+        },
+        "sandbox":{
+            "target":claims["target"],"profile_id":claims["order"]["profile_id"],
+            "profile_revision":claims["order"]["profile_revision"],"revision":5,"state":"running",
+            "metadata":{},"data_origin":"https://dest.example","observed_at":"2026-12-28T15:00:00Z",
+            "lease":{"ready_at":"2026-12-28T14:00:00Z","expires_at":"2026-12-28T16:00:00Z",
+                "maximum_expires_at":"2026-12-28T16:05:00Z"},
+        }
+    })
+}
+
+pub(super) fn fresh_claims(schema: &str, boot: &str) -> Value {
     let mut claims = fixture_entry("placement", schema);
     let now = unix_ms() / 1000;
     claims["iat"] = json!(now);
     claims["exp"] = json!(now + 120);
     claims["boot_id"] = json!(boot);
     claims
+}
+
+#[tokio::test]
+async fn place_forwards_the_signed_order_and_checks_the_live_generation() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let claims = fresh_claims("PlaceClaims", RELEASE_BOOT);
+    let wire = fixture.wire(Operation::Place, "current", &claims);
+    let pending = fixture_entry("placement", "PlaceResponse")["result"].clone();
+    let ready = ready_placement(&claims);
+    let status = json!({
+        "type":"hosted.request","op":"runtime.hosted.create_status","id":"place-status",
+        "session_epoch":1,"params":{"attempt":pending["attempt"]},
+    });
+    let wrong = {
+        let mut reply = ready["sandbox"].clone();
+        reply["target"]["generation"] = json!(1);
+        reply
+    };
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(
+        listener,
+        vec![
+            ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+            ("POST", PLACE, 200, pending.clone()),
+            ("POST", CREATE_STATUS, 200, ready.clone()),
+            ("POST", GET_SANDBOX, 200, ready["sandbox"].clone()),
+            ("POST", PLACE, 200, ready.clone()),
+            ("POST", GET_SANDBOX, 200, wrong),
+            ("POST", PLACE, 200, ready.clone()),
+            ("POST", GET_SANDBOX, 200, ready["sandbox"].clone()),
+        ],
+    ));
+    let hosted = fixture.open();
+    reconcile(&hosted, 1).await;
+    assert_eq!(execute(&hosted, &fixture.legacy, &wire).await, Ok(pending));
+    assert_eq!(
+        execute(&hosted, &fixture.legacy, &status).await,
+        Ok(ready.clone())
+    );
+    assert_eq!(
+        execute(&hosted, &fixture.legacy, &wire).await,
+        Err((ErrorCode::ResultUnavailable, true))
+    );
+    assert_eq!(execute(&hosted, &fixture.legacy, &wire).await, Ok(ready));
+    assert!(hosted.placement_ready());
+    fake.await.unwrap();
 }
 
 #[tokio::test]
@@ -284,6 +384,8 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
     let mut receipt = fixture_entry("placement", "SupersedeResponse")["result"].clone();
     receipt["target"] = claims["target"].clone();
     receipt["boot_id"] = json!(RESTART_BOOT);
+    let mut receipt_without_snapshot = receipt.clone();
+    receipt_without_snapshot["final_snapshot"] = json!({"state":"unknown","reason":"deadline"});
     let mut wrong_generation = receipt.clone();
     wrong_generation["target"]["generation"] = json!(2);
     let fake = tokio::spawn(types::tests::fake_runtime_requests(
@@ -305,7 +407,7 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
             ),
             ("GET", FEATURES, 200, release_features(RESTART_BOOT)),
             ("POST", SUPERSEDE, 200, wrong_generation),
-            ("POST", SUPERSEDE, 200, receipt.clone()),
+            ("POST", SUPERSEDE, 200, receipt_without_snapshot.clone()),
             ("POST", SUPERSEDE, 200, receipt.clone()),
         ],
     ));
@@ -335,8 +437,17 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
         .types
         .probe_features(&hosted.runtime, RPC_TIMEOUT)
         .await;
+    let mut stale_claims = claims.clone();
+    stale_claims["exp"] = json!(claims["exp"].as_u64().unwrap() + 1);
+    let resigned_old_boot = fixture.wire(Operation::Supersede, "current", &stale_claims);
+    assert_ne!(
+        resigned_old_boot["params"]["signed_order"],
+        old_wire["params"]["signed_order"]
+    );
     assert_eq!(
-        fixture.send(&hosted, Operation::Supersede, &old_wire).await,
+        fixture
+            .send(&hosted, Operation::Supersede, &resigned_old_boot)
+            .await,
         Err((ErrorCode::RuntimeConflict, true))
     );
     assert!(hosted.placement_ready());
@@ -355,7 +466,7 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
     assert!(!hosted.placement_ready());
     assert_eq!(
         fixture.send(&hosted, Operation::Supersede, &replay).await,
-        Ok(receipt.clone())
+        Ok(receipt_without_snapshot)
     );
     assert_eq!(
         fixture.send(&hosted, Operation::Supersede, &replay).await,

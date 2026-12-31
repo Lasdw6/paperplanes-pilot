@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 // Each enrolled sandbox can have a confirmation and a supersession pending.
 const ORDERS_PER_SANDBOX: usize = 2;
-const JOURNAL_BYTES_PER_ORDER: usize = 384;
+const JOURNAL_BYTES_PER_ORDER: usize = 448;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum Operation {
@@ -70,6 +70,10 @@ struct Pending {
     successor_host: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     envelope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
 }
 
 impl Pending {
@@ -145,6 +149,17 @@ impl Journal {
         }
         self.pending.insert(order.clone());
         Ok(true)
+    }
+
+    fn retire_stale(&mut self, incoming: &Pending, boot: Uuid, now: u64) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|pending| {
+            !pending.same_order(incoming)
+                || !(pending.envelope == incoming.envelope
+                    || pending.boot_id.is_some_and(|recorded| recorded != boot)
+                    || pending.expires_at.is_some_and(|expires| expires <= now))
+        });
+        self.pending.len() != before
     }
 
     fn acknowledge(&mut self, receipt: &Pending) {
@@ -255,19 +270,23 @@ impl Hosted {
         {
             return Err(denied);
         }
+        let order_boot = parse_uuid(&claims["boot_id"]).expect("validated boot");
+        let expires_at = claims["exp"].as_u64().expect("validated expiry");
         let pending = (operation != Operation::Place).then(|| Pending {
             sandbox: sandbox_id(target).expect("validated sandbox"),
             generation: target["generation"].as_u64().expect("validated generation"),
             successor_host: order["successor"]["host_id"].as_str().map(str::to_owned),
             envelope: hex::encode(Sha256::digest(raw)),
+            boot_id: Some(order_boot),
+            expires_at: Some(expires_at),
         });
         let now = unix_ms() / 1000;
         if claims["iat"].as_u64().unwrap() > now.saturating_add(30) {
             return Err(denied);
         }
-        let stale = if parse_uuid(&claims["boot_id"]) != Some(boot) {
+        let stale = if order_boot != boot {
             Some(ErrorCode::RuntimeConflict)
-        } else if claims["exp"].as_u64().unwrap() <= now {
+        } else if expires_at <= now {
             Some(ErrorCode::DeadlineExceeded)
         } else {
             None
@@ -275,8 +294,8 @@ impl Hosted {
         if let Some(code) = stale {
             if let Some(order) = &pending {
                 let mut journal = self.placement_journal()?;
-                if journal.pending.remove(order) {
-                    // Retire the stale envelope while preserving the earlier dispatch's
+                if journal.retire_stale(order, boot, now) {
+                    // Retire blocked envelopes while preserving the earlier dispatch's
                     // uncertainty. A fresh order can recover its durable runtime receipt.
                     journal.save(&self.placement_journal_path(), true)?;
                     return Err((code, true));
@@ -303,7 +322,11 @@ impl Hosted {
             let mut journal = self.placement_journal()?;
             let was_pending = journal.pending.iter().any(|entry| entry.same_order(order));
             if journal.record(order)? {
+                #[cfg(all(test, unix))]
+                crash_tests::checkpoint(crash_tests::Boundary::BeforeJournal);
                 journal.save(&journal_path, was_pending)?;
+                #[cfg(all(test, unix))]
+                crash_tests::checkpoint(crash_tests::Boundary::AfterJournal);
             }
             Some((journal, was_pending))
         } else {
@@ -385,6 +408,8 @@ impl Hosted {
                 return Err((ErrorCode::ResultUnavailable, true));
             }
             if let (Some(order), Some((journal, _))) = (&pending, &mut journal) {
+                #[cfg(all(test, unix))]
+                crash_tests::checkpoint(crash_tests::Boundary::BeforeAcknowledgement);
                 journal.acknowledge(order);
                 journal.save(&journal_path, true)?;
             }
@@ -517,6 +542,10 @@ fn placement_order_valid(operation: Operation, target: &Value, order: &Value) ->
     }
 }
 
+#[cfg(all(test, unix))]
+#[path = "placement_crash_tests.rs"]
+mod crash_tests;
+
 #[cfg(test)]
 #[path = "placement_relay_tests.rs"]
 pub(super) mod relay_tests;
@@ -554,6 +583,39 @@ mod tests {
     }
 
     #[test]
+    fn only_an_exact_or_independently_stale_pending_envelope_is_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("placements");
+        let current_boot = Uuid::from_u128(1);
+        let order = Pending {
+            sandbox: Uuid::from_u128(2),
+            generation: 1,
+            successor_host: None,
+            envelope: "first-envelope".into(),
+            boot_id: Some(current_boot),
+            expires_at: Some(20),
+        };
+        let incoming = Pending {
+            envelope: "different-expired-envelope".into(),
+            expires_at: Some(9),
+            ..order.clone()
+        };
+        let mut journal = Journal::read(&path, "account", "host", 1).unwrap();
+        journal.record(&order).unwrap();
+        assert!(!journal.retire_stale(&incoming, current_boot, 10));
+        assert!(journal.retire_stale(&incoming, current_boot, 20));
+
+        let legacy_order = Pending {
+            boot_id: None,
+            expires_at: None,
+            ..order
+        };
+        journal.record(&legacy_order).unwrap();
+        assert!(!journal.retire_stale(&incoming, Uuid::from_u128(3), 30));
+        assert!(journal.retire_stale(&legacy_order, Uuid::from_u128(3), 30));
+    }
+
+    #[test]
     fn pending_orders_survive_a_reload_until_a_matching_receipt_is_saved() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("placements");
@@ -563,6 +625,8 @@ mod tests {
             generation: 1,
             successor_host: None,
             envelope: "signed-confirm".into(),
+            boot_id: None,
+            expires_at: None,
         };
         let supersede = Pending {
             successor_host: Some("next".into()),
