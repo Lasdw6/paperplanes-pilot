@@ -83,6 +83,10 @@ assert hello["runtime_contract_revision"] == pin["revision"]
 assert set(ack["capabilities"]) <= set(hello["capabilities"])
 assert ack["create_credit"] <= hello["create_credit"]
 assert ack["usage_event_credit"] <= hello["usage_event_credit"]
+type_caps = ["hosted.types.v1", "hosted.types.sleep.v1"]
+protocol.validate({**hello, "capabilities": [*hello["capabilities"], *type_caps]})
+protocol.validate({**ack, "capabilities": [*ack["capabilities"], *type_caps]})
+assert not protocol.is_valid({**ack, "capabilities": [*ack["capabilities"], type_caps[1]]})
 snapshot, delta = messages["inventory_snapshot"], messages["inventory_delta"]
 assert snapshot["sequence"] == delta["base_sequence"] == messages["ready"]["inventory_sequence"]
 protocol.validate({**snapshot, "operation": {
