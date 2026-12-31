@@ -1611,6 +1611,7 @@ class GateTests(unittest.TestCase):
             gate.environment, gate.state_version = Mock(return_value={}), Mock(return_value=(lineage, 3 if lineage else 0))
             gate.interrupted_launch = Mock(return_value=("launch", {}, "approval"))
             gate.recovery_receipt = Mock(return_value={"instance_id": "i-0123456789abcdef0", "interrupted_launch": {
+                "approval": "e" * 64,
                 "instance_id": "i-0123456789abcdef0", "orphan": orphan, "drain_required": False, "attachments": {}}})
             gate.terraform = Mock(return_value="{}")
             gate.runtime = Mock(return_value=encoded({

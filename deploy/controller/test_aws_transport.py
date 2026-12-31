@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import hashlib
 from copy import deepcopy
 from http.client import HTTPConnection
@@ -397,10 +398,19 @@ class GuardedTransportTests(unittest.TestCase):
         self.assertEqual(send("DeleteVpc", 170), (200, False))
 
     def test_a_blocked_removal_names_what_is_in_the_network(self):
-        def answer(gateways="", interfaces="", status=200):
-            self.transport.query = Mock(side_effect=lambda _service, action, _version, **_filter: (status, ElementTree.fromstring(
-                f'<r xmlns="http://x/"><natGatewaySet>{gateways}</natGatewaySet></r>' if action == "DescribeNatGateways" else
-                f'<r xmlns="http://x/"><networkInterfaceSet>{interfaces}</networkInterfaceSet></r>')))
+        def answer(gateways="", interfaces="", status=200, balancer=400):
+            def query(_service, action, _version, **parameters):
+                if action == "DescribeLoadBalancers":
+                    return balancer, None
+                if action == "DescribeNatGateways":
+                    if status is None:
+                        raise GuardDenied("aws_unavailable", "throttled")
+                    return status, ElementTree.fromstring(f'<r xmlns="http://x/"><natGatewaySet>{gateways}</natGatewaySet></r>')
+                more = "" if "NextToken" in parameters or "<!--page-->" not in interfaces else "<nextToken>2</nextToken>"
+                rows = interfaces.split("<!--page-->")["NextToken" in parameters]
+                return 200, ElementTree.fromstring(f'<r xmlns="http://x/"><networkInterfaceSet>{rows}</networkInterfaceSet>{more}</r>')
+
+            self.transport.query = Mock(side_effect=query)
             (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
             found = self.transport.report_blockers("DetachInternetGateway", {"VpcId": "vpc-1"})
             return found and read(self.private / "aws-guard-denial.json")["message"]
@@ -410,15 +420,22 @@ class GuardedTransportTests(unittest.TestCase):
         self.assertEqual(answer(gateway.format("pending"), interface.format("")), "Still in AWS: NAT gateway nat-0123456789abcdef0. Delete it.")
         self.assertEqual(answer(gateway.format("deleted"), interface.format("mine")),
                          "Still in AWS: network interface eni-0123456789abcdef0. Delete it.")
-        self.assertFalse(answer(gateway.format("deleted"), interface.format("ELB app/fleet/1")))
+        balancer = interface.format("ELB app/fleet/0123456789abcdef")
+        self.assertFalse(answer(gateway.format("deleted"), balancer))
+        self.assertEqual(answer("", balancer, balancer=200), "Still in AWS: load balancer fleet. Delete it.")
         self.assertFalse(answer(gateway.format("pending"), status=503))
+        for status in (503, None):
+            self.assertIn("eni-0123456789abcdef0", answer("", interface.format("mine"), status=status))
+        self.assertIn("eni-0123456789abcdef0", answer("", balancer + "<!--page-->" + interface.format("on the second page")))
 
     def test_an_approved_removal_deletes_only_what_its_list_names(self):
         self.transport.phase = "teardown"
         actions = {"DeleteNatGateway": "NatGatewayId", "DeleteRouteTable": "RouteTableId", "DeleteSecurityGroup": "GroupId",
                    "DeleteSubnet": "SubnetId", "DetachInternetGateway": "InternetGatewayId", "DeleteInternetGateway": "InternetGatewayId",
                    "DeleteVpc": "VpcId", "ReleaseAddress": "AllocationId", "TerminateInstances": "InstanceId.1",
-                   "DeleteVpcEndpoints": "VpcEndpointId.1", "DeleteLaunchTemplate": "LaunchTemplateId", "DeleteKeyPair": "KeyName"}
+                   "DeleteVpcEndpoints": "VpcEndpointId.1", "DeleteLaunchTemplate": "LaunchTemplateId", "DeleteKeyPair": "KeyName",
+                   "DisassociateRouteTable": "AssociationId", "RevokeSecurityGroupIngress": "GroupId", "RevokeSecurityGroupEgress": "GroupId"}
+        self.transport.ec2_inventory = Mock(return_value=ElementTree.fromstring("<item><keyPairId>listed-2</keyPairId></item>"))
         self.transport.config["aws_transport"]["teardown"] = ["ec2:" + action for action in actions]
         for action, field in actions.items():
             with self.subTest(action):
@@ -427,6 +444,18 @@ class GuardedTransportTests(unittest.TestCase):
                 for parameters in ({field: "other-1"}, {}, {field: "listed-1", field.replace(".1", ".2") + ("" if "." in field else ".2"): "other-1"}):
                     with self.assertRaisesRegex(GuardDenied, "does not list"):
                         self.transport.authorize("ec2", action, parameters, {}, b"")
+
+    def test_a_key_pair_that_was_replaced_under_the_approved_name_is_kept(self):
+        self.transport.phase = "teardown"
+        self.transport.config["aws_transport"]["teardown"] = ["ec2:DeleteKeyPair", "ec2:DescribeKeyPairs"]
+        self.transport.approved_deletes = ["demo-operator", "key-0123456789abcdef0"]
+        tags = "".join(f"<item><key>{key}</key><value>{value}</value></item>" for key, value in self.transport.guard.limits["required_tags"].items())
+        for live, allowed in (("key-0123456789abcdef0", True), ("key-1123456789abcdef0", False)):
+            self.upstream.reset_mock()
+            self.upstream.return_value = (200, {}, f'<r><keySet><item><keyPairId>{live}</keyPairId><keyName>demo-operator</keyName>'
+                                                   f'<tagSet>{tags}</tagSet></item></keySet></r>'.encode())
+            with self.subTest(live), (nullcontext() if allowed else self.assertRaisesRegex(GuardDenied, "demo-operator was replaced")):
+                self.transport.authorize("ec2", "DeleteKeyPair", {"KeyName": "demo-operator"}, {}, b"")
 
     def test_the_expected_address_refusal_is_not_shown_as_a_permission_problem(self):
         for action, shown in (("DisassociateAddress", False), ("DeleteSnapshot", True)):

@@ -298,6 +298,8 @@ APPROVED_DELETES = {
     "DeleteSubnet": "SubnetId", "DetachInternetGateway": "InternetGatewayId", "DeleteInternetGateway": "InternetGatewayId",
     "DeleteVpc": "VpcId", "ReleaseAddress": "AllocationId", "TerminateInstances": "InstanceId.1",
     "DeleteVpcEndpoints": "VpcEndpointId.1", "DeleteLaunchTemplate": "LaunchTemplateId", "DeleteKeyPair": "KeyName",
+    "DisassociateRouteTable": "AssociationId",
+    "RevokeSecurityGroupIngress": "GroupId", "RevokeSecurityGroupEgress": "GroupId",
 }
 
 
@@ -540,7 +542,14 @@ class GuardedTransport:
         elif (service == "ec2" and self.approved_deletes is not None and operation in APPROVED_DELETES
               and (parameters.get(APPROVED_DELETES[operation]) not in self.approved_deletes
                    or any(key.endswith(".2") for key in parameters))):
-            raise GuardDenied("resource", "The approved removal does not list this resource.")
+            identifier = parameters.get(APPROVED_DELETES[operation], "")
+            raise GuardDenied("resource", "The approved removal does not list this resource" + (
+                f": {identifier}." if re.fullmatch(r"[\w-]{1,80}", identifier) else "."))
+        elif service == "ec2" and self.approved_deletes is not None and operation == "DeleteKeyPair":
+            # EC2 deletes a key pair by name, and somebody can create another one under the approved name.
+            name = parameters["KeyName"]
+            if self.ec2_inventory("DescribeKeyPairs", "KeyName.1", name, "keySet/item").findtext("keyPairId") not in self.approved_deletes:
+                raise GuardDenied("resource", f"The key pair {name[:80]} was replaced after the launch. Delete it in AWS, then try again.")
         elif service == "ec2" and operation == "CreateVpcEndpoint":
             if (not self.config.get("sandbox_backup") or parameters.get("VpcEndpointType") != "Gateway"
                     or parameters.get("ServiceName") != f"com.amazonaws.{self.deployment['region']}.s3"):
@@ -996,23 +1005,41 @@ class GuardedTransport:
             self.ssm_commands[command_id] = parameters["InstanceIds"][0]
         return response
 
+    def try_query(self, *args, **parameters):
+        try:
+            return self.query(*args, **parameters)
+        except (GuardDenied, OSError, HTTPException):
+            return None, None
+
     def report_blockers(self, operation, parameters):
         """Name what keeps a subnet or gateway in use. AWS removes the interfaces of a deleted load balancer by itself."""
         from fleet_gate import still_in_aws
 
         scope = ("subnet-id", parameters.get("SubnetId")) if operation == "DeleteSubnet" else ("vpc-id", parameters.get("VpcId"))
+        found = []
         for action, rows, field in (("DescribeNatGateways", "natGatewaySet", "natGatewayId"),
                                     ("DescribeNetworkInterfaces", "networkInterfaceSet", "networkInterfaceId")):
-            status, document = self.query("ec2", action, "2016-11-15", **{"Filter.1.Name": scope[0], "Filter.1.Value.1": scope[1]})
-            if status != 200:
-                return False
-            found = [row.findtext("{*}" + field) for row in document.findall(f"{{*}}{rows}/{{*}}item")
-                     if row.findtext("{*}state") != "deleted" and not (row.findtext("{*}description") or "").startswith("ELB ")]
-            if found:
-                write(self.guard.private / "aws-guard-denial.json",
-                      {"code": "remaining", "message": still_in_aws(found), "operation_id": self.guard.caller})  # Shown while Terraform stops.
-                return True
-        return False
+            page = {}
+            while not found and page is not None:
+                status, document = self.try_query("ec2", action, "2016-11-15",
+                                                  **{"Filter.1.Name": scope[0], "Filter.1.Value.1": scope[1]}, **page)
+                if status != 200:
+                    break  # The other read can still name what is there.
+                for row in document.findall(f"{{*}}{rows}/{{*}}item"):
+                    name = row.findtext("{*}" + field)
+                    if balancer := re.fullmatch(r"ELB ((?:app|net|gwy)/[\w-]+/[a-f0-9]+)", row.findtext("{*}description") or ""):
+                        name = f"arn:aws:elasticloadbalancing:{self.region}:{self.deployment['account_id']}:loadbalancer/{balancer[1]}"
+                        if self.try_query("elasticloadbalancing", "DescribeLoadBalancers", "2015-12-01",
+                                          **{"LoadBalancerArns.member.1": name})[0] != 200:
+                            continue
+                    if row.findtext("{*}state") != "deleted":
+                        found.append(name)
+                token = document.findtext("{*}nextToken")
+                page = {"NextToken": token} if token else None
+        if found:
+            write(self.guard.private / "aws-guard-denial.json",
+                  {"code": "remaining", "message": still_in_aws(found), "operation_id": self.guard.caller})  # Shown while Terraform stops.
+        return bool(found)
 
     def deny(self, service, operation, error, resources=()):
         # Refused by design: the gate releases the address itself once the NAT gateway is gone.

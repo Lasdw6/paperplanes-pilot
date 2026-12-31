@@ -1,4 +1,5 @@
 """Recover a dispatched launch without trusting partial Terraform state."""
+from datetime import datetime
 import json
 from pathlib import Path
 import re
@@ -9,7 +10,7 @@ from uuid import UUID
 from xml.etree import ElementTree
 
 from aws_guard import GuardDenied
-from fleet_gate import digest, read, write
+from fleet_gate import digest, encoded, labelled, listed, read, write
 
 
 LIVE = "pending,running,stopping,stopped,shutting-down"
@@ -24,6 +25,8 @@ IDS = {
 # only now and then, so a launch that stopped can have any of these without a saved record.
 NETWORK = {
     "aws_nat_gateway": ("delete-nat-gateway", "--nat-gateway-id"),
+    "aws_eip": ("release-address", "--allocation-id"),
+    "aws_route_table_association": ("disassociate-route-table", "--association-id"),
     "aws_route_table": ("delete-route-table", "--route-table-id"),
     "aws_security_group": ("delete-security-group", "--group-id"),
     "aws_subnet": ("delete-subnet", "--subnet-id"),
@@ -90,7 +93,6 @@ def scope_gone(scope, gate_lock):
 
 def clear_lock(gate, env, operations=None):
     """Clear only the exact recorded lock after proving its writer is gone."""
-    from datetime import datetime
     from email.utils import parsedate_to_datetime
 
     state = gate.config["deployment"]["state"]
@@ -220,36 +222,115 @@ def required_tags(gate):
     return gate.config["aws_guard"]["required_tags"] | ({"PaperplanesTestExpiresAt": expires} if expires else {})
 
 
-def owned_network(gate, env, kind, vpc, identifier=None):
-    """Resources in this installation's recorded network that carry all of its tags, by ID."""
+def launch_limits(manifest):
+    """What the approved launch could create: how many of each kind, and when."""
+    planned = [re.search(r"(?:^|\.)(aws_\w+)\.\w+(?:\[[^\]]*\])?$", change["address"]) for change in manifest.get("changes", [])
+               if change["action"] == "create"]
+    kinds = [match[1] for match in planned if match]
+    expires = manifest.get("expires_at_ms", 0) / 1000  # A plan is valid for 15 minutes, and Terraform runs for 45 at most.
+    return {"planned": {kind: kinds.count(kind) for kind in NETWORK}, "from": expires - 900, "to": expires + 2700}
+
+
+def network_rows(gate, env, kind, name, values):
     from cleanup_inventory import EC2_INVENTORY, inventory_rows
 
-    command, collection, key, by_id = EC2_INVENTORY[kind]
-    flag = "--filter" if kind == "aws_nat_gateway" else "--filters"
-    by_network = "attachment.vpc-id" if kind == "aws_internet_gateway" else "vpc-id"
-    query = f"Name={by_id},Values={identifier}" if identifier else f"Name={by_network},Values={vpc}"
-    result = gate.aws(env, "ec2", command, flag, query, "--output", "json", timeout=30, check=True)
-    account, owned = gate.config["deployment"]["account_id"], {}
-    for row in inventory_rows(json.loads(result.stdout), collection):
-        tags = {tag["Key"]: tag["Value"] for tag in row.get("Tags", [])}
-        networks = [row["VpcId"]] if "VpcId" in row else [attachment["VpcId"] for attachment in row["Attachments"]]
-        if (row.get("State") != "deleted" and row.get("OwnerId", account) == account and set(networks) <= {vpc}
-                and all(tags.get(name) == value for name, value in required_tags(gate).items())):
-            owned[row[key]] = row
-    return owned
+    command, collection, key, _ = EC2_INVENTORY[kind]
+    result = gate.aws(env, "ec2", command, "--filter" if kind == "aws_nat_gateway" else "--filters",
+                      f"Name={name},Values={','.join(sorted(values))}", "--output", "json", timeout=30, check=True)
+    return {row[key]: row for row in inventory_rows(json.loads(result.stdout), collection) if row.get("State") != "deleted"}
 
 
-def unsaved_network(gate, env, ids):
-    """What the launch created in the network that Terraform recorded, but never saved itself."""
-    vpcs = ids.get("aws_vpc", [])
-    if len(vpcs) != 1:
+def scan(gate, env, vpc, *more):
+    kinds = ("aws_nat_gateway", "aws_route_table", "aws_security_group", "aws_subnet", "aws_internet_gateway", *more)
+    return {kind: network_rows(gate, env, kind, "attachment.vpc-id" if kind == "aws_internet_gateway" else "vpc-id", [vpc]) for kind in kinds}
+
+
+def network_facts(gate, env, vpc):
+    """Changes when anything in the network does that could have blocked a deletion."""
+    return digest(encoded(scan(gate, env, vpc, "aws_network_interface")))
+
+
+def owned(gate, row, vpc):
+    """The row carries all tags of this installation and is not in another network or account."""
+    account = gate.config["deployment"]["account_id"]
+    tags = {tag["Key"]: tag["Value"] for tag in row.get("Tags", [])}
+    networks = [row["VpcId"]] if "VpcId" in row else [attachment["VpcId"] for attachment in row.get("Attachments", [])]
+    return (row.get("OwnerId", account) == account and set(networks) <= {vpc}
+            and all(tags.get(name) == value for name, value in required_tags(gate).items()))
+
+
+def associations(table):
+    return {row["RouteTableAssociationId"]: row for row in table.get("Associations", [])
+            if row.get("AssociationState", {}).get("State") not in {"disassociating", "disassociated"}}
+
+
+def owned_item(gate, env, item):
+    """The current row of an approved item, or None once it is gone or no longer matches."""
+    from cleanup_inventory import EC2_INVENTORY
+
+    kind, identifier = item["kind"], item["id"]
+    if kind == "aws_route_table_association":
+        tables = network_rows(gate, env, "aws_route_table", "association.route-table-association-id", [identifier])
+        rows = {name: row for table in tables.values() if owned(gate, table, item["vpc"]) for name, row in associations(table).items()}
+        row = rows.get(identifier)
+        return row if row and row.get("SubnetId") == item["subnet"] else None
+    row = network_rows(gate, env, kind, EC2_INVENTORY[kind][3], [identifier]).get(identifier)
+    return row if row and owned(gate, row, item["vpc"]) else None
+
+
+def unsaved_network(gate, env, ids, limits, record):
+    """What the launch created in the network that Terraform recorded, but never saved itself.
+
+    Raises when AWS shows more than this launch can have created: then nothing tells which one is ours."""
+    if len(ids.get("aws_vpc", [])) != 1:
         return []  # Tags alone never prove that something may be deleted.
-    return [{"kind": kind, "id": identifier, "vpc": vpcs[0]} for kind in NETWORK
-            for identifier in sorted(owned_network(gate, env, kind, vpcs[0]).keys() - set(ids.get(kind, [])))]
+    vpc, = ids["aws_vpc"]
+    saved = {kind: set(ids.get(kind, [])) for kind in NETWORK}
+    known = {kind: {item["id"] for item in record["network"] if item["kind"] == kind} for kind in NETWORK}
+    live = scan(gate, env, vpc)
+    found = {kind: {name: row for name, row in rows.items() if owned(gate, row, vpc)} for kind, rows in live.items()}
+    strange = []
+    # These two are not found through the network: an address never is, and a gateway only until this removal detached it.
+    addresses = {row["AllocationId"] for name, gateway in found["aws_nat_gateway"].items() if name not in saved["aws_nat_gateway"]
+                 for row in gateway.get("NatGatewayAddresses", []) if row.get("AllocationId")}
+    for kind, name, more in (("aws_eip", "allocation-id", addresses), ("aws_internet_gateway", "internet-gateway-id", set())):
+        wanted = (known[kind] | more) - found.get(kind, {}).keys() - saved[kind]
+        rows = network_rows(gate, env, kind, name, wanted) if wanted else {}
+        found.setdefault(kind, {}).update((name, row) for name, row in rows.items() if owned(gate, row, vpc))
+        strange += rows.keys() - found[kind].keys()
+    subnets = saved["aws_subnet"] | found["aws_subnet"].keys()
+    found["aws_route_table_association"] = {}
+    for table in found["aws_route_table"].values():
+        for name, row in associations(table).items():
+            if row.get("SubnetId") in subnets:
+                found["aws_route_table_association"][name] = row
+            elif name not in saved["aws_route_table_association"]:
+                strange.append(f"{name} ({table['RouteTableId']} " + (
+                    "is the main route table)" if row.get("Main") else f"with {row.get('SubnetId') or row.get('GatewayId')})"))
+    groups = saved["aws_security_group"] | found["aws_security_group"].keys()
+    for name, row in live["aws_security_group"].items():
+        used = {pair.get("GroupId") for rule in (*row.get("IpPermissions", []), *row.get("IpPermissionsEgress", []))
+                for pair in rule.get("UserIdGroupPairs", [])} & groups
+        if used and name not in groups:
+            strange.append(f"{name} (its rules use {', '.join(sorted(used))})")
+    items = []
+    for kind in NETWORK:
+        new = sorted(found[kind].keys() - saved[kind])
+        ours = saved[kind] | known[kind] | set(new) | set(record["ids"].get(kind, []))
+        if new and (len(ours) > limits["planned"].get(kind, 0) or kind == "aws_nat_gateway" and any(
+                not limits["from"] <= datetime.fromisoformat(found[kind][name].get("CreateTime", "1970-01-01T00:00:00Z")).timestamp() <= limits["to"]
+                for name in new)):
+            strange += new
+        items += [{"kind": kind, "id": name, "vpc": vpc} | (
+            {"subnet": found[kind][name]["SubnetId"]} if kind == "aws_route_table_association" else {}) for name in new]
+    if strange:
+        raise GuardDenied("recovery_identity", f"Still in AWS: {listed(map(labelled, sorted(set(strange))), 8)}. Paperplanes can't confirm that "
+                          "this launch created them, so it did not delete them. Delete them in AWS if you don't need them, then try again.")
+    return items
 
 
 def network_targets(recovery):
-    return [{"address": f"recovery.{item['kind']}.host", "id": item["id"]} for item in recovery.get("network", [])]
+    return [{"address": f"recovery.{item['kind']}.{item.get('subnet', 'host')}", "id": item["id"]} for item in recovery.get("network", [])]
 
 
 def discover(gate, env, approval, plan):
