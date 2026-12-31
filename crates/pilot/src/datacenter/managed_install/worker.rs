@@ -600,7 +600,6 @@ async fn advance(check: bool) -> io::Result<bool> {
             }
             let pending = install::load_pending()?.ok_or_else(invalid)?;
             let result = executor::step(&operation, &pending).await;
-            flush(result.is_ok()).await?;
             if let Err(failure) = &result {
                 executor::log(failure, &json!(operation.step));
             }
@@ -609,6 +608,7 @@ async fn advance(check: bool) -> io::Result<bool> {
                 Ok((_, step)) => *step != Step::CheckingHttps || operation.step != *step,
                 Err(_) => false,
             };
+            flush(next).await?;
             update(|saved| {
                 saved.footprint_sha256 = executor::footprint(saved)
                     .ok()
@@ -758,7 +758,7 @@ async fn watch(operation: &Operation) -> io::Result<()> {
         executor::log(failure, &json!("certificate"));
     }
     let cutover = ready && !operation.cutover_done && opened.is_ok() && {
-        let done = executor::finish_cutover().await;
+        let done = executor::finish_cutover(operation).await;
         if let Err(failure) = &done {
             executor::log(failure, &json!("cutover"));
         }

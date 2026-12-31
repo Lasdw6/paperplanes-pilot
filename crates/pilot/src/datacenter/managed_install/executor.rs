@@ -845,13 +845,16 @@ async fn install_runtime(
     put(&inputs.join("hosted-trust.json"), &trust).map_err(fail(bad))?;
     let plan_sha256 = operation.plan_sha256.as_deref().unwrap_or_default();
     let probe_token = field(&prep.value, "probe_token")?;
-    let stage = json!({
+    let mut stage = json!({
         "filesystem_uuid": plan["disk"]["filesystem_uuid"],
         "hosted_trust_sha256": plan["hosted_trust_sha256"],
         "console_origin": pending.console.origin().ascii_serialization(),
         "probe_token": probe_token,
         "probe_digest": probe_digest(probe_token, plan_sha256),
     });
+    if operation.wire() == Wire::V2 {
+        stage["managed_address"] = true.into();
+    }
     let stage_file = inputs.join("stage.json");
     put(&stage_file, stage.to_string().as_bytes()).map_err(fail(bad))?;
     let reserve = field(plan, "runtime_reserve_bytes")?
@@ -1042,9 +1045,12 @@ fn never_mounted(state: &[u8]) -> bool {
 
 async fn configure_https(operation: &Operation, plan: &Value) -> Result<(), Failure> {
     let hostname = field(&plan["data"], "hostname")?;
-    prepare::verify_certificate(hostname)
-        .await
-        .map_err(refused("tls_invalid"))?;
+    match operation.wire() {
+        Wire::V1 => prepare::verify_certificate(hostname)
+            .await
+            .map_err(refused("tls_invalid"))?,
+        Wire::V2 => certificate::check_started(operation).await.map(drop)?,
+    }
     host(&["start"]).await.map_err(fail("https_unreachable"))?;
     let prep = Preparation::from_response(operation.wire(), &operation.prep)
         .map_err(refused("local_recovery_required"))?;
@@ -1052,26 +1058,28 @@ async fn configure_https(operation: &Operation, plan: &Value) -> Result<(), Fail
     let expected = probe_digest(token, operation.plan_sha256.as_deref().unwrap_or_default());
     let resolve = format!("{hostname}:443:127.0.0.1");
     let url = format!("https://{hostname}/.well-known/paperplanes-install/{token}");
-    let body = output(
-        "/usr/bin/curl",
-        &[
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--noproxy",
-            "*",
-            "--max-time",
-            "20",
-            "--retry",
-            "5",
-            "--retry-connrefused",
-            "--resolve",
-            &resolve,
-            &url,
-        ],
-    )
-    .await
-    .map_err(fail("https_unreachable"))?;
+    let mut args = vec![
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--noproxy",
+        "*",
+        "--max-time",
+        "20",
+        "--retry",
+        "5",
+        "--retry-connrefused",
+        "--resolve",
+        &resolve,
+    ];
+    let roots = certificate::roots();
+    if operation.wire() == Wire::V2 {
+        args.extend(["--cacert", roots.to_str().unwrap_or_default()]);
+    }
+    args.push(&url);
+    let body = output("/usr/bin/curl", &args)
+        .await
+        .map_err(fail("https_unreachable"))?;
     if body != expected.as_bytes() {
         return Err(denied("https_unreachable", "unexpected probe answer"));
     }
@@ -1265,8 +1273,8 @@ async fn canary_checks(
     }
     let internet = operation.internet_profile == Some(true);
     let origin = pending.console.origin().ascii_serialization();
-    let fetch = async |url: &str| {
-        let argv = [
+    let fetch = async |target: &[&str]| {
+        let mut argv = vec![
             "curl",
             "-ksS",
             "-o",
@@ -1275,29 +1283,49 @@ async fn canary_checks(
             "10",
             "--noproxy",
             "*",
-            url,
         ];
+        argv.extend(target);
         Ok::<_, io::Error>(api.exec(id, &argv).await?["exit_code"] == 0)
     };
     // The proxy on this server answers on 443, so a blocked call proves the guard.
     let local = route_scope()
         .await
-        .map(|scope| format!("https://{}/", scope.address));
+        .map(|scope| own_https(operation, &scope.address))
+        .transpose()?;
     if let Some(local) = &local
-        && fetch(local).await?
+        && fetch(&local.iter().map(String::as_str).collect::<Vec<_>>()).await?
     {
         if internet {
             return Ok(false);
         }
         return Err(io::Error::other("the guest reached this server"));
     }
-    let reached = fetch(&origin).await?;
+    let reached = fetch(&[&origin]).await?;
     if reached && !internet {
         return Err(io::Error::other(
             "the guest reached the internet while it is off",
         ));
     }
     Ok(!internet || (reached && local.is_some()))
+}
+
+/// What a sandbox asks curl for to reach the proxy of this server.
+fn own_https(operation: &Operation, address: &str) -> io::Result<Vec<String>> {
+    if operation.wire() == Wire::V1 {
+        return Ok(vec![format!("https://{address}/")]);
+    }
+    // This proxy refuses everyone who does not know its name, so a call without the name
+    // would fail even with an open guard.
+    let name = operation
+        .plan
+        .as_ref()
+        .and_then(|plan| plan["data"]["hostname"].as_str())
+        .ok_or_else(invalid)?;
+    Ok(vec![
+        "--resolve".into(),
+        format!("{name}:443:{address}"),
+        format!("https://{name}/"),
+    ])
 }
 
 async fn enroll(operation: &Operation, plan: &Value, pending: &Pending) -> Result<(), Failure> {
@@ -1462,10 +1490,13 @@ pub(super) fn close_admission() {
 }
 
 /// Work that follows activation and does not have to finish before the first create.
-pub(super) async fn finish_cutover() -> Result<(), Failure> {
-    host(&["retire-probe"])
-        .await
-        .map_err(fail("activation_pending"))?;
+pub(super) async fn finish_cutover(operation: &Operation) -> Result<(), Failure> {
+    match operation.wire() {
+        Wire::V1 => host(&["retire-probe"])
+            .await
+            .map_err(fail("activation_pending"))?,
+        Wire::V2 => certificate::retire_probe(operation).await?,
+    }
     run(
         "/usr/bin/systemctl",
         &["disable", "--now", "pilot-assess.service"],

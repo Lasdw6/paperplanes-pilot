@@ -53,6 +53,8 @@ const ISSUE_RETRY_MS: u64 = 15 * 60 * 1000;
 const RATE_LIMIT_RETRY_MS: u64 = 60 * 60 * 1000;
 pub(super) const LONGEST_WAIT_MS: u64 = RATE_LIMIT_RETRY_MS;
 const NEARLY_EXPIRED_MS: u64 = 4 * 60 * 1000;
+/// How long the proxy may take to answer after a restart.
+const START: Duration = Duration::from_secs(30);
 const RECHECK_MS: u64 = 5_000;
 
 /// The proxy starts before the sandbox disk and the runtime, so it depends on neither.
@@ -476,15 +478,24 @@ fn probe_route(operation: &Operation, hostname: &str) -> Result<Value, Failure> 
     }))
 }
 
+/// The roots of the approved CA, for this proxy and for checks of it.
+pub(super) fn roots() -> std::path::PathBuf {
+    staged("ca-roots.pem")
+}
+
+/// Stop answering the probe. Connections stay open.
+pub(super) async fn retire_probe(operation: &Operation) -> Result<(), Failure> {
+    let config = config(operation, false)?.to_string();
+    executor::put(&staged("caddy.json"), config.as_bytes()).map_err(fail("activation_pending"))?;
+    systemctl(&["reload", UNIT]).await
+}
+
 /// Put the proxy in place. Every part can run again after a power cut.
 async fn install(operation: &Operation) -> Result<(), Failure> {
     let failed = "local_recovery_required";
     unpack(operation).await?;
-    executor::put(
-        &staged("ca-roots.pem"),
-        managed(operation)?.ca_root_pem.as_bytes(),
-    )
-    .map_err(fail(failed))?;
+    let ca = managed(operation)?.ca_root_pem.as_bytes();
+    executor::put(&roots(), ca).map_err(fail(failed))?;
     let config = config(operation, true)?.to_string();
     executor::put(&staged("caddy.json"), config.as_bytes()).map_err(fail(failed))?;
     install::put_file(Path::new(UNIT_FILE), UNIT_BODY.as_bytes(), 0, 0o644)
@@ -632,6 +643,17 @@ pub(super) async fn check(operation: &Operation) -> Result<Found, Failure> {
         return Err(denied("tls_invalid", "expired or not from the approved CA"));
     }
     Ok(found)
+}
+
+/// The same check for a setup step. After a restart it can run before the proxy is up.
+pub(super) async fn check_started(operation: &Operation) -> Result<Found, Failure> {
+    let started = Instant::now();
+    loop {
+        match check(operation).await {
+            Err(_) if started.elapsed() < START => tokio::time::sleep(Duration::from_secs(1)).await,
+            found => return found,
+        }
+    }
 }
 
 /// Check the certificate and save what the Console may show about it.
