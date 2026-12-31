@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.1.0-alpha.15
+
+- Install and remove Pilot on a data center server.
+- Remove guided AWS servers with the reviewed name and a passkey approval.
+  Recover network resources left by an interrupted launch.
+- Keep the manager available when AWS refuses to delete a stack with a server.
+  Show when the manager is retrying the removal inventory check.
+- Prepare the Elastic Load Balancing service-linked role before the first
+  approved public server launch.
+
+
 ## v0.1.0-alpha.14
 
 - Choose the AWS server size after opening the manager stack. Review the
