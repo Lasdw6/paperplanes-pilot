@@ -32,10 +32,7 @@ from xml.etree import ElementTree
 from fleet_diagnostics import Handler, candidate_for, checks, elastic_ip_inventory, network_checks, network_quota, network_request, state_backend, supported
 from aws_guard import GuardDenied
 from aws_transport import request_deadline
-from cleanup_inventory import (
-    CONTROLLER_STACK_TAG, RemainingResources, assert_inventory_empty, inspect_backend,
-    inventory_reads as schedule_inventory_reads, live_inventory,
-)
+from cleanup_inventory import CONTROLLER_STACK_TAG, RemainingResources, assert_inventory_empty, inspect_backend, live_inventory
 from delete_provisioner import (
     JOURNAL_SCHEMA_VERSION, cleanup, console_teardown, console_teardown_status, inventory_reads, journal_digest,
     main as delete_provisioner,
@@ -2203,6 +2200,129 @@ class ProvisionerTests(unittest.TestCase):
             cleanup("fixture", fixture.arn, output, "https://console.example", "fixture", abandoned_fleet=abandoned,
                     unrelated_vpcs=frozenset(unrelated))
 
+    def verify_manager_inventory(self, fixture):
+        gate = Gate.__new__(Gate)
+        gate.config = {"stack_arn": fixture.arn, "deployment": {
+            "account_id": fixture.account, "region": fixture.region, "name": fixture.name,
+            "vpc_cidr": fixture.cidr, "state": {"bucket": fixture.bucket, "key": fixture.state_key},
+            "endpoint": {"mode": "public", "hostname": fixture.hostname, "public_zone_id": "ZFIXTURE"},
+        }}
+
+        def cli(*argv, **_options):
+            return encoded(fixture("fixture", fixture.region, *argv[7:]))
+
+        with patch("fleet_gate.run", side_effect=cli):
+            return gate.verify_teardown_inventory({"AWS_PROFILE": "teardown"}, {"instance_id": None})
+
+    def test_manager_and_cleanup_keep_baseline_discovery_order(self):
+        # Recorded from #81's manager with a live controller interface.
+        expected = [
+            ("get-resources", ""),
+            ("describe-instances", "tag:Name"),
+            ("describe-vpcs", "tag:Name"),
+            ("describe-subnets", "tag:Name"),
+            ("describe-security-groups", "tag:Name"),
+            ("get-role", ""),
+            ("get-instance-profile", ""),
+            ("list-certificates", ""),
+            ("list-resource-record-sets", ""),
+            ("describe-vpcs", "cidr"),
+            ("describe-subnets", "vpc-id"),
+            ("describe-instances", "vpc-id"),
+            ("describe-network-interfaces", "vpc-id"),
+            ("describe-instances", "subnet-id"),
+            ("describe-network-interfaces", "subnet-id"),
+            ("describe-subnets", "subnet-id"),
+            ("describe-volumes", "attachment.instance-id"),
+            ("describe-addresses", "network-interface-id"),
+            ("describe-nat-gateways", "vpc-id"),
+            ("describe-volumes", "tag:PaperplanesControllerStack"),
+            ("describe-volumes", "tag:PaperplanesDeployment"),
+            ("describe-network-interfaces", "tag:PaperplanesControllerStack"),
+            ("describe-network-interfaces", "tag:PaperplanesDeployment"),
+        ]
+        for manager in (True, False):
+            with self.subTest(manager=manager), tempfile.TemporaryDirectory() as scratch:
+                fixture = CleanupAws()
+                fixture.network["describe-network-interfaces", f"Name=vpc-id,Values={fixture.management_vpc}"] = [{
+                    "NetworkInterfaceId": "eni-0123456789abcdef0",
+                    "Attachment": {"InstanceId": fixture.controller, "DeleteOnTermination": True},
+                }]
+                fixture.after["delete-stack"] = fixture.network.clear
+                first_pass = []
+
+                def record(*args, **kwargs):
+                    start = len(fixture.events)
+                    result = live_inventory(*args, **kwargs)
+                    if not first_pass:
+                        for _, operation, *arguments in fixture.events[start:]:
+                            scope = next((arg.partition(",Values=")[0].removeprefix("Name=")
+                                          for arg in arguments if arg.startswith("Name=")), "")
+                            first_pass.append((operation, scope))
+                    return result
+
+                with patch("cleanup_inventory.live_inventory", side_effect=record):
+                    if manager:
+                        self.verify_manager_inventory(fixture)
+                    else:
+                        self.run_cleanup(fixture, Path(scratch) / "audit.json", abandoned=False)
+                self.assertEqual(first_pass, expected)
+
+    def test_discovery_reports_resources_that_become_visible_between_reads(self):
+        interface = "eni-0123456789abcdef0"
+        late_subnet = "subnet-0123456789abcdef4"
+        subnet_ids = f"{CleanupAws.management_subnet},{late_subnet}"
+        vpc_scope = f"Name=vpc-id,Values={CleanupAws.management_vpc}"
+        vpc_interfaces = ("describe-network-interfaces", vpc_scope)
+        subnet_interfaces = ("describe-network-interfaces", f"Name=subnet-id,Values={subnet_ids}")
+        host_volumes = ("describe-volumes", f"Name=attachment.instance-id,Values={CleanupAws.controller}")
+        cases = [
+            ("untagged interface", vpc_interfaces, subnet_interfaces,
+             "NetworkInterfaceId", "eni-0123456789abcdef1"),
+            ("untracked subnet", subnet_interfaces, ("describe-subnets", f"Name=subnet-id,Values={subnet_ids}"),
+             "SubnetId", late_subnet),
+            ("Elastic IP on the controller interface", host_volumes,
+             ("describe-addresses", f"Name=network-interface-id,Values={interface}"),
+             "AllocationId", "eipalloc-0123456789abcdef0"),
+            ("pending NAT gateway", host_volumes, ("describe-nat-gateways", vpc_scope),
+             "NatGatewayId", "nat-0123456789abcdef0"),
+            ("Name-only VPC", ("get-resources", ""), ("describe-vpcs", f"Name=tag:Name,Values={CleanupAws.name}"),
+             "VpcId", CleanupAws.vpc),
+        ]
+        for name, expose_after, probe, id_field, identifier in cases:
+            for manager in (True, False):
+                with self.subTest(resource=name, manager=manager), tempfile.TemporaryDirectory() as scratch:
+                    early_probe = Event()
+                    late_resource = {id_field: identifier}
+                    if id_field == "NatGatewayId":
+                        late_resource["State"] = "pending"
+
+                    class ChangesDuringInventory(CleanupAws):
+                        def __call__(self, profile, region, service, action, *args, cancel=None):
+                            scope = args[-1] if args and args[-1].startswith("Name=") else ""
+                            result = super().__call__(profile, region, service, action, *args, cancel=cancel)
+                            if (action, scope) == probe:
+                                early_probe.set()
+                            elif (action, scope) == expose_after:
+                                # Give an incorrectly prefetched scan time to complete before the resource appears.
+                                early_probe.wait(0.1)
+                                self.network[probe] = [late_resource]
+                            return result
+
+                    fixture = ChangesDuringInventory()
+                    fixture.network["describe-subnets", vpc_scope] = [{"SubnetId": late_subnet}]
+                    fixture.network[vpc_interfaces] = [{
+                        "NetworkInterfaceId": interface,
+                        "Attachment": {"InstanceId": fixture.controller, "DeleteOnTermination": True},
+                    }]
+                    with self.assertRaisesRegex(RemainingResources, identifier):
+                        if manager:
+                            self.verify_manager_inventory(fixture)
+                        else:
+                            self.run_cleanup(fixture, Path(scratch) / "audit.json", abandoned=False)
+                    self.assertTrue(early_probe.is_set())
+                    self.assertNotIn("stop-instances", fixture.actions())
+
     def test_cleanup_progress_uses_stderr_and_preserves_the_stdout_prompt(self):
         fixture = CleanupAws()
         with (tempfile.TemporaryDirectory() as scratch, patch("delete_provisioner.aws", side_effect=fixture),
@@ -2264,110 +2384,50 @@ class ProvisionerTests(unittest.TestCase):
             self.assertEqual(len(new), len(set(new)))
             if dns in old:
                 self.assertEqual(old.count(dns), 3)
-                self.assertEqual(new.count(dns), 1)
+                self.assertEqual(new, list(dict.fromkeys(old)))
 
-    def test_parallel_inventory_checks_both_instance_scopes_before_looking_for_untagged_interfaces(self):
+    def test_inventory_reports_incomplete_discovery_before_prompting(self):
         fixture = CleanupAws()
-        interface = "eni-0123456789abcdef0"
-        scopes = {f"Name=vpc-id,Values={fixture.management_vpc}",
-                  f"Name=subnet-id,Values={fixture.management_subnet}"}
-        created = Event()
-        early_scans = Event()
-        observed = []
-
-        def aws(service, action, *args, cancel=None):
-            scope = args[-1] if args else None
-            if action == "describe-instances" and scope in scopes:
-                response = fixture("test", fixture.region, service, action, *args)
-                if scope.startswith("Name=subnet-id"):
-                    # Simulate an untagged ENI appearing before the last instance read has returned.
-                    early_scans.wait(0.4)
-                    created.set()
-                observed.append(("instances finished", scope))
-                return response
-            if action == "describe-network-interfaces" and scope in scopes:
-                observed.append(("interfaces started", scope))
-                if created.is_set():
-                    return {"NetworkInterfaces": [{"NetworkInterfaceId": interface}]}
-                if sum(step == "interfaces started" for step, _ in observed) == 2:
-                    early_scans.set()
-            return fixture("test", fixture.region, service, action, *args)
-
-        with schedule_inventory_reads(aws, max_workers=3, share=False) as (read, defer):
-            with self.assertRaises(RemainingResources) as failure:
-                assert_inventory_empty(read, fixture.name, fixture.hostname, fixture.cidr, fixture.resources,
-                                       set(), None, stack_arn=fixture.arn, before_stack_removal=True, defer=defer)
-        self.assertEqual(failure.exception.remaining, [interface])
-        self.assertEqual({step for label, step in observed[:2] if label == "instances finished"}, scopes)
-        self.assertEqual({step for label, step in observed[2:] if label == "interfaces started"}, scopes)
-
-    def test_parallel_inventory_failure_waits_for_slow_read_and_keeps_deterministic_evidence(self):
-        errors = []
-        for slow_action in ("get-resources", "list-certificates"):
-            fixture = CleanupAws()
-            fixture.unreadable.update({"get-resources", "list-certificates"})
-            started = Event()
-            released = Event()
-            finished = Event()
-
-            def aws(*args, **kwargs):
-                action = args[3]
-                if action == slow_action:
-                    started.set()
-                    self.assertTrue(released.wait(3))
-                    finished.set()
-                elif action in fixture.unreadable:
-                    self.assertTrue(started.wait(3))
-                    released.set()
-                return fixture(*args, **kwargs)
-
-            with (tempfile.TemporaryDirectory() as scratch, patch("delete_provisioner.aws", side_effect=aws),
-                  patch("builtins.input") as prompt, self.assertRaises(ValueError) as error):
-                output = Path(scratch) / "audit.json"
-                cleanup("fixture", fixture.arn, output)
-            errors.append(str(error.exception))
-            self.assertTrue(finished.is_set())
-            prompt.assert_not_called()
-            self.assertNotIn("stop-instances", fixture.actions())
-            self.assertFalse(output.exists())
-        self.assertEqual(errors[0], errors[1])
-        self.assertEqual(errors[0], "Cannot certify zero remaining resources without complete AWS evidence. "
+        fixture.unreadable.update({"get-resources", "list-certificates"})
+        with (tempfile.TemporaryDirectory() as scratch, patch("delete_provisioner.aws", side_effect=fixture),
+              patch("builtins.input") as prompt, self.assertRaises(ValueError) as error):
+            output = Path(scratch) / "audit.json"
+            cleanup("fixture", fixture.arn, output)
+        prompt.assert_not_called()
+        self.assertNotIn("stop-instances", fixture.actions())
+        self.assertFalse(output.exists())
+        self.assertEqual(str(error.exception), "Cannot certify zero remaining resources without complete AWS evidence. "
                          "Inventory checks unavailable: ACM hostname, deployment tags\n"
                          "Required live AWS reads did not complete: acm:list-certificates, resourcegroupstaggingapi:get-resources")
 
     def test_unused_network_read_cannot_satisfy_required_inventory(self):
         fixture = CleanupAws()
+        fixture.unreadable.add("describe-instances")
         interfaces_read = Event()
 
         def aws(*args, **kwargs):
-            if args[3] == "describe-network-interfaces":
-                if args[-1].startswith("Name=vpc-id,"):
-                    self.assertTrue(interfaces_read.wait(3))
-                    raise fixture.missing("AccessDenied", "DescribeNetworkInterfaces")
+            action = args[3]
+            if action == "describe-network-interfaces":
                 if args[-1].startswith("Name=tag:"):
                     raise fixture.missing("AccessDenied", "DescribeNetworkInterfaces")
+                interfaces_read.set()
             return fixture(*args, **kwargs)
 
         with patch("delete_provisioner.aws", side_effect=aws), inventory_reads("fixture", fixture.region) as (call, defer):
-            def schedule(operation, *args):
-                if args[1:4] != ("describe-network-interfaces", "NetworkInterfaces", "subnet-id"):
-                    return defer(operation, *args)
+            # Wait for the prefetched interfaces response before returning the
+            # failed instances response to the network check.
+            def read(service, action, *args):
+                if action == "describe-instances" and args[-1].startswith("Name=vpc-id,"):
+                    self.assertTrue(interfaces_read.wait(3))
+                return call(service, action, *args)
 
-                def finish_subnet_scan():
-                    result = operation(*args)
-                    interfaces_read.set()
-                    return result
-
-                return defer(finish_subnet_scan)
-
-            # Fail the VPC interface scan once its successful sibling has
-            # finished. The subnet response is never consumed by the check.
             with self.assertRaises(ValueError) as error:
-                assert_inventory_empty(call, fixture.name, fixture.hostname, fixture.cidr,
+                assert_inventory_empty(read, fixture.name, fixture.hostname, fixture.cidr,
                                        {key: list(row) for key, row in fixture.resources.items()},
-                                       set(), None, stack_arn=fixture.arn, before_stack_removal=True, defer=schedule)
+                                       set(), None, stack_arn=fixture.arn, before_stack_removal=True, defer=defer)
         self.assertTrue(interfaces_read.is_set())
-        self.assertIn("Required live AWS reads did not complete: ec2:describe-network-interfaces", str(error.exception))
+        self.assertIn("Required live AWS reads did not complete: ec2:describe-instances, ec2:describe-network-interfaces",
+                      str(error.exception))
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX subprocess signals")
     def test_inventory_aws_cli_controls_throttle_retries(self):

@@ -1,6 +1,5 @@
 """Read live AWS inventory for guided fleet cleanup."""
-from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from functools import partial
 from hashlib import sha256
 from ipaddress import IPv4Network
@@ -9,7 +8,6 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-from threading import Event, Lock
 
 
 INVENTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
@@ -21,38 +19,6 @@ RETAINED_STACK_RESOURCES = {
     "ControllerAuditLog": "AWS::Logs::LogGroup", "ControllerAuditStream": "AWS::Logs::LogStream",
     "SandboxBackupBucket": "AWS::S3::Bucket", "SandboxBackupBucketPolicy": "AWS::S3::BucketPolicy",
 }
-
-
-@contextmanager
-def inventory_reads(call, *, max_workers=8, share=True):
-    """Schedule independent inventory reads and join their workers before leaving the pass."""
-    cancel = Event()
-    lock = Lock()
-    results = {}
-    pool = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="cleanup-inventory")
-
-    def read(*command):
-        if cancel.is_set():
-            raise InterruptedError("AWS inventory read interrupted.")
-        if not share:
-            return call(*command, cancel=cancel)
-        with lock:
-            result = results.get(command)
-            first = result is None
-            if first:
-                result = results[command] = Future()
-        if first:
-            try:
-                result.set_result(call(*command, cancel=cancel))
-            except BaseException as error:
-                result.set_exception(error)
-        return result.result()
-
-    try:
-        yield read, lambda operation, *args: pool.submit(operation, *args).result
-    finally:
-        cancel.set()
-        pool.shutdown(wait=True, cancel_futures=True)
 
 
 # EC2 filters by ID return an empty list once the resource is absent. Some
@@ -319,18 +285,19 @@ def network_inventory(defer, vpcs, subnets, controller):
     if vpcs:
         subnets = subnets | {row["SubnetId"] for row in
                              defer(ec2_rows, "describe-subnets", "Subnets", "vpc-id", vpcs)()}
-    scopes = [(key, values) for key, values in (("vpc-id", vpcs), ("subnet-id", subnets)) if values]
-    instance_scans = [defer(ec2_rows, "describe-instances", "Reservations", key, values) for key, values in scopes]
-    for pending in instance_scans:
-        hosts.update((row["InstanceId"], row) for reservation in pending() for row in reservation["Instances"]
-                     if row["State"]["Name"] != "terminated")
-    # An instance scan can miss a new host whose untagged interface is visible
-    # by the time that scan finishes. Start both interface scans after all host reads.
-    interface_scans = [defer(ec2_rows, "describe-network-interfaces", "NetworkInterfaces", key, values)
-                       for key, values in scopes]
+    scans = []
+    for key, values in (("vpc-id", vpcs), ("subnet-id", subnets)):
+        if values:
+            scans.append((
+                defer(ec2_rows, "describe-instances", "Reservations", key, values),
+                defer(ec2_rows, "describe-network-interfaces", "NetworkInterfaces", key, values),
+            ))
     subnet_rows = defer(ec2_rows, "describe-subnets", "Subnets", "subnet-id", subnets) if subnets else None
-    for pending in interface_scans:
-        interfaces.update((row["NetworkInterfaceId"], row) for row in pending())
+    gateways = defer(ec2_rows, "describe-nat-gateways", "NatGateways", "vpc-id", vpcs, "--filter") if vpcs else None
+    for hosts_read, interfaces_read in scans:
+        hosts.update((row["InstanceId"], row) for reservation in hosts_read() for row in reservation["Instances"]
+                     if row["State"]["Name"] != "terminated")
+        interfaces.update((row["NetworkInterfaceId"], row) for row in interfaces_read())
     remaining.update(("aws_instance", identifier) for identifier in hosts)
     controller_host = hosts.get(controller, {})
     advertised_interfaces = {row["NetworkInterfaceId"] for row in controller_host.get("NetworkInterfaces", [])}
@@ -346,7 +313,6 @@ def network_inventory(defer, vpcs, subnets, controller):
             remaining.add(("aws_network_interface", identifier))
     volumes = defer(ec2_rows, "describe-volumes", "Volumes", "attachment.instance-id", hosts) if hosts else None
     addresses = defer(ec2_rows, "describe-addresses", "Addresses", "network-interface-id", interfaces) if interfaces else None
-    gateways = defer(ec2_rows, "describe-nat-gateways", "NatGateways", "vpc-id", vpcs, "--filter") if vpcs else None
     if volumes:
         controller_volumes = {device["Ebs"]["VolumeId"] for device in controller_host.get("BlockDeviceMappings", [])
                               if device.get("Ebs", {}).get("DeleteOnTermination") is True}
@@ -441,11 +407,6 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
         result = call("resourcegroupstaggingapi", "get-resources", "--tag-filters", f"Key=PaperplanesDeployment,Values={name}")
         return [row["ResourceARN"] for row in inventory_rows(result, "ResourceTagMappingList")]
 
-    # Discover by tag, name and CIDR first (ACM lists before looking up details).
-    # Then scan each network: VPC subnets, instances, interfaces and subnet
-    # confirmation, then host volumes, interface addresses and VPC NAT gateways.
-    # Regional attachment-tag scans follow those network checks. Exact IDs are
-    # checked last, once the tag candidates and expected attachments are known.
     tagging = defer(tagged, name)
     instance_names = defer(ec2_named_instances, name)
     names = [(operation, field, defer(ec2_rows, operation, collection, "tag:Name", {name}))
@@ -456,6 +417,13 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
     certificates = defer(acm_certificates_for_hostname, hostname) if hostname else None
     dns = [(zone, defer(byo_records, byo_dns["hostname"], zone)) for zone in byo_dns["zones"]] if byo_dns else []
     runtime = defer(runtime_vpcs, cidr) if cidr else None
+    tagged_scans = []
+    for kind in ("aws_ebs_volume", "aws_network_interface"):
+        operation, collection, id_key, _ = EC2_INVENTORY[kind]
+        for tag, value in ((CONTROLLER_STACK_TAG, stack_arn), ("PaperplanesDeployment", name)):
+            tagged_scans.append((kind, id_key, f"{operation} by {tag}",
+                                 defer(ec2_rows, operation, collection, f"tag:{tag}", {value})))
+
     tagged_arns = inspect("deployment tags", tagging)
     remaining.update(inspect("EC2 instance names", instance_names))
     for operation, field, pending in names:
@@ -511,12 +479,6 @@ def live_inventory(call, name, hostname, cidr, tracked, identities, byo_dns, *, 
                 tagged_identities.add((EC2_TAGGED_IDENTITIES[kind], identifier))
                 continue
         remaining.add(f"{arn} (still carries the installation tag)")
-    tagged_scans = []
-    for kind in ("aws_ebs_volume", "aws_network_interface"):
-        operation, collection, id_key, _ = EC2_INVENTORY[kind]
-        for tag, value in ((CONTROLLER_STACK_TAG, stack_arn), ("PaperplanesDeployment", name)):
-            tagged_scans.append((kind, id_key, f"{operation} by {tag}",
-                                 defer(ec2_rows, operation, collection, f"tag:{tag}", {value})))
     for kind, id_key, label, pending in tagged_scans:
         try:
             remaining.update(row[id_key] for row in pending() if (kind, row[id_key]) not in permitted

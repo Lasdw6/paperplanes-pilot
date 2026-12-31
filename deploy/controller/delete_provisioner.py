@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Remove a v2 connection after its independently approved fleet teardown."""
 import argparse
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from functools import partial
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
@@ -16,7 +16,7 @@ import signal
 import ssl
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Lock, Thread
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urlsplit
@@ -30,8 +30,7 @@ from bootstrap import NoRedirects
 from fleet_gate import digest, encoded, read, write
 from cleanup_inventory import (
     INVENTORY_ERRORS, RETAINED_STACK_RESOURCES, STACK_READY, RemainingResources, assert_inventory_empty,
-    backend_keys, backend_versions, inspect_backend, inventory_reads as schedule_inventory_reads, missing,
-    only_failed_stack_resource, resource_ids,
+    backend_keys, backend_versions, inspect_backend, missing, only_failed_stack_resource, resource_ids,
     stack_identity_candidates, stack_resources,
 )
 from managed_dns import assert_parent_delegation_removed
@@ -82,8 +81,34 @@ def aws(profile, region, *command, cancel=None):
     return json.loads(stdout or "null")
 
 
+@contextmanager
 def inventory_reads(profile, region):
-    return schedule_inventory_reads(partial(aws, profile, region))
+    """Run and share identical read-only CLI calls for one inventory pass."""
+    cancel = Event()
+    lock = Lock()
+    results = {}
+    pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="cleanup-inventory")
+
+    def read(*command):
+        if cancel.is_set():
+            raise InterruptedError("AWS inventory read interrupted.")
+        with lock:
+            result = results.get(command)
+            first = result is None
+            if first:
+                result = results[command] = Future()
+        if first:
+            try:
+                result.set_result(aws(profile, region, *command, cancel=cancel))
+            except BaseException as error:
+                result.set_exception(error)
+        return result.result()
+
+    try:
+        yield read, lambda operation, *args: pool.submit(operation, *args).result
+    finally:
+        cancel.set()
+        pool.shutdown(wait=True, cancel_futures=True)
 
 
 def progress(message):
@@ -416,10 +441,11 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     def check_inventory(recorded, reason=None, *, before_stack_removal=True):
         progress("Checking that no server resources remain.")
         try:
-            with read_session() as (read_only, defer):
+            # Keep the manager's discovery order.
+            with read_session() as (read_only, _):
                 return assert_inventory_empty(read_only, name, hostname, cidr, tracked, recorded | cached | prior_stack_ids,
                                               byo_dns, stack_arn=stack_arn, before_stack_removal=before_stack_removal and not bucket_retry,
-                                              incomplete=reason, defer=defer, unrelated_vpcs=unrelated_vpcs)
+                                              incomplete=reason, unrelated_vpcs=unrelated_vpcs)
         except RemainingResources as error:
             # S3 can't show whether every apply finished, so only the owner can rule out a network with the same range.
             networks = [item for item in error.unattributed if item.startswith("vpc-")]

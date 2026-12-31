@@ -5,7 +5,6 @@ import configparser
 from contextlib import nullcontext
 import errno
 import fcntl
-from functools import partial
 import hashlib
 import json
 import os
@@ -22,7 +21,7 @@ import time
 import uuid
 
 from cleanup_inventory import (
-    INVENTORY_ERRORS, STACK_READY, RemainingResources, assert_inventory_empty, backend_versions, inspect_backend, inventory_reads,
+    INVENTORY_ERRORS, STACK_READY, RemainingResources, assert_inventory_empty, backend_versions, inspect_backend,
     only_failed_stack_resource, resource_ids, stack_resources,
 )
 
@@ -1707,9 +1706,7 @@ class Gate:
         endpoint, state = deployment["endpoint"], deployment["state"]
         requests = InventoryRequests() if self.config.get("aws_transport") else None
         with self.guarded_env(env, inventory=requests) as scoped:
-            def call(*args, cancel=None):
-                if cancel is not None and cancel.is_set():
-                    raise InterruptedError("AWS inventory read interrupted.")
+            def call(*args):
                 command = self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", region,
                                               "--output", "json", *args)
                 deadline = time.monotonic() + 25
@@ -1790,15 +1787,14 @@ class Gate:
             # S3 version snapshots bracket both the version downloads and the live inventory.
             try:
                 versions = backend_versions(call, state["bucket"], account, prefix=prefix)
-                read_versions = partial(inventory_reads, call, max_workers=3)
-                inspect_backend(call, state["bucket"], account, name, versions, recorded, read_session=read_versions, early=bool(early),
+                inspect_backend(call, state["bucket"], account, name, versions, recorded, early=bool(early),
                                 reviewed_launch=recovery["reservation"] if recovery else None)
             except INVENTORY_ERRORS as error:
                 incomplete = str(error) if type(error) is ValueError else "AWS backend versions could not be verified."
-            with inventory_reads(call, max_workers=3, share=False) as (read_live, defer):
-                attachments = assert_inventory_empty(read_live, name, hostname, cidr, tracked, recorded, dns,
-                                                     stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete,
-                                                     same_range_blocks=False, defer=defer)
+            # Discover live resources in order. A later scan can see changes a previous scan missed.
+            attachments = assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,
+                                                 stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete,
+                                                 same_range_blocks=False)
             if backend_versions(call, state["bucket"], account, prefix=prefix) != versions:
                 raise ValueError("The S3 backend changed during live fleet inventory.")
             return attachments
