@@ -35,12 +35,14 @@ rustls.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 rpassword = "7"
-rustix = { version = "1", features = ["process", "fs"] }
+rustix = { version = "1", features = ["process", "fs", "net"] }
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 rcgen.workspace = true
+tokio-rustls.workspace = true
+x509-parser.workspace = true
 
 [dev-dependencies]
 ciborium.workspace = true

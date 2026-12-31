@@ -1,9 +1,10 @@
 """Runs the real install worker as root of a private filesystem, with stand-ins for system tools.
 
-Usage: datacenter_worker.py PILOT_BINARY REPOSITORY CASE
+Usage: datacenter_worker.py PILOT_BINARY REPOSITORY CASE [ACME_TOOLS]
 """
 
 import base64
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -11,9 +12,11 @@ import os
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -28,6 +31,7 @@ SYSTEMD = Path("/etc/systemd/system")
 POLICY = Path("/usr/sbin/policy-rc.d")
 SOCKET = "/run/pilot-datacenter-install.sock"
 FIXTURES = Path("/repo/contracts/datacenter-install-v1/fixtures")
+V2 = Path("/repo/contracts/datacenter-install-v2")
 # The real /usr is read-only here, with empty folders over the places the worker writes to.
 ENTER = """
 set -eu
@@ -39,6 +43,7 @@ for name in bin sbin lib lib64; do ln -s "usr/$name" "$name"; done
 mount --rbind /dev dev; mount -t proc proc proc; mount --bind "$3" repo
 echo root:x:0:0::/root:/bin/bash >etc/passwd; echo root:x:0: >etc/group
 mkdir -p usr/local/bin; cp "$2" usr/local/bin/pilot
+if [ -n "${5:-}" ]; then mkdir tools; mount --bind "$5" tools; fi
 if [ -e /usr/sbin/mkfs.xfs ]; then cp /usr/sbin/mkfs.xfs usr/sbin/; fi
 exec /usr/sbin/chroot . /usr/bin/python3 -B /repo/crates/pilot/tests/support/datacenter_worker.py --inside "$4"
 """
@@ -584,10 +589,403 @@ def openssl(*args, data=None):
     return subprocess.run(["openssl", *args], input=data, check=True, capture_output=True).stdout
 
 
+def public_key(pem):
+    return openssl("pkey", *([] if b"PRIVATE" in pem else ["-pubin"]), "-pubout", "-outform", "DER", data=pem)
+
+
 def b64(data):
     return base64.urlsafe_b64encode(data).decode().rstrip("=")
 
 
+def unb64(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def prepared_address():
+    """A saved preparation from the shared fixtures, with keys that belong to it."""
+    assessment()
+    Path("/usr/sbin/ip").symlink_to("/usr/bin/ip")
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    response = json.loads((V2 / "fixtures/prepare-result.json").read_text())
+    proof, account = (openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256") for _ in "12")
+    prep = json.loads(unb64(response["prep_bytes"]))
+    prep["tls_proof_spki_sha256"] = hashlib.sha256(public_key(proof)).hexdigest()
+    prep["acme_account_spki_sha256"] = hashlib.sha256(public_key(account)).hexdigest()
+    raw = json.dumps(prep, separators=(",", ":")).encode()
+    seed = bytes.fromhex(json.loads((V2 / "vectors.json").read_text())["authority_test_seed"])
+    authority = bytes.fromhex("302e020100300506032b657004220420") + seed
+    operation(
+        operation_id=prep["operation_id"], phase="prepared", step="prepare", plan=None, plan_sha256=None,
+        prep=response | {"prep_bytes": b64(raw)}, activation=None, cutover_done=False, local_removal=False,
+        keys={"management_pem": "key", "authority_der": b64(authority)},
+        managed={"keys": {"proof_pem": proof.decode(), "account_pem": account.decode()}, "nonces": [], "signed": []},
+    )
+    write("/tmp/authority.pem", openssl("pkey", "-inform", "DER", "-pubout", data=authority).decode())
+    return prep, hashlib.sha256(raw).hexdigest()
+
+
+def v2(request, request_id=None):
+    return {"verb": "v2", "request_id": request_id or str(uuid.uuid4()), "params": request}
+
+
+def proof_request(prep, **changes):
+    return {"verb": "endpoint-proof", "operation_id": prep["operation_id"], "revision": 1,
+            "nonce": os.urandom(32).hex(), "expires_at_ms": now() + 30_000} | changes
+
+
+def served(name, family=socket.AF_INET):
+    """The digest of the key that port 443 serves for a name."""
+    context = ssl.create_default_context()
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+    with socket.socket(family) as stream:
+        stream.settimeout(5)
+        stream.connect(("127.0.0.1" if family == socket.AF_INET else "::1", 443))
+        with context.wrap_socket(stream, server_hostname=name) as tls:
+            pem = ssl.DER_cert_to_PEM_cert(tls.getpeercert(True)).encode()
+    return hashlib.sha256(public_key(openssl("x509", "-pubkey", "-noout", data=pem))).hexdigest()
+
+
+def listening():
+    rows = [row.split() for name in ("tcp", "tcp6") for row in Path("/proc/net", name).read_text().splitlines()[1:]]
+    return sorted(int(row[1].rpartition(":")[2], 16) for row in rows if row[3] == "0A")
+
+
+def case_an_address_is_proven_on_port_443_only():
+    prep, digest = prepared_address()
+    name, key = prep["hostname"], prep["tls_proof_spki_sha256"]
+    request, request_id = proof_request(prep), str(uuid.uuid4())
+    with worker() as run:
+        assert run.ask({"verb": "status", "operation_id": prep["operation_id"]}) == {"Err": "not_found"}
+        assert run.ask(v2(request, "not-an-id")) == {"Err": "invalid_params"}
+        assert run.ask(v2(proof_request(prep, revision=2))) == {"Err": "not_found"}
+        assert listening() == [], listening()
+        answer = run.ask(v2(request, request_id))["Ok"]
+        body = json.loads(answer["body"])
+        assert answer["request_id"] == request_id and body == {
+            "account_id": prep["account_id"], "host_id": None, "pilot_id": prep["assessment_id"],
+            "operation_id": prep["operation_id"], "revision": 1, "plan_sha256": digest, "session_nonce": None,
+            "nonce": request["nonce"], "expires_at_ms": request["expires_at_ms"], "hostname": name,
+            "addresses": prep["addresses"], "served_spki_sha256": key, "cert_not_after_ms": None,
+            "acme_account_url": None, "phase": "prepared"}, answer
+        lines = ["paperplanes.host-authority.v1", "POST", "/authorize/datacenter-endpoint",
+                 hashlib.sha256(answer["body"].encode()).hexdigest(), request_id, str(answer["issued_at"])]
+        write("/tmp/message", "\n".join(lines))
+        Path("/tmp/signature").write_bytes(unb64(answer["signature"]))
+        openssl("pkeyutl", "-verify", "-pubin", "-inkey", "/tmp/authority.pem", "-rawin", "-in", "/tmp/message",
+                "-sigfile", "/tmp/signature")
+        assert listening() == [443, 443], listening()
+        assert served(name) == key and served(name, socket.AF_INET6) == key
+        for other in ("p-other.example.test", None):
+            try:
+                served(other)
+            except ssl.SSLError:
+                continue
+            raise AssertionError(f"served {other}")
+        assert run.ask(v2(request)) == {"Err": "approval_replayed"}
+        saved = journal()["managed"]
+        assert saved["signed"] == [hashlib.sha256(answer["body"].encode()).hexdigest()], saved
+    # The port closes with the worker, and a used nonce stays used.
+    with worker() as run:
+        assert run.ask(v2(request)) == {"Err": "approval_replayed"}
+        assert run.ask(v2(proof_request(prep, expires_at_ms=now() - 1))) == {"Err": "approval_expired"}
+        assert listening() == [], listening()
+        assert "Ok" in run.ask(v2(proof_request(prep))) and listening() == [443, 443]
+        cancelled = run.ask(v2({"verb": "cancel", "operation_id": prep["operation_id"]}))
+        assert cancelled["Ok"]["phase"] == "cancelled" and listening() == [], cancelled
+        assert run.ask(v2(proof_request(prep))) == {"Err": "forbidden"}
+    assert journal()["managed"]["keys"] is None and not calls(), CALLS.read_text()
+
+
+def case_a_nonce_stays_used_when_the_power_fails_during_its_proof():
+    prep, _ = prepared_address()
+    for _ in range(25):
+        request, before = proof_request(prep), journal()["managed"]["signed"]
+        with worker() as run:
+            def ask():
+                with contextlib.suppress(OSError, ValueError):
+                    run.ask(v2(request))
+            asking = threading.Thread(target=ask)
+            asking.start()
+            deadline = time.time() + 60
+            while request["nonce"] not in [nonce for nonce, _ in journal()["managed"]["nonces"]]:
+                assert time.time() < deadline, "the nonce was never saved"
+        asking.join()
+        early = journal()["managed"]["signed"] == before
+        with worker() as run:
+            assert run.ask(v2(request)) == {"Err": "approval_replayed"}
+        if early:
+            return
+    raise AssertionError("the nonce was never saved before the proof was made")
+
+
+def case_a_used_port_is_left_alone():
+    prep, _ = prepared_address()
+    with socket.socket() as other, worker() as run:
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        other.bind(("127.0.0.1", 443))
+        other.listen()
+        assert run.ask(v2(proof_request(prep))) == {"Err": "runtime_conflict"}
+        assert listening() == [443], listening()
+        assert journal()["phase"] == "prepared" and journal()["managed"]["signed"] == []
+
+
+def case_addresses_come_from_the_servers_own_interfaces():
+    prepared_address()
+
+    def ip(*args):
+        subprocess.run(["ip", *args], check=True)
+
+    with worker() as run:
+        nothing = {"address": None, "reason": "none"}
+        assert run.ask(v2({"verb": "address-candidates"})) == {"Ok": {"ipv4": nothing, "ipv6": nothing}}
+        ip("link", "add", "wan", "type", "veth", "peer", "name", "far")
+        ip("address", "add", "9.9.9.9/24", "dev", "wan")
+        ip("-6", "address", "add", "2620:fe::fe/64", "dev", "wan", "nodad")
+        for name in ("wan", "far"):
+            ip("link", "set", name, "up")
+        ip("route", "add", "default", "via", "9.9.9.1")
+        ip("-6", "route", "add", "default", "via", "2620:fe::1")
+        assert run.ask(v2({"verb": "address-candidates"})) == {"Ok": {
+            "ipv4": {"address": "9.9.9.9", "reason": "found"}, "ipv6": {"address": "2620:fe::fe", "reason": "found"}}}
+        assert listening() == [], listening()
+
+
+# Runs the proxy the way its unit does. A real systemd is only in the tests on a whole machine.
+PROXY = """#!/bin/bash
+echo "systemctl $*" >>/var/calls
+unit=paperplanes-datacenter-proxy.service
+if [[ "${!#}" == "$unit" && "$1" =~ ^(restart|stop)$ ]]; then
+    if [[ -e /run/caddy.pid ]]; then kill "$(cat /run/caddy.pid)"; rm /run/caddy.pid; sleep 0.3; fi
+fi
+if [[ "$1 ${!#}" == "restart $unit" ]]; then
+    export CREDENTIALS_DIRECTORY=/run/credentials/$unit HOME=/var/lib/paperplanes-caddy
+    mkdir -p "$CREDENTIALS_DIRECTORY" /run/paperplanes-datacenter-proxy "$HOME"
+    cp /var/lib/pilot-assess-install/{caddy.json,ca-roots.pem} "$CREDENTIALS_DIRECTORY/"
+    /usr/local/bin/paperplanes-caddy run --config "$CREDENTIALS_DIRECTORY/caddy.json" >/dev/null 2>/var/caddy.log </dev/null &
+    echo $! >/run/caddy.pid
+fi
+"""
+RESOLVE = """#!/bin/bash
+kind="${4#--type=}"
+[[ -s "/var/dns-$kind" ]] || exit 1
+while read -r data; do echo "$5 IN $kind $data -- link: eth0"; done <"/var/dns-$kind"
+"""
+CA = "https://ca.example.test:14000/dir"
+
+
+def fetch(url):
+    return subprocess.run(["curl", "-ksSf", url], check=True, capture_output=True, text=True).stdout
+
+
+def ready(check):
+    deadline = time.time() + 10
+    while not check():
+        assert time.time() < deadline, "a test program did not start"
+        time.sleep(0.05)
+
+
+def test_ca():
+    """Start a real ACME server that asks this private network for every name."""
+    write("/usr/lib/ssl/openssl.cnf", "[req]\ndistinguished_name = name\n[name]\n")
+    write("/etc/hosts", "127.0.0.1 localhost ca.example.test\n")
+    for address in ("9.9.9.9/32", "2620:fe::fe/128"):
+        subprocess.run(["ip", "address", "add", address, "dev", "lo"], check=True)
+    openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "2",
+            "-subj", "/CN=test", "-addext", "subjectAltName=DNS:ca.example.test", "-keyout", "/tmp/ca.key", "-out", "/tmp/ca.pem")
+    write("/tmp/pebble.json", json.dumps({"pebble": {
+        "listenAddress": "127.0.0.1:14000", "managementListenAddress": "127.0.0.1:15000",
+        "certificate": "/tmp/ca.pem", "privateKey": "/tmp/ca.key", "httpPort": 80, "tlsPort": 443}}))
+    quiet = {"stdout": open("/var/pebble.log", "w"), "stderr": subprocess.STDOUT}
+    subprocess.Popen(["/tools/pebble-challtestsrv", "-defaultIPv4", "", "-defaultIPv6", "", "-http01", "", "-https01", "",
+                      "-tlsalpn01", "", "-doh", "", "-dnsserver", "127.0.0.1:8053", "-management", "127.0.0.1:8055"], **quiet)
+    subprocess.Popen(["/tools/pebble", "-config", "/tmp/pebble.json", "-dnsserver", "127.0.0.1:8053"],
+                     env={"PEBBLE_VA_NOSLEEP": "1", "PEBBLE_WFE_NONCEREJECT": "20"}, **quiet)
+    ready(lambda: {8055, 14000, 15000} <= set(listening()))
+    return Path("/tmp/ca.pem").read_text() + fetch("https://127.0.0.1:15000/roots/0")
+
+
+def visible(kind, name, *values):
+    """Publish records both for the CA and for this server's own resolver."""
+    write(f"/var/dns-{kind}", "".join(f"{value}\n" for value in values))
+    if kind in ("A", "AAAA"):
+        body = json.dumps({"host": name, "addresses": values})
+        subprocess.run(["curl", "-sSf", "-d", body, f"http://127.0.0.1:8055/add-{kind.lower()}"], check=True)
+
+
+def accepted_address(step):
+    """A saved, accepted plan for the shared address and the test CA, right before a step."""
+    prep, _ = prepared_address()
+    stand_in("systemctl", PROXY)
+    stand_in("resolvectl", RESOLVE)
+    stand_in("journalctl", "#!/bin/bash\ncat /var/caddy.log\n")
+    saved = journal()
+    saved["managed"]["ca_root_pem"] = test_ca()
+    plan = json.loads((V2 / "fixtures/install-plan.json").read_text())
+    plan["issued_at_ms"] = now()
+    plan["data"].update(ca_directory=CA, acme_account_spki_sha256=prep["acme_account_spki_sha256"])
+    (STAGE / "artifacts").mkdir()
+    shutil.copy("/tools/caddy.tar.gz", STAGE / "artifacts/caddy.tar.gz")
+    trust = (V2 / "fixtures/hosted-trust.json").read_bytes()
+    changes = {"phase": "staging", "step": step, "plan": plan, "plan_sha256": "d" * 64,
+               "enrollment": {"hosted_trust_bytes": b64(trust)}, "format_handoff_recorded": False}
+    write(JOURNAL, json.dumps(saved | changes), 0o600)
+    return prep, plan
+
+
+def again(step):
+    """What resuming does: run a saved step now."""
+    saved = journal() | {"phase": "staging", "step": step, "error_code": None}
+    saved["managed"]["retry_at_ms"] = None
+    write(JOURNAL, json.dumps(saved), 0o600)
+
+
+def caa_records(url):
+    return (f'0 issue "letsencrypt.org; accounturi={url}; validationmethods=tls-alpn-01"', '0 issuewild ";"')
+
+
+def console_word(plan, verb, kind, signer, claims):
+    """What the Console signs about an address."""
+    scalar = hashlib.sha256(f"paperplanes fixture {signer}".encode()).digest()
+    # A P-256 private key without its public half, which openssl works out itself.
+    key = bytes.fromhex("3041020100301306072a8648ce3d020106082a8648ce3d030107042730250201010420") + scalar
+    write("/tmp/signer.pem", openssl("pkey", "-inform", "DER", data=key).decode())
+    seconds = int(time.time())
+    claims = {"account_id": plan["account_id"], "host_id": plan["host_id"], "managed_pilot_id": plan["managed_pilot_id"],
+              "operation_id": plan["operation_id"], "endpoint_revision": 1, "endpoint_sha256": "d" * 64,
+              "iat": seconds, "exp": seconds + 30} | claims
+    head = {"alg": "ES256", "kid": "fixture-endpoint-verifier", "typ": kind}
+    text = ".".join(b64(json.dumps(part).encode()) for part in (head, claims))
+    der = openssl("dgst", "-sha256", "-sign", "/tmp/signer.pem", data=text.encode())
+    size = der[3]
+    numbers = der[4:4 + size], der[6 + size:]
+    signature = b"".join(number[-32:].rjust(32, b"\0") for number in numbers)
+    return {"verb": verb, "operation_id": plan["operation_id"], "authorization": f"{text}.{b64(signature)}"}
+
+
+def confirmation(plan, proof, signer="endpoint verifier", **changes):
+    """The address works from outside."""
+    return console_word(plan, "endpoint-confirm", "pp-datacenter-endpoint+jwt", signer, {
+        "https_proof_sha256": hashlib.sha256(proof["body"].encode()).hexdigest(),
+        "proof_request_id": proof["request_id"]} | changes)
+
+
+def publication(plan, url, signer="endpoint verifier", kind="pp-datacenter-dns+jwt", **changes):
+    """Every name server returns exactly the approved records."""
+    return console_word(plan, "endpoint-published", kind, signer, {
+        "hostname": plan["data"]["hostname"], "addresses": plan["data"]["addresses"], "acme_account_url": url} | changes)
+
+
+def case_acme_a_certificate_and_a_confirmed_check_come_before_the_disk():
+    prep, plan = accepted_address("checking_address")
+    name, proof_key = prep["hostname"], prep["tls_proof_spki_sha256"]
+    status = v2({"verb": "status", "operation_id": plan["operation_id"]})
+    with worker() as run:
+        # The next step needs the internet, which is not here. The account is already saved.
+        saved = run.until(failed)
+        url = saved["managed"]["account_url"]
+        assert saved["step"] == "stage_artifacts" and url.startswith("https://ca.example.test:14000/"), saved
+        proof = run.ask(v2(proof_request(prep)))
+        body = json.loads(proof["Ok"]["body"])
+        assert (body["phase"], body["acme_account_url"], body["host_id"], body["plan_sha256"]) == (
+            "accepted", url, plan["host_id"], "d" * 64), proof
+    # A power cut before the account was saved finds the same account again.
+    saved = journal()
+    saved["managed"]["account_url"] = None
+    write(JOURNAL, json.dumps(saved), 0o600)
+    again("checking_address")
+    with worker() as run:
+        assert run.until(failed)["managed"]["account_url"] == url
+    # Its own resolver already shows the right records. Without the Console's word no order starts.
+    visible("CAA", name, *caa_records(url))
+    write("/var/dns-A", "9.9.9.9\n")
+    write("/var/dns-AAAA", "2620:fe::fe\n")
+    for step in ("publishing_dns", "issuing_certificate"):
+        again(step)
+        with worker() as run:
+            saved = run.until(failed)
+            assert (saved["step"], saved["error_code"], saved["phase"]) == (step, "dns_pending", "staging"), saved
+            assert run.ask(status)["Ok"]["retry_at_ms"] > now() and listening().count(443) == 0
+    again("publishing_dns")
+    for kind in ("A", "AAAA", "CAA"):
+        Path(f"/var/dns-{kind}").unlink()
+    with worker() as run:
+        for changes in ({"acme_account_url": url + "0"}, {"addresses": ["9.9.9.9"]}, {"host_id": "x"},
+                        {"hostname": "p-" + "f" * 32 + ".run.paperplanes.sh"}, {"endpoint_sha256": "e" * 64},
+                        {"endpoint_revision": 2}, {"signer": "hosted signer"}, {"kind": "pp-datacenter-endpoint+jwt"}):
+            assert run.ask(v2(publication(plan, url, **changes))) == {"Err": "approval_invalid"}, changes
+        assert run.ask(v2(publication(plan, url, iat=1, exp=31))) == {"Err": "approval_expired"}
+        assert not journal()["managed"]["published"]
+        assert "Ok" in run.ask(v2(publication(plan, url))) and journal()["managed"]["published"]
+        seq = journal()["seq"]
+        run.ask(v2(publication(plan, url)))
+        assert journal()["seq"] == seq or failed(journal()), journal()
+    # The word survives a power cut. The server still wants to see the records itself.
+    with worker() as run:
+        assert run.until(failed)["error_code"] == "dns_pending"
+        assert run.ask(status)["Ok"]["retry_at_ms"] > now() and journal()["phase"] == "staging"
+        visible("A", name, "9.9.9.9")
+        visible("CAA", name, *caa_records(url + "0"))
+        again("publishing_dns")
+        assert run.until(failed)["error_code"] == "dns_conflict"
+        # An address nobody approved also stops it.
+        visible("CAA", name, *caa_records(url))
+        visible("AAAA", name, "2620:fe::fe", "2620:fe::1")
+        again("publishing_dns")
+        assert run.until(failed)["error_code"] == "dns_conflict"
+        assert listening().count(443) == 0, listening()
+        visible("AAAA", name, "2620:fe::fe")
+        again("publishing_dns")
+        run.until(lambda saved: saved["managed"]["certificate"] or failed(saved))
+        shown = run.ask(status)["Ok"]
+        assert shown["step"] == "checking_https" and shown["certificate"]["trusted"], (shown, Path("/var/caddy.log").read_text())
+        assert "error_code" not in shown and "https_proof_sha256" not in shown, shown
+        assert served(name) == served(name, socket.AF_INET6) != proof_key
+        assert 80 not in listening(), listening()
+        first, second = (run.ask(v2(proof_request(prep)))["Ok"] for _ in "12")
+        body = json.loads(first["body"])
+        assert body["phase"] == "issued" and body["served_spki_sha256"] == served(name), body
+        assert body["cert_not_after_ms"] == shown["certificate"]["not_after_ms"], body
+        for changes, code in (({"endpoint_sha256": "e" * 64}, "approval_invalid"), ({"host_id": "x"}, "approval_invalid"),
+                              ({"https_proof_sha256": "e" * 64}, "approval_invalid"),
+                              ({"proof_request_id": second["request_id"]}, "approval_invalid"),
+                              ({"endpoint_revision": 2}, "approval_invalid"), ({"signer": "hosted signer"}, "approval_invalid"),
+                              ({"iat": 1, "exp": 31}, "approval_expired")):
+            assert run.ask(v2(confirmation(plan, first, **changes))) == {"Err": code}, changes
+        time.sleep(4)
+        assert journal()["step"] == "checking_https" and not failed(journal()), journal()
+        confirm = confirmation(plan, first)
+        answer = run.ask(v2(confirm))["Ok"]
+        digest = hashlib.sha256(first["body"].encode()).hexdigest()
+        assert answer["https_proof_sha256"] == digest, answer
+        assert run.ask(v2(confirm))["Ok"]["https_proof_sha256"] == digest
+        assert run.ask(v2(confirmation(plan, second))) == {"Err": "approval_replayed"}
+        # The saved report is not of this machine, so the disk step refuses. It is reached only now.
+        saved = run.until(failed)
+        assert saved["step"] == "check_disk" and not saved["format_handoff_recorded"], saved
+    log = Path("/var/caddy.log").read_text()
+    assert "BEGIN" not in log and "tls-alpn-01" in log and "http-01" not in log, log
+
+
+def case_acme_a_refused_order_waits_and_tries_again():
+    prep, plan = accepted_address("checking_address")
+    with worker() as run:
+        url = run.until(failed)["managed"]["account_url"]
+        # Setup is still downloading here. The Console does not have to wait for that.
+        assert "Ok" in run.ask(v2(publication(plan, url)))
+    # The records are right here, but the CA reaches another address.
+    visible("CAA", prep["hostname"], *caa_records(url))
+    visible("A", prep["hostname"], "192.0.2.1")
+    write("/var/dns-A", "9.9.9.9\n")
+    write("/var/dns-AAAA", "2620:fe::fe\n")
+    again("issuing_certificate")
+    with worker() as run:
+        saved = run.until(failed)
+        assert saved["step"] == "issuing_certificate" and saved["phase"] == "staging", saved
+        assert saved["error_code"] in ("address_unreachable", "address_wrong_host"), (saved, Path("/var/caddy.log").read_text())
+        assert saved["managed"]["retry_at_ms"] > now() + 10 * 60 * 1000, saved
+        # Nothing keeps asking the CA in the meantime.
+        assert listening().count(443) == 0, listening()
+        assert run.ask(v2(proof_request(prep))) == {"Err": "busy"}
 def signing_key(name):
     """A P-256 private key without its public half, which openssl works out itself."""
     scalar = hashlib.sha256(f"paperplanes fixture {name}".encode()).digest()

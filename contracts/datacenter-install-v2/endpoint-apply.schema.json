@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "operation_id": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "manifest": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 8192
+    },
+    "assertion": {
+      "type": "object",
+      "properties": {
+        "credential_id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 1366,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "authenticator_data": {
+          "type": "string",
+          "minLength": 50,
+          "maxLength": 1366,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "client_data_json": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 5462,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 171,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        }
+      },
+      "required": [
+        "credential_id",
+        "authenticator_data",
+        "client_data_json",
+        "signature"
+      ],
+      "additionalProperties": false
+    },
+    "hosted_trust_bytes": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 2,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "maxLength": 131072
+        },
+        {
+          "type": "null"
+        }
+      ]
+    }
+  },
+  "required": [
+    "operation_id",
+    "manifest",
+    "assertion",
+    "hosted_trust_bytes"
+  ],
+  "additionalProperties": false
+}

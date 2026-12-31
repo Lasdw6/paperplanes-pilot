@@ -351,7 +351,10 @@ impl Policy {
                 "pilot.host.assess requires read-only assessment mode",
             ));
         }
-        if self.allowed_ops.contains(&Op::HostInstall) {
+        if [Op::HostInstall, Op::HostInstallManaged]
+            .iter()
+            .any(|op| self.allowed_ops.contains(op))
+        {
             return Err(ConfigError::Invalid(
                 "pilot.host.install requires a locally opted-in data center connection",
             ));

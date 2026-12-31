@@ -249,6 +249,129 @@
       }
     },
     {
+      "schema": "PlacementInventory",
+      "value": {
+        "type": "host.inventory.report",
+        "host_id": "host-1",
+        "session_epoch": 3,
+        "kind": "snapshot",
+        "sequence": 1,
+        "observed_at": "2026-12-03T17:59:50Z",
+        "incarnation": "boot-1",
+        "placement": {
+          "region": "us-east-2",
+          "zone": "us-east-2a",
+          "labels": {
+            "network": "ci"
+          }
+        },
+        "endpoint": {
+          "data_origin": "https://h1.sandboxes.example.net",
+          "ready": true,
+          "certificate_expires_at": "2027-01-03T00:00:00Z"
+        },
+        "profiles": [
+          {
+            "profile_id": "agent",
+            "profile_revision": "rev-1",
+            "lease_policy": {
+              "default_seconds": 1800,
+              "maximum_seconds": 14400
+            },
+            "resources": {
+              "slots": 1,
+              "cpu_millis": 1000,
+              "memory_bytes": 536870912,
+              "disk_bytes": 1073741824
+            },
+            "warm_slots": 1,
+            "binding_tier": "hosted",
+            "data_operations": [
+              "exec",
+              "files:read"
+            ]
+          }
+        ],
+        "health": "ready",
+        "draining": false,
+        "clock_skew_ms": -22,
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 6000,
+          "memory_bytes": 3221225472,
+          "disk_bytes": 10737418240
+        },
+        "active_reservations": 0,
+        "placement_boot_id": "00000000-0000-4000-8000-000000000003",
+        "placement_confirmation": {
+          "boot_id": "00000000-0000-4000-8000-000000000003",
+          "waits_for_confirmation": false
+        }
+      }
+    },
+    {
+      "schema": "PlacementInventory",
+      "value": {
+        "type": "host.inventory.report",
+        "host_id": "host-1",
+        "session_epoch": 3,
+        "kind": "snapshot",
+        "sequence": 1,
+        "observed_at": "2026-12-03T17:59:50Z",
+        "incarnation": "boot-1",
+        "placement": {
+          "region": "us-east-2",
+          "zone": "us-east-2a",
+          "labels": {
+            "network": "ci"
+          }
+        },
+        "endpoint": {
+          "data_origin": "https://h1.sandboxes.example.net",
+          "ready": true,
+          "certificate_expires_at": "2027-01-03T00:00:00Z"
+        },
+        "profiles": [
+          {
+            "profile_id": "agent",
+            "profile_revision": "rev-1",
+            "lease_policy": {
+              "default_seconds": 1800,
+              "maximum_seconds": 14400
+            },
+            "resources": {
+              "slots": 1,
+              "cpu_millis": 1000,
+              "memory_bytes": 536870912,
+              "disk_bytes": 1073741824
+            },
+            "warm_slots": 1,
+            "binding_tier": "hosted",
+            "data_operations": [
+              "exec",
+              "files:read"
+            ]
+          }
+        ],
+        "health": "ready",
+        "draining": false,
+        "clock_skew_ms": -22,
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 6000,
+          "memory_bytes": 3221225472,
+          "disk_bytes": 10737418240
+        },
+        "active_reservations": 0,
+        "placement_boot_id": "00000000-0000-4000-8000-000000000003",
+        "placement_confirmation": {
+          "boot_id": "00000000-0000-4000-8000-000000000003",
+          "database_id": "00000000-0000-4000-8000-000000000009",
+          "waits_for_confirmation": true
+        }
+      }
+    },
+    {
       "schema": "PlacementReady",
       "value": {
         "type": "host.reconcile.ack",
@@ -261,6 +384,109 @@
         "placement_orders": [
           "confirm-1"
         ]
+      }
+    },
+    {
+      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/PlaceClaims",
+      "value": {
+        "iss": "https://keys.example",
+        "aud": "paperplanes-runtime-placement",
+        "iat": 1798473600,
+        "exp": 1798473900,
+        "boot_id": "00000000-0000-4000-8000-000000000003",
+        "target": {
+          "account_id": "account",
+          "host_id": "dest",
+          "sandbox_id": "00000000-0000-4000-8000-000000000001",
+          "generation": 2
+        },
+        "order": {
+          "operation_id": "place-2",
+          "profile_id": "agent",
+          "profile_revision": "rev-1",
+          "source": {
+            "kind": "snapshot",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1
+          },
+          "predecessor": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "fence": {
+            "kind": "instance_stopped",
+            "evidence_id": "evidence-1"
+          },
+          "revision_floor": 4,
+          "lease_expires_at": "2026-12-28T16:00:00Z",
+          "lease_maximum_at": "2026-12-28T16:05:00Z",
+          "metadata": {}
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "newer_snapshot:00000000-0000-4000-8000-00000000000a",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "unreadable_snapshot:00000000-0000-4000-8000-00000000000a",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "creation_failed",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
       }
     }
   ],
@@ -408,6 +634,393 @@
             "state": "known",
             "snapshot_id": "00000000-0000-4000-8000-000000000002"
           }
+        }
+      }
+    },
+    {
+      "schema": "PlacementInventory",
+      "value": {
+        "type": "host.inventory.report",
+        "host_id": "host-1",
+        "session_epoch": 3,
+        "kind": "snapshot",
+        "sequence": 1,
+        "observed_at": "2026-12-03T17:59:50Z",
+        "incarnation": "boot-1",
+        "placement": {
+          "region": "us-east-2",
+          "zone": "us-east-2a",
+          "labels": {
+            "network": "ci"
+          }
+        },
+        "endpoint": {
+          "data_origin": "https://h1.sandboxes.example.net",
+          "ready": true,
+          "certificate_expires_at": "2027-01-03T00:00:00Z"
+        },
+        "profiles": [
+          {
+            "profile_id": "agent",
+            "profile_revision": "rev-1",
+            "lease_policy": {
+              "default_seconds": 1800,
+              "maximum_seconds": 14400
+            },
+            "resources": {
+              "slots": 1,
+              "cpu_millis": 1000,
+              "memory_bytes": 536870912,
+              "disk_bytes": 1073741824
+            },
+            "warm_slots": 1,
+            "binding_tier": "hosted",
+            "data_operations": [
+              "exec",
+              "files:read"
+            ]
+          }
+        ],
+        "health": "ready",
+        "draining": false,
+        "clock_skew_ms": -22,
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 6000,
+          "memory_bytes": 3221225472,
+          "disk_bytes": 10737418240
+        },
+        "active_reservations": 0,
+        "placement_boot_id": "00000000-0000-4000-8000-000000000003",
+        "placement_confirmation": {
+          "waits_for_confirmation": true
+        }
+      }
+    },
+    {
+      "schema": "PlacementInventory",
+      "value": {
+        "type": "host.inventory.report",
+        "host_id": "host-1",
+        "session_epoch": 3,
+        "kind": "snapshot",
+        "sequence": 1,
+        "observed_at": "2026-12-03T17:59:50Z",
+        "incarnation": "boot-1",
+        "placement": {
+          "region": "us-east-2",
+          "zone": "us-east-2a",
+          "labels": {
+            "network": "ci"
+          }
+        },
+        "endpoint": {
+          "data_origin": "https://h1.sandboxes.example.net",
+          "ready": true,
+          "certificate_expires_at": "2027-01-03T00:00:00Z"
+        },
+        "profiles": [
+          {
+            "profile_id": "agent",
+            "profile_revision": "rev-1",
+            "lease_policy": {
+              "default_seconds": 1800,
+              "maximum_seconds": 14400
+            },
+            "resources": {
+              "slots": 1,
+              "cpu_millis": 1000,
+              "memory_bytes": 536870912,
+              "disk_bytes": 1073741824
+            },
+            "warm_slots": 1,
+            "binding_tier": "hosted",
+            "data_operations": [
+              "exec",
+              "files:read"
+            ]
+          }
+        ],
+        "health": "ready",
+        "draining": false,
+        "clock_skew_ms": -22,
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 6000,
+          "memory_bytes": 3221225472,
+          "disk_bytes": 10737418240
+        },
+        "active_reservations": 0,
+        "placement_boot_id": "00000000-0000-4000-8000-000000000003",
+        "placement_confirmation": {
+          "boot_id": "00000000-0000-4000-8000-000000000003"
+        }
+      }
+    },
+    {
+      "schema": "PlacementInventory",
+      "value": {
+        "type": "host.inventory.report",
+        "host_id": "host-1",
+        "session_epoch": 3,
+        "kind": "snapshot",
+        "sequence": 1,
+        "observed_at": "2026-12-03T17:59:50Z",
+        "incarnation": "boot-1",
+        "placement": {
+          "region": "us-east-2",
+          "zone": "us-east-2a",
+          "labels": {
+            "network": "ci"
+          }
+        },
+        "endpoint": {
+          "data_origin": "https://h1.sandboxes.example.net",
+          "ready": true,
+          "certificate_expires_at": "2027-01-03T00:00:00Z"
+        },
+        "profiles": [
+          {
+            "profile_id": "agent",
+            "profile_revision": "rev-1",
+            "lease_policy": {
+              "default_seconds": 1800,
+              "maximum_seconds": 14400
+            },
+            "resources": {
+              "slots": 1,
+              "cpu_millis": 1000,
+              "memory_bytes": 536870912,
+              "disk_bytes": 1073741824
+            },
+            "warm_slots": 1,
+            "binding_tier": "hosted",
+            "data_operations": [
+              "exec",
+              "files:read"
+            ]
+          }
+        ],
+        "health": "ready",
+        "draining": false,
+        "clock_skew_ms": -22,
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 6000,
+          "memory_bytes": 3221225472,
+          "disk_bytes": 10737418240
+        },
+        "active_reservations": 0,
+        "placement_boot_id": "00000000-0000-4000-8000-000000000003",
+        "placement_confirmation": {
+          "boot_id": "00000000-0000-4000-8000-000000000003",
+          "waits_for_confirmation": "true"
+        }
+      }
+    },
+    {
+      "schema": "PlacementInventory",
+      "value": {
+        "type": "host.inventory.report",
+        "host_id": "host-1",
+        "session_epoch": 3,
+        "kind": "snapshot",
+        "sequence": 1,
+        "observed_at": "2026-12-03T17:59:50Z",
+        "incarnation": "boot-1",
+        "placement": {
+          "region": "us-east-2",
+          "zone": "us-east-2a",
+          "labels": {
+            "network": "ci"
+          }
+        },
+        "endpoint": {
+          "data_origin": "https://h1.sandboxes.example.net",
+          "ready": true,
+          "certificate_expires_at": "2027-01-03T00:00:00Z"
+        },
+        "profiles": [
+          {
+            "profile_id": "agent",
+            "profile_revision": "rev-1",
+            "lease_policy": {
+              "default_seconds": 1800,
+              "maximum_seconds": 14400
+            },
+            "resources": {
+              "slots": 1,
+              "cpu_millis": 1000,
+              "memory_bytes": 536870912,
+              "disk_bytes": 1073741824
+            },
+            "warm_slots": 1,
+            "binding_tier": "hosted",
+            "data_operations": [
+              "exec",
+              "files:read"
+            ]
+          }
+        ],
+        "health": "ready",
+        "draining": false,
+        "clock_skew_ms": -22,
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 6000,
+          "memory_bytes": 3221225472,
+          "disk_bytes": 10737418240
+        },
+        "active_reservations": 0,
+        "placement_boot_id": "00000000-0000-4000-8000-000000000003",
+        "placement_confirmation": {
+          "boot_id": "00000000-0000-4000-8000-000000000003",
+          "waits_for_confirmation": true,
+          "unknown": 1
+        }
+      }
+    },
+    {
+      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/PlaceClaims",
+      "value": {
+        "iss": "https://keys.example",
+        "aud": "paperplanes-runtime-placement",
+        "iat": 1798473600,
+        "exp": 1798473900,
+        "boot_id": "00000000-0000-4000-8000-000000000003",
+        "target": {
+          "account_id": "account",
+          "host_id": "dest",
+          "sandbox_id": "00000000-0000-4000-8000-000000000001",
+          "generation": 2
+        },
+        "order": {
+          "operation_id": "place-2",
+          "profile_id": "agent",
+          "profile_revision": "rev-1",
+          "source": {
+            "kind": "snapshot",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1
+          },
+          "predecessor": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "fence": {
+            "kind": "instance_stopped"
+          },
+          "revision_floor": 4,
+          "lease_expires_at": "2026-12-28T16:00:00Z",
+          "lease_maximum_at": "2026-12-28T16:05:00Z",
+          "metadata": {}
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "newer_snapshot:",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "newer_snapshot:note.txt",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "unreadable_snapshot:00000000-0000-4000-8000-00000000000A",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "unreadable_snapshot:00000000-0000-4000-8000-00000000000a0",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "older_snapshot:00000000-0000-4000-8000-00000000000a",
+          "released_at": "2026-12-28T15:00:00Z"
         }
       }
     }

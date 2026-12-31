@@ -10,7 +10,7 @@ use super::{
     schema::strict_json,
 };
 use pilot_link::HostAuthorityChallenge;
-use pilot_proto::{Identity, MAX_MESSAGE_BYTES, unix_ms};
+use pilot_proto::{ErrorCode, Identity, MAX_MESSAGE_BYTES, unix_ms};
 use serde_json::{Value, json};
 use std::{path::Path, sync::atomic::Ordering, time::Duration};
 use tokio::{
@@ -154,6 +154,80 @@ impl Hosted {
         signed_set: &str,
         authorization: &str,
     ) -> Option<Value> {
+        let claims = Self::signer_claims(
+            trust,
+            identity,
+            signed_set,
+            authorization,
+            "pp-datacenter-activate+jwt",
+        )?;
+        authorization_fresh(
+            claims["iat"].as_u64()?,
+            claims["exp"].as_u64()?,
+            unix_ms() / 1000,
+        )
+        .then_some(claims)
+    }
+
+    /// Check the Console's word about an address: the records it saw, or that the address works
+    /// from outside. `kind` keeps the two apart. Only the key that the owner approved for this
+    /// counts. The gateway can use the data signers, so they do not.
+    pub fn endpoint_claims(
+        kind: &str,
+        verifier: &Value,
+        authorization: &str,
+        now_ms: u64,
+    ) -> Result<Value, ErrorCode> {
+        let claims = verified_claims(authorization, kind, |kid| {
+            (verifier["kid"] == kid).then_some(&verifier["public_jwk"])
+        })
+        .ok_or(ErrorCode::ApprovalInvalid)?;
+        let time = |name: &str| claims[name].as_u64().ok_or(ErrorCode::ApprovalInvalid);
+        let (issued, expires, now) = (time("iat")?, time("exp")?, now_ms / 1000);
+        if authorization_fresh(issued, expires, now) {
+            Ok(claims)
+        } else if now >= expires && authorization_fresh(issued, expires, issued) {
+            Err(ErrorCode::ApprovalExpired)
+        } else {
+            Err(ErrorCode::ApprovalInvalid)
+        }
+    }
+
+    /// Whether the key for address checks is none of the keys that this trust document gives
+    /// another job.
+    pub fn separate_verifier(trust: &[u8], identity: &Identity, verifier: &Value) -> bool {
+        let others = || {
+            let trust = strict_json(trust)?;
+            let enrollment: Enrollment = serde_json::from_value(trust.clone()).ok()?;
+            enrollment.validate(identity).ok()?;
+            let set = enrollment.signer_claims(&enrollment.initial_signer_set)?;
+            let mut keys = vec![(
+                trust["trust_root_id"].clone(),
+                trust["root_public_jwk"].clone(),
+            )];
+            for signer in set["signers"].as_array()? {
+                keys.push((signer["kid"].clone(), signer["public_jwk"].clone()));
+            }
+            for (kid, key) in trust["customer_delete_keys"].as_object()? {
+                keys.push((json!(kid), key.clone()));
+            }
+            Some(keys)
+        };
+        others().is_some_and(|keys| {
+            keys.iter().all(|(kid, key)| {
+                *kid != verifier["kid"] && key["x"] != verifier["public_jwk"]["x"]
+            })
+        })
+    }
+
+    /// Claims by a data signer of this host, whatever their age.
+    fn signer_claims(
+        trust: &[u8],
+        identity: &Identity,
+        signed_set: &str,
+        authorization: &str,
+        kind: &str,
+    ) -> Option<Value> {
         let enrollment: Enrollment = serde_json::from_value(strict_json(trust)?).ok()?;
         enrollment.validate(identity).ok()?;
         if enrollment.signer_version(signed_set)?
@@ -162,20 +236,102 @@ impl Hosted {
             return None;
         }
         let set = enrollment.signer_claims(signed_set)?;
-        let claims = verified_claims(authorization, "pp-datacenter-activate+jwt", |kid| {
+        let claims = verified_claims(authorization, kind, |kid| {
             set["signers"]
                 .as_array()?
                 .iter()
                 .find(|signer| signer["kid"] == kid)
                 .map(|signer| &signer["public_jwk"])
         })?;
-        (claims["account_id"] == enrollment.account_id
-            && claims["host_id"] == enrollment.host_id
-            && authorization_fresh(
-                claims["iat"].as_u64()?,
-                claims["exp"].as_u64()?,
-                unix_ms() / 1000,
+        (claims["account_id"] == enrollment.account_id && claims["host_id"] == enrollment.host_id)
+            .then_some(claims)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    macro_rules! shared {
+        ($file:literal) => {
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../contracts/datacenter-install-v2/",
+                $file
             ))
-        .then_some(claims)
+        };
+    }
+
+    #[test]
+    fn verifies_the_shared_outside_check_exactly() {
+        let read = |raw: &str| strict_json(raw.as_bytes()).unwrap();
+        let plan = read(shared!("fixtures/install-plan.json"));
+        let verifier = &plan["endpoint_verifier"];
+        let verify = |request: &Value, now: u64| {
+            let authorization = request["authorization"].as_str().unwrap();
+            Hosted::endpoint_claims("pp-datacenter-endpoint+jwt", verifier, authorization, now)
+        };
+        let vectors = read(shared!("vectors.json"));
+        let now = vectors["now_ms"].as_u64().unwrap();
+        let request = read(shared!("fixtures/endpoint-confirm.json"));
+        let expected = read(shared!("fixtures/endpoint-confirm-claims.json"));
+        assert_eq!(verify(&request, now), Ok(expected.clone()));
+        assert_eq!(
+            verify(&request, now + 30_000),
+            Err(ErrorCode::ApprovalExpired)
+        );
+        let negative = vectors["negative_confirmations"].as_array().unwrap();
+        assert_eq!(negative.len(), 13);
+        for case in negative {
+            let name = case["name"].as_str().unwrap();
+            let found = verify(&case["request"], now);
+            let refused = [
+                "too_long",
+                "activation_type",
+                "hosted_signer",
+                "hosted_signer_with_verifier_kid",
+                "other_kid",
+                "other_signer",
+            ];
+            if refused.contains(&name) {
+                assert_eq!(found, Err(ErrorCode::ApprovalInvalid), "{name}");
+            } else {
+                // The signature is good. The worker compares these with its own record.
+                assert_ne!(found.unwrap(), expected, "{name}");
+            }
+        }
+        // What the Console saw in DNS has a type of its own, so neither message can stand in for
+        // the other.
+        let records = read(shared!("fixtures/endpoint-published.json"));
+        let seen = |kind| {
+            let authorization = records["authorization"].as_str().unwrap();
+            Hosted::endpoint_claims(kind, verifier, authorization, now)
+        };
+        let claims = read(shared!("fixtures/endpoint-published-claims.json"));
+        assert_eq!(seen("pp-datacenter-dns+jwt"), Ok(claims));
+        assert_eq!(
+            seen("pp-datacenter-endpoint+jwt"),
+            Err(ErrorCode::ApprovalInvalid)
+        );
+        let trust = read(shared!("fixtures/hosted-trust.json"));
+        let identity = Identity {
+            account_id: "fixture-account".into(),
+            pilot_id: "fixture-managed-pilot".into(),
+        };
+        let separate = |kid: &str, key: &Value| {
+            let verifier = json!({"kid": kid, "public_jwk": key});
+            Hosted::separate_verifier(trust.to_string().as_bytes(), &identity, &verifier)
+        };
+        let own = &verifier["public_jwk"];
+        assert!(separate("fixture-endpoint-verifier", own));
+        for kid in ["fixture-root", "fixture-signer", "fixture-delete"] {
+            assert!(!separate(kid, own), "{kid}");
+        }
+        for key in [
+            &trust["root_public_jwk"],
+            &trust["customer_delete_keys"]["fixture-delete"],
+        ] {
+            assert!(!separate("fixture-endpoint-verifier", key));
+        }
     }
 }

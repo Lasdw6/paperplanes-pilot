@@ -42,8 +42,9 @@ mod renewal;
 pub use hosted::{
     BACKUP_CAPABILITY, CAPACITY_CAPABILITY, HEALTH_CAPABILITY, HealthReport,
     HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
-    OPERATIONS_CAPABILITY, PLACEMENT_CAPABILITY, POWER_CAPABILITY, SIGNED_RELEASES_CAPABILITY,
-    SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY, TYPE_SLEEP_CAPABILITY, TYPES_CAPABILITY,
+    OPERATIONS_CAPABILITY, PLACEMENT_CAPABILITY, PLACEMENT_CONFIRMATION_CAPABILITY,
+    POWER_CAPABILITY, SIGNED_RELEASES_CAPABILITY, SIGNER_FENCE_CAPABILITY,
+    SIGNER_REPORT_CAPABILITY, TYPE_SLEEP_CAPABILITY, TYPES_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -420,6 +421,12 @@ pub trait Handler: Sync {
     }
 
     fn hosted_signer_set(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the runtime waits for a confirmation after a reboot, with the
+    /// `boot_id` that the answer is about. `None` while that is unknown.
+    fn hosted_placement_confirmation(&self) -> Option<Value> {
         None
     }
 
@@ -1059,6 +1066,21 @@ impl HostedSession {
             .any(|feature| feature == capability)
     }
 
+    fn add_placement(&self, snapshot: &mut Value, confirmation: Option<Value>) {
+        let Some(boot) = self.placement_boot_id else {
+            return;
+        };
+        snapshot["placement_boot_id"] = json!(boot);
+        // A Console that did not accept the capability closes the connection over
+        // a field it does not know.
+        if self.has_capability(PLACEMENT_CONFIRMATION_CAPABILITY)
+            && let Some(confirmation) = confirmation
+            && confirmation["boot_id"] == snapshot["placement_boot_id"]
+        {
+            snapshot["placement_confirmation"] = confirmation;
+        }
+    }
+
     fn placement_reconciliation_matches(&self, ack: &hosted::ReconcileAck) -> bool {
         match (
             &self.placement_boot_id,
@@ -1180,8 +1202,9 @@ impl HostedSession {
                 handler.hosted_signer_ack(&ack.signer_set_sha256, &ack.kid);
             }
             "hosted.request" => {
-                let request: HostedRequest =
+                let mut request: HostedRequest =
                     serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
+                request.placement = self.has_capability(PLACEMENT_CAPABILITY);
                 if request.session_epoch != self.epoch
                     || (request.signer_set_version.is_some()
                         && !self.has_capability(SIGNER_FENCE_CAPABILITY))
@@ -1554,9 +1577,7 @@ async fn session<'a>(
                 }) {
                     return Err(ConnectionError::HostedCapabilitiesChanged);
                 }
-                if let Some(boot) = session.placement_boot_id {
-                    snapshot["placement_boot_id"] = json!(boot);
-                }
+                session.add_placement(&mut snapshot, handler.hosted_placement_confirmation());
                 if session.has_capability(SIGNER_REPORT_CAPABILITY)
                     && let Some(active) = handler.hosted_signer_set()
                 {
@@ -1714,6 +1735,151 @@ mod tests {
         }
         assert!(put.requires_reconciliation());
         assert!(!list.requires_reconciliation());
+    }
+
+    #[tokio::test]
+    async fn a_request_carries_whether_its_console_accepted_placement() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        struct Echo;
+        #[async_trait]
+        impl Handler for Echo {
+            async fn handle(
+                &self,
+                _: Received,
+                _: &Cancellation,
+            ) -> Result<Response, HandlerError> {
+                panic!("unexpected request")
+            }
+
+            fn busy(&self, _: Received) -> Response {
+                panic!("unexpected busy response")
+            }
+
+            fn ingress(&self, _: IngressCounts, _: bool) -> Result<(), HandlerError> {
+                Ok(())
+            }
+
+            async fn handle_hosted(
+                &self,
+                request: HostedRequest,
+                _: u64,
+                _: StdInstant,
+                _: &Cancellation,
+            ) -> Value {
+                json!(request.placement)
+            }
+        }
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (pilot, (_console, _)) = tokio::try_join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        )
+        .unwrap();
+        let mut socket =
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(pilot), Role::Client, None)
+                .await;
+        let (_shutdown, shutdown) = watch::channel(false);
+        let (_disconnect, disconnected) = watch::channel(());
+        let cancellation = Cancellation {
+            disconnected,
+            shutdown,
+        };
+        let status = watch::channel(LinkStatus::default()).0;
+        let hello = HostedHello {
+            placement_boot_id: Some(Uuid::from_u128(1)),
+            capabilities: vec![
+                hosted::AUTHORITY_CAPABILITY,
+                "hosted.lifecycle.v1",
+                PLACEMENT_CAPABILITY,
+            ],
+            ..Default::default()
+        };
+        let request = json!({
+            "type":"hosted.request","session_epoch":1,"id":"status-1",
+            "op":"runtime.hosted.create_status","params":{},
+        });
+        for accepted in [
+            &["hosted.lifecycle.v1"][..],
+            &["hosted.lifecycle.v1", PLACEMENT_CAPABILITY],
+        ] {
+            let ack = serde_json::from_value(json!({
+                "type":"hello_ack","version":"v1","session_epoch":1,"capabilities":accepted,
+                "create_credit":1,"usage_event_credit":32,
+            }))
+            .unwrap();
+            let mut session = HostedSession::negotiated(&hello, ack, "nonce".into()).unwrap();
+            let mut pending = PendingRequests::default().hosted;
+            session
+                .receive(
+                    &mut socket,
+                    &request.to_string(),
+                    &Echo,
+                    &mut pending,
+                    &cancellation,
+                    &status,
+                )
+                .await
+                .unwrap();
+            let (_, reply) = pending.next().await.unwrap();
+            assert_eq!(reply, json!(accepted.len() == 2));
+        }
+        // The Console cannot set it in the request.
+        let mut forged = request;
+        forged["placement"] = json!(true);
+        assert!(serde_json::from_value::<HostedRequest>(forged).is_err());
+    }
+
+    #[test]
+    fn only_a_console_that_accepts_it_gets_the_placement_confirmation() {
+        let boot = Uuid::from_u128(1);
+        let hello = HostedHello {
+            placement_boot_id: Some(boot),
+            capabilities: vec![
+                hosted::AUTHORITY_CAPABILITY,
+                PLACEMENT_CAPABILITY,
+                PLACEMENT_CONFIRMATION_CAPABILITY,
+            ],
+            ..Default::default()
+        };
+        let session = |accepted: &[&str]| {
+            let ack = serde_json::from_value(json!({
+                "type":"hello_ack","version":"v1","session_epoch":1,"capabilities":accepted,
+                "create_credit":1,"usage_event_credit":32,
+            }))
+            .unwrap();
+            HostedSession::negotiated(&hello, ack, "test-session".into())
+        };
+        let answer = json!({"boot_id": boot, "waits_for_confirmation": true});
+        let both = [PLACEMENT_CAPABILITY, PLACEMENT_CONFIRMATION_CAPABILITY];
+        for (accepted, answer, expected) in [
+            (&[][..], Some(answer.clone()), json!({})),
+            (
+                &both[..1],
+                Some(answer.clone()),
+                json!({"placement_boot_id": boot}),
+            ),
+            (
+                &both,
+                Some(answer.clone()),
+                json!({"placement_boot_id": boot, "placement_confirmation": answer}),
+            ),
+            (&both, None, json!({"placement_boot_id": boot})),
+            (
+                &both,
+                Some(json!({"boot_id": Uuid::from_u128(2), "waits_for_confirmation": true})),
+                json!({"placement_boot_id": boot}),
+            ),
+        ] {
+            let mut snapshot = json!({});
+            session(accepted)
+                .unwrap()
+                .add_placement(&mut snapshot, answer);
+            assert_eq!(snapshot, expected);
+        }
+        assert!(session(&both[1..]).is_err());
     }
 
     #[test]

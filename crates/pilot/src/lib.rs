@@ -25,7 +25,7 @@ mod fleet;
 mod hosted;
 #[doc(hidden)]
 pub use hosted::schema::strict_json;
-pub use hosted::{EnrollmentError as HostedEnrollmentError, Hosted};
+pub use hosted::{EnrollmentError as HostedEnrollmentError, Hosted, authority_message};
 
 pub struct Pilot<R> {
     identity: Identity,
@@ -385,7 +385,9 @@ impl<R: Runtime> Pilot<R> {
                 json!({ "profiles": profiles })
             }
             (Op::PilotInfo, Params::Empty(_)) => json!({ "version": env!("CARGO_PKG_VERSION") }),
-            (Op::HostAssess | Op::HostInstall, _) => return Err(ErrorCode::UnsupportedOp),
+            (Op::HostAssess | Op::HostInstall | Op::HostInstallManaged, _) => {
+                return Err(ErrorCode::UnsupportedOp);
+            }
             _ => return Err(ErrorCode::Internal),
         };
         Ok(result)
@@ -582,6 +584,10 @@ impl<R: Runtime> Handler for Pilot<R> {
 
     fn hosted_signer_set(&self) -> Option<String> {
         self.hosted.as_ref()?.active_signer_set()
+    }
+
+    fn hosted_placement_confirmation(&self) -> Option<Value> {
+        self.hosted.as_ref()?.placement_confirmation()
     }
 
     async fn hosted_report(

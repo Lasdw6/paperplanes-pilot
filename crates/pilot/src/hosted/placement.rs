@@ -180,6 +180,24 @@ impl Hosted {
             .flatten()
     }
 
+    /// What the last probe said. Nothing while the runtime does not answer, because
+    /// its database may have been replaced since.
+    pub(crate) fn placement_confirmation(&self) -> Option<Value> {
+        let features = self.types.features();
+        if !self.placement_enabled || features.probe_failed {
+            return None;
+        }
+        let confirmation = features.confirmation?;
+        let mut report = json!({
+            "boot_id": features.placement_boot?,
+            "waits_for_confirmation": confirmation.waits,
+        });
+        if let Some(database) = confirmation.database {
+            report["database_id"] = json!(database);
+        }
+        Some(report)
+    }
+
     fn placement_journal_path(&self) -> PathBuf {
         self.enrollment
             .state_file
@@ -350,7 +368,7 @@ impl Hosted {
         let mut result = match reply {
             Ok(result) => result,
             Err(error) => {
-                if matches!(
+                let refused = matches!(
                     error,
                     HostedHttpError::Status(
                         StatusCode::FORBIDDEN
@@ -358,18 +376,33 @@ impl Hosted {
                             | StatusCode::BAD_REQUEST
                             | StatusCode::UNPROCESSABLE_ENTITY
                     )
-                ) && let (Some(order), Some((journal, was_pending))) = (&pending, &mut journal)
+                );
+                let nothing_to_confirm = operation == Operation::Confirm
+                    && match error {
+                        HostedHttpError::SandboxNotFound => true,
+                        HostedHttpError::Status(StatusCode::CONFLICT) => {
+                            self.ended_for_good(target, &budget).await
+                        }
+                        _ => false,
+                    };
+                let code = if nothing_to_confirm {
+                    ErrorCode::NotFound
+                } else {
+                    mutation_failure(error).0
+                };
+                if (refused || nothing_to_confirm)
+                    && let (Some(order), Some((journal, was_pending))) = (&pending, &mut journal)
                 {
-                    // A definite refusal retires this envelope even on retry.
+                    // A definite answer retires this envelope even on retry.
                     journal.pending.remove(order);
                     journal.save(&journal_path, *was_pending)?;
-                    return Err((mutation_failure(error).0, *was_pending));
+                    return Err((code, *was_pending));
                 }
-                return Err(mutation_failure(error));
+                return Err((code, !refused));
             }
         };
         if operation == Operation::Place {
-            super::create_failure::generalize(&mut result);
+            super::create_failure::generalize(&mut result, true);
         }
         let mut response = wire.clone();
         response["type"] = json!("hosted.response");
@@ -418,6 +451,32 @@ impl Hosted {
             }
         }
         Ok(response.as_object_mut().unwrap().remove("result").unwrap())
+    }
+
+    /// The runtime refuses to confirm an expired or deleted sandbox with the same
+    /// conflict as one that another order holds, so ask for its state. An expired
+    /// generation never runs again, and a deleted one is not found.
+    async fn ended_for_good(&self, target: &Value, budget: &Budget) -> bool {
+        let Ok(remaining) = budget.remaining() else {
+            return false;
+        };
+        let reply = self
+            .runtime
+            .send(
+                Method::POST,
+                "/hosted/v1/sandboxes/get",
+                HostedCredential::Lifecycle,
+                &json!({"target": target}),
+                remaining.min(Duration::from_secs(5)),
+            )
+            .await;
+        match reply {
+            Ok(current) => {
+                same_target(&current["target"], target)
+                    && matches!(current["state"].as_str(), Some("expired" | "deleted"))
+            }
+            Err(error) => matches!(error, HostedHttpError::SandboxNotFound),
+        }
     }
 
     pub(super) async fn check_live_placement(
@@ -486,10 +545,14 @@ fn next_generation(first: &Value, second: &Value) -> bool {
             == second["generation"].as_u64()
 }
 
+/// Whether the control plane attests that the earlier copy cannot run again by itself.
+/// A stopped server can be started again. It keeps its old copy asleep then only if it
+/// waits for a confirmation, which the control plane must have seen it report. Nothing
+/// on this server can check that.
 fn released(fence: &Value) -> bool {
     matches!(
         fence["kind"].as_str(),
-        Some("runtime_released" | "instance_terminated")
+        Some("runtime_released" | "instance_stopped" | "instance_terminated")
     )
 }
 
@@ -566,17 +629,63 @@ mod tests {
             placement_order_valid(Operation::Place, &claims["target"], &claims["order"])
         };
         assert!(applies(&claims));
-        for kind in ["instance_stopped", "owner_destroyed", "unreachable"] {
+        for kind in ["owner_destroyed", "unreachable"] {
             claims["order"]["fence"]["kind"] = json!(kind);
             assert!(!applies(&claims));
         }
-        claims["order"]["fence"]["kind"] = json!("runtime_released");
-        assert!(applies(&claims));
+        for kind in ["runtime_released", "instance_stopped"] {
+            claims["order"]["fence"]["kind"] = json!(kind);
+            assert!(applies(&claims));
+        }
         claims["target"]["generation"] = json!(3);
         assert!(!applies(&claims));
         claims["target"]["generation"] = json!(2);
         claims["target"]["account_id"] = json!("another-account");
         assert!(!applies(&claims));
+    }
+
+    #[test]
+    fn every_fence_of_a_fallback_follows_the_same_rule() {
+        let mut claims = claims();
+        let target = |host: &str, generation: u64| {
+            let mut target = claims["target"].clone();
+            target["host_id"] = json!(host);
+            target["generation"] = json!(generation);
+            target
+        };
+        let fence = json!({"kind":"instance_stopped","evidence_id":"evidence"});
+        let snapshot = claims["order"]["source"]["snapshot_id"].clone();
+        let (first, second, third) = (target("first", 1), target("second", 2), target("dest", 3));
+        claims["target"] = third;
+        claims["order"]["predecessor"] = second.clone();
+        claims["order"]["fence"] = fence.clone();
+        claims["order"]["fallback"] = json!({
+            "latest_confirmed_snapshot_id": snapshot,
+            "snapshot_release": {"target": first, "fence": fence},
+            "superseded": [{
+                "target": second, "fence": fence,
+                "started_from": {"kind":"snapshot","snapshot_id":snapshot},
+            }],
+        });
+        let applies = |claims: &Value| {
+            valid("PlaceClaims", claims)
+                && placement_order_valid(Operation::Place, &claims["target"], &claims["order"])
+        };
+        assert!(applies(&claims));
+        for place in [
+            "/order/fence",
+            "/order/fallback/snapshot_release/fence",
+            "/order/fallback/superseded/0/fence",
+        ] {
+            for kind in ["owner_destroyed", "unreachable"] {
+                let mut refused = claims.clone();
+                refused.pointer_mut(place).unwrap()["kind"] = json!(kind);
+                assert!(!applies(&refused), "{place} {kind}");
+            }
+            let mut unproven = claims.clone();
+            *unproven.pointer_mut(place).unwrap() = json!({"kind":"instance_stopped"});
+            assert!(!applies(&unproven), "{place} without evidence");
+        }
     }
 
     #[test]
