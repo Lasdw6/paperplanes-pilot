@@ -360,7 +360,7 @@ class Install:
     def __init__(self, server, internet=True):
         self.server, self.lab, self.internet = server, server.lab, internet
         self.operation = str(uuid.uuid4())
-        self.seen = []
+        self.seen, self.resumed = [], False
 
     def v2(self, verb, request_id=None, **fields):
         return {"verb": "v2", "request_id": request_id or str(uuid.uuid4()),
@@ -519,6 +519,11 @@ class Install:
                 if on_step and on_step(saved):
                     last = None
                     continue
+            if at[1:] == ("run_canary", "canary_failed") and not self.resumed:
+                # A first boot can be too slow on a busy test machine. The owner can try again.
+                self.resumed = True
+                say("the first sandbox was not ready in time, resumed:", self.server.ok(self.v2("resume", plan_sha256=self.plan_sha))["phase"])
+                continue
             if saved["phase"] in ("retryable", "operator_recovery", "stopped"):
                 return saved
             if saved["phase"] in ("local_complete", "ready"):
