@@ -392,6 +392,9 @@ pub(in crate::datacenter) async fn serve() -> Result<(), Error> {
         let reply = Reply {
             result: receive(&mut stream).await,
         };
+        if let Err(code) = &reply.result {
+            tracing::warn!(?code, "data center request refused");
+        }
         if let Ok(bytes) = serde_json::to_vec(&reply)
             && bytes.len() <= MAX_MESSAGE_BYTES
         {
@@ -897,6 +900,9 @@ pub(in crate::datacenter) async fn remove_locally(plan_sha256: &str) -> Result<(
             ));
         }
         executor::close_admission();
+    } else if saved.phase == Phase::Removing {
+        // Show the result of a new attempt, not the reason the last one waited.
+        update(|operation| operation.error_code = None)?;
     }
     let mut shown = None;
     loop {

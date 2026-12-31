@@ -353,29 +353,8 @@ pub(super) fn verify_install(
         return Err(ErrorCode::ApprovalInvalid);
     }
 
-    for field in [
-        "operation_id",
-        "account_id",
-        "assessment_id",
-        "assessment_spki_sha256",
-        "report_id",
-        "report_sha256",
-        "catalog_sha256",
-        "pilot",
-        "runtime",
-        "packages",
-        "profiles_sha256",
-        "profiles_off_sha256",
-        "runtime_reserve_bytes",
-        "csr_spki_sha256",
-        "authority_pubkey",
-        "guard_sha256",
-        "proxy_sha256",
-        "route_scope_sha256",
-    ] {
-        if plan[field] != prep.value[field] {
-            return Err(ErrorCode::ApprovalInvalid);
-        }
+    if !matches_preparation(&plan, &prep.value) {
+        return Err(ErrorCode::ApprovalInvalid);
     }
     let cap = number(&plan["max_sandboxes"])?;
     let disk = &plan["disk"];
@@ -451,6 +430,38 @@ pub(super) fn verify_install(
         value: plan,
         hosted_trust,
     })
+}
+
+/// Everything the owner approved must still be what this server prepared.
+fn matches_preparation(plan: &Value, prep: &Value) -> bool {
+    // The plan names the requested profiles, which are the closed ones with internet off.
+    let requested = if plan["internet_enabled"] == true {
+        "profiles_sha256"
+    } else {
+        "profiles_off_sha256"
+    };
+    plan["profiles_sha256"] == prep[requested]
+        && [
+            "operation_id",
+            "account_id",
+            "assessment_id",
+            "assessment_spki_sha256",
+            "report_id",
+            "report_sha256",
+            "catalog_sha256",
+            "pilot",
+            "runtime",
+            "packages",
+            "profiles_off_sha256",
+            "runtime_reserve_bytes",
+            "csr_spki_sha256",
+            "authority_pubkey",
+            "guard_sha256",
+            "proxy_sha256",
+            "route_scope_sha256",
+        ]
+        .into_iter()
+        .all(|field| plan[field] == prep[field])
 }
 
 fn assertion(input: &Value) -> Result<FleetAssertion, ErrorCode> {
@@ -597,6 +608,13 @@ mod tests {
             words_digest(&spki).unwrap(),
             vectors["words"]["words_sha256"]
         );
+
+        let mut plan: Value = serde_json::from_str(wire!("fixtures/install-plan.json")).unwrap();
+        assert!(matches_preparation(&plan, &prep.value));
+        plan["internet_enabled"] = json!(false);
+        assert!(!matches_preparation(&plan, &prep.value));
+        plan["profiles_sha256"] = plan["profiles_off_sha256"].clone();
+        assert!(matches_preparation(&plan, &prep.value));
 
         let apply = request(wire!("fixtures/apply.json").as_bytes()).unwrap();
         let verified = verify_install(&apply, &prep, &context, now).unwrap();
