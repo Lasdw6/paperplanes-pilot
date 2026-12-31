@@ -87,6 +87,7 @@ impl Handler for HostedHandler {
         _: u64,
         _: Option<pilot_link::HealthReport>,
         _: bool,
+        _: bool,
     ) -> Result<Value, HandlerError> {
         Ok(json!({"type": "host.inventory.report"}))
     }

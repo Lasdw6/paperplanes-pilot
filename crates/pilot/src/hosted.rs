@@ -7,6 +7,7 @@ mod features;
 pub(crate) mod health;
 pub(crate) mod operations;
 mod placement;
+mod power;
 pub(super) mod schema;
 mod state;
 mod state_authorization;
@@ -128,6 +129,7 @@ pub struct Hosted {
     pub(crate) mutation: AsyncMutex<()>,
     types: types::Types,
     placement_enabled: bool,
+    power_enabled: bool,
     datacenter: bool,
     activated_epoch: AtomicU64,
 }
@@ -259,6 +261,7 @@ impl Hosted {
             mutation: AsyncMutex::new(()),
             types: types::Types::default(),
             placement_enabled: std::env::var("PILOT_HOSTED_PLACEMENT").as_deref() == Ok("1"),
+            power_enabled: std::env::var("PILOT_HOSTED_POWER").as_deref() == Ok("1"),
             #[cfg(unix)]
             datacenter: datacenter::managed(),
             #[cfg(not(unix))]
@@ -288,12 +291,11 @@ impl Hosted {
                     2
                 }]
             .to_vec();
-        let features = self.types.features();
         let placement_boot_id = self.placement_boot_id();
         if placement_boot_id.is_some() {
             capabilities.push(pilot_link::PLACEMENT_CAPABILITY);
         }
-        if std::env::var("PILOT_HOSTED_POWER").as_deref() == Ok("1") && features.power {
+        if self.power_enabled() {
             capabilities.push(pilot_link::POWER_CAPABILITY);
         }
         HostedHello {
@@ -450,17 +452,20 @@ impl Hosted {
         if healthy && let Some(capacity) = capacity {
             report["capacity"] = json!(capacity.capacity);
             report["headroom"] = json!(capacity.headroom);
+            if let Some(power) = capacity.power {
+                report["power"] = power;
+            }
         }
         report
     }
 
-    pub(crate) async fn capacity(&self) -> Option<capacity::Report> {
+    pub(crate) async fn capacity(&self, power: bool) -> Option<capacity::Report> {
         let profile = match self.enrollment.profiles.as_slice() {
             [profile] => profile,
             _ => self.profile("default")?,
         };
         let resources = serde_json::from_value(profile.get("resources")?.clone()).ok()?;
-        capacity::read(&self.runtime, resources).await
+        capacity::read(&self.runtime, resources, power && self.power_enabled()).await
     }
 
     pub(crate) fn active_signer_set(&self) -> Option<String> {
@@ -664,7 +669,27 @@ impl Hosted {
             }
             return self.types.list(&self.runtime, remaining).await;
         }
+        if let Some(operation) = power::Operation::from_op(op) {
+            if request.signer_set_version.is_some() {
+                return Err((ErrorCode::InvalidParams, false));
+            }
+            return self
+                .execute_power(
+                    operation,
+                    &wire,
+                    Budget::new(&Value::Null, received_ms, received_at, power::OP_TIMEOUT),
+                    cancelled,
+                    legacy,
+                    audit_dispatch,
+                )
+                .await;
+        }
+        let power_list = op == HostedOp::List && params.get("include_power").is_some();
+        if power_list && !self.power_enabled() {
+            return Err((ErrorCode::UnsupportedOp, false));
+        }
         if op == HostedOp::List
+            && !power_list
             && params["include_disk_released"] == true
             && let Some(params) = wire["params"].as_object_mut()
         {
@@ -675,7 +700,9 @@ impl Hosted {
         if switches_revision && !self.types.supported() {
             return Err((ErrorCode::UnsupportedOp, false));
         }
-        let schema = if switches_revision {
+        let schema = if power_list {
+            "PowerListRequest".into()
+        } else if switches_revision {
             "PilotRestoreTypeRevisionRequest".into()
         } else {
             format!("{}.request", op.as_str())
@@ -943,7 +970,10 @@ impl Hosted {
             | HostedOp::TypeList
             | HostedOp::Place
             | HostedOp::Confirm
-            | HostedOp::Supersede => false,
+            | HostedOp::Supersede
+            | HostedOp::SleepPolicy
+            | HostedOp::Sleep
+            | HostedOp::Wake => false,
             HostedOp::Create | HostedOp::CreateStatus => {
                 result["attempt"] == request["attempt"]
                     && (result["state"] != "ready"
@@ -962,11 +992,11 @@ impl Hosted {
             }
             HostedOp::SnapshotList => true,
             HostedOp::Get => self.sandbox(result) && result["target"] == request["target"],
-            HostedOp::List => result["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|item| self.sandbox(item)),
+            HostedOp::List => result["items"].as_array().unwrap().iter().all(|item| {
+                self.sandbox(item)
+                    && (item.get("generation").is_none()
+                        || item["generation"] == item["target"]["generation"])
+            }),
             HostedOp::Patch => {
                 result["mutation_id"] == request["mutation_id"]
                     && (result["state"] != "applied"
@@ -1082,17 +1112,27 @@ async fn forward(
         | HostedOp::TypeList
         | HostedOp::Place
         | HostedOp::Confirm
-        | HostedOp::Supersede => return Err((ErrorCode::UnsupportedOp, false)),
+        | HostedOp::Supersede
+        | HostedOp::SleepPolicy
+        | HostedOp::Sleep
+        | HostedOp::Wake => return Err((ErrorCode::UnsupportedOp, false)),
     };
     let extended = op == HostedOp::List && body["include_disk_released"] == true;
-    let mut legacy_body;
-    let (path, body) = if extended {
-        legacy_body = body.clone();
-        legacy_body
+    let powered = op == HostedOp::List && body["include_power"] == true;
+    let mut runtime_body;
+    let (path, body) = if extended || powered {
+        runtime_body = body.clone();
+        let params = runtime_body
             .as_object_mut()
-            .expect("validated list request")
-            .remove("include_disk_released");
-        ("/hosted/v1/sandboxes/list?disk_released=1", &legacy_body)
+            .expect("validated list request");
+        params.remove("include_power");
+        params.remove("include_disk_released");
+        let path = match (extended, powered) {
+            (true, true) => "/hosted/v1/sandboxes/list?power=1&disk_released=1",
+            (false, true) => "/hosted/v1/sandboxes/list?power=1",
+            _ => "/hosted/v1/sandboxes/list?disk_released=1",
+        };
+        (path, &runtime_body)
     } else {
         (path, body)
     };
@@ -1118,6 +1158,11 @@ async fn forward(
         "type": "hosted.response", "session_epoch": 1, "id": "reply",
         "op": op.as_str(), "status": "ok", "result": result,
     });
+    if powered {
+        return valid("PowerListResponse", &reply)
+            .then_some(result)
+            .ok_or((ErrorCode::ResultUnavailable, true));
+    }
     if extended && let Some(items) = reply["result"]["items"].as_array_mut() {
         for item in items {
             if let Some(item) = item.as_object_mut()
@@ -1142,6 +1187,20 @@ fn revoked_signer(record: &Value) -> Option<&str> {
     (record["kind"] == "signer")
         .then(|| record["subject_id"].as_str())
         .flatten()
+}
+
+fn mutation_failure(error: HostedHttpError) -> (ErrorCode, bool) {
+    match error {
+        HostedHttpError::Status(StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY) => {
+            (ErrorCode::InvalidParams, false)
+        }
+        HostedHttpError::Status(StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => {
+            (ErrorCode::Forbidden, false)
+        }
+        HostedHttpError::Status(StatusCode::CONFLICT) => (ErrorCode::RuntimeConflict, true),
+        HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
+        _ => (ErrorCode::RuntimeUnavailable, true),
+    }
 }
 
 struct Budget {

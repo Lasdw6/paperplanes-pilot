@@ -99,6 +99,12 @@ pub enum HostedOp {
     Confirm,
     #[serde(rename = "runtime.hosted.supersede")]
     Supersede,
+    #[serde(rename = "runtime.hosted.sleep_policy")]
+    SleepPolicy,
+    #[serde(rename = "runtime.hosted.sleep")]
+    Sleep,
+    #[serde(rename = "runtime.hosted.wake")]
+    Wake,
     #[serde(rename = "runtime.hosted.type_put")]
     TypePut,
     #[serde(rename = "runtime.hosted.type_list")]
@@ -123,6 +129,9 @@ impl HostedOp {
             Self::Place => "runtime.hosted.place",
             Self::Confirm => "runtime.hosted.confirm",
             Self::Supersede => "runtime.hosted.supersede",
+            Self::SleepPolicy => "runtime.hosted.sleep_policy",
+            Self::Sleep => "runtime.hosted.sleep",
+            Self::Wake => "runtime.hosted.wake",
             Self::TypePut => "runtime.hosted.type_put",
             Self::TypeList => "runtime.hosted.type_list",
         }
@@ -136,13 +145,14 @@ impl HostedOp {
             Self::Delete => "hosted.customer_delete.v1",
             Self::InstallSigners => "hosted.signers.v1",
             Self::Place | Self::Confirm | Self::Supersede => PLACEMENT_CAPABILITY,
+            Self::SleepPolicy | Self::Sleep | Self::Wake => POWER_CAPABILITY,
             Self::TypePut | Self::TypeList => TYPES_CAPABILITY,
             _ => "hosted.lifecycle.v1",
         }
     }
 
     pub(crate) fn requires_reconciliation(self) -> bool {
-        matches!(self.lane(), 2..=4)
+        matches!(self.lane(), 2..=4 | 6)
     }
 
     pub fn placement_reconciliation(self) -> bool {
@@ -158,8 +168,9 @@ impl HostedOp {
             | Self::SnapshotGet => 0,
             Self::SnapshotRestore | Self::Place => 3,
             Self::RevokeAccess | Self::InstallSigners | Self::Confirm | Self::Supersede => 1,
-            Self::TypePut => 4,
+            Self::TypePut | Self::SleepPolicy => 4,
             Self::TypeList => 5,
+            Self::Sleep | Self::Wake => 6,
             _ => 2,
         }
     }
@@ -182,6 +193,12 @@ impl HostedRequest {
         self.op == HostedOp::SnapshotRestore
             && serde_json::from_str::<Value>(self.params.get())
                 .is_ok_and(|params| params["source"].get("profile_revision").is_some())
+    }
+
+    pub(crate) fn requires_power_capability(&self) -> bool {
+        self.op == HostedOp::List
+            && serde_json::from_str::<Value>(self.params.get())
+                .is_ok_and(|params| params.get("include_power").is_some())
     }
 
     pub fn response(&self, outcome: HostedOutcome) -> Value {

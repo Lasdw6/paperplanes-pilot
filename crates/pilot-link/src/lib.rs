@@ -425,6 +425,7 @@ pub trait Handler: Sync {
         _sequence: u64,
         _health: Option<HealthReport>,
         _capacity: bool,
+        _power: bool,
     ) -> Result<Value, HandlerError> {
         Err(HandlerError)
     }
@@ -1001,7 +1002,7 @@ struct HostedSession {
     reconciliation_nonce: String,
     reconciled: bool,
     signed_watermark: bool,
-    busy: [bool; 6],
+    busy: [bool; 7],
     advertised_capabilities: Vec<&'static str>,
     placement_boot_id: Option<Uuid>,
     placement_receipts: HashSet<String>,
@@ -1037,7 +1038,7 @@ impl HostedSession {
             reconciliation_nonce: nonce,
             reconciled: false,
             signed_watermark: false,
-            busy: [false; 6],
+            busy: [false; 7],
             advertised_capabilities: hello.capabilities.clone(),
             placement_boot_id,
             placement_receipts: HashSet::new(),
@@ -1189,6 +1190,8 @@ impl HostedSession {
                 let denial = if !self.supports(request.op)
                     || (request.requires_type_capability()
                         && !self.has_capability(TYPES_CAPABILITY))
+                    || (request.requires_power_capability()
+                        && !self.has_capability(POWER_CAPABILITY))
                 {
                     Some(ErrorCode::UnsupportedOp)
                 } else if self.busy[lane]
@@ -1351,10 +1354,13 @@ async fn session<'a>(
     let capacity = hosted
         .as_ref()
         .is_some_and(|session| session.has_capability(CAPACITY_CAPABILITY));
+    let power = hosted
+        .as_ref()
+        .is_some_and(|session| session.has_capability(POWER_CAPABILITY));
     let mut report = hosted
         .as_ref()
         .filter(|session| session.supports(HostedOp::List))
-        .map(|session| handler.hosted_report(session.epoch, 1, health, capacity));
+        .map(|session| handler.hosted_report(session.epoch, 1, health, capacity, power));
     let mut feature_probe = hosted
         .as_ref()
         .filter(|session| !session.supports(HostedOp::List))
@@ -1368,7 +1374,7 @@ async fn session<'a>(
             _ = tick.tick() => {
                 if let Some(session) = &hosted {
                     if session.supports(HostedOp::List) && report.is_none() {
-                        report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity));
+                        report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity, power));
                     } else if !session.supports(HostedOp::List) && feature_probe.is_none() {
                         feature_probe = Some(handler.prepare_hosted_session());
                     }
@@ -1522,7 +1528,7 @@ async fn session<'a>(
                 }
                 send_value(socket, &response).await?;
                 if type_put && session.supports(HostedOp::List) {
-                    report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity));
+                    report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity, power));
                 }
             }
             _ = async { feature_probe.as_mut().expect("pending feature probe").await }, if feature_probe.is_some() => {
@@ -1759,6 +1765,7 @@ mod tests {
                 _: u64,
                 _: Option<HealthReport>,
                 _: bool,
+                _: bool,
             ) -> Result<Value, HandlerError> {
                 self.0.store(true, Ordering::Release);
                 Ok(json!({"type":"host.inventory.report"}))
@@ -1854,6 +1861,7 @@ mod tests {
                 sequence: u64,
                 _: Option<HealthReport>,
                 capacity: bool,
+                power: bool,
             ) -> Result<Value, HandlerError> {
                 let mut report = json!({
                     "type": "host.inventory.report", "session_epoch": epoch, "sequence": sequence,
@@ -1862,6 +1870,9 @@ mod tests {
                 if capacity {
                     report["capacity"] = json!({"slots": 7});
                     report["headroom"]["slots"] = json!(5);
+                }
+                if power {
+                    report["power"] = json!({"active": 2, "asleep": 1, "wake_reserve": 1});
                 }
                 Ok(report)
             }
@@ -1876,6 +1887,7 @@ mod tests {
                 hosted::AUTHORITY_CAPABILITY,
                 "hosted.inventory.v1",
                 CAPACITY_CAPABILITY,
+                POWER_CAPABILITY,
             ],
         };
         let handler = InventoryHandler;
@@ -1892,7 +1904,7 @@ mod tests {
             let mut console = WebSocketStream::from_raw_socket(console, Role::Server, None).await;
             let mut capabilities = vec!["hosted.inventory.v1"];
             if epoch == 1 {
-                capabilities.push(CAPACITY_CAPABILITY);
+                capabilities.extend([CAPACITY_CAPABILITY, POWER_CAPABILITY]);
             }
             console.send(Message::Text(json!({
                 "type": "hello_ack", "version": "v1", "session_epoch": epoch, "capabilities": capabilities,
@@ -1967,6 +1979,16 @@ mod tests {
                                         frame["headroom"]["slots"],
                                         json!(if epoch == 1 { 5 } else { 3 })
                                     );
+                                    if epoch == 1 {
+                                        assert_eq!(frame["power"], json!({"active": 2, "asleep": 1, "wake_reserve": 1}));
+                                    } else {
+                                        let legacy = json!({
+                                            "type": "host.inventory.report", "session_epoch": epoch,
+                                            "sequence": snapshots + 1,
+                                            "headroom": { "slots": 3, "cpu_millis": 0, "memory_bytes": 0, "disk_bytes": 0 },
+                                        });
+                                        assert_eq!(message.as_str(), legacy.to_string());
+                                    }
                                     snapshots += 1;
                                 }
                                 kind => panic!("unexpected message {kind}"),

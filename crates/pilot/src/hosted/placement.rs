@@ -426,7 +426,15 @@ impl Hosted {
         if !self.sandbox(sandbox) {
             return Err(unavailable);
         }
-        let target = &sandbox["target"];
+        self.check_live_target(&sandbox["target"], budget).await
+    }
+
+    pub(super) async fn check_live_target(
+        &self,
+        target: &Value,
+        budget: &Budget,
+    ) -> Result<(), (ErrorCode, bool)> {
+        let unavailable = (ErrorCode::ResultUnavailable, true);
         let timeout = budget
             .remaining()
             .map_err(|_| unavailable)?
@@ -442,20 +450,6 @@ impl Hosted {
             return Err(unavailable);
         }
         Ok(())
-    }
-}
-
-pub(super) fn mutation_failure(error: HostedHttpError) -> (ErrorCode, bool) {
-    match error {
-        HostedHttpError::Status(StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY) => {
-            (ErrorCode::InvalidParams, false)
-        }
-        HostedHttpError::Status(StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => {
-            (ErrorCode::Forbidden, false)
-        }
-        HostedHttpError::Status(StatusCode::CONFLICT) => (ErrorCode::RuntimeConflict, true),
-        HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
-        _ => (ErrorCode::RuntimeUnavailable, true),
     }
 }
 
