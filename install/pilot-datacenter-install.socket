@@ -1,0 +1,13 @@
+[Unit]
+Description=Paperplanes data center install request socket
+
+[Socket]
+ListenStream=/run/pilot-datacenter-install.sock
+SocketUser=root
+SocketGroup=pilot
+SocketMode=0660
+Backlog=8
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

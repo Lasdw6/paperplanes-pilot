@@ -351,6 +351,11 @@ impl Policy {
                 "pilot.host.assess requires read-only assessment mode",
             ));
         }
+        if self.allowed_ops.contains(&Op::HostInstall) {
+            return Err(ConfigError::Invalid(
+                "pilot.host.install requires a locally opted-in data center connection",
+            ));
+        }
         if !(1..=60_000).contains(&self.requests_per_minute) {
             return Err(ConfigError::Invalid(
                 "requests_per_minute must be 1 through 60000",

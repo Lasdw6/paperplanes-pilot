@@ -1,0 +1,55 @@
+//! Drives the real install worker program through its saved record and its socket.
+#![cfg(target_os = "linux")]
+
+use std::process::Command;
+
+fn case(name: &str) {
+    let namespaces = Command::new("unshare")
+        .args(["-rmnp", "--fork", "true"])
+        .output();
+    if !namespaces.is_ok_and(|output| output.status.success()) {
+        eprintln!("skipped: needs unprivileged user namespaces or root");
+        return;
+    }
+    let output = Command::new("python3")
+        .arg("-B")
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/datacenter_worker.py"
+        ))
+        .arg(env!("CARGO_BIN_EXE_pilot"))
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
+        .arg(name)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+macro_rules! cases {
+    ($($(#[$attribute:meta])* $name:ident)*) => {
+        $($(#[$attribute])* #[test] fn $name() { case(stringify!($name)); })*
+    };
+}
+
+cases! {
+    a_refused_drain_deletes_nothing
+    every_removal_step_runs_and_is_saved
+    changed_files_of_the_hosted_pilot_never_block_removal
+    edited_settings_are_kept_and_listed
+    another_pilot_is_left_alone
+    the_wait_for_a_receipt_counts_only_time_with_the_server_on
+    a_receipt_starts_its_own_wait
+    the_owner_is_told_what_to_do
+    setup_saves_the_digest_of_its_settings
+    a_day_old_approval_changes_nothing
+    #[cfg(target_arch = "x86_64")]
+    a_wrong_formatter_stops_before_any_package
+    requests_after_a_removal
+    a_mount_missed_at_boot_is_tried_again
+    a_renewed_certificate_is_loaded
+}

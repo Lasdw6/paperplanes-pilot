@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "schema": {
+      "const": "paperplanes.datacenter-install-pin.v1"
+    },
+    "account_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+    },
+    "console_origin": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2048,
+      "pattern": "^https://"
+    },
+    "credential_id": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 1366,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "public_key_cose": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 1366,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "rp_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 253
+    },
+    "approved_hosted_trust_root": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "expires_at_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    }
+  },
+  "required": [
+    "schema",
+    "account_id",
+    "console_origin",
+    "credential_id",
+    "public_key_cose",
+    "rp_id",
+    "approved_hosted_trust_root",
+    "expires_at_ms"
+  ],
+  "additionalProperties": false
+}

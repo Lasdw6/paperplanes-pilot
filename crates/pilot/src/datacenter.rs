@@ -1,4 +1,5 @@
 mod install;
+mod managed_install;
 
 use crate::assessment::{self, LabelKey, REPORT_BYTES};
 use clap::Args;
@@ -54,6 +55,15 @@ pub(crate) struct Connect {
     /// Replace image names with stable labels on this server.
     #[arg(long)]
     hide_image_names: bool,
+    /// Pair without granting any install authority.
+    #[arg(long, conflicts_with = "allow_install")]
+    assess_only: bool,
+    /// Ask interactively for permission to accept a later passkey-approved install.
+    #[arg(long, requires = "install_pin_sha256")]
+    allow_install: bool,
+    /// SHA-256 of the exact install pin supplied by the Console command.
+    #[arg(long, requires = "allow_install")]
+    install_pin_sha256: Option<String>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -68,6 +78,8 @@ struct Enrollment {
     client_ca_pem: String,
     gateway_url: Url,
     confirm_phrase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install_pin: Option<String>,
 }
 
 impl Enrollment {
@@ -92,6 +104,8 @@ struct Settings {
     private_console: bool,
     #[serde(default)]
     gateway_override: Option<Url>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install_pin_sha256: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -108,6 +122,12 @@ struct Pending {
     hostname: String,
     hide_image_names: bool,
     enrollment: Option<Enrollment>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    install_pin_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requested_install_pin_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pin_verified_at: Option<u64>,
     #[serde(default)]
     gateway_override: Option<Url>,
     #[serde(default)]
@@ -126,6 +146,8 @@ struct Claim<'a> {
     hostname: &'a str,
     pilot_version: &'static str,
     machine_key: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    install_pin_sha256: Option<&'a str>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -256,6 +278,15 @@ fn wipe_own_code_argument(code: &str) {
 pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
     install::root()?;
     install::refuse_normal_install()?;
+    if options
+        .install_pin_sha256
+        .as_deref()
+        .is_some_and(|pin| !managed_install::is_sha256(pin))
+    {
+        return Err(Error::Message(
+            "Use the exact install pin from the Console command.",
+        ));
+    }
     let code = code(&mut options)?;
     let lock = install::lock()?;
     install::refuse_normal_install()?;
@@ -345,6 +376,21 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
             println!("Connection cancelled.");
             return Ok(());
         }
+        let install_pin_sha256 = if options.allow_install
+            && !options.assess_only
+            && matches!(
+                terminal(
+                    "Allow this server to accept a Paperplanes installation you approve with your passkey? [y/N] ",
+                    false,
+                )?.to_ascii_lowercase().as_str(),
+                "y" | "yes"
+            )
+        {
+            install::check_managed_empty()?;
+            options.install_pin_sha256.clone()
+        } else {
+            None
+        };
         let key = KeyPair::generate_for(&PKCS_ED25519)
             .map_err(|_| Error::Message("Could not create a local key."))?;
         let pending = Pending {
@@ -359,6 +405,9 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
             hostname,
             hide_image_names: options.hide_image_names,
             enrollment: None,
+            install_pin_sha256,
+            requested_install_pin_sha256: options.install_pin_sha256,
+            pin_verified_at: None,
             gateway_override: options.gateway,
             binary_sha256: None,
             created_wants_dirs: [false; 2],
@@ -386,6 +435,7 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
         let key = KeyPair::from_pem(&pending.key_pem).map_err(|_| invalid())?;
         match claim(&pending, &code, &key).await? {
             Some(enrollment) => {
+                pending.pin_verified_at = pending.install_pin_sha256.as_ref().map(|_| unix_ms());
                 pending.enrollment = Some(enrollment);
                 install::save_pending(&pending)?;
             }
@@ -412,6 +462,7 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
         report_sha256: hex::encode(Sha256::digest(pending.first_report.get().as_bytes())),
         private_console: pending.console_ca.is_some(),
         gateway_override: pending.gateway_override.clone(),
+        install_pin_sha256: pending.install_pin_sha256.clone(),
     };
 
     // Validate the signed identity, key match and renewal trust before systemd
@@ -419,6 +470,9 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
     install::verify_enrollment(&pending, &settings, &enrollment)?;
     if pending.binary_sha256.is_none() {
         pending.binary_sha256 = Some(install::binary_digest(Path::new("/proc/self/exe"))?);
+    }
+    if !pending.install_started && pending.install_pin_sha256.is_some() {
+        install::check_managed_empty()?;
     }
     if !pending.install_started {
         pending.created_wants_dirs = install::absent_wants_dirs()?;
@@ -453,6 +507,7 @@ fn resume_pending(
         || pending.console != options.console
         || pending.console_ca.as_deref() != ca
         || pending.hide_image_names != options.hide_image_names
+        || pending.requested_install_pin_sha256 != options.install_pin_sha256
         || (gateway_changed
             && (options.gateway.is_none()
                 || pending.enrollment.is_some()
@@ -470,7 +525,11 @@ fn resume_pending(
 }
 
 fn show_enrollment(enrollment: &Enrollment) {
-    println!("Pilot is installed in read-only mode.");
+    if enrollment.install_pin.is_some() {
+        println!("Pilot is connected. Installation requires your passkey approval.");
+    } else {
+        println!("Pilot is installed in read-only mode.");
+    }
     println!("Confirm these six words in the Console.");
     println!("{}", enrollment.confirm_phrase);
 }
@@ -489,6 +548,7 @@ fn claim_input(pending: &Pending, code: &str, key: &KeyPair) -> Result<Vec<u8>, 
         hostname: &pending.hostname,
         pilot_version: VERSION,
         machine_key: pending.machine_key.as_deref(),
+        install_pin_sha256: pending.install_pin_sha256.as_deref(),
     };
     let input = json_bytes(&claim)?;
     if input.len() > CLAIM_LIMIT {
@@ -592,6 +652,26 @@ fn validate_enrollment(pending: &Pending, spki: &[u8], result: &Enrollment) -> R
         return Err(Error::Message(
             "The Console returned a gateway that this command did not approve. Check the gateway with your Console owner. If it is correct, retry the same code and options with its exact WSS URL in --gateway.",
         ));
+    }
+    match (&pending.install_pin_sha256, &result.install_pin) {
+        (Some(expected), Some(pin)) => {
+            managed_install::Pin::read(
+                pin,
+                expected,
+                &result.identity(),
+                &pending.console,
+                Some(unix_ms()),
+            )
+            .map_err(|_| {
+                Error::Message("The Console install pin did not match the pairing command.")
+            })?;
+        }
+        (None, None) => {}
+        _ => {
+            return Err(Error::Message(
+                "The Console install opt-in did not match this connection.",
+            ));
+        }
     }
     Ok(())
 }
@@ -751,16 +831,22 @@ pub(crate) async fn run() -> Result<(), Error> {
         .map(|path| assessment::read(path, CA_LIMIT))
         .transpose()?;
     let gateway_probe_tls = renewal.server_probe_tls()?;
+    let mut capabilities = ALLOWED_OPS.to_vec();
+    let install_enabled = settings.install_pin_sha256.is_some() && managed_install::available();
+    if install_enabled {
+        capabilities.push(Op::HostInstall);
+    }
     let link = Link {
         url: settings.gateway.clone(),
         tls,
         renewal: Some(renewal),
         identity: settings.identity.clone(),
-        capabilities: ALLOWED_OPS.to_vec(),
+        capabilities,
         allowed_profiles: Vec::new(),
         pilot_version: VERSION,
     };
     let handler = AssessHandler {
+        install_enabled,
         settings,
         ca_bytes,
         gateway_probe_tls,
@@ -777,13 +863,14 @@ pub(crate) async fn run() -> Result<(), Error> {
 }
 
 struct AssessHandler {
+    install_enabled: bool,
     settings: Settings,
     ca_bytes: Option<String>,
     gateway_probe_tls: rustls::ClientConfig,
     last: Mutex<Option<Instant>>,
 }
 
-fn request(received: Received) -> Result<(Request, Op), Response> {
+fn request(received: Received, install_enabled: bool) -> Result<(Request, Op), Response> {
     let make_error = |id, code| Response {
         id,
         outcome: Outcome::Error { code },
@@ -793,7 +880,9 @@ fn request(received: Received) -> Result<(Request, Op), Response> {
     if !pilot_proto::valid_identifier(&request.id) {
         return Err(make_error(None, ErrorCode::InvalidRequest));
     }
-    let Some(op) = Op::parse(&request.op).filter(|op| ALLOWED_OPS.contains(op)) else {
+    let Some(op) = Op::parse(&request.op)
+        .filter(|op| ALLOWED_OPS.contains(op) || (install_enabled && *op == Op::HostInstall))
+    else {
         return Err(Response {
             id: Some(request.id),
             outcome: DISALLOWED_OPERATION,
@@ -804,7 +893,22 @@ fn request(received: Received) -> Result<(Request, Op), Response> {
     {
         return Err(make_error(Some(request.id), ErrorCode::DeadlineExceeded));
     }
-    if Params::parse(op, &request.params).is_err() || request.approval.is_some() {
+    let valid = if op == Op::HostInstall {
+        pilot::strict_json(received.request.get().as_bytes())
+            .and_then(|value| {
+                value.as_object().map(|fields| {
+                    fields.len() == 4
+                        && ["id", "op", "params", "deadline_ms"]
+                            .iter()
+                            .all(|field| fields.contains_key(*field))
+                })
+            })
+            .unwrap_or(false)
+            && managed_install::request(request.params.get().as_bytes()).is_ok()
+    } else {
+        Params::parse(op, &request.params).is_ok()
+    };
+    if !valid || request.approval.is_some() {
         return Err(make_error(Some(request.id), ErrorCode::InvalidParams));
     }
     Ok((request, op))
@@ -814,7 +918,7 @@ fn request(received: Received) -> Result<(Request, Op), Response> {
 impl Handler for AssessHandler {
     async fn handle(&self, received: Received, _: &Cancellation) -> Result<Response, HandlerError> {
         let received_at = received.unix_ms;
-        let (request, op) = match request(received) {
+        let (request, op) = match request(received, self.install_enabled) {
             Ok(value) => value,
             Err(response) => return Ok(response),
         };
@@ -823,6 +927,9 @@ impl Handler for AssessHandler {
                 result: json!({"version":VERSION}),
             }),
             Op::HostAssess => self.assess(request.deadline_ms, received_at).await,
+            Op::HostInstall => managed_install::relay(request.params.get(), request.deadline_ms)
+                .await
+                .map(|result| Outcome::Ok { result }),
             _ => unreachable!("operation was checked against the allowlist"),
         };
         Ok(Response {
@@ -832,7 +939,7 @@ impl Handler for AssessHandler {
     }
 
     fn busy(&self, received: Received) -> Response {
-        match request(received) {
+        match request(received, self.install_enabled) {
             Ok((request, _)) => Response {
                 id: Some(request.id),
                 outcome: Outcome::Error {
@@ -929,6 +1036,21 @@ impl AssessHandler {
     }
 }
 
+pub(crate) async fn install_worker() -> Result<(), Error> {
+    managed_install::serve().await
+}
+
+pub(crate) async fn check_disk() -> Result<(), Error> {
+    install::root()?;
+    managed_install::check_before_mount().await?;
+    Ok(())
+}
+
+pub(crate) async fn remove_install(plan_sha256: &str) -> Result<(), Error> {
+    install::root()?;
+    managed_install::remove_locally(plan_sha256).await
+}
+
 pub(crate) fn disconnect() -> Result<(), Error> {
     install::root()?;
     let _lock = install::lock()?;
@@ -937,6 +1059,9 @@ pub(crate) fn disconnect() -> Result<(), Error> {
             "No data center Pilot installation was found.",
         ));
     };
+    if pending.install_started && pending.install_pin_sha256.is_some() {
+        install::remove_managed()?;
+    }
     if pending.install_started {
         install::remove(pending.binary_sha256.as_deref(), pending.created_wants_dirs)?;
     }
@@ -998,6 +1123,9 @@ mod tests {
             hostname: "fixture".into(),
             hide_image_names: false,
             enrollment: None,
+            install_pin_sha256: None,
+            requested_install_pin_sha256: None,
+            pin_verified_at: None,
             gateway_override: None,
             binary_sha256: None,
             created_wants_dirs: [false; 2],
@@ -1017,6 +1145,7 @@ mod tests {
             client_ca_pem: String::new(),
             gateway_url: Url::parse("wss://console.example.invalid/link").unwrap(),
             confirm_phrase: String::new(),
+            install_pin: None,
         }
     }
 
@@ -1068,6 +1197,9 @@ mod tests {
             code_stdin: false,
             yes: true,
             hide_image_names: false,
+            assess_only: false,
+            allow_install: false,
+            install_pin_sha256: None,
             gateway: None,
         };
         let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
@@ -1112,6 +1244,7 @@ mod tests {
     fn assessment_only_link_restricts_gateway_addresses_by_default() {
         let result = enrollment();
         let mut handler = AssessHandler {
+            install_enabled: false,
             settings: Settings {
                 label_key: LabelKey::generate().unwrap(),
                 console: pending().console,
@@ -1122,6 +1255,7 @@ mod tests {
                 report_sha256: String::new(),
                 private_console: false,
                 gateway_override: None,
+                install_pin_sha256: None,
             },
             ca_bytes: None,
             gateway_probe_tls: rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
@@ -1225,7 +1359,7 @@ mod tests {
                 instant: Instant::now(),
             };
             assert_eq!(
-                request(received).is_ok(),
+                request(received, false).is_ok(),
                 ALLOWED_OPS.contains(&op),
                 "{op:?}"
             );
@@ -1237,7 +1371,7 @@ mod tests {
             instant: Instant::now(),
         };
         assert!(matches!(
-            request(received).unwrap_err().outcome,
+            request(received, false).unwrap_err().outcome,
             Outcome::Error {
                 code: ErrorCode::InvalidParams
             }

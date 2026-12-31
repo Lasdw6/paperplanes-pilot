@@ -2,6 +2,7 @@ mod aliases;
 mod errors;
 mod hardware_labels;
 mod host;
+pub(crate) use host::device_label;
 mod inventory;
 mod names;
 pub(crate) use aliases::LabelKey;

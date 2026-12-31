@@ -64,14 +64,7 @@ impl Authority {
         nonce: &str,
         applied: u64,
     ) -> Option<Value> {
-        if request.body.len() > 4096 {
-            return None;
-        }
-        let id = Uuid::parse_str(&request.request_id).ok()?;
-        if id.get_version_num() != 4
-            || id.get_variant() != Variant::RFC4122
-            || id.to_string() != request.request_id
-        {
+        if !Self::well_formed(request) {
             return None;
         }
         let claim: Claim = serde_json::from_str(&request.body).ok()?;
@@ -90,14 +83,54 @@ impl Authority {
                         || applied.checked_add(1) == Some(claim.sequence)) => {}
             _ => return None,
         }
+        Some(self.answer(request))
+    }
+
+    /// Sign an activation request the root install worker has already accepted.
+    #[cfg(unix)]
+    pub(super) fn activation_proof(&self, request: &HostAuthorityChallenge) -> Option<Value> {
+        (Self::well_formed(request) && request.path == "/authorize/datacenter-activation")
+            .then(|| self.answer(request))
+    }
+
+    /// Tell the Console that the root install worker saved this cleanup receipt.
+    #[cfg(unix)]
+    pub(super) fn receipt_saved(&self, receipt: &Value) -> Option<Value> {
+        let text = |name: &str| receipt[name].as_str();
+        let number = |name: &str| receipt[name].as_u64();
+        let input = format!(
+            "paperplanes.datacenter.cleanup-receipt-saved.v1\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+            text("account_id")?,
+            text("host_id")?,
+            number("session_epoch")?,
+            text("operation_id")?,
+            text("plan_sha256")?,
+            text("remove_sha256")?,
+            number("seq")?,
+        );
+        let mut saved = receipt.clone();
+        saved["type"] = json!("host.operation.datacenter.receipt_saved.v1");
+        saved["signature"] = json!(self.sign_bytes(input.as_bytes()));
+        Some(saved)
+    }
+
+    fn well_formed(request: &HostAuthorityChallenge) -> bool {
+        request.body.len() <= 4096
+            && Uuid::parse_str(&request.request_id).is_ok_and(|id| {
+                id.get_version_num() == 4
+                    && id.get_variant() == Variant::RFC4122
+                    && id.to_string() == request.request_id
+            })
+    }
+
+    fn answer(&self, request: &HostAuthorityChallenge) -> Value {
         let issued_at = unix_ms() / 1000;
-        let signature = self.sign(request, issued_at);
-        Some(json!({
+        json!({
             "type": "host.authority.proof",
             "request_id": request.request_id,
             "issued_at": issued_at,
-            "signature": signature,
-        }))
+            "signature": self.sign(request, issued_at),
+        })
     }
 
     fn sign(&self, request: &HostAuthorityChallenge, issued_at: u64) -> String {
@@ -142,6 +175,49 @@ mod tests {
             Authority(key).sign(&request, fixture["issued_at"].as_u64().unwrap()),
             field("signature")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn signs_the_shared_cleanup_receipt_vector() {
+        let read = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+        let vector = read(include_str!(
+            "../../../../contracts/pilot-protocol/v1/authority-proof.json"
+        ));
+        let seed = hex::decode(vector["test_seed"].as_str().unwrap()).unwrap();
+        let signer = Authority(Ed25519KeyPair::from_seed_unchecked(&seed).unwrap());
+        let mut receipt = read(include_str!(
+            "../../../../contracts/datacenter-install-v1/fixtures/hosted-cleanup-receipt.json"
+        ));
+        assert_eq!(
+            signer.receipt_saved(&receipt).unwrap(),
+            read(include_str!(
+                "../../../../contracts/datacenter-install-v1/fixtures/hosted-cleanup-receipt-saved.json"
+            ))
+        );
+        receipt["seq"] = Value::Null;
+        assert!(signer.receipt_saved(&receipt).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn activation_proof_signs_only_the_activation_path() {
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        let signer = Authority(Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap());
+        let mut request = HostAuthorityChallenge {
+            kind: "host.authority.challenge".into(),
+            request_id: Uuid::new_v4().to_string(),
+            path: "/authorize/datacenter-activation".into(),
+            body: "{}".into(),
+        };
+        assert!(signer.activation_proof(&request).is_some());
+        // The ordinary path never signs an activation, whatever the body claims.
+        assert!(signer.proof(&request, "a", "h", 1, "n", 0).is_none());
+        request.path = "/authorize/watermark".into();
+        assert!(signer.activation_proof(&request).is_none());
+        request.path = "/authorize/datacenter-activation".into();
+        request.request_id = "not-a-uuid".into();
+        assert!(signer.activation_proof(&request).is_none());
     }
 
     #[test]

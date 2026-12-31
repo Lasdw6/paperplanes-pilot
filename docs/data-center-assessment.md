@@ -22,3 +22,19 @@ Pilot only queries Docker or Podman when its service is already running. If the 
 Pilot keeps the client key on this server. The connected Pilot can return its own version and run this same check again. It cannot install the Paperplanes runtime or manage sandboxes. Pilot connects out to the Console gateway, so the host needs no inbound connection.
 
 Choose **Disconnect** in the Console and run `sudo pilot disconnect --remove` on the server. The command removes this Pilot's files, units and local service account. It reports any customer systemd override folder, replacement Pilot binary, or account used by a normal installation that it preserves. Log entries stay in the server's own journal.
+
+## After an approved install
+
+**Certificate.** Replace `/etc/paperplanes/datacenter-tls/fullchain.pem` and `privkey.pem` with the renewed files at the same paths. Pilot checks them within about 15 seconds and then loads them without dropping connections. If the new files do not match the hostname, the chain or each other, the old certificate stays in use. `sudo journalctl -u pilot-datacenter-install` shows the reason.
+
+**Internet access.** With internet access on, sandboxes cannot reach this server's private, local or metadata addresses, or any network the server reaches without its default gateway. They can reach your own public addresses that go through the default gateway. Turn internet access off, or block those addresses on your network, if that matters.
+
+**Stopped installs.** An approval can start formatting for 24 hours. After that, remove the install and approve a new plan.
+
+**Removal.** Delete the sandboxes first. Then choose **Remove server** in the Console, or run `sudo pilot datacenter-remove --plan-sha256 <digest>` on the server. The disk is emptied and unmounted. Ubuntu packages, your certificate files and any file you changed stay, and the command lists the changed ones. An edited Pilot service or settings file also stays, but the service is stopped and its keys are deleted. IPv4 forwarding is turned off again unless other software on the server uses it or may use it.
+
+If removal keeps reporting `drain cleanup_unconfirmed`, a virtual machine may still be running that the runtime cannot end. Restart the server. Removal then continues by itself.
+
+Before you install again or disconnect the server, move or delete the files that stayed, including everything in `/etc/pilot`. Setup refuses to start while they are there, before it touches the disk. `sudo journalctl -u pilot-datacenter-install` names them. To use the same disk again, also clear its empty filesystem.
+
+Do not run the standalone `install.sh` or `paperplanes-uninstall` on this server. Both refuse, because they would break the protection of the disk and the network.

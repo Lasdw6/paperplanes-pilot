@@ -1,0 +1,603 @@
+use crate::assessment::{self, LabelKey};
+use ring::hmac;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
+    io::{self, ErrorKind},
+    os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+
+const PROBE_LIMIT: usize = 64 * 1024;
+const SAMPLE_BYTES: usize = 64 * 1024;
+const MIN_DISK_BYTES: u64 = 300 * 1024 * 1024;
+const BLKGETDISKSEQ: libc::Ioctl = 0x8008_1280_u32 as libc::Ioctl;
+
+#[derive(Deserialize)]
+struct Inventory {
+    blockdevices: Vec<Block>,
+}
+
+#[derive(Deserialize)]
+struct Block {
+    kname: String,
+    #[serde(rename = "type")]
+    kind: String,
+    wwn: Option<String>,
+    serial: Option<String>,
+    tran: Option<String>,
+    size: Option<u64>,
+    #[serde(rename = "log-sec")]
+    logical: Option<u64>,
+    #[serde(rename = "phy-sec")]
+    physical: Option<u64>,
+    ro: Option<bool>,
+    rm: Option<bool>,
+    fstype: Option<String>,
+    mountpoints: Option<Vec<Option<String>>>,
+    #[serde(default)]
+    children: Vec<Value>,
+}
+
+impl Block {
+    fn hardware_id(&self) -> Option<&str> {
+        self.wwn.as_deref().or(self.serial.as_deref()).filter(|id| {
+            (8..=128).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic())
+        })
+    }
+
+    fn geometry(&self) -> Option<(u64, u64, u64)> {
+        let (size, logical, physical) = (self.size?, self.logical?, self.physical?);
+        (size >= MIN_DISK_BYTES
+            && matches!(logical, 512 | 4096)
+            && matches!(physical, 512 | 4096)
+            && physical >= logical
+            && size % logical == 0)
+            .then_some((size, logical, physical))
+    }
+
+    fn candidate(&self) -> bool {
+        (1..=64).contains(&self.kname.len())
+            && self.kname.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            && self.kind == "disk"
+            && self.tran.as_deref() == Some("nvme")
+            && self.ro == Some(false)
+            && self.rm == Some(false)
+            && self.children.is_empty()
+            && self.fstype.is_none()
+            && self
+                .mountpoints
+                .as_ref()
+                .is_some_and(|points| points.iter().all(Option::is_none))
+            && self.geometry().is_some()
+            && self.hardware_id().is_some()
+    }
+}
+
+async fn inventory() -> io::Result<Inventory> {
+    let (status, stdout) = probe(
+        "/usr/bin/lsblk",
+        &[
+            "--json",
+            "--bytes",
+            "--tree=KNAME",
+            "--output",
+            "KNAME,TYPE,WWN,SERIAL,TRAN,SIZE,LOG-SEC,PHY-SEC,RO,RM,FSTYPE,MOUNTPOINTS",
+        ],
+    )
+    .await?;
+    if status != 0 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    serde_json::from_slice(&stdout).map_err(io::Error::other)
+}
+
+pub(super) async fn eligible(report: &Value, key: &LabelKey) -> io::Result<Vec<Value>> {
+    let inventory = inventory().await?;
+    let mut eligible = Vec::new();
+    for item in &inventory.blockdevices {
+        if !item.candidate()
+            || inventory
+                .blockdevices
+                .iter()
+                .filter(|other| other.hardware_id() == item.hardware_id())
+                .count()
+                != 1
+        {
+            continue;
+        }
+        let alias = assessment::device_label(Some(key.bytes()), &item.kname);
+        let reported = report["disks"].as_array().and_then(|disks| {
+            disks
+                .iter()
+                .find(|disk| disk["id"] == alias && disk["fit"] == "whole_disk")
+        });
+        let Some(reported) = reported else {
+            continue;
+        };
+        match inspect(item, &alias, &reported["model"], key, false).await {
+            Ok((evidence, _)) => eligible.push(evidence),
+            Err(error) => tracing::info!(disk = alias, %error, "disk not offered"),
+        }
+    }
+    if eligible.len() > 64 {
+        return Err(io::Error::other("too many eligible disks"));
+    }
+    Ok(eligible)
+}
+
+async fn inspect(
+    item: &Block,
+    alias: &str,
+    model: &Value,
+    key: &LabelKey,
+    lock: bool,
+) -> io::Result<(Value, File)> {
+    let (size, logical, physical) = item.geometry().ok_or(ErrorKind::InvalidData)?;
+    let serial = item.hardware_id().ok_or(ErrorKind::InvalidData)?;
+    let name = &item.kname;
+    let path = Path::new("/dev").join(name);
+    let sysfs = Path::new("/sys/class/block").join(name).canonicalize()?;
+    if !sysfs.starts_with("/sys/devices")
+        || sysfs.starts_with("/sys/devices/virtual")
+        || sysfs.join("partition").try_exists()?
+        || !directory_empty(&sysfs.join("holders"))?
+        || !directory_empty(&sysfs.join("slaves"))?
+        || has_partition(&sysfs)?
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    if lock {
+        fs2::FileExt::try_lock_exclusive(&opened)?;
+    }
+    let meta = opened.metadata()?;
+    if !meta.file_type().is_block_device() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let device = format!("{}:{}", libc::major(meta.rdev()), libc::minor(meta.rdev()));
+    let sequence = disk_sequence(&opened)?;
+    let resolved = Path::new("/sys/dev/block").join(&device).canonicalize()?;
+    if resolved != sysfs || mounted(&device)? || configured(&path, meta.rdev())? {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let path_text = path.to_str().ok_or(ErrorKind::InvalidData)?;
+    let (blkid, output) =
+        probe("/usr/sbin/blkid", &["-p", "-o", "export", "--", path_text]).await?;
+    let (wipefs, signatures) = probe(
+        "/usr/sbin/wipefs",
+        &[
+            "--no-act",
+            "--noheadings",
+            "--output",
+            "TYPE",
+            "--",
+            path_text,
+        ],
+    )
+    .await?;
+    if blkid != 2
+        || !output.is_empty()
+        || wipefs != 0
+        || !signatures.iter().all(u8::is_ascii_whitespace)
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let (digest, residue) = sample(&opened, size, logical, key.bytes())?;
+    let rechecked = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(&path)?;
+    if rechecked.metadata()?.rdev() != meta.rdev()
+        || disk_sequence(&rechecked)? != sequence
+        || disk_sequence(&opened)? != sequence
+        || Path::new("/sys/dev/block").join(&device).canonicalize()? != sysfs
+        || !directory_empty(&sysfs.join("holders"))?
+        || has_partition(&sysfs)?
+        || mounted(&device)?
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let identity = identity(serial, (size, logical, physical), key);
+    Ok((
+        json!({
+            "id": alias, "model": model, "size_bytes": size.to_string(),
+            "identity_sha256": identity, "sample_sha256": digest,
+            "residue": if residue { "unsigned" } else { "clean" },
+        }),
+        opened,
+    ))
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(super) async fn format(
+    report: &Value,
+    approved: &Value,
+    key: &LabelKey,
+    journal_intent: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    let inventory = inventory().await?;
+    let id = approved["id"].as_str().ok_or(ErrorKind::InvalidData)?;
+    let mut candidates = inventory.blockdevices.iter().filter(|item| {
+        item.candidate() && assessment::device_label(Some(key.bytes()), &item.kname) == id
+    });
+    let item = candidates.next().ok_or(ErrorKind::NotFound)?;
+    if candidates.next().is_some()
+        || inventory
+            .blockdevices
+            .iter()
+            .filter(|other| other.hardware_id() == item.hardware_id())
+            .count()
+            != 1
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let model = report["disks"]
+        .as_array()
+        .and_then(|disks| {
+            disks
+                .iter()
+                .find(|disk| disk["id"] == id && disk["fit"] == "whole_disk")
+        })
+        .map(|disk| &disk["model"])
+        .ok_or(ErrorKind::InvalidData)?;
+    let (current, locked) = inspect(item, id, model, key, true).await?;
+    if approved["known_disposable"] != true
+        || approved["residue_confirmed"] != (current["residue"] == "unsigned")
+        || !same(&current, approved)
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let raw_uuid = approved["filesystem_uuid"]
+        .as_str()
+        .ok_or(ErrorKind::InvalidData)?;
+    let uuid = uuid::Uuid::parse_str(raw_uuid).map_err(io::Error::other)?;
+    if uuid.to_string() != raw_uuid {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    journal_intent()?;
+    super::formatter::make_xfs(&locked, uuid)
+}
+
+/// The observed disk is the approved one and still holds the same sampled bytes.
+pub(super) fn same(observed: &Value, approved: &Value) -> bool {
+    [
+        "id",
+        "model",
+        "size_bytes",
+        "identity_sha256",
+        "sample_sha256",
+    ]
+    .into_iter()
+    .all(|field| observed[field] == approved[field])
+}
+
+fn identity(serial: &str, (size, logical, physical): (u64, u64, u64), key: &LabelKey) -> String {
+    let mut context = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA256, key.bytes()));
+    context.update(b"paperplanes.datacenter-disk-identity.v1\0");
+    context.update(format!("{serial}\0{size}\0{logical}\0{physical}").as_bytes());
+    hex::encode(context.sign().as_ref())
+}
+
+/// Read-only proof that the approved hardware carries the planned filesystem.
+/// `check` also verifies the unmounted filesystem itself.
+pub(super) async fn formatted(approved: &Value, key: &LabelKey, check: bool) -> io::Result<()> {
+    let inventory = inventory().await?;
+    let mut matching = inventory.blockdevices.iter().filter(|item| {
+        item.kind == "disk"
+            && item
+                .hardware_id()
+                .zip(item.geometry())
+                .is_some_and(|(serial, geometry)| {
+                    approved["identity_sha256"] == identity(serial, geometry, key)
+                })
+    });
+    let item = matching.next().ok_or(ErrorKind::NotFound)?;
+    if matching.next().is_some() || !item.children.is_empty() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let path = Path::new("/dev").join(&item.kname);
+    let path = path.to_str().ok_or(ErrorKind::InvalidData)?;
+    let uuid = approved["filesystem_uuid"]
+        .as_str()
+        .ok_or(ErrorKind::InvalidData)?;
+    let (status, found) = probe(
+        "/usr/sbin/blkid",
+        &["-p", "-o", "export", "-s", "TYPE", "-s", "UUID", "--", path],
+    )
+    .await?;
+    let found = String::from_utf8(found).map_err(io::Error::other)?;
+    let has = |wanted: String| found.lines().any(|line| line == wanted);
+    if status != 0 || !has("TYPE=xfs".into()) || !has(format!("UUID={uuid}")) {
+        return Err(io::Error::other(
+            "The planned filesystem is not on this disk",
+        ));
+    }
+    // A second disk with this UUID could be mounted instead of the approved one.
+    // This reads every disk, so one slow disk must not fail it at boot.
+    let (status, devices) = probe_within(
+        Duration::from_secs(30),
+        "/usr/sbin/blkid",
+        &[
+            "-c",
+            "/dev/null",
+            "-o",
+            "device",
+            "-t",
+            &format!("UUID={uuid}"),
+        ],
+    )
+    .await?;
+    let devices = String::from_utf8(devices).map_err(io::Error::other)?;
+    if status != 0 || devices.lines().collect::<Vec<_>>() != [path] {
+        return Err(io::Error::other("The filesystem UUID is not unique"));
+    }
+    if check {
+        let repair = Command::new("/usr/sbin/xfs_repair")
+            .args(["-n", path])
+            .env_clear()
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .status();
+        if !timeout(Duration::from_secs(300), repair).await??.success() {
+            return Err(io::Error::other("The filesystem did not pass its check"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) async fn mounted_as_approved(uuid: &str) -> io::Result<bool> {
+    let (status, found) = probe(
+        "/usr/bin/findmnt",
+        &[
+            "--noheadings",
+            "--raw",
+            "--mountpoint",
+            "/var/lib/paperplanes-sandboxes",
+            "--output",
+            "FSTYPE,UUID,FSROOT",
+        ],
+    )
+    .await?;
+    Ok(status == 0 && found.trim_ascii() == format!("xfs {uuid} /").as_bytes())
+}
+
+fn sample(file: &File, size: u64, logical: u64, key: &[u8]) -> io::Result<(String, bool)> {
+    let window = SAMPLE_BYTES as u64;
+    if !window.is_multiple_of(logical) || size < window * 8 {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut bytes = vec![0; SAMPLE_BYTES];
+    let key = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let mut digest = hmac::Context::with_key(&key);
+    digest.update(b"paperplanes.datacenter-disk-sample.v1\0");
+    digest.update(&size.to_be_bytes());
+    digest.update(&logical.to_be_bytes());
+    let mut residue = false;
+    for offset in [0, size / 4, size / 2, size - size / 4, size - window] {
+        let offset = offset / logical * logical;
+        file.read_exact_at(&mut bytes, offset)?;
+        if offset == 0
+            && (bytes.get(510..512) == Some(&[0x55, 0xaa])
+                || bytes.get(logical as usize..logical as usize + 8) == Some(b"EFI PART"))
+            || (offset == size - window
+                && bytes.get((window - logical) as usize..(window - logical) as usize + 8)
+                    == Some(b"EFI PART"))
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        residue |= bytes.iter().any(|value| *value != 0);
+        digest.update(&offset.to_be_bytes());
+        digest.update(&bytes);
+    }
+    Ok((hex::encode(digest.sign().as_ref()), residue))
+}
+
+fn disk_sequence(file: &File) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+    let mut sequence = 0u64;
+    // BLKGETDISKSEQ writes a single u64 to the supplied output pointer.
+    if unsafe { libc::ioctl(file.as_raw_fd(), BLKGETDISKSEQ, &mut sequence) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(sequence)
+}
+
+fn directory_empty(path: &Path) -> io::Result<bool> {
+    Ok(fs::read_dir(path)?.next().transpose()?.is_none())
+}
+
+fn has_partition(path: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() && entry.path().join("partition").try_exists()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn mounted(device: &str) -> io::Result<bool> {
+    let mut checked = HashSet::new();
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .iter()
+            .all(u8::is_ascii_digit)
+        {
+            continue;
+        }
+        let pid = entry.path();
+        let namespace = match fs::read_link(pid.join("ns/mnt")) {
+            Ok(namespace) => namespace,
+            Err(error) if error.kind() == ErrorKind::NotFound && no_mount_namespace(&pid)? => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if checked.contains(&namespace) {
+            continue;
+        }
+        let table = match assessment::read(pid.join("mountinfo"), 1024 * 1024) {
+            Ok(table) => table,
+            Err(error) if error.kind() == ErrorKind::NotFound && !pid.try_exists()? => continue,
+            Err(error) => return Err(error),
+        };
+        if table
+            .lines()
+            .any(|line| line.split_ascii_whitespace().nth(2) == Some(device))
+        {
+            return Ok(true);
+        }
+        match fs::read_link(pid.join("ns/mnt")) {
+            Ok(current) if current == namespace => {
+                checked.insert(namespace);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound && no_mount_namespace(&pid)? => {}
+            _ => return Err(ErrorKind::InvalidData.into()),
+        }
+    }
+    Ok(false)
+}
+
+fn no_mount_namespace(pid: &Path) -> io::Result<bool> {
+    match assessment::read(pid.join("status"), PROBE_LIMIT) {
+        Ok(status) => Ok(status.lines().any(|line| {
+            line.strip_prefix("Kthread:")
+                .is_some_and(|value| value.trim() == "1")
+                || line
+                    .strip_prefix("State:")
+                    .is_some_and(|value| value.trim().starts_with('Z'))
+        })),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(!pid.try_exists()?),
+        Err(error) => Err(error),
+    }
+}
+
+fn configured(path: &Path, device: u64) -> io::Result<bool> {
+    for file in ["/etc/fstab", "/etc/crypttab", "/proc/swaps"] {
+        let config = match assessment::read(file, PROBE_LIMIT) {
+            Ok(config) => config,
+            Err(error) if file == "/etc/crypttab" && error.kind() == ErrorKind::NotFound => {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        for value in config
+            .lines()
+            .filter(|line| !line.trim_start().starts_with('#'))
+            .flat_map(str::split_ascii_whitespace)
+        {
+            if value.starts_with("/dev/") {
+                let entry = PathBuf::from(value);
+                if entry == path
+                    || entry.metadata().is_ok_and(|meta| {
+                        meta.file_type().is_block_device() && meta.rdev() == device
+                    })
+                {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    for state in [
+        "/sys/kernel/config/target/core",
+        "/sys/kernel/config/nvmet/subsystems",
+    ] {
+        let path = Path::new(state);
+        if path.try_exists()? && !directory_empty(path)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn probe(program: &str, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
+    probe_within(Duration::from_secs(6), program, args).await
+}
+
+async fn probe_within(limit: Duration, program: &str, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
+    let mut command = Command::new(program);
+    let mut child = command
+        .args(args)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let output = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+    let mut bytes = Vec::new();
+    timeout(limit, async {
+        output
+            .take(PROBE_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() > PROBE_LIMIT {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let code = child.wait().await?.code().ok_or(ErrorKind::Interrupted)?;
+        Ok((code, bytes))
+    })
+    .await
+    .map_err(|_| io::Error::from(ErrorKind::TimedOut))?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partitions_are_found_among_plain_sysfs_files() {
+        let sysfs = tempfile::tempdir().unwrap();
+        fs::write(sysfs.path().join("uevent"), "").unwrap();
+        fs::create_dir(sysfs.path().join("queue")).unwrap();
+        assert!(!has_partition(sysfs.path()).unwrap());
+        fs::create_dir(sysfs.path().join("nvme0n1p1")).unwrap();
+        fs::write(sysfs.path().join("nvme0n1p1/partition"), "1").unwrap();
+        assert!(has_partition(sysfs.path()).unwrap());
+    }
+
+    #[test]
+    fn sample_distinguishes_residue_and_rejects_backup_gpt() {
+        let disk = tempfile::tempfile().unwrap();
+        let size = 1024 * 1024;
+        disk.set_len(size).unwrap();
+        let clean = sample(&disk, size, 4096, &[7; 32]).unwrap();
+        assert!(!clean.1);
+        disk.write_all_at(b"old unsigned bytes", size / 2).unwrap();
+        let marked = sample(&disk, size, 4096, &[7; 32]).unwrap();
+        assert!(marked.1);
+        assert_ne!(clean.0, marked.0);
+        assert_ne!(marked.0, sample(&disk, size, 4096, &[8; 32]).unwrap().0);
+        disk.write_all_at(b"EFI PART", size - 4096).unwrap();
+        assert!(sample(&disk, size, 4096, &[7; 32]).is_err());
+    }
+
+    #[test]
+    fn sample_refuses_primary_gpt_mbr_and_short_read() {
+        let disk = tempfile::tempfile().unwrap();
+        let size = 1024 * 1024;
+        assert!(sample(&disk, size, 512, &[7; 32]).is_err());
+        disk.set_len(size).unwrap();
+        disk.write_all_at(b"EFI PART", 512).unwrap();
+        assert!(sample(&disk, size, 512, &[7; 32]).is_err());
+        disk.write_all_at(&[0; 8], 512).unwrap();
+        disk.write_all_at(&[0x55, 0xaa], 510).unwrap();
+        assert!(sample(&disk, size, 512, &[7; 32]).is_err());
+    }
+}

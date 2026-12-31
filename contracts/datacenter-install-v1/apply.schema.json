@@ -1,0 +1,91 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "verb": {
+      "const": "apply"
+    },
+    "operation_id": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "manifest": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 32768
+    },
+    "assertion": {
+      "type": "object",
+      "properties": {
+        "credential_id": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 1366,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "authenticator_data": {
+          "type": "string",
+          "minLength": 50,
+          "maxLength": 1366,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "client_data_json": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 5462,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 171,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        }
+      },
+      "required": [
+        "credential_id",
+        "authenticator_data",
+        "client_data_json",
+        "signature"
+      ],
+      "additionalProperties": false
+    },
+    "enrollment": {
+      "type": "object",
+      "properties": {
+        "certificate_pem": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384
+        },
+        "client_ca_pem": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384
+        },
+        "hosted_trust_bytes": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 131072,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        }
+      },
+      "required": [
+        "certificate_pem",
+        "client_ca_pem",
+        "hosted_trust_bytes"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "required": [
+    "verb",
+    "operation_id",
+    "manifest",
+    "assertion",
+    "enrollment"
+  ],
+  "additionalProperties": false
+}

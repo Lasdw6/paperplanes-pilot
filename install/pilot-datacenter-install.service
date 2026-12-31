@@ -1,0 +1,20 @@
+[Unit]
+Description=Paperplanes data center install worker
+Requires=pilot-datacenter-install.socket
+After=pilot-datacenter-install.socket
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=/usr/local/bin/pilot datacenter-install-worker-internal
+Environment=TOKIO_WORKER_THREADS=2
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+LimitCORE=0
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target
