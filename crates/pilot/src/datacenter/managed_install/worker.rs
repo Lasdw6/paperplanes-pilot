@@ -543,13 +543,10 @@ async fn watch(operation: &Operation) -> io::Result<()> {
         if saved.phase != operation.phase {
             return;
         }
+        // Retiring the probe only takes something away. The digest stays as reported at
+        // completion, or an approval based on that status would be refused.
         saved.cutover_done |= cutover;
         saved.active_sandboxes = active.or(saved.active_sandboxes);
-        if cutover {
-            saved.footprint_sha256 = executor::footprint(saved)
-                .ok()
-                .or(saved.footprint_sha256.take());
-        }
         match opened {
             Ok(internet) => {
                 saved.error_code = None;
