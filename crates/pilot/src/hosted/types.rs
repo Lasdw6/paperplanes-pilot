@@ -6,6 +6,7 @@ const SLEEP_SPEC: &str = "sandbox-type-spec/v2";
 const MAX_WAKE_ARG_BYTES: usize = 8 * 1024;
 use super::features::{self, Features, PROBE_TIMEOUT};
 const FIRST_CATALOG_RETRY: Duration = Duration::from_millis(100);
+const TYPE_SLEEP_PROBE_FAILURE_LIMIT: u8 = 3;
 // Inventory normally refreshes every 10 seconds. Keep placement available
 // through a transient catalog failure, while leaving admission to the runtime.
 const CATALOG_TTL: Duration = Duration::from_secs(30);
@@ -13,9 +14,15 @@ const CATALOG_TTL: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub(super) struct Types {
     supported: AtomicBool,
-    features: Mutex<Features>,
+    features: Mutex<FeatureProbe>,
     catalog: Mutex<Option<(Instant, Value)>>,
     refresh: AsyncMutex<()>,
+}
+
+#[derive(Default)]
+struct FeatureProbe {
+    features: Features,
+    consecutive_failures: u8,
 }
 
 impl Types {
@@ -26,8 +33,12 @@ impl Types {
     pub(super) fn features(&self) -> Features {
         self.features
             .lock()
-            .map(|features| *features)
+            .map(|probe| probe.features)
             .unwrap_or_default()
+    }
+
+    pub(super) fn offers_type_sleep(&self) -> bool {
+        self.supported() && self.features().type_sleep
     }
 
     pub(super) async fn probe_features(
@@ -36,14 +47,21 @@ impl Types {
         timeout: Duration,
     ) -> Option<bool> {
         let reply = features::probe(runtime, timeout).await;
-        if let Ok(mut features) = self.features.lock() {
+        let types_supported = reply.as_ref().map(runtime_supports_types);
+        if let Ok(mut probe) = self.features.lock() {
             if let Some(reply) = &reply {
-                *features = Features::from_runtime(reply);
+                probe.features = Features::from_runtime(reply);
+                probe.features.type_sleep &= types_supported == Some(true);
+                probe.consecutive_failures = 0;
             } else {
-                features.probe_failed = true;
+                probe.features.probe_failed = true;
+                probe.consecutive_failures = probe.consecutive_failures.saturating_add(1);
+                if probe.consecutive_failures >= TYPE_SLEEP_PROBE_FAILURE_LIMIT {
+                    probe.features.type_sleep = false;
+                }
             }
         }
-        reply.as_ref().map(runtime_supports_types)
+        types_supported
     }
 
     fn cache(&self, catalog: Option<Value>) {
@@ -240,6 +258,25 @@ impl Types {
         let Ok(_serial) = self.refresh.try_lock() else {
             return;
         };
+        self.refresh_locked(runtime, timeout).await;
+    }
+
+    async fn refresh_for_new_session(&self, runtime: &HostedHttp) {
+        let _serial = self.refresh.lock().await;
+        if let Ok(mut probe) = self.features.lock() {
+            // A new handshake needs its own positive result.
+            probe.features.type_sleep = false;
+            probe.consecutive_failures = 0;
+        }
+        self.refresh_locked(runtime, PROBE_TIMEOUT).await;
+        if let Ok(mut probe) = self.features.lock()
+            && probe.features.probe_failed
+        {
+            probe.features.type_sleep = false;
+        }
+    }
+
+    async fn refresh_locked(&self, runtime: &HostedHttp, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         let remaining = || deadline.saturating_duration_since(Instant::now());
         match self.probe_features(runtime, remaining()).await {
@@ -285,6 +322,10 @@ impl Types {
 impl Hosted {
     pub(crate) async fn refresh_types(&self) {
         self.types.refresh(&self.runtime).await;
+    }
+
+    pub(crate) async fn refresh_types_for_new_session(&self) {
+        self.types.refresh_for_new_session(&self.runtime).await;
     }
 
     pub(super) async fn put_type(
@@ -542,6 +583,82 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn hello_requires_fresh_support_only_for_new_sessions() {
+        use super::super::placement::relay_tests::Relay;
+        use pilot_link::{TYPE_SLEEP_CAPABILITY, TYPES_CAPABILITY};
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let relay = Relay::new(&listener).await;
+        let hosted = relay.open();
+        let fixture = sleep_fixtures();
+        let old = fixture["released_alpha27"]["features"].clone();
+        let current = fixture["runtime_288"]["features"].clone();
+        let catalog = fixture["released_alpha27"]["catalog"].clone();
+        let mut unknown = old.clone();
+        unknown["capabilities"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!("sandbox_type_sleep.next"));
+        let feature_path = "/hosted/v1/features";
+
+        let replies = [
+            (current.clone(), true, true),
+            (Value::Null, false, true),
+            (Value::Null, false, true),
+            (Value::Null, false, false),
+            (current.clone(), false, true),
+            (old, false, false),
+            (current.clone(), false, true),
+            (unknown, false, false),
+            (current.clone(), false, true),
+            (Value::Null, true, false),
+            (current, false, true),
+        ];
+        let mut script = Vec::new();
+        for (reply, _, _) in &replies {
+            let status = if reply.is_null() { 503 } else { 200 };
+            script.push((feature_path, status, reply.clone()));
+            script.push((PATH, 200, catalog.clone()));
+        }
+        script.push((feature_path, 404, Value::Null));
+        let fake = tokio::spawn(fake_runtime(listener, script));
+        assert!(!hosted.hello().capabilities.contains(&TYPE_SLEEP_CAPABILITY));
+
+        for (index, (reply, new_session, expected)) in replies.into_iter().enumerate() {
+            let before = hosted.hello().capabilities;
+            if new_session {
+                hosted.refresh_types_for_new_session().await;
+            } else {
+                hosted.refresh_types().await;
+            }
+            let capabilities = hosted.hello().capabilities;
+            assert!(capabilities.contains(&TYPES_CAPABILITY));
+            assert_eq!(
+                capabilities.contains(&TYPE_SLEEP_CAPABILITY),
+                expected,
+                "probe {index}"
+            );
+
+            // The link reconnects only when the advertised capability list changes.
+            if reply.is_null() && expected {
+                assert_eq!(capabilities, before);
+            }
+            if index == 0 {
+                let _busy = hosted.types.refresh.lock().await;
+                hosted.refresh_types().await;
+                assert_eq!(hosted.hello().capabilities, capabilities);
+            }
+        }
+        hosted.refresh_types().await;
+        let capabilities = hosted.hello().capabilities;
+        assert!(!capabilities.contains(&TYPE_SLEEP_CAPABILITY));
+        assert!(!capabilities.contains(&TYPES_CAPABILITY));
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn sleep_spec_write_checks_current_runtime_feature_before_dispatch() {
         use super::super::placement::relay_tests::Relay;
 
@@ -565,8 +682,8 @@ pub(super) mod tests {
         let fake = tokio::spawn(fake_runtime_requests(
             listener,
             vec![
-                ("GET", feature_path, 200, alpha["features"].clone()),
-                ("GET", PATH, 200, alpha["catalog"].clone()),
+                ("GET", feature_path, 200, current["features"].clone()),
+                ("GET", PATH, 200, current["catalog"].clone()),
                 ("GET", feature_path, 200, alpha["features"].clone()),
                 ("GET", feature_path, 503, Value::Null),
                 ("GET", feature_path, 200, current["features"].clone()),
@@ -580,6 +697,12 @@ pub(super) mod tests {
             hosted.put_type(body, &budget, || false).await
         };
         hosted.refresh_types().await;
+        assert!(
+            hosted
+                .hello()
+                .capabilities
+                .contains(&pilot_link::TYPE_SLEEP_CAPABILITY)
+        );
         let mut too_long = body.clone();
         too_long["spec"]["on_wake"]["argv"] = json!(["/bin/true", "\u{00e9}".repeat(4096)]);
         assert_eq!(put(too_long).await, Err((ErrorCode::TypeInvalid, false)));
@@ -595,6 +718,12 @@ pub(super) mod tests {
         assert_eq!(
             put(body).await,
             Err((ErrorCode::TypeSleepUnavailable, false))
+        );
+        assert!(
+            hosted
+                .hello()
+                .capabilities
+                .contains(&pilot_link::TYPE_SLEEP_CAPABILITY)
         );
         fake.await.unwrap();
     }

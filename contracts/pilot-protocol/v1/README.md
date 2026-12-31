@@ -225,6 +225,44 @@ and put the current revision in create.profile_revision. The source and target
 need the same type and disk size. The restore uses the current type for resource
 limits and internet access.
 
+### Negotiating sandbox type sleep
+
+On the existing hosted v1 link, Pilot offers the JSON string
+`hosted.types.sleep.v1` as an element of `hello.capabilities`. Console echoes it
+as a string in `hello_ack.capabilities` when it supports the hint. It may echo
+the marker only when Pilot also offered `hosted.types.v1` and Console accepts
+both. The marker adds no fields to hello, acknowledgements, or inventory.
+
+Example offer and acknowledgement fragments, with unrelated capabilities omitted:
+
+```json
+{"type":"hello","capabilities":["hosted.types.v1","hosted.types.sleep.v1"]}
+```
+
+```json
+{"type":"hello_ack","version":"v1","capabilities":["hosted.types.v1","hosted.types.sleep.v1"]}
+```
+
+For a new hosted session, Pilot offers the marker only alongside
+`hosted.types.v1` and after a fresh, valid response from the local runtime's
+`GET /hosted/v1/features` includes the exact string `sandbox_type_sleep`.
+An open session withdraws the offer when a successful probe confirms that
+the runtime lacks support or after three consecutive failed probes.
+An overlapping refresh leaves the offer unchanged until its probe completes.
+When the offer changes, Pilot uses the existing capability-change reconnect
+to negotiate again.
+
+Console considers v2 editing supported only for the active hosted session
+where both capabilities were negotiated. Treat omission, disconnection, or
+session replacement as unsupported, including after a downgrade. An old
+Console ignores the unfamiliar offer and acknowledges its existing
+capabilities. A new Console receives no such offer from an old Pilot and
+continues using v1.
+
+This marker is advisory. Pilot still probes the runtime again for every
+`sandbox-type-spec/v2` write. The write can fail with the existing
+`type_sleep_unavailable` or runtime error. A failed write leaves the session
+offer unchanged.
 
 ## Validate
 
