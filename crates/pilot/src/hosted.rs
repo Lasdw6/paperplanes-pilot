@@ -1,5 +1,6 @@
 mod authority;
 pub(crate) mod capacity;
+mod create_failure;
 #[cfg(unix)]
 mod datacenter;
 mod enrollment;
@@ -1136,7 +1137,7 @@ async fn forward(
     } else {
         (path, body)
     };
-    let result = runtime
+    let mut result = runtime
         .send(method, path, credential, body, timeout)
         .await
         .map_err(|error| match error {
@@ -1154,6 +1155,12 @@ async fn forward(
             HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
             _ => (ErrorCode::RuntimeUnavailable, true),
         })?;
+    if matches!(
+        op,
+        HostedOp::Create | HostedOp::CreateStatus | HostedOp::SnapshotRestore
+    ) {
+        create_failure::generalize(&mut result);
+    }
     let mut reply = json!({
         "type": "hosted.response", "session_epoch": 1, "id": "reply",
         "op": op.as_str(), "status": "ok", "result": result,

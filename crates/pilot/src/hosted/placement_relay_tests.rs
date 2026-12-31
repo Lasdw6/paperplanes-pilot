@@ -328,6 +328,53 @@ async fn place_forwards_the_signed_order_and_checks_the_live_generation() {
 }
 
 #[tokio::test]
+async fn a_failed_create_with_an_unknown_reason_reaches_the_console_as_failed() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let claims = fresh_claims("PlaceClaims", RELEASE_BOOT);
+    let wire = fixture.wire(Operation::Place, "current", &claims);
+    let attempt = fixture_entry("placement", "PlaceResponse")["result"]["attempt"].clone();
+    let status = json!({
+        "type":"hosted.request","op":"runtime.hosted.create_status","id":"failed-status",
+        "session_epoch":1,"params":{"attempt":attempt},
+    });
+    let failed = |reason: &str| {
+        json!({
+            "state":"failed","attempt":attempt,"reason":reason,
+            "released_at":"2026-12-31T15:26:39Z",
+        })
+    };
+    let mut wrong_attempt = failed("deadline_exceeded");
+    wrong_attempt["attempt"]["operation_id"] = json!("another-create");
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(
+        listener,
+        vec![
+            ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+            ("POST", PLACE, 200, failed("deadline_exceeded")),
+            ("POST", CREATE_STATUS, 200, failed("deadline_exceeded")),
+            ("POST", CREATE_STATUS, 200, wrong_attempt.clone()),
+            ("POST", PLACE, 200, wrong_attempt),
+        ],
+    ));
+    let hosted = fixture.open();
+    reconcile(&hosted, 1).await;
+    for wire in [&wire, &status] {
+        assert_eq!(
+            execute(&hosted, &fixture.legacy, wire).await,
+            Ok(failed("creation_failed"))
+        );
+    }
+    // An answer about another create is still refused.
+    for wire in [&status, &wire] {
+        assert_eq!(
+            execute(&hosted, &fixture.legacy, wire).await,
+            Err((ErrorCode::ResultUnavailable, true))
+        );
+    }
+    fake.await.unwrap();
+}
+
+#[tokio::test]
 async fn placement_fails_closed_during_probe_errors_and_recovers() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let fixture = Relay::new(&listener).await;
