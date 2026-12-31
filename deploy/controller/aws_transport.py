@@ -287,13 +287,22 @@ def read_operation(service, method, url, headers, body):
 
 # Terraform deletes the VPC last, after everything it tracks, so in a normal removal the first request succeeds.
 # It would otherwise retry in silence for minutes when something it does not track is still in the network.
-VPC_BLOCKED_SECONDS = 60
-VPC_BLOCKED = (b"<Response><Errors><Error><Code>PaperplanesVpcStillInUse</Code><Message>The network still contains resources "
+NETWORK_BLOCKED_SECONDS = 60
+NETWORK_BLOCKED = (b"<Response><Errors><Error><Code>PaperplanesVpcStillInUse</Code><Message>The network still contains resources "
                b"that this removal does not track.</Message></Error></Errors></Response>")
 
 
+# An approved removal can delete only what its list names.
+APPROVED_DELETES = {
+    "DeleteNatGateway": "NatGatewayId", "DeleteRouteTable": "RouteTableId", "DeleteSecurityGroup": "GroupId",
+    "DeleteSubnet": "SubnetId", "DetachInternetGateway": "InternetGatewayId", "DeleteInternetGateway": "InternetGatewayId",
+    "DeleteVpc": "VpcId", "ReleaseAddress": "AllocationId", "TerminateInstances": "InstanceId.1",
+    "DeleteVpcEndpoints": "VpcEndpointId.1", "DeleteLaunchTemplate": "LaunchTemplateId", "DeleteKeyPair": "KeyName",
+}
+
+
 class GuardedTransport:
-    def __init__(self, config, private, phase, caller, session, *, launch_approval=None,
+    def __init__(self, config, private, phase, caller, session, *, launch_approval=None, approved_deletes=None,
                  upstream=http_aws, credential_source=instance_credentials, lock_owner=None, lock_scope=None):
         self.config = config
         self.guard = AwsGuard(config, private, caller)
@@ -308,7 +317,8 @@ class GuardedTransport:
         self.launch_approval = launch_approval
         self.lock_owner = lock_owner
         self.lock_scope = lock_scope
-        self.vpc_blocked_since = None
+        self.approved_deletes = approved_deletes
+        self.network_blocked_since = {}
         self.ssm_session = None
         self.ssm_commands = {}
 
@@ -527,6 +537,10 @@ class GuardedTransport:
             raise GuardDenied("network", "EC2 must create the stack-reviewed VPC CIDR.")
         elif service == "ec2" and operation == "RunInstances":
             return self.authorize_launch(parameters)
+        elif (service == "ec2" and self.approved_deletes is not None and operation in APPROVED_DELETES
+              and (parameters.get(APPROVED_DELETES[operation]) not in self.approved_deletes
+                   or any(key.endswith(".2") for key in parameters))):
+            raise GuardDenied("resource", "The approved removal does not list this resource.")
         elif service == "ec2" and operation == "CreateVpcEndpoint":
             if (not self.config.get("sandbox_backup") or parameters.get("VpcEndpointType") != "Gateway"
                     or parameters.get("ServiceName") != f"com.amazonaws.{self.deployment['region']}.s3"):
@@ -970,16 +984,35 @@ class GuardedTransport:
                 if self.guard.caller != "controller":
                     self.save_denial(service, operation, "aws_access_denied",
                                      f"AWS denied this request ({code or 'HTTP 403'}). Review the role and account policies.")
-            if operation == "DeleteVpc" and code == "DependencyViolation":
-                self.vpc_blocked_since = self.vpc_blocked_since or time.monotonic()
-                if time.monotonic() - self.vpc_blocked_since >= VPC_BLOCKED_SECONDS:
-                    return 400, {"content-type": "text/xml"}, VPC_BLOCKED
+            if operation in {"DeleteVpc", "DeleteSubnet", "DetachInternetGateway"} and code == "DependencyViolation":
+                since = self.network_blocked_since.setdefault(operation, time.monotonic())
+                if (time.monotonic() - since >= NETWORK_BLOCKED_SECONDS
+                        and (operation == "DeleteVpc" or self.report_blockers(operation, parameters))):
+                    return 400, {"content-type": "text/xml"}, NETWORK_BLOCKED
         if complete:
             complete(response[0], response[2])
         if service == "ssm" and operation == "SendCommand" and response[0] == 200:
             command_id = json.loads(response[2])["Command"]["CommandId"]
             self.ssm_commands[command_id] = parameters["InstanceIds"][0]
         return response
+
+    def report_blockers(self, operation, parameters):
+        """Name what keeps a subnet or gateway in use. AWS removes the interfaces of a deleted load balancer by itself."""
+        from fleet_gate import still_in_aws
+
+        scope = ("subnet-id", parameters.get("SubnetId")) if operation == "DeleteSubnet" else ("vpc-id", parameters.get("VpcId"))
+        for action, rows, field in (("DescribeNatGateways", "natGatewaySet", "natGatewayId"),
+                                    ("DescribeNetworkInterfaces", "networkInterfaceSet", "networkInterfaceId")):
+            status, document = self.query("ec2", action, "2016-11-15", **{"Filter.1.Name": scope[0], "Filter.1.Value.1": scope[1]})
+            if status != 200:
+                return False
+            found = [row.findtext("{*}" + field) for row in document.findall(f"{{*}}{rows}/{{*}}item")
+                     if row.findtext("{*}state") != "deleted" and not (row.findtext("{*}description") or "").startswith("ELB ")]
+            if found:
+                write(self.guard.private / "aws-guard-denial.json",
+                      {"code": "remaining", "message": still_in_aws(found), "operation_id": self.guard.caller})  # Shown while Terraform stops.
+                return True
+        return False
 
     def deny(self, service, operation, error, resources=()):
         # Refused by design: the gate releases the address itself once the NAT gateway is gone.
@@ -1060,6 +1093,7 @@ def guarded_environment(config, private, env, caller, transport=None):
     session = env.get("PPR_AWS_SESSION", "ppr-controller")
     transport = transport or GuardedTransport(config, private, phase, caller, session,
                                                launch_approval=env.get("PPR_AWS_LAUNCH_APPROVAL"),
+                                               approved_deletes=env.get("PPR_AWS_APPROVED_DELETES"),
                                                lock_owner=env.get("PPR_TF_LOCK_OWNER"),
                                                lock_scope=env.get("PPR_TF_LOCK_SCOPE"))
     with tempfile.TemporaryDirectory(dir=private) as directory, contextlib.ExitStack() as servers:
@@ -1079,6 +1113,7 @@ def guarded_environment(config, private, env, caller, transport=None):
                   "AWS_ENDPOINT_URL": "http://127.0.0.1:1",
                   "TF_CLI_CONFIG_FILE": str(private / "terraform.rc")}
         scoped.pop("PPR_AWS_LAUNCH_APPROVAL", None)
+        scoped.pop("PPR_AWS_APPROVED_DELETES", None)
         scoped.pop("PPR_TF_LOCK_OWNER", None)
         scoped.pop("PPR_TF_LOCK_SCOPE", None)
         for service, aliases in AWS_ENDPOINTS.items():

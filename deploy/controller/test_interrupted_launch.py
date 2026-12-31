@@ -7,10 +7,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 from aws_guard import GuardDenied
-from cleanup_inventory import RemainingResources
+from cleanup_inventory import EC2_INVENTORY, RemainingResources
 from fleet_gate import Gate, digest, encoded, terraform_apply_failure, write
 from fleet_host import Host
-from interrupted_launch import clear_lock, discover, enrollment_may_have_started, finished, owns_gate_lock, record_lock, source
+from interrupted_launch import (
+    clear_lock, discover, enrollment_may_have_started, finished, network_targets, owns_gate_lock, record_lock, required_tags, source,
+    unsaved_network,
+)
 
 
 ACCOUNT = "123456789012"
@@ -99,6 +102,83 @@ class InterruptedLaunchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 source(private, active | {"operation_id": "../elsewhere"})
 
+    def network(self, **found):
+        """A gate whose AWS shows only the `found` rows of each kind, and records what it deletes."""
+        gate = self.gate()
+        gate.aws = Mock(side_effect=lambda _env, _service, command, *args, **_options: subprocess.CompletedProcess([], 0, json.dumps(
+            {collection: found.get(kind, []) for kind, (read_command, collection, _, _) in EC2_INVENTORY.items() if read_command == command}), ""))
+        return gate
+
+    def test_only_tagged_resources_in_the_recorded_network_are_added_to_the_list(self):
+        required = required_tags(self.gate())
+        tags = [{"Key": key, "Value": value} for key, value in required.items()]
+        nat = {"NatGatewayId": "nat-0123456789abcdef0", "VpcId": "vpc-1", "State": "pending", "Tags": tags}
+        table = {"RouteTableId": "rtb-0123456789abcdef0", "VpcId": "vpc-1", "Tags": tags}
+        gateway = {"InternetGatewayId": "igw-0123456789abcdef0", "Attachments": [{"VpcId": "vpc-1"}], "Tags": tags}
+        gate = self.network(aws_nat_gateway=[nat], aws_route_table=[table], aws_internet_gateway=[gateway])
+        found = unsaved_network(gate, {}, {"aws_vpc": ["vpc-1"], "aws_internet_gateway": [gateway["InternetGatewayId"]]})
+        self.assertEqual(network_targets({"network": found}), [
+            {"address": "recovery.aws_nat_gateway.host", "id": nat["NatGatewayId"]},
+            {"address": "recovery.aws_route_table.host", "id": table["RouteTableId"]}])
+        for ids in ({}, {"aws_vpc": []}, {"aws_vpc": ["vpc-1", "vpc-2"]}):
+            self.assertEqual(unsaved_network(gate, {}, ids), [], "tags alone prove nothing")
+        for name, change in {"no tags": {"Tags": []}, "missing owner tag": {"Tags": tags[:-1]}, "another network": {"VpcId": "vpc-2"},
+                             "other value": {"Tags": [tag | {"Value": "other"} for tag in tags]}, "deleted": {"State": "deleted"},
+                             "another account": {"OwnerId": "999999999999"}}.items():
+            with self.subTest(name):
+                self.assertEqual(unsaved_network(self.network(aws_nat_gateway=[nat | change]), {}, {"aws_vpc": ["vpc-1"]}), [])
+
+    def test_unsaved_resources_are_deleted_only_while_they_still_match(self):
+        tags = [{"Key": key, "Value": value} for key, value in required_tags(self.gate()).items()]
+        nat = {"NatGatewayId": "nat-0123456789abcdef0", "VpcId": "vpc-1", "State": "pending", "Tags": tags}
+        gateway = {"InternetGatewayId": "igw-0123456789abcdef0", "Attachments": [{"VpcId": "vpc-1"}], "Tags": tags}
+
+        def remove(kind, identifier, replies, refused=0, step=5):
+            """`replies` is what each read shows. Returns the changes that were sent."""
+            replies, sent, clock = iter(replies), [], iter(range(0, 100_000, step))
+
+            def aws(_env, _service, command, *args, **_options):
+                if command.startswith("describe"):
+                    return subprocess.CompletedProcess([], 0, json.dumps({EC2_INVENTORY[kind][1]: next(replies)}), "")
+                sent.append(command)
+                return subprocess.CompletedProcess([], int(len(sent) <= refused), "", "")
+
+            with tempfile.TemporaryDirectory() as scratch, patch("fleet_gate.time.sleep"), \
+                    patch("fleet_gate.time.monotonic", side_effect=lambda: next(clock)):
+                gate = Gate.__new__(Gate)
+                gate.config, gate.private, gate.aws = self.gate().config, Path(scratch), Mock(side_effect=aws)
+                gate.current = {"operation_id": LOCK_ID}
+                try:
+                    gate.delete_unsaved_network({}, {"network": [{"kind": kind, "id": identifier, "vpc": "vpc-1"}]})
+                except GuardDenied as error:
+                    return sent, str(error)
+                self.assertFalse((gate.private / "aws-guard-denial.json").exists())
+                return sent
+
+        name = nat["NatGatewayId"]
+        self.assertEqual(remove("aws_nat_gateway", name, [[nat], [nat | {"State": "deleting"}], [nat | {"State": "deleted"}]]), ["delete-nat-gateway"])
+        self.assertEqual(remove("aws_nat_gateway", name, [[nat], [nat], []], refused=1), ["delete-nat-gateway"] * 2)
+        self.assertEqual(remove("aws_nat_gateway", name, [[nat | {"State": "deleting"}], []]), [])
+        for changed in ([], [nat | {"Tags": []}], [nat | {"VpcId": "vpc-2"}]):
+            self.assertEqual(remove("aws_nat_gateway", name, [changed]), [])
+        sent, message = remove("aws_nat_gateway", name, [[nat]] * 99, refused=99)
+        self.assertEqual(message, f"Still in AWS: NAT gateway {name}. AWS has not deleted it yet. Approve the new list to try again.")
+        self.assertLess(len(sent), 15)
+        self.assertEqual(remove("aws_nat_gateway", name, [[nat]] * 99)[0], ["delete-nat-gateway"])
+        detached = gateway | {"Attachments": []}
+        self.assertEqual(remove("aws_internet_gateway", gateway["InternetGatewayId"], [[gateway], [detached], []], refused=2),
+                         ["detach-internet-gateway", "delete-internet-gateway", "delete-internet-gateway"])
+
+    def test_nothing_is_deleted_while_aws_shows_more_than_the_approved_list(self):
+        nat = {"kind": "aws_nat_gateway", "id": "nat-0123456789abcdef0", "vpc": "vpc-1"}
+        with tempfile.TemporaryDirectory() as scratch, patch("interrupted_launch.unsaved_network", return_value=[nat]):
+            receipt = Path(scratch) / "receipt.json"
+            write(receipt, {"ids": {"aws_vpc": ["vpc-1"]}})
+            gate = Gate.__new__(Gate)
+            gate.check_unsaved_network({}, receipt, {"delete_targets": network_targets({"network": [nat]})})
+            with self.assertRaisesRegex(GuardDenied, "now also shows nat-0123456789abcdef0 .* Approve the new list"):
+                gate.check_unsaved_network({}, receipt, {"delete_targets": []})
+
     def recovery(self, scratch, *, active, tracked=INSTANCE, outputs=(), live=True, local=(), original=None, matched=True):
         """The receipt for removing a launch whose folder holds only the `local` files."""
         gate = Gate.__new__(Gate)
@@ -119,7 +199,7 @@ class InterruptedLaunchTests(unittest.TestCase):
         rows = [{"mode": "managed", "instances": [{}]}] if tracked else []
         gate.terraform = Mock(return_value=json.dumps({"lineage": "l", "serial": 3, "resources": rows,
                                                        "outputs": {key: {} for key in outputs}}))
-        gate.runtime = Mock(return_value=json.dumps({"instance_id": tracked}))
+        gate.runtime = Mock(return_value=json.dumps({"instance_id": tracked, "ids": {}}))
         gate.verify_nothing_left = Mock()
         tfvars = gate.private / "tfvars.json"
         write(tfvars, {"deployment": gate.config["deployment"] | {"region": "us-east-2"}})
@@ -139,7 +219,7 @@ class InterruptedLaunchTests(unittest.TestCase):
             "no reservation": {"active": None},
         }.items():
             with self.subTest(name), tempfile.TemporaryDirectory() as scratch:
-                self.assertEqual(self.recovery(scratch, **case), {"instance_id": INSTANCE})
+                self.assertEqual(self.recovery(scratch, **case), {"instance_id": INSTANCE, "ids": {}})
 
     def test_removal_skips_the_drain_only_when_enrollment_could_not_have_started(self):
         ledger = {"instance_id": INSTANCE}
@@ -157,7 +237,8 @@ class InterruptedLaunchTests(unittest.TestCase):
     def test_retried_removal_keeps_its_approved_receipt_kind(self):
         active = {"instance_id": INSTANCE, "enrollment": "unrequested"}
         with tempfile.TemporaryDirectory() as scratch:
-            self.assertEqual(self.recovery(scratch, active=active, original={"instance_id": INSTANCE}), {"instance_id": INSTANCE})
+            self.assertEqual(self.recovery(scratch, active=active, original={"instance_id": INSTANCE}),
+                                 {"instance_id": INSTANCE, "ids": {}})
 
     def test_empty_removal_tells_console_to_prepare_a_new_launch(self):
         with (tempfile.TemporaryDirectory() as scratch,

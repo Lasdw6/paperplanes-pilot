@@ -1501,6 +1501,11 @@ class GateTests(unittest.TestCase):
                         {"address": residual["address"], "id": "vpc-other"}]})
                 with self.assertRaisesRegex(ValueError, "original approved teardown"):
                     gate.assert_residual_teardown(json.loads(original), {**plan, "host_instance_id": "i-00000000000000000"})
+                late = {"address": "recovery.aws_nat_gateway.host", "id": "nat-0123456789abcdef0"}  # AWS showed it only after the approval.
+                gate.assert_residual_teardown(json.loads(original), {**plan, "delete_targets": [late, *plan["delete_targets"]]})
+                with self.assertRaisesRegex(ValueError, "original approved teardown"):
+                    gate.assert_residual_teardown(json.loads(original), {**plan, "delete_targets": [
+                        late | {"address": "recovery.aws_instance.host"}, *plan["delete_targets"]]})
                 self.assertEqual(receipt.read_bytes(), original_receipt)
                 self.assertEqual(read(operation / "original-teardown.json"), original)
                 gate.hook.assert_not_called()

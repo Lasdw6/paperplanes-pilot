@@ -20,6 +20,17 @@ IDS = {
 }
 
 
+# What a launch creates in its own network, in the order that AWS deletes it. Terraform saves its state
+# only now and then, so a launch that stopped can have any of these without a saved record.
+NETWORK = {
+    "aws_nat_gateway": ("delete-nat-gateway", "--nat-gateway-id"),
+    "aws_route_table": ("delete-route-table", "--route-table-id"),
+    "aws_security_group": ("delete-security-group", "--group-id"),
+    "aws_subnet": ("delete-subnet", "--subnet-id"),
+    "aws_internet_gateway": ("delete-internet-gateway", "--internet-gateway-id"),
+}
+
+
 def boot_identity():
     boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
     started = next(line.split()[1] for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime "))
@@ -204,6 +215,43 @@ def finished(operation, approval):
             and enrollment_may_have_started(operation))
 
 
+def required_tags(gate):
+    expires = gate.config["deployment"].get("test_expires_at")
+    return gate.config["aws_guard"]["required_tags"] | ({"PaperplanesTestExpiresAt": expires} if expires else {})
+
+
+def owned_network(gate, env, kind, vpc, identifier=None):
+    """Resources in this installation's recorded network that carry all of its tags, by ID."""
+    from cleanup_inventory import EC2_INVENTORY, inventory_rows
+
+    command, collection, key, by_id = EC2_INVENTORY[kind]
+    flag = "--filter" if kind == "aws_nat_gateway" else "--filters"
+    by_network = "attachment.vpc-id" if kind == "aws_internet_gateway" else "vpc-id"
+    query = f"Name={by_id},Values={identifier}" if identifier else f"Name={by_network},Values={vpc}"
+    result = gate.aws(env, "ec2", command, flag, query, "--output", "json", timeout=30, check=True)
+    account, owned = gate.config["deployment"]["account_id"], {}
+    for row in inventory_rows(json.loads(result.stdout), collection):
+        tags = {tag["Key"]: tag["Value"] for tag in row.get("Tags", [])}
+        networks = [row["VpcId"]] if "VpcId" in row else [attachment["VpcId"] for attachment in row["Attachments"]]
+        if (row.get("State") != "deleted" and row.get("OwnerId", account) == account and set(networks) <= {vpc}
+                and all(tags.get(name) == value for name, value in required_tags(gate).items())):
+            owned[row[key]] = row
+    return owned
+
+
+def unsaved_network(gate, env, ids):
+    """What the launch created in the network that Terraform recorded, but never saved itself."""
+    vpcs = ids.get("aws_vpc", [])
+    if len(vpcs) != 1:
+        return []  # Tags alone never prove that something may be deleted.
+    return [{"kind": kind, "id": identifier, "vpc": vpcs[0]} for kind in NETWORK
+            for identifier in sorted(owned_network(gate, env, kind, vpcs[0]).keys() - set(ids.get(kind, [])))]
+
+
+def network_targets(recovery):
+    return [{"address": f"recovery.{item['kind']}.host", "id": item["id"]} for item in recovery.get("network", [])]
+
+
 def discover(gate, env, approval, plan):
     """Check the union of tag, token and ledger ID matches, including changed tags."""
     transport = gate.aws_transport(env)
@@ -222,9 +270,7 @@ def discover(gate, env, approval, plan):
     if document.get("NextToken"):
         raise GuardDenied("recovery_identity", "The regional instance inventory is incomplete.")
     deployment = gate.config["deployment"]
-    required = dict(gate.config["aws_guard"]["required_tags"])
-    if expires := deployment.get("test_expires_at"):
-        required["PaperplanesTestExpiresAt"] = expires
+    required = required_tags(gate)
     candidates = []
     for reservation in document["Reservations"]:
         for row in reservation["Instances"]:

@@ -386,11 +386,47 @@ class GuardedTransportTests(unittest.TestCase):
             return status, b"PaperplanesVpcStillInUse" in body
 
         self.upstream.return_value = used
+        self.transport.report_blockers = Mock(return_value=False)
         self.assertEqual([send("DeleteSubnet", 0), send("DeleteVpc", 100), send("DeleteVpc", 159), send("DeleteSubnet", 500)],
                          [(400, False)] * 4)
+        self.transport.report_blockers.return_value = True
+        self.assertEqual([send("DeleteSubnet", 501), send("DetachInternetGateway", 501), send("DetachInternetGateway", 561)],
+                         [(400, True), (400, False), (400, True)])
         self.assertEqual(send("DeleteVpc", 160), (400, True))  # Terraform repeats only DependencyViolation.
         self.upstream.return_value = (200, {}, b"<DeleteVpcResponse/>")
         self.assertEqual(send("DeleteVpc", 170), (200, False))
+
+    def test_a_blocked_removal_names_what_is_in_the_network(self):
+        def answer(gateways="", interfaces="", status=200):
+            self.transport.query = Mock(side_effect=lambda _service, action, _version, **_filter: (status, ElementTree.fromstring(
+                f'<r xmlns="http://x/"><natGatewaySet>{gateways}</natGatewaySet></r>' if action == "DescribeNatGateways" else
+                f'<r xmlns="http://x/"><networkInterfaceSet>{interfaces}</networkInterfaceSet></r>')))
+            (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
+            found = self.transport.report_blockers("DetachInternetGateway", {"VpcId": "vpc-1"})
+            return found and read(self.private / "aws-guard-denial.json")["message"]
+
+        gateway = "<item><natGatewayId>nat-0123456789abcdef0</natGatewayId><state>{}</state></item>"
+        interface = "<item><networkInterfaceId>eni-0123456789abcdef0</networkInterfaceId><description>{}</description></item>"
+        self.assertEqual(answer(gateway.format("pending"), interface.format("")), "Still in AWS: NAT gateway nat-0123456789abcdef0. Delete it.")
+        self.assertEqual(answer(gateway.format("deleted"), interface.format("mine")),
+                         "Still in AWS: network interface eni-0123456789abcdef0. Delete it.")
+        self.assertFalse(answer(gateway.format("deleted"), interface.format("ELB app/fleet/1")))
+        self.assertFalse(answer(gateway.format("pending"), status=503))
+
+    def test_an_approved_removal_deletes_only_what_its_list_names(self):
+        self.transport.phase = "teardown"
+        actions = {"DeleteNatGateway": "NatGatewayId", "DeleteRouteTable": "RouteTableId", "DeleteSecurityGroup": "GroupId",
+                   "DeleteSubnet": "SubnetId", "DetachInternetGateway": "InternetGatewayId", "DeleteInternetGateway": "InternetGatewayId",
+                   "DeleteVpc": "VpcId", "ReleaseAddress": "AllocationId", "TerminateInstances": "InstanceId.1",
+                   "DeleteVpcEndpoints": "VpcEndpointId.1", "DeleteLaunchTemplate": "LaunchTemplateId", "DeleteKeyPair": "KeyName"}
+        self.transport.config["aws_transport"]["teardown"] = ["ec2:" + action for action in actions]
+        for action, field in actions.items():
+            with self.subTest(action):
+                self.transport.approved_deletes = ["listed-1", "listed-2"]
+                self.transport.authorize("ec2", action, {field: "listed-1"}, {}, b"")
+                for parameters in ({field: "other-1"}, {}, {field: "listed-1", field.replace(".1", ".2") + ("" if "." in field else ".2"): "other-1"}):
+                    with self.assertRaisesRegex(GuardDenied, "does not list"):
+                        self.transport.authorize("ec2", action, parameters, {}, b"")
 
     def test_the_expected_address_refusal_is_not_shown_as_a_permission_problem(self):
         for action, shown in (("DisassociateAddress", False), ("DeleteSnapshot", True)):
