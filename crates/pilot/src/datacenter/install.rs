@@ -718,7 +718,8 @@ fn configured_pilot(raw: &str) -> Option<String> {
 
 /// Remove the hosted Pilot that an approved install added. Setup refused to start
 /// on a server that already had one, so these paths belong to that install.
-/// Its service always stops and its credentials always go. Returns the changed files that stay.
+/// Its service always stops and its credentials always go. A Pilot that the settings clearly
+/// name as another one is left alone. Returns the files that stay.
 /// `settings` is the digest of the file that setup wrote, and `changed` lists edits already found.
 pub(super) fn remove_managed_pilot(
     pilot_id: &str,
@@ -728,6 +729,21 @@ pub(super) fn remove_managed_pilot(
     const PILOT: &str = "pilot.service";
     const UNIT: &[u8] = include_bytes!("../../../../install/pilot.service");
     let config = Path::new("/etc/pilot");
+    // Only the runtime setup of this install writes these.
+    let remove_runtime_files = || {
+        for name in [
+            "hosted-lifecycle.token",
+            "hosted-customer-delete.token",
+            "hosted-trust-admin.token",
+        ] {
+            remove_file(&config.join(name))?;
+        }
+        let marker = config.join("datacenter-host");
+        if !changed.iter().any(|path| Path::new(path) == marker) {
+            remove_file(&marker)?;
+        }
+        Ok::<_, io::Error>(())
+    };
     let mut kept = Vec::new();
     let mut keep = |path: &Path| kept.push(path.display().to_string());
 
@@ -737,9 +753,12 @@ pub(super) fn remove_managed_pilot(
             let raw = String::from_utf8_lossy(&bytes);
             let named = configured_pilot(&raw);
             if named.as_deref().is_some_and(|named| named != pilot_id) {
-                return Err(io::Error::other(
-                    "Another Pilot is installed on this server.",
-                ));
+                // Setup never replaces another Pilot, so its service and keys are not ours.
+                // Refusing here would repeat this step without end.
+                remove_runtime_files()?;
+                keep(&path);
+                keep(Path::new("/etc/pilot/"));
+                return Ok(kept);
             }
             named.is_none()
                 || toml::from_str::<toml::Table>(&raw).is_err()
@@ -779,18 +798,12 @@ pub(super) fn remove_managed_pilot(
         "console-ca.pem",
         "hosted-enrollment.json",
         "hosted-enrollment.json.authority.der",
-        "hosted-lifecycle.token",
-        "hosted-customer-delete.token",
-        "hosted-trust-admin.token",
     ] {
         remove_file(&config.join(name))?;
     }
+    remove_runtime_files()?;
     if !keep_settings {
         remove_file(&config.join("pilot.toml"))?;
-    }
-    let marker = config.join("datacenter-host");
-    if !changed.iter().any(|path| Path::new(path) == marker) {
-        remove_file(&marker)?;
     }
     clear_setup_leftovers(config)?;
     match remove_empty_dir(config) {
@@ -884,6 +897,13 @@ pub(super) fn remove(binary_sha256: Option<&str>, created_wants_dirs: [bool; 2])
         );
     }
     remove_file(&temporary_path(Path::new(BIN))?)?;
+    if normal_present {
+        eprintln!(
+            "If those are only files that a data center removal kept, delete /etc/pilot, \
+             /etc/systemd/system/pilot.service and /usr/local/bin/pilot, then run \
+             \"sudo userdel pilot\" before you connect this server again."
+        );
+    }
     Ok(())
 }
 

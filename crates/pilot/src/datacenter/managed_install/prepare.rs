@@ -366,6 +366,10 @@ fn verify_reserved_paths(root: &Path) -> Result<(), ErrorCode> {
         }
     }
     foreign_settings(&root.join("etc/paperplanes"))?;
+    let kept = kept_pilot_files(&root.join("etc/pilot")).map_err(|_| reserved("/etc/pilot"))?;
+    if !kept.is_empty() {
+        return Err(reserved(kept));
+    }
     for table in ["proc/net/tcp", "proc/net/tcp6"].map(|table| root.join(table)) {
         // The second one is missing when the kernel has IPv6 turned off.
         if !table.exists() {
@@ -380,8 +384,25 @@ fn verify_reserved_paths(root: &Path) -> Result<(), ErrorCode> {
 }
 
 fn reserved(path: impl std::fmt::Debug) -> ErrorCode {
-    tracing::warn!(?path, "setup needs this path, but it already exists");
+    tracing::warn!(
+        ?path,
+        "Setup cannot start because these files are in its way. If an earlier removal kept them, \
+         move or delete them, then check the server again."
+    );
     ErrorCode::RuntimeConflict
+}
+
+/// Files an earlier removal kept. Setup would only fail on them after the disk was formatted.
+fn kept_pilot_files(directory: &Path) -> std::io::Result<Vec<String>> {
+    let entries = match fs::read_dir(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut kept = entries
+        .map(|entry| Ok(entry?.path().display().to_string()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    kept.sort_unstable();
+    Ok(kept)
 }
 
 /// A settings file that an earlier removal kept would stop setup after the disk was formatted.
@@ -703,6 +724,21 @@ mod tests {
         fs::write(settings.join("server.env"), "edited").unwrap();
         assert_eq!(verify_reserved_paths(root.path()), conflict);
         fs::remove_file(settings.join("server.env")).unwrap();
+        // A Pilot folder is fine only while it is empty.
+        let pilot = root.path().join("etc/pilot");
+        fs::create_dir(&pilot).unwrap();
+        assert!(verify_reserved_paths(root.path()).is_ok());
+        for name in ["pilot.toml", "datacenter-host"] {
+            fs::write(pilot.join(name), "edited").unwrap();
+            assert_eq!(verify_reserved_paths(root.path()), conflict);
+        }
+        let named = ["datacenter-host", "pilot.toml"].map(|name| pilot.join(name));
+        assert_eq!(
+            kept_pilot_files(&pilot).unwrap(),
+            named.map(|path| path.display().to_string())
+        );
+        fs::remove_dir_all(&pilot).unwrap();
+        assert!(verify_reserved_paths(root.path()).is_ok());
         fs::create_dir_all(root.path().join("etc/systemd/system")).unwrap();
         fs::write(
             root.path().join("etc/systemd/system/pilot.service"),

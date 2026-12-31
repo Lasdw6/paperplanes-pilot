@@ -31,6 +31,10 @@ Choose **Disconnect** in the Console and run `sudo pilot disconnect --remove` on
 
 **Stopped installs.** An approval can start formatting for 24 hours. After that, remove the install and approve a new plan.
 
-**Removal.** Delete the sandboxes first. Then choose **Remove server** in the Console, or run `sudo pilot datacenter-remove --plan-sha256 <digest>` on the server. The disk is emptied and unmounted. Ubuntu packages, your certificate files and any file you changed stay, and the command lists the changed ones. An edited Pilot service or settings file also stays, but the service is stopped and its keys are deleted. IPv4 forwarding is turned off again unless other software on the server uses it. Clear the empty filesystem and delete the files that stayed before you install again on the same disk.
+**Removal.** Delete the sandboxes first. Then choose **Remove server** in the Console, or run `sudo pilot datacenter-remove --plan-sha256 <digest>` on the server. The disk is emptied and unmounted. Ubuntu packages, your certificate files and any file you changed stay, and the command lists the changed ones. An edited Pilot service or settings file also stays, but the service is stopped and its keys are deleted. IPv4 forwarding is turned off again unless other software on the server uses it or may use it.
+
+If removal keeps reporting `drain cleanup_unconfirmed`, a virtual machine may still be running that the runtime cannot end. Restart the server. Removal then continues by itself.
+
+Before you install again or disconnect the server, move or delete the files that stayed, including everything in `/etc/pilot`. Setup refuses to start while they are there, before it touches the disk. `sudo journalctl -u pilot-datacenter-install` names them. To use the same disk again, also clear its empty filesystem.
 
 Do not run the standalone `install.sh` or `paperplanes-uninstall` on this server. Both refuse, because they would break the protection of the disk and the network.

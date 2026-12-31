@@ -42,7 +42,10 @@ cases! {
     changed_files_of_the_hosted_pilot_never_block_removal
     edited_settings_are_kept_and_listed
     another_pilot_is_left_alone
-    the_hosted_pilot_can_report_after_a_long_power_off
+    the_wait_for_a_receipt_counts_only_time_with_the_server_on
+    a_receipt_starts_its_own_wait
+    the_owner_is_told_what_to_do
+    setup_saves_the_digest_of_its_settings
     a_day_old_approval_changes_nothing
     #[cfg(target_arch = "x86_64")]
     a_wrong_formatter_stops_before_any_package

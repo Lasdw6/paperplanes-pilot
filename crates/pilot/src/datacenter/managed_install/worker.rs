@@ -11,7 +11,7 @@ use std::{
         unix::fs::{FileTypeExt, MetadataExt},
     },
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -68,6 +68,11 @@ pub(super) struct Operation {
     local_removal: bool,
     removed_at_ms: Option<u64>,
     receipt_at_ms: Option<u64>,
+    /// How long the hosted Pilot could report so far. A receipt starts it again.
+    #[serde(default)]
+    waited_ms: u64,
+    #[serde(default)]
+    waited_at: Option<BootTime>,
     pilot_removed: bool,
 }
 
@@ -433,10 +438,9 @@ pub(in crate::datacenter) async fn serve() -> Result<(), Error> {
 /// Work through the saved operation. Steps run without the install lock, so the
 /// Console can read progress and ask for a stop while a long step is running.
 async fn drive() {
-    let started = Instant::now();
     let mut idle = 0_u32;
     loop {
-        match advance(idle.is_multiple_of(5), started).await {
+        match advance(idle.is_multiple_of(5)).await {
             Ok(true) => {
                 idle = 0;
                 continue;
@@ -450,7 +454,7 @@ async fn drive() {
 }
 
 /// Returns true when the next step can start right away.
-async fn advance(check: bool, started: Instant) -> io::Result<bool> {
+async fn advance(check: bool) -> io::Result<bool> {
     let Some(operation) = current()? else {
         return Ok(false);
     };
@@ -514,6 +518,7 @@ async fn advance(check: bool, started: Instant) -> io::Result<bool> {
                     if phase == Phase::Removed {
                         saved.active_sandboxes = Some(0);
                         saved.removed_at_ms = Some(unix_ms());
+                        saved.waited_at = BootTime::now().ok();
                         saved.pilot_removed = saved.reports_itself();
                         // Nothing may use these again.
                         saved.keys = None;
@@ -526,11 +531,21 @@ async fn advance(check: bool, started: Instant) -> io::Result<bool> {
         }
         Phase::Removed if check && !operation.pilot_removed => {
             // The receipt can be lost. The Console revokes this connection either way.
-            let (since, wait) = match operation.receipt_at_ms {
-                Some(saved) => (saved, RECEIPT_REPLY_MS),
-                None => (operation.removed_at_ms.unwrap_or(0), RECEIPT_WAIT_MS),
+            let receipt = operation.receipt_at_ms.is_some();
+            let now = BootTime::now()?;
+            let waited = operation.waited_ms + now.since(operation.waited_at.as_ref());
+            update(|saved| {
+                if saved.receipt_at_ms.is_some() == receipt {
+                    saved.waited_ms = waited;
+                    saved.waited_at = Some(now);
+                }
+            })?;
+            let wait = if receipt {
+                RECEIPT_REPLY_MS
+            } else {
+                RECEIPT_WAIT_MS
             };
-            if waited(since, unix_ms(), started.elapsed(), wait) {
+            if waited >= wait {
                 match executor::remove_managed_pilot(&operation).await {
                     Ok(()) => update(|saved| saved.pilot_removed = true)?,
                     Err(failure) => executor::log(&failure, &json!("remove_pilot")),
@@ -542,10 +557,36 @@ async fn advance(check: bool, started: Instant) -> io::Result<bool> {
     Ok(false)
 }
 
-/// The hosted Pilot cannot report while the server is off, so only time that this
-/// worker was running as well counts.
-fn waited(since_ms: u64, now_ms: u64, running: Duration, wait_ms: u64) -> bool {
-    now_ms.saturating_sub(since_ms) > wait_ms && running > Duration::from_millis(wait_ms)
+/// A moment on the clock that starts at boot. Setting the date does not move it.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BootTime {
+    boot_id: String,
+    ms: u64,
+}
+
+impl BootTime {
+    fn now() -> io::Result<Self> {
+        let uptime = fs::read_to_string("/proc/uptime")?;
+        let seconds: f64 = uptime
+            .split(' ')
+            .next()
+            .and_then(|seconds| seconds.parse().ok())
+            .ok_or_else(invalid)?;
+        Ok(Self {
+            boot_id: fs::read_to_string("/proc/sys/kernel/random/boot_id")?
+                .trim_end()
+                .to_owned(),
+            ms: (seconds * 1000.0) as u64,
+        })
+    }
+
+    /// Time with the server off cannot be measured and does not count.
+    fn since(&self, earlier: Option<&Self>) -> u64 {
+        earlier
+            .filter(|earlier| earlier.boot_id == self.boot_id)
+            .map_or(0, |earlier| self.ms.saturating_sub(earlier.ms))
+    }
 }
 
 const RECEIPT_WAIT_MS: u64 = 15 * 60 * 1000;
@@ -860,7 +901,11 @@ fn managed_request(input: &Value) -> Result<Value, ErrorCode> {
             {
                 return Err(ErrorCode::RuntimeConflict);
             }
-            operation.receipt_at_ms.get_or_insert(now);
+            if operation.receipt_at_ms.is_none() {
+                operation.receipt_at_ms = Some(now);
+                operation.waited_ms = 0;
+                operation.waited_at = BootTime::now().ok();
+            }
             save_operation(journal, &operation).map_err(|_| ErrorCode::Internal)?;
             Ok(json!({"accepted": true}))
         }
@@ -967,6 +1012,14 @@ pub(in crate::datacenter) async fn remove_locally(plan_sha256: &str) -> Result<(
                 json!(state.0).as_str().unwrap_or_default(),
                 state.1.as_deref().unwrap_or_default()
             );
+            if operation.step == Step::Drain
+                && operation.error_code.as_deref() == Some("cleanup_unconfirmed")
+            {
+                println!(
+                    "A virtual machine or sandbox files are left. The next try normally clears them. \
+                     If this message stays, restart the server. Removal then continues by itself."
+                );
+            }
             shown = Some(state);
         }
         if operation.phase == Phase::Removed {
@@ -975,6 +1028,7 @@ pub(in crate::datacenter) async fn remove_locally(plan_sha256: &str) -> Result<(
                 for item in &operation.kept {
                     println!("  {item}");
                 }
+                println!("Move or delete them before you install again or disconnect this server.");
             }
             break;
         }
@@ -1056,19 +1110,6 @@ mod tests {
         state.keep(vec!["/b".into(), "/a".into()]);
         state.keep(vec!["/a".into()]);
         assert_eq!(state.kept, ["/a", "/b"]);
-    }
-
-    #[test]
-    fn time_with_the_server_off_is_not_time_to_report() {
-        let minute = 60 * 1000;
-        let over = |since: u64, running: u64| {
-            let running = Duration::from_millis(running * minute);
-            waited(since * minute, 1000 * minute, running, RECEIPT_WAIT_MS)
-        };
-        assert!(!over(100, 1));
-        assert!(over(100, 16));
-        assert!(!over(990, 600));
-        assert!(over(980, 600));
     }
 
     #[test]

@@ -388,9 +388,9 @@ fn sample(file: &File, size: u64, logical: u64, key: &[u8]) -> io::Result<(Strin
     for offset in [0, size / 4, size / 2, size - size / 4, size - window] {
         let offset = offset / logical * logical;
         file.read_exact_at(&mut bytes, offset)?;
-        if (offset == 0 && bytes.get(510..512) == Some(&[0x55, 0xaa]))
-            || (offset == 0
-                && bytes.get(logical as usize..logical as usize + 8) == Some(b"EFI PART"))
+        if offset == 0
+            && (bytes.get(510..512) == Some(&[0x55, 0xaa])
+                || bytes.get(logical as usize..logical as usize + 8) == Some(b"EFI PART"))
             || (offset == size - window
                 && bytes.get((window - logical) as usize..(window - logical) as usize + 8)
                     == Some(b"EFI PART"))

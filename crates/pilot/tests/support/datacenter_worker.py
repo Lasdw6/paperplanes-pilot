@@ -3,9 +3,11 @@
 Usage: datacenter_worker.py PILOT_BINARY REPOSITORY CASE
 """
 
+import base64
 import hashlib
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -238,18 +240,98 @@ def case_another_pilot_is_left_alone():
     hosted_pilot(settings='[identity]\npilot_id = "another"\n')
     operation()
     with worker() as run:
-        saved = run.until(failed)
-    assert (saved["step"], saved["error_code"]) == ("hand_back_disk", "cleanup_unconfirmed"), saved
-    assert (CONFIG / "pilot-client.key").exists() and not calls("systemctl stop"), calls("systemctl")
+        saved = run.until(removed)
+    # Its own files stay, and the removal still ends.
+    assert saved["kept"] == ["/etc/pilot/", "/etc/pilot/pilot.toml"], saved
+    assert (CONFIG / "pilot-client.key").exists() and (SYSTEMD / "pilot.service").exists()
+    assert not calls("systemctl stop") and not list(CONFIG.glob("hosted-*.token")), calls("systemctl")
 
 
-def case_the_hosted_pilot_can_report_after_a_long_power_off():
+def booted(ago):
+    """This boot's clock, some milliseconds ago."""
+    uptime = float(Path("/proc/uptime").read_text().split()[0])
+    return {"boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(), "ms": int(uptime * 1000) - ago}
+
+
+def case_the_wait_for_a_receipt_counts_only_time_with_the_server_on():
+    limit, day = 15 * 60 * 1000, 24 * 60 * 60 * 1000
+    done = {"phase": "removed", "step": "complete", "local_removal": False}
     hosted_pilot()
-    operation(phase="removed", step="complete", local_removal=False, removed_at_ms=now() - 20 * 60 * 1000)
-    with worker():
-        time.sleep(1.5)
-    assert not journal()["pilot_removed"] and (CONFIG / "pilot-client.key").exists()
+    # Long ago by the date, but the server was off or the date jumped ahead.
+    other_boot = {"boot_id": "another boot", "ms": 0}
+    operation(**done, removed_at_ms=now() - day, waited_ms=limit - 9000, waited_at=other_boot)
+    with worker() as run:
+        saved = run.until(lambda saved: saved["waited_at"] != other_boot)
+    assert saved["waited_ms"] == limit - 9000, saved
+    # Every start of the worker adds the time since the last look.
+    for _ in range(2):
+        time.sleep(1)
+        before = saved
+        with worker() as run:
+            saved = run.until(lambda saved: saved["waited_at"] != before["waited_at"])
+        assert saved["waited_ms"] >= before["waited_ms"] + 1000, saved
+    assert not saved["pilot_removed"] and (CONFIG / "pilot-client.key").exists()
     assert not calls("systemctl"), calls("systemctl")
+    # A date that was set back cannot keep it for ever.
+    operation(**done, removed_at_ms=now() + day, waited_ms=limit - 5000, waited_at=booted(5000))
+    with worker() as run:
+        run.until(lambda saved: saved["pilot_removed"])
+    assert not CONFIG.exists()
+
+
+def case_a_receipt_starts_its_own_wait():
+    receipt = json.loads((FIXTURES / "hosted-cleanup-receipt.json").read_text())
+    done = {
+        "phase": "removed", "step": "complete", "local_removal": False, "removed_at_ms": now(),
+        "operation_id": receipt["operation_id"], "plan_sha256": receipt["plan_sha256"],
+        "removal_sha256": receipt["remove_sha256"], "seq": receipt["seq"],
+    }
+    hosted_pilot()
+    operation(**done, waited_ms=14 * 60 * 1000)
+    with worker() as run:
+        answer = run.ask({"verb": "managed", "action": "receipt", "receipt": receipt})
+        assert answer == {"Ok": {"accepted": True}}, answer
+        saved = journal()
+    assert saved["receipt_at_ms"] and saved["waited_ms"] < 5000 and not saved["pilot_removed"], saved
+    late = now() + 24 * 60 * 60 * 1000
+    operation(**done, receipt_at_ms=late, waited_ms=55 * 1000, waited_at=booted(5000))
+    with worker() as run:
+        run.until(lambda saved: saved["pilot_removed"])
+
+
+def case_the_owner_is_told_what_to_do():
+    write("/var/exit-drain", "3")
+    write("/var/print-sandboxes", "0")
+    remove = ["/usr/local/bin/pilot", "datacenter-remove", "--plan-sha256", "a" * 64]
+    operation()
+    with open("/var/shown", "w") as shown, subprocess.Popen(remove, stdout=shown) as command, worker() as run:
+        try:
+            run.until(lambda _: "restart the server" in Path("/var/shown").read_text())
+        finally:
+            command.kill()
+    operation(phase="removed", step="complete", kept=["/etc/pilot/pilot.toml"])
+    shown = subprocess.run(remove, check=True, capture_output=True, text=True).stdout
+    assert "  /etc/pilot/pilot.toml\nMove or delete them before you install again" in shown, shown
+
+
+def case_setup_saves_the_digest_of_its_settings():
+    assessment()
+    shutil.move("/usr/local/bin/pilot", "/var/worker")
+    write("/usr/local/bin/pilot", """#!/bin/bash
+if [[ $1 != setup ]]; then exec /var/worker "$@"; fi
+mkdir -p /etc/pilot; echo 'from setup' >/etc/pilot/pilot.toml
+""", 0o755)
+    empty = base64.urlsafe_b64encode(b"x").decode().rstrip("=")
+    operation(
+        phase="verifying", step="enroll_managed", activation=None, cutover_done=False, local_removal=False,
+        plan=journal_plan(hosted_trust_sha256="c" * 64, gateway_url="wss://gateway.example.test/"),
+        enrollment={"client_ca_pem": "ca", "certificate_pem": "certificate", "hosted_trust_bytes": empty},
+        keys={"management_pem": "key", "authority_der": empty},
+    )
+    with worker() as run:
+        saved = run.until(lambda saved: saved["step"] != "enroll_managed" or failed(saved))
+    digest = hashlib.sha256(b"from setup\n").hexdigest()
+    assert (saved["step"], saved.get("pilot_settings_sha256")) == ("activate", digest), saved
 
 
 def case_a_day_old_approval_changes_nothing():
