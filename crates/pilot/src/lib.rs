@@ -463,6 +463,12 @@ impl<R: Runtime> Handler for Pilot<R> {
 
     async fn prepare_hosted_session(&self) {
         if let Some(hosted) = &self.hosted {
+            hosted.refresh_types_for_new_session().await;
+        }
+    }
+
+    async fn refresh_hosted_features(&self) {
+        if let Some(hosted) = &self.hosted {
             hosted.refresh_types().await;
         }
     }

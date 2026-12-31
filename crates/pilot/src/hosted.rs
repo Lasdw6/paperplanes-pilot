@@ -298,6 +298,9 @@ impl Hosted {
         if self.power_enabled() {
             capabilities.push(pilot_link::POWER_CAPABILITY);
         }
+        if self.types.offers_type_sleep() {
+            capabilities.push(pilot_link::TYPE_SLEEP_CAPABILITY);
+        }
         HostedHello {
             host_id: &self.enrollment.host_id,
             runtime_revision: &REVISION,
