@@ -6,6 +6,7 @@ pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) struct Features {
     pub placement_boot: Option<uuid::Uuid>,
     pub power: bool,
+    pub type_sleep: bool,
     pub probe_failed: bool,
 }
 
@@ -29,6 +30,7 @@ impl Features {
         Self {
             placement_boot,
             power: supports("sandbox_sleep_wake"),
+            type_sleep: supports("sandbox_type_sleep"),
             probe_failed: false,
         }
     }
@@ -67,7 +69,7 @@ mod tests {
     fn recognizes_only_supported_runtime_features() {
         let boot = uuid::Uuid::from_u128(1);
         let discovered = Features::from_runtime(&json!({
-            "capabilities": ["sandbox_sleep_wake", "hosted.placement.v1", "another_feature"],
+            "capabilities": ["sandbox_sleep_wake", "sandbox_type_sleep", "hosted.placement.v1", "another_feature"],
             "boot_id": boot,
         }));
         assert_eq!(
@@ -75,6 +77,7 @@ mod tests {
             Features {
                 placement_boot: Some(boot),
                 power: true,
+                type_sleep: true,
                 probe_failed: false,
             }
         );

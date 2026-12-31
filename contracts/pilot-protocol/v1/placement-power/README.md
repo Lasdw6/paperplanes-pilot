@@ -46,6 +46,15 @@ itself stale. Pilot reports the earlier dispatch as uncertain. Reissue the
 same logical order with current authorization to recover its outcome. Pilot
 checks any ready place receipt against the currently running generation.
 
+A downgrade to a Pilot that reads the same journal format preserves pending
+orders and readiness checks. A placement-aware Pilot that cannot read the
+journal keeps placement readiness blocked. Older Pilot versions without
+placement support leave the journal on disk and omit the placement capability.
+When a compatible Pilot returns on the same state directory, it reloads pending
+orders. Console reissues them with current authorization to recover the runtime's
+receipts. A Pilot downgrade alone provides no evidence that a placement was
+retired.
+
 Pilot verifies placement JWS with the installed hosted signer set. The issuer
 comes from the enrollment's `bootstrap_issuer` field and defaults to its
 `delete_issuer` when both issuers use the same value.
