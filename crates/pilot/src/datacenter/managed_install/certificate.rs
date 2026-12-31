@@ -53,6 +53,7 @@ const ISSUE_RETRY_MS: u64 = 15 * 60 * 1000;
 const RATE_LIMIT_RETRY_MS: u64 = 60 * 60 * 1000;
 pub(super) const LONGEST_WAIT_MS: u64 = RATE_LIMIT_RETRY_MS;
 const NEARLY_EXPIRED_MS: u64 = 4 * 60 * 1000;
+const RECHECK_MS: u64 = 5_000;
 
 /// The proxy starts before the sandbox disk and the runtime, so it depends on neither.
 const UNIT_BODY: &str = "[Unit]
@@ -666,7 +667,11 @@ fn shown(code: &'static str) -> &'static str {
 
 /// Check the certificate and wait for the Console's outside check. Returns true when both are done.
 pub(super) async fn confirmed(operation: &Operation) -> Result<bool, Failure> {
-    let found = observe(operation).await?;
+    // The proxy can still be starting, and it repairs a certificate by itself. This step waits
+    // for the Console anyway, so it never needs the owner.
+    let found = observe(operation)
+        .await
+        .map_err(|failure| waits(failure.code, &failure.detail, RECHECK_MS))?;
     let Some(confirmed) = &managed(operation)?.confirmed else {
         return Ok(false);
     };
