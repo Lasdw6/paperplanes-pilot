@@ -169,17 +169,17 @@ impl Hosted {
         .then_some(claims)
     }
 
-    /// Check the Console's word that an address works from outside, against the same root.
+    /// Check the Console's word that an address works from outside. Only the key that the owner
+    /// approved for this counts. The gateway can use the data signers, so they do not.
     pub fn endpoint_claims(
-        trust: &[u8],
-        identity: &Identity,
-        signed_set: &str,
+        verifier: &Value,
         authorization: &str,
         now_ms: u64,
     ) -> Result<Value, ErrorCode> {
-        let kind = "pp-datacenter-endpoint+jwt";
-        let claims = Self::signer_claims(trust, identity, signed_set, authorization, kind)
-            .ok_or(ErrorCode::ApprovalInvalid)?;
+        let claims = verified_claims(authorization, "pp-datacenter-endpoint+jwt", |kid| {
+            (verifier["kid"] == kid).then_some(&verifier["public_jwk"])
+        })
+        .ok_or(ErrorCode::ApprovalInvalid)?;
         let time = |name: &str| claims[name].as_u64().ok_or(ErrorCode::ApprovalInvalid);
         let (issued, expires, now) = (time("iat")?, time("exp")?, now_ms / 1000);
         if authorization_fresh(issued, expires, now) {
@@ -189,6 +189,33 @@ impl Hosted {
         } else {
             Err(ErrorCode::ApprovalInvalid)
         }
+    }
+
+    /// Whether the key for address checks is none of the keys that this trust document gives
+    /// another job.
+    pub fn separate_verifier(trust: &[u8], identity: &Identity, verifier: &Value) -> bool {
+        let others = || {
+            let trust = strict_json(trust)?;
+            let enrollment: Enrollment = serde_json::from_value(trust.clone()).ok()?;
+            enrollment.validate(identity).ok()?;
+            let set = enrollment.signer_claims(&enrollment.initial_signer_set)?;
+            let mut keys = vec![(
+                trust["trust_root_id"].clone(),
+                trust["root_public_jwk"].clone(),
+            )];
+            for signer in set["signers"].as_array()? {
+                keys.push((signer["kid"].clone(), signer["public_jwk"].clone()));
+            }
+            for (kid, key) in trust["customer_delete_keys"].as_object()? {
+                keys.push((json!(kid), key.clone()));
+            }
+            Some(keys)
+        };
+        others().is_some_and(|keys| {
+            keys.iter().all(|(kid, key)| {
+                *kid != verifier["kid"] && key["x"] != verifier["public_jwk"]["x"]
+            })
+        })
     }
 
     /// Claims by a data signer of this host, whatever their age.
@@ -236,20 +263,10 @@ mod tests {
     #[test]
     fn verifies_the_shared_outside_check_exactly() {
         let read = |raw: &str| strict_json(raw.as_bytes()).unwrap();
-        let trust = shared!("fixtures/hosted-trust.json").as_bytes();
-        let identity = Identity {
-            account_id: "fixture-account".into(),
-            pilot_id: "fixture-managed-pilot".into(),
-        };
+        let plan = read(shared!("fixtures/install-plan.json"));
+        let verifier = &plan["endpoint_verifier"];
         let verify = |request: &Value, now: u64| {
-            let part = |name: &str| request[name].as_str().unwrap();
-            Hosted::endpoint_claims(
-                trust,
-                &identity,
-                part("signed_set"),
-                part("authorization"),
-                now,
-            )
+            Hosted::endpoint_claims(verifier, request["authorization"].as_str().unwrap(), now)
         };
         let vectors = read(shared!("vectors.json"));
         let now = vectors["now_ms"].as_u64().unwrap();
@@ -261,16 +278,44 @@ mod tests {
             Err(ErrorCode::ApprovalExpired)
         );
         let negative = vectors["negative_confirmations"].as_array().unwrap();
-        assert_eq!(negative.len(), 10);
+        assert_eq!(negative.len(), 13);
         for case in negative {
             let name = case["name"].as_str().unwrap();
             let found = verify(&case["request"], now);
-            if ["other_host", "too_long", "activation_type", "other_signer"].contains(&name) {
+            let refused = [
+                "too_long",
+                "activation_type",
+                "hosted_signer",
+                "hosted_signer_with_verifier_kid",
+                "other_kid",
+                "other_signer",
+            ];
+            if refused.contains(&name) {
                 assert_eq!(found, Err(ErrorCode::ApprovalInvalid), "{name}");
             } else {
                 // The signature is good. The worker compares these with its own record.
                 assert_ne!(found.unwrap(), expected, "{name}");
             }
+        }
+        let trust = read(shared!("fixtures/hosted-trust.json"));
+        let identity = Identity {
+            account_id: "fixture-account".into(),
+            pilot_id: "fixture-managed-pilot".into(),
+        };
+        let separate = |kid: &str, key: &Value| {
+            let verifier = json!({"kid": kid, "public_jwk": key});
+            Hosted::separate_verifier(trust.to_string().as_bytes(), &identity, &verifier)
+        };
+        let own = &verifier["public_jwk"];
+        assert!(separate("fixture-endpoint-verifier", own));
+        for kid in ["fixture-root", "fixture-signer", "fixture-delete"] {
+            assert!(!separate(kid, own), "{kid}");
+        }
+        for key in [
+            &trust["root_public_jwk"],
+            &trust["customer_delete_keys"]["fixture-delete"],
+        ] {
+            assert!(!separate("fixture-endpoint-verifier", key));
         }
     }
 }

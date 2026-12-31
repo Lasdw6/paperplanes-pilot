@@ -1039,20 +1039,12 @@ fn prove_address(
     })
 }
 
-/// The Console checked the address from outside. Its signature is checked against the trust
-/// that the owner approved, like an activation, because the next step touches the disk.
+/// The Console checked the address from outside. The key that signs this was approved by the
+/// owner, because the next step touches the disk.
 fn confirm_address(operation: &mut Operation, input: &Value) -> Result<bool, ErrorCode> {
     let plan = operation.plan.as_ref().ok_or(ErrorCode::Forbidden)?;
-    let enrollment = operation.enrollment.as_ref().ok_or(ErrorCode::Forbidden)?;
-    let trust = super::decode(super::text(&enrollment["hosted_trust_bytes"])?, 96 * 1024)?;
-    let identity = pilot_proto::Identity {
-        account_id: super::text(&plan["account_id"])?.to_owned(),
-        pilot_id: super::text(&plan["managed_pilot_id"])?.to_owned(),
-    };
     let claims = pilot::Hosted::endpoint_claims(
-        &trust,
-        &identity,
-        super::text(&input["signed_set"])?,
+        &plan["endpoint_verifier"],
         super::text(&input["authorization"])?,
         unix_ms(),
     )?;

@@ -519,6 +519,11 @@ pub(super) fn verify_install(
         account_id: text(&plan["account_id"])?.to_owned(),
         pilot_id: text(&plan["managed_pilot_id"])?.to_owned(),
     };
+    if wire == Wire::V2
+        && !pilot::Hosted::separate_verifier(&hosted_trust, &identity, &plan["endpoint_verifier"])
+    {
+        return Err(ErrorCode::ApprovalInvalid);
+    }
     let certificate = text(&enrollment["certificate_pem"])?;
     let spki = pilot_link::enrollment_spki(certificate.as_bytes(), &identity)
         .map_err(|_| ErrorCode::ApprovalInvalid)?;
@@ -806,7 +811,7 @@ mod tests {
         let verified = verify_install(Wire::V2, &apply, &prep, &context, now).unwrap();
         assert!(verify_install(Wire::V1, &apply, &prep, &context, now).is_err());
         let negative = vectors["negative_approvals"].as_array().unwrap();
-        assert_eq!(negative.len(), 6);
+        assert_eq!(negative.len(), 8);
         for vector in negative {
             let mut rejected = apply.clone();
             rejected["manifest"] = vector["manifest"].clone();

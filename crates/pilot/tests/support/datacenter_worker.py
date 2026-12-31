@@ -673,9 +673,9 @@ def caa_records(url):
     return (f'0 issue "letsencrypt.org; accounturi={url}; validationmethods=tls-alpn-01"', '0 issuewild ";"')
 
 
-def confirmation(plan, proof, **changes):
+def confirmation(plan, proof, signer="endpoint verifier", **changes):
     """The Console's signed word that the address works from outside."""
-    scalar = hashlib.sha256(b"paperplanes fixture hosted signer").digest()
+    scalar = hashlib.sha256(f"paperplanes fixture {signer}".encode()).digest()
     # A P-256 private key without its public half, which openssl works out itself.
     key = bytes.fromhex("3041020100301306072a8648ce3d020106082a8648ce3d030107042730250201010420") + scalar
     write("/tmp/signer.pem", openssl("pkey", "-inform", "DER", data=key).decode())
@@ -684,14 +684,13 @@ def confirmation(plan, proof, **changes):
               "operation_id": plan["operation_id"], "endpoint_revision": 1, "endpoint_sha256": "d" * 64,
               "https_proof_sha256": hashlib.sha256(proof["body"].encode()).hexdigest(),
               "proof_request_id": proof["request_id"], "iat": seconds, "exp": seconds + 30} | changes
-    head = {"alg": "ES256", "kid": "fixture-signer", "typ": "pp-datacenter-endpoint+jwt"}
+    head = {"alg": "ES256", "kid": "fixture-endpoint-verifier", "typ": "pp-datacenter-endpoint+jwt"}
     text = ".".join(b64(json.dumps(part).encode()) for part in (head, claims))
     der = openssl("dgst", "-sha256", "-sign", "/tmp/signer.pem", data=text.encode())
     size = der[3]
     numbers = der[4:4 + size], der[6 + size:]
     signature = b"".join(number[-32:].rjust(32, b"\0") for number in numbers)
-    trust = json.loads((V2 / "fixtures/hosted-trust.json").read_text())
-    return {"verb": "endpoint-confirm", "operation_id": plan["operation_id"], "signed_set": trust["initial_signer_set"],
+    return {"verb": "endpoint-confirm", "operation_id": plan["operation_id"],
             "authorization": f"{text}.{b64(signature)}"}
 
 
@@ -744,7 +743,7 @@ def case_acme_a_certificate_and_a_confirmed_check_come_before_the_disk():
         for changes, code in (({"endpoint_sha256": "e" * 64}, "approval_invalid"), ({"host_id": "x"}, "approval_invalid"),
                               ({"https_proof_sha256": "e" * 64}, "approval_invalid"),
                               ({"proof_request_id": second["request_id"]}, "approval_invalid"),
-                              ({"endpoint_revision": 2}, "approval_invalid"),
+                              ({"endpoint_revision": 2}, "approval_invalid"), ({"signer": "hosted signer"}, "approval_invalid"),
                               ({"iat": 1, "exp": 31}, "approval_expired")):
             assert run.ask(v2(confirmation(plan, first, **changes))) == {"Err": code}, changes
         time.sleep(4)
