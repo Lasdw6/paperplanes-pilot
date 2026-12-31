@@ -415,18 +415,20 @@ def case_a_lost_disk_is_left_alone():
 
 def case_a_damaged_sandbox_folder_is_named():
     write("/var/exit-drain", "3")
-    write("/var/print-sandboxes", "0")
     jails = Path("/var/lib/paperplanes-sandboxes/jails/firecracker")
     write(jails / "good/vm.json", '{"owner": "internal"}')
     write(jails / "bad/vm.json", "{")
     remove = ["/usr/local/bin/pilot", "datacenter-remove", "--plan-sha256", "a" * 64]
-    operation()
-    with open("/var/shown", "w") as shown, subprocess.Popen(remove, stdout=shown) as command, worker() as run:
-        try:
-            run.until(lambda _: f"damaged: {jails}/bad" in Path("/var/shown").read_text())
-        finally:
-            command.kill()
-    assert f"{jails}/good" not in Path("/var/shown").read_text()
+    # With a sandbox that is still listed, the runtime cannot delete it because of that folder.
+    for sandboxes in ("0", "1"):
+        write("/var/print-sandboxes", sandboxes)
+        operation()
+        with open("/var/shown", "w") as shown, subprocess.Popen(remove, stdout=shown) as command, worker() as run:
+            try:
+                run.until(lambda _: f"damaged: {jails}/bad" in Path("/var/shown").read_text())
+            finally:
+                command.kill()
+        assert f"{jails}/good" not in Path("/var/shown").read_text()
 
 
 def case_setup_saves_the_digest_of_its_settings():

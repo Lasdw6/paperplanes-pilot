@@ -1700,10 +1700,14 @@ pub(in crate::datacenter) async fn remove_locally(
                     "A virtual machine or sandbox files are left. The next try normally clears them. \
                      If this message stays, restart the server. Removal then continues by itself."
                 );
+            }
+            // The runtime may not start with such a folder. Then nobody can delete its sandbox.
+            if operation.step == Step::Drain && operation.error_code.is_some() {
                 for folder in executor::damaged_sandboxes() {
                     println!(
                         "This sandbox folder is damaged: {}\n\
-                         Restart the server, then move the folder to another disk or delete it.",
+                         Restart the server, then move the folder to another disk or delete it. \
+                         After that you can delete its sandbox.",
                         folder.display()
                     );
                 }
