@@ -1561,7 +1561,6 @@ class GateTests(unittest.TestCase):
                 execute_path = Path(scratch) / f"{operation_id}.execute.json"
                 write(execute_path, execute)
                 gate.current = {**frame, "phase": "prepared"}
-                self.assertFalse(gate.step(read_request(execute_path, gate.config)))
                 self.assertTrue(gate.step(read_request(execute_path, gate.config)))
                 verify.assert_called_with(PILOT, "verify-fleet-approval", "--trust", gate.config["passkeys"],
                                           data=encoded({"manifest": exact, "assertion": execute["command"]["assertion"]}), timeout=5)

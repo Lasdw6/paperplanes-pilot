@@ -3444,7 +3444,8 @@ except KeyboardInterrupt:
                              "command": {"kind": "reconcile", "check_id": str(uuid4()), "durable_result": True}}
                     if attempt == "durable-reconcile":
                         gate.current = {**frame, "phase": "empty"}
-                    manifest = {**frame, "receipt_sha256": digest(receipt.read_bytes()), "plan_sha256": "b" * 64}
+                    manifest = {**frame, "receipt_sha256": digest(receipt.read_bytes()), "plan_sha256": "b" * 64,
+                                "expires_at_ms": 9999999999999}
                     write(operation / "original-teardown.json", encoded(manifest))
 
                     def cli(*argv, **options):
