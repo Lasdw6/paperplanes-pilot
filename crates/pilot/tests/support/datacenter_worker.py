@@ -34,7 +34,7 @@ for name in bin sbin lib lib64; do ln -s "usr/$name" "$name"; done
 mount --rbind /dev dev; mount -t proc proc proc; mount --bind "$3" repo
 echo root:x:0:0::/root:/bin/bash >etc/passwd; echo root:x:0: >etc/group
 mkdir -p usr/local/bin; cp "$2" usr/local/bin/pilot
-exec chroot . /usr/bin/python3 -B /repo/crates/pilot/tests/support/datacenter_worker.py --inside "$4"
+exec /usr/sbin/chroot . /usr/bin/python3 -B /repo/crates/pilot/tests/support/datacenter_worker.py --inside "$4"
 """
 SYSTEMCTL = """#!/bin/bash
 echo "systemctl $*" >>/var/calls
