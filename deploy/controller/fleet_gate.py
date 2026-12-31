@@ -1557,8 +1557,8 @@ class Gate:
                         except INVENTORY_ERRORS:
                             pass  # Preserve the original destroy failure.
                     raise
-        if not self.complete_approved_teardown(frame, operation, env):
-            # The destroy plan already ran. Only the completion path may retry.
+        if not self.complete_approved_teardown(frame, operation, env) and (self.current or {}).get("phase") != "recovery_required":
+            # Completion may already have reported why it is retrying.
             self.emit(frame, "recovery_required")
         return True
 
@@ -1857,7 +1857,8 @@ class Gate:
             {"checked": now, "code": code, "detail": detail, "check": check} if finding else {}))
         print(encoded({"operation_id": operation.name, "command": command, "failure": type(error).__name__,
                        "attempt": attempts, "retry_seconds": delay} | ({"detail": detail} if finding else {})), flush=True)
-        if attempts >= 3 and (getattr(self, "current", None) or {}).get("reason") != reason:
+        if ((reason == "verify_empty_inconclusive" or attempts >= 3)
+                and (getattr(self, "current", None) or {}).get("reason") != reason):
             # Report the obstacle without completing the pending reconcile request.
             self.emit({key: frame[key] for key in ("operation_id", "revision_sha256")}, "recovery_required", reason=reason)
         return False

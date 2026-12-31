@@ -919,22 +919,23 @@ class GateTests(unittest.TestCase):
                     gate.process_inbox(request)
                     self.assertTrue(request.exists())
                     self.assertFalse(pending.exists())
-                    self.assertEqual(read(gate.progress), prior)
+                    self.assertEqual(read(gate.progress), {**prior, "sequence": 5, "reason": "verify_empty_inconclusive"})
                     gate.hook.assert_not_called()
                     gate.verify_teardown_inventory.assert_called_once_with({}, receipt)
                     clock.return_value = 115
                     gate.process_inbox(request)
                 self.assertFalse(request.exists())
                 self.assertEqual(gate.verify_teardown_inventory.call_count, 2)
-                self.assertEqual(read(pending), interrupted_result)
-                self.assertEqual(read(pending.with_suffix(".snapshot")), interrupted_result)
-                self.assertEqual(read(gate.progress), interrupted_result)
+                confirmed_result = {**interrupted_result, "sequence": 6}
+                self.assertEqual(read(pending), confirmed_result)
+                self.assertEqual(read(pending.with_suffix(".snapshot")), confirmed_result)
+                self.assertEqual(read(gate.progress), confirmed_result)
                 gate = Gate(config, base, verify_paths=False)
                 gate.verify_teardown_inventory = Mock(side_effect=AssertionError("a committed result was rechecked"))
                 write(request, frame)
                 gate.process_inbox(request)
                 self.assertFalse(request.exists())
-                self.assertEqual(read(pending), interrupted_result)
+                self.assertEqual(read(pending), confirmed_result)
 
     def test_invalid_frames_are_retained_in_private_quarantine(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -1915,6 +1916,40 @@ class GateTests(unittest.TestCase):
                 "instance_id": instance, "operation_id": operation.name, "manifest_sha256": digest(original),
             })
 
+    def test_first_inconclusive_inventory_after_destroy_keeps_retry_progress(self):
+        with tempfile.TemporaryDirectory() as scratch, patch("fleet_gate.time.time", return_value=100) as clock:
+            gate = Gate.__new__(Gate)
+            gate.private, gate.group, gate.config = Path(scratch), None, {}
+            gate.progress = gate.private / "progress.json"
+            operation = gate.private / str(uuid.uuid4())
+            operation.mkdir()
+            frame = {"operation_id": operation.name, "revision_sha256": "a" * 64}
+            gate.current = {**frame, "phase": "destroying", "sequence": 1}
+            receipt = operation / "receipt.json"
+            write(receipt, {"instance_id": "i-0123456789abcdef0"})
+            manifest = {**frame, "plan_sha256": "b" * 64, "receipt_sha256": digest(receipt.read_bytes())}
+            write(operation / "original-teardown.json", encoded(manifest))
+            gate.runtime_with_fence_renew, gate.runtime, gate.hook = Mock(), Mock(), Mock()
+            still_visible = RemainingResources("left", ["arn:aws:iam::123456789012:instance-profile/fleet-runtime"])
+            gate.verify_teardown_inventory = Mock(side_effect=[still_visible, []])
+
+            self.assertTrue(gate.finish_teardown(frame, operation, manifest, {}, host_gone=True))
+            self.assertEqual(read(gate.progress), {**frame, "phase": "recovery_required", "sequence": 2,
+                                                  "reason": "verify_empty_inconclusive"})
+            retry = operation / "verify-empty-retry.json"
+            saved = read(retry)
+            self.assertEqual((saved["attempts"], saved["after"], saved["code"]), (1, 115, "remaining"))
+            gate.hook.assert_not_called()
+            clock.return_value = 114
+            self.assertFalse(gate.complete_approved_teardown(frame, operation, {}))
+            self.assertEqual(gate.verify_teardown_inventory.call_count, 1)
+            clock.return_value = 115
+            self.assertTrue(gate.complete_approved_teardown(frame, operation, {}))
+            self.assertEqual(read(gate.progress), {**frame, "phase": "empty", "sequence": 3})
+            self.assertFalse(retry.exists())
+            gate.runtime_with_fence_renew.assert_called_once()
+            gate.hook.assert_called_once_with("teardown-complete", operation / "teardown-handoff.json")
+
     def test_inconclusive_aws_verification_keeps_recovery_request_for_completion(self):
         with tempfile.TemporaryDirectory() as scratch:
             wire = (Path(__file__).resolve().parents[2] / "contracts/fleet-operation-requests.ndjson").read_text().splitlines()[1]
@@ -1923,7 +1958,8 @@ class GateTests(unittest.TestCase):
             gate.verify_teardown_inventory = Mock()
             gate.private = Path(scratch)
             gate.config = {key: frame[key] for key in ("account_id", "pilot_id")}
-            gate.current = {**frame, "phase": "recovery_required"}
+            gate.current = {**frame, "phase": "recovery_required", "sequence": 1}
+            gate.progress, gate.group = gate.private / "progress.json", None
             operation = gate.private / frame["operation_id"]
             operation.mkdir()
             receipt = operation / "receipt.json"
@@ -1936,12 +1972,13 @@ class GateTests(unittest.TestCase):
             gate.environment = Mock(return_value={})
             unavailable = subprocess.CalledProcessError(1, ["verify-empty"], stderr="AWS request timed out")
             gate.runtime = Mock(side_effect=[unavailable, unavailable, unavailable, "{}"])
-            gate.prepare, gate.emit, gate.hook = Mock(), Mock(), Mock()
+            gate.prepare, gate.emit, gate.hook = Mock(), Mock(wraps=gate.emit), Mock()
             with patch('fleet_gate.time.time', return_value=100) as clock, patch('builtins.print') as log:
                 gate.process_inbox(request)
                 self.assertTrue(request.exists())
                 gate.prepare.assert_not_called()
-                gate.emit.assert_not_called()
+                diagnostic = {key: frame[key] for key in ('operation_id', 'revision_sha256')}
+                gate.emit.assert_called_once_with(diagnostic, 'recovery_required', reason='verify_empty_inconclusive')
                 gate.process_inbox(request)
                 self.assertTrue(request.exists())
                 self.assertEqual(gate.runtime.call_count, 1)
@@ -1951,10 +1988,11 @@ class GateTests(unittest.TestCase):
                 gate.process_inbox(request)
                 self.assertTrue(request.exists())
                 self.assertEqual(gate.runtime.call_count, 3)
-                diagnostic = {key: frame[key] for key in ('operation_id', 'revision_sha256')}
                 gate.emit.assert_called_once_with(diagnostic, 'recovery_required', reason='verify_empty_inconclusive')
-                self.assertEqual([json.loads(event.args[0])['retry_seconds'] for event in log.call_args_list], [15, 30, 60])
-                self.assertTrue(all(json.loads(event.args[0])['failure'] == 'CalledProcessError' for event in log.call_args_list))
+                events = [json.loads(event.args[0]) for event in log.call_args_list]
+                retries = [event for event in events if 'retry_seconds' in event]
+                self.assertEqual([event['retry_seconds'] for event in retries], [15, 30, 60])
+                self.assertTrue(all(event['failure'] == 'CalledProcessError' for event in retries))
                 saved = read(operation / 'verify-empty-retry.json')
                 self.assertEqual((saved['code'], saved['checked'], saved['after']), ('unverified', 145, 205))
                 self.assertEqual(saved['detail'], 'The check that AWS deleted every resource in the plan did not finish.')
@@ -1971,7 +2009,8 @@ class GateTests(unittest.TestCase):
             gate = Gate.__new__(Gate)
             gate.private = Path(scratch)
             gate.config = {**{key: frame[key] for key in ("account_id", "pilot_id")}, "deployment": {"name": "fleet"}}
-            gate.current = {**frame, "phase": "recovery_required"}
+            gate.current = {**frame, "phase": "recovery_required", "sequence": 1}
+            gate.progress, gate.group = gate.private / "progress.json", None
             operation = gate.private / frame["operation_id"]
             operation.mkdir()
             receipt, retry = operation / "receipt.json", operation / "verify-empty-retry.json"
@@ -1989,7 +2028,7 @@ class GateTests(unittest.TestCase):
             tracked = subprocess.CalledProcessError(1, ["verify-empty"], stderr="Terraform still tracks resources in this deployment.")
             gate.environment, gate.verify_teardown_inventory = Mock(return_value={}), Mock()
             gate.runtime = Mock(side_effect=[left, left, left, tracked])
-            gate.prepare, gate.emit, gate.hook = Mock(), Mock(), Mock()
+            gate.prepare, gate.emit, gate.hook = Mock(), Mock(wraps=gate.emit), Mock()
             with patch("fleet_gate.time.time", return_value=100) as clock, patch("builtins.print"):
                 for moment in (100, 115, 145):
                     clock.return_value = moment
