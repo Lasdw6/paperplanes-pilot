@@ -1756,6 +1756,10 @@ def case_neighbours(lab):
     online = lambda: install.runtime("POST", f"/v0/sandboxes/{sandbox}/exec", {
         "argv": ["curl", "-ksS", "-o", "/dev/null", "--max-time", "10", "https://example.org/"]})["exit_code"] == 0
     assert online()
+    # What `pilot status` tells the owner about sandbox internet access.
+    told = lambda: [line for line in server.out("pilot status", check=False).splitlines() if "internet access" in line]
+    logged = lambda words: int(server.out(f"journalctl -u pilot-datacenter-install -o cat | grep -c '{words}'", check=False))
+    assert told() == [], told()
     server.run("systemctl kill --kill-whom=main --signal=KILL paperplanes-node")
     wait(lambda: server.out("systemctl is-active paperplanes-node", check=False) == "active", 60, "the node service")
     wait(lambda: (boot() or {}).get("stdout") == first["stdout"], 60, "the same sandbox after the node service was killed")
@@ -1763,12 +1767,18 @@ def case_neighbours(lab):
 
     server.run("ufw allow 22/tcp && ufw allow 443/tcp && ufw --force enable")
     # ufw drops all forwarded traffic. The sandbox stays closed until the owner allows it.
-    say("with ufw, the sandbox is online:", online())
+    say("with ufw, the sandbox is online:", online(), told())
+    assert len(told()) == 1 and told()[0].endswith("sudo ufw route allow in on ppv+"), told()
+    time.sleep(45)
+    assert logged("The ufw firewall on this server blocks") == 1, "the reason is not logged once"
     server.run("ufw route allow in on ppv+")
     say(server.out("ufw status verbose; iptables -S ufw-user-forward").replace("\n", " | "))
     assert online(), "ufw blocks the sandbox although the owner allowed it"
+    assert told() == [], told()
     check_running(install)
     server.run("apt-get update -qq && apt-get install -y docker.io", limit=400)
+    wait(told, 60, "the reason why the sandbox is offline")
+    assert "network changed after setup" in told()[0], told()
     say("with Docker, the sandbox is online:", online(), "forward policy:", server.out("iptables -S FORWARD | head -1"))
     check_running(install)
     server.cut_power()

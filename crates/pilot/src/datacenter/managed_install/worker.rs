@@ -610,7 +610,10 @@ fn ufw_drops_sandboxes(config: &str, defaults: &str, rules: &str) -> bool {
 /// Log a new reason once, not every few seconds.
 fn log_internet_hint() {
     static LAST: std::sync::Mutex<Option<&str>> = std::sync::Mutex::new(None);
-    let hint = current().ok().flatten().and_then(|saved| saved.internet_hint(ufw_blocks));
+    let hint = current()
+        .ok()
+        .flatten()
+        .and_then(|saved| saved.internet_hint(ufw_blocks));
     if let Ok(mut last) = LAST.lock()
         && std::mem::replace(&mut *last, hint) != hint
         && let Some(hint) = hint
