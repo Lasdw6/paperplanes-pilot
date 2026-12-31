@@ -160,6 +160,21 @@ impl Proofs {
         }
     }
 
+    /// Remember a signed proof, if a later step has to name it.
+    pub(super) fn record(&mut self, stage: Stage, answer: &Value) -> Result<(), ErrorCode> {
+        let body = text(&answer["body"])?;
+        match stage {
+            Stage::Prepared => self.remember(body),
+            Stage::Accepted | Stage::Active => {}
+            Stage::Issued => {
+                let served: Value = serde_json::from_str(body).map_err(|_| ErrorCode::Internal)?;
+                let spki = text(&served["served_spki_sha256"])?.to_owned();
+                self.issue(body, spki, text(&answer["request_id"])?);
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn remember(&mut self, body: &str) {
         if self.signed.len() >= REMEMBERED {
             self.signed.remove(0);
@@ -599,8 +614,6 @@ pub(super) enum Stage {
 /// Everything a proof says that does not come from the request itself.
 pub(super) struct Subject<'a> {
     pub(super) stage: Stage,
-    /// Whether this is about a saved change and not about the address in use.
-    pub(super) change: bool,
     pub(super) revision: u64,
     pub(super) account_id: &'a Value,
     pub(super) host_id: &'a Value,
@@ -615,9 +628,9 @@ pub(super) struct Subject<'a> {
 }
 
 /// Look at what port 443 serves, and sign that for one fresh nonce. The port is opened for
-/// this until the proxy with the real certificate has it.
+/// this until the proxy with the real certificate has it. The caller remembers the proof.
 pub(super) async fn prove(
-    managed: &mut Managed,
+    managed: &Managed,
     input: &Value,
     request_id: &str,
     subject: &Subject<'_>,
@@ -674,15 +687,6 @@ pub(super) async fn prove(
     super::schema_in(super::Wire::V2, "endpoint-proof-body", &body)?;
     let body = body.to_string();
     let answer = signed(subject.authority_der, &body, request_id, unix_ms() / 1000)?;
-    let proofs = match &mut managed.change {
-        Some(change) if subject.change => &mut change.proofs,
-        _ => &mut managed.proofs,
-    };
-    match subject.stage {
-        Stage::Prepared => proofs.remember(&body),
-        Stage::Accepted | Stage::Active => {}
-        Stage::Issued => proofs.issue(&body, spki, request_id),
-    }
     Ok(answer)
 }
 

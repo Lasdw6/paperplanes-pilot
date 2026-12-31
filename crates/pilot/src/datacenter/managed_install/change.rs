@@ -171,7 +171,12 @@ pub(super) fn find<'a>(operation: &'a Operation, id: &Value) -> Result<&'a Chang
 }
 
 /// Save what the change would be. Nothing is approved yet, and only the proxy looks at it.
-pub(super) async fn prepare(operation: &mut Operation, input: &Value) -> Result<Value, ErrorCode> {
+/// `served` is what the address in use served right before this.
+pub(super) fn prepare(
+    operation: &mut Operation,
+    input: &Value,
+    served: Result<certificate::Found, ErrorCode>,
+) -> Result<Value, ErrorCode> {
     let current = operation.endpoint().ok_or(ErrorCode::NotFound)?;
     let id = text(&input["operation_id"])?;
     let same = |change: &Change| {
@@ -204,11 +209,7 @@ pub(super) async fn prepare(operation: &mut Operation, input: &Value) -> Result<
         return Err(ErrorCode::RuntimeConflict);
     }
     endpoint::addresses(&input["addresses"])?;
-    let served = certificate::served(&current.data, managed)
-        .await
-        .ok()
-        .filter(|found| found.trusted)
-        .ok_or(ErrorCode::RuntimeConflict)?;
+    let served = served?;
     let plan = operation.plan.as_ref().ok_or(ErrorCode::NotFound)?;
     let revision = current.revision + 1;
     let prep = json!({

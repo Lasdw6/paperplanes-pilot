@@ -447,6 +447,13 @@ pub(super) fn current() -> io::Result<Option<Operation>> {
     read_operation(Path::new(JOURNAL))
 }
 
+/// Whether the saved record still says that this install is finished. The caller holds the lock.
+pub(super) fn still_ready(operation: &Operation) -> io::Result<bool> {
+    Ok(read_operation(Path::new(JOURNAL))?.is_some_and(|saved| {
+        saved.operation_id == operation.operation_id && saved.phase == Phase::Ready
+    }))
+}
+
 /// Change the saved operation under the install lock. A change the Console can
 /// see always gets a new sequence number, and nothing else does.
 pub(super) fn update(change: impl FnOnce(&mut Operation)) -> io::Result<()> {
@@ -868,7 +875,7 @@ fn dispatch(
 ) -> Result<Value, ErrorCode> {
     use super::{Context, Preparation, sha256, verify_install, verify_remove};
 
-    let _lock = install::lock().map_err(|_| ErrorCode::Internal)?;
+    let lock = install::lock().map_err(|_| ErrorCode::Internal)?;
     let pending = install::load_pending()
         .map_err(|_| ErrorCode::Internal)?
         .ok_or(ErrorCode::Forbidden)?;
@@ -877,7 +884,8 @@ fn dispatch(
     let pin = owner_pin(&pending)?;
     let verb = input["verb"].as_str().ok_or(ErrorCode::InvalidParams)?;
     if verb == "address-candidates" {
-        return tokio::runtime::Handle::current().block_on(endpoint::candidates());
+        drop(lock);
+        return install::wait(endpoint::candidates());
     }
     let previous = read_operation(&journal).map_err(|_| ErrorCode::Internal)?;
     if verb == "prepare"
@@ -888,12 +896,15 @@ fn dispatch(
     {
         // The record of a removal has to outlive the Pilot it still has to delete.
         if previous
+            .as_ref()
             .is_some_and(|existing| existing.phase == Phase::Removed && !existing.pilot_removed)
         {
             return Err(ErrorCode::Busy);
         }
         let spki = assessment_spki()?;
-        let (prep, keys, managed) = tokio::runtime::Handle::current().block_on(async {
+        let before = record(&pending, previous.as_ref())?;
+        drop(lock);
+        let collected = install::wait(async {
             // An earlier address check may still hold the port that this looks at.
             endpoint::close().await;
             timeout(
@@ -902,7 +913,17 @@ fn dispatch(
             )
             .await
             .map_err(|_| ErrorCode::DeadlineExceeded)?
-        })?;
+        });
+        let _lock = install::lock().map_err(|_| ErrorCode::Internal)?;
+        // Another command may have changed this server while the checks ran.
+        let pending = install::load_pending()
+            .map_err(|_| ErrorCode::Internal)?
+            .ok_or(ErrorCode::Forbidden)?;
+        let saved = read_operation(&journal).map_err(|_| ErrorCode::Internal)?;
+        if record(&pending, saved.as_ref())? != before {
+            return Err(ErrorCode::Busy);
+        }
+        let (prep, keys, managed) = collected?;
         let operation = Operation {
             operation_id: input["operation_id"]
                 .as_str()
@@ -947,19 +968,11 @@ fn dispatch(
         }
         "status" => false,
         "endpoint-proof" => {
-            let answer = prove_address(&mut operation, input, request_id, &journal)?;
-            save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
-            return Ok(answer);
+            return prove_address(lock, operation, input, request_id, &journal);
         }
         "endpoint-published" => confirm_records(&mut operation, input)?,
-        "endpoint-confirm" => confirm_address(&mut operation, input)?,
-        "cancel" => {
-            let cancelled = operation.cancel();
-            if cancelled {
-                tokio::runtime::Handle::current().block_on(endpoint::close());
-            }
-            cancelled
-        }
+        "endpoint-confirm" => return confirm_address(lock, operation, input, &journal),
+        "cancel" => operation.cancel(),
         "stop" => operation.stop(&input["plan_sha256"])?,
         "resume" => operation.resume(&input["plan_sha256"])?,
         "apply" => {
@@ -1046,12 +1059,17 @@ fn dispatch(
     if update {
         save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
     }
+    drop(lock);
+    if update && verb == "cancel" {
+        install::wait(endpoint::close());
+    }
     Ok(operation.status())
 }
 
 /// Sign what port 443 of this server serves for the prepared address.
 fn prove_address(
-    operation: &mut Operation,
+    lock: install::InstallLock,
+    mut operation: Operation,
     input: &Value,
     request_id: &str,
     journal: &Path,
@@ -1060,9 +1078,10 @@ fn prove_address(
     let stage = operation.proof_stage()?;
     let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
     managed.begin(input, unix_ms())?;
-    save_operation(journal, operation).map_err(|_| ErrorCode::Internal)?;
+    save_operation(journal, &operation).map_err(|_| ErrorCode::Internal)?;
+    drop(lock);
     let prep = super::Preparation::from_response(Wire::V2, &operation.prep)?;
-    let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
+    let managed = operation.managed.as_ref().ok_or(ErrorCode::NotFound)?;
     let keys = operation.keys.as_ref().ok_or(ErrorCode::NotFound)?;
     let none = Value::Null;
     let subject = endpoint::Subject {
@@ -1072,7 +1091,6 @@ fn prove_address(
             .as_ref()
             .map_or(&none, |plan| &plan["host_id"]),
         account_id: &prep.value["account_id"],
-        change: false,
         revision: 1,
         pilot_id: &prep.value["assessment_id"],
         digest: operation
@@ -1084,7 +1102,15 @@ fn prove_address(
         proof_spki: (stage != Stage::Issued).then_some(&prep.value["tls_proof_spki_sha256"]),
         authority_der: &keys.authority_der,
     };
-    prove_within(managed, input, request_id, &subject)
+    let answer = prove_within(managed, input, request_id, &subject)?;
+    let (_lock, mut saved) = read_again(journal, &operation)?;
+    if saved.proof_stage() != Ok(stage) {
+        return Err(ErrorCode::Busy);
+    }
+    let managed = saved.managed.as_mut().ok_or(ErrorCode::NotFound)?;
+    managed.proofs.record(stage, &answer)?;
+    save_operation(journal, &saved).map_err(|_| ErrorCode::Internal)?;
+    Ok(answer)
 }
 
 fn fresh_id(request_id: &str) -> Result<(), ErrorCode> {
@@ -1096,12 +1122,12 @@ fn fresh_id(request_id: &str) -> Result<(), ErrorCode> {
 }
 
 fn prove_within(
-    managed: &mut Managed,
+    managed: &Managed,
     input: &Value,
     request_id: &str,
     subject: &endpoint::Subject<'_>,
 ) -> Result<Value, ErrorCode> {
-    tokio::runtime::Handle::current().block_on(async {
+    install::wait(async {
         timeout(
             Duration::from_secs(25),
             endpoint::prove(managed, input, request_id, subject),
@@ -1111,10 +1137,33 @@ fn prove_within(
     })
 }
 
+/// Take the lock again after a wait without it. The record may have changed in the meantime, so
+/// only this newer one may be saved.
+fn read_again(
+    journal: &Path,
+    before: &Operation,
+) -> Result<(install::InstallLock, Operation), ErrorCode> {
+    let lock = install::lock().map_err(|_| ErrorCode::Internal)?;
+    let saved = read_operation(journal)
+        .map_err(|_| ErrorCode::Internal)?
+        .filter(|saved| saved.operation_id == before.operation_id)
+        .ok_or(ErrorCode::Busy)?;
+    Ok((lock, saved))
+}
+
+/// Everything saved about this server, to notice a change by another command.
+fn record(
+    pending: &crate::datacenter::Pending,
+    operation: Option<&Operation>,
+) -> Result<Vec<u8>, ErrorCode> {
+    serde_json::to_vec(&(pending, operation)).map_err(|_| ErrorCode::Internal)
+}
+
 /// Sign what the proxy serves, for the address in use or for a saved change. The hosted Pilot
 /// asks, so the proof names it and its session.
 fn prove_running_address(
-    operation: &mut Operation,
+    lock: install::InstallLock,
+    mut operation: Operation,
     input: &Value,
     request_id: &str,
     session_nonce: &Value,
@@ -1124,9 +1173,10 @@ fn prove_running_address(
     super::text(session_nonce)?;
     let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
     managed.begin(input, unix_ms())?;
-    save_operation(journal, operation).map_err(|_| ErrorCode::Internal)?;
+    save_operation(journal, &operation).map_err(|_| ErrorCode::Internal)?;
+    drop(lock);
     let current = operation.endpoint().ok_or(ErrorCode::NotFound)?;
-    let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
+    let managed = operation.managed.as_ref().ok_or(ErrorCode::NotFound)?;
     let (stage, digest, revision, data, of_change) =
         if input["operation_id"] == current.operation_id {
             let Endpoint {
@@ -1149,12 +1199,11 @@ fn prove_running_address(
     let plan = operation.plan.as_ref().ok_or(ErrorCode::NotFound)?;
     let subject = endpoint::Subject {
         stage,
-        change: of_change,
         revision,
         account_id: &plan["account_id"],
         host_id: &plan["host_id"],
         pilot_id: &plan["managed_pilot_id"],
-        digest,
+        digest: digest.clone(),
         data: &data,
         session_nonce,
         proof_spki: None,
@@ -1164,12 +1213,27 @@ fn prove_running_address(
             .ok_or(ErrorCode::NotFound)?
             .authority_der,
     };
-    prove_within(managed, input, request_id, &subject)
+    let answer = prove_within(managed, input, request_id, &subject)?;
+    if of_change {
+        let (_lock, mut saved) = read_again(journal, &operation)?;
+        let ready = saved.phase == Phase::Ready;
+        let change = saved
+            .managed
+            .as_mut()
+            .and_then(|managed| managed.change.as_mut())
+            .filter(|change| ready && input["operation_id"] == change.operation_id)
+            .filter(|change| change.proof_stage() == Ok((stage, digest)))
+            .ok_or(ErrorCode::Busy)?;
+        change.proofs.record(stage, &answer)?;
+        save_operation(journal, &saved).map_err(|_| ErrorCode::Internal)?;
+    }
+    Ok(answer)
 }
 
 /// Requests about the address of a finished install, sent on by the hosted Pilot.
 fn address_request(
-    operation: &mut Operation,
+    lock: install::InstallLock,
+    mut operation: Operation,
     input: &Value,
     journal: &Path,
 ) -> Result<Value, ErrorCode> {
@@ -1191,26 +1255,32 @@ fn address_request(
         "proof" => {
             let id = super::text(&input["request_id"])?;
             let session = &input["session_nonce"];
-            let answer = prove_running_address(operation, params, id, session, journal)?;
-            save(operation)?;
-            Ok(answer)
+            prove_running_address(lock, operation, params, id, session, journal)
         }
-        "confirm" => {
-            if confirm_address(operation, params)? {
-                save(operation)?;
-            }
-            Ok(operation.status())
-        }
+        "confirm" => confirm_address(lock, operation, params, journal),
         "prepare" => {
-            let answer = tokio::runtime::Handle::current().block_on(async {
-                timeout(Duration::from_secs(8), change::prepare(operation, params))
-                    .await
-                    .map_err(|_| ErrorCode::DeadlineExceeded)?
-            })?;
-            save(operation)?;
+            drop(lock);
+            let current = operation.endpoint().ok_or(ErrorCode::NotFound)?;
+            let managed = operation.managed.as_ref().ok_or(ErrorCode::NotFound)?;
+            let served = install::wait(async {
+                let found = certificate::served(&current.data, managed);
+                match timeout(Duration::from_secs(8), found).await {
+                    Ok(found) => found
+                        .ok()
+                        .filter(|found| found.trusted)
+                        .ok_or(ErrorCode::RuntimeConflict),
+                    Err(_) => Err(ErrorCode::DeadlineExceeded),
+                }
+            });
+            let (lock, mut saved) = read_again(journal, &operation)?;
+            if saved.phase != Phase::Ready {
+                return Err(ErrorCode::Busy);
+            }
+            let answer = change::prepare(&mut saved, params, served)?;
+            save(&saved)?;
+            drop(lock);
             // The check of the new address needs the proxy on it. A failure shows up there.
-            let loaded = tokio::runtime::Handle::current()
-                .block_on(certificate::load(operation, !operation.cutover_done));
+            let loaded = install::wait(certificate::load(&saved, !saved.cutover_done));
             if let Err(failure) = loaded {
                 executor::log(&failure, &json!("prepare_address"));
                 return Err(ErrorCode::RuntimeUnavailable);
@@ -1221,12 +1291,12 @@ fn address_request(
             let pending = install::load_pending()
                 .map_err(|_| ErrorCode::Internal)?
                 .ok_or(ErrorCode::Forbidden)?;
-            if change::apply(operation, params, &owner_pin(&pending)?, unix_ms())? {
-                save(operation)?;
+            if change::apply(&mut operation, params, &owner_pin(&pending)?, unix_ms())? {
+                save(&operation)?;
             }
-            Ok(change::find(operation, &params["operation_id"])?.status())
+            Ok(change::find(&operation, &params["operation_id"])?.status())
         }
-        "status" => Ok(change::find(operation, &params["operation_id"])?.status()),
+        "status" => Ok(change::find(&operation, &params["operation_id"])?.status()),
         _ => Err(ErrorCode::InvalidParams),
     }
 }
@@ -1274,18 +1344,53 @@ fn confirm_records(operation: &mut Operation, input: &Value) -> Result<bool, Err
     Ok(true)
 }
 
-/// The Console checked the address from outside. The key that signs this was approved by the
-/// owner, because the next step touches the disk.
-fn confirm_address(operation: &mut Operation, input: &Value) -> Result<bool, ErrorCode> {
-    let plan = operation.plan.as_ref().ok_or(ErrorCode::Forbidden)?;
-    let current = operation.endpoint().ok_or(ErrorCode::NotFound)?;
-    let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
-    // A confirmation repeated after the change took effect still finds that change.
-    let change = managed
+/// The Console checked the address from outside.
+fn confirm_address(
+    lock: install::InstallLock,
+    operation: Operation,
+    input: &Value,
+    journal: &Path,
+) -> Result<Value, ErrorCode> {
+    let (_, target) = confirmed(&operation, input)?;
+    drop(lock);
+    let managed = operation.managed.as_ref().ok_or(ErrorCode::NotFound)?;
+    let served = install::wait(certificate::served(&target.data, managed))
+        .ok()
+        .filter(|found| found.trusted);
+    let (_lock, mut saved) = read_again(journal, &operation)?;
+    let (claims, _) = confirmed(&saved, input)?;
+    let managed = saved.managed.as_mut().ok_or(ErrorCode::NotFound)?;
+    let key = served.as_ref().map(|found| found.spki.as_str());
+    let mut change = managed
         .change
         .as_mut()
         .filter(|change| input["operation_id"] == change.operation_id);
-    let of_change = change.is_some();
+    let proofs = match &mut change {
+        Some(change) => &mut change.proofs,
+        None => &mut managed.proofs,
+    };
+    if proofs.confirm(&claims, key, unix_ms())? {
+        if let Some(change) = change {
+            managed.proofs = change.proofs.settled();
+            managed.current = change.commit();
+        }
+        saved.seq += 1;
+        save_operation(journal, &saved).map_err(|_| ErrorCode::Internal)?;
+    }
+    Ok(saved.status())
+}
+
+/// What the Console signed about that check, and the address it is about. The key was approved
+/// by the owner, because the next step touches the disk.
+fn confirmed(operation: &Operation, input: &Value) -> Result<(Value, Endpoint), ErrorCode> {
+    let plan = operation.plan.as_ref().ok_or(ErrorCode::Forbidden)?;
+    let current = operation.endpoint().ok_or(ErrorCode::NotFound)?;
+    let managed = operation.managed.as_ref().ok_or(ErrorCode::NotFound)?;
+    // A confirmation repeated after the change took effect still finds that change.
+    let change = managed
+        .change
+        .as_ref()
+        .filter(|change| input["operation_id"] == change.operation_id);
     let (target, verifier, ready) = match &change {
         Some(change) => (
             change.endpoint().ok_or(ErrorCode::Forbidden)?,
@@ -1319,24 +1424,7 @@ fn confirm_address(operation: &mut Operation, input: &Value) -> Result<bool, Err
     if !ready {
         return Err(ErrorCode::Forbidden);
     }
-    let served = tokio::runtime::Handle::current()
-        .block_on(certificate::served(&target.data, managed))
-        .ok()
-        .filter(|found| found.trusted);
-    let key = served.as_ref().map(|found| found.spki.as_str());
-    let proofs = match &mut managed.change {
-        Some(change) if of_change => &mut change.proofs,
-        _ => &mut managed.proofs,
-    };
-    let changed = proofs.confirm(&claims, key, unix_ms())?;
-    if changed {
-        operation.seq += 1;
-        if let Some(change) = managed.change.as_mut().filter(|_| of_change) {
-            managed.proofs = change.proofs.settled();
-            managed.current = change.commit();
-        }
-    }
-    Ok(changed)
+    Ok((claims, target))
 }
 
 /// Preparation can fail before anything is saved, and the owner can still cancel it.
@@ -1359,7 +1447,7 @@ fn cancel_unsaved(id: &str, saved: Option<&Operation>) -> Option<(Operation, boo
 
 /// Requests from the hosted Pilot on this server. The socket admits only its group.
 fn managed_request(input: &Value) -> Result<Value, ErrorCode> {
-    let _lock = install::lock().map_err(|_| ErrorCode::Internal)?;
+    let lock = install::lock().map_err(|_| ErrorCode::Internal)?;
     let journal = Path::new(JOURNAL);
     let mut operation = read_operation(journal)
         .map_err(|_| ErrorCode::Internal)?
@@ -1393,15 +1481,14 @@ fn managed_request(input: &Value) -> Result<Value, ErrorCode> {
             operation.activate(&claims, &input["session_epoch"], &input["session_nonce"])?;
             // Record activation before anything opens.
             save_operation(journal, &operation).map_err(|_| ErrorCode::Internal)?;
-            tokio::runtime::Handle::current()
-                .block_on(executor::open_admission(&operation))
-                .map_err(|failure| {
-                    executor::log(&failure, &json!("activate"));
-                    ErrorCode::RuntimeUnavailable
-                })?;
+            drop(lock);
+            install::wait(executor::open_admission(&operation)).map_err(|failure| {
+                executor::log(&failure, &json!("activate"));
+                ErrorCode::RuntimeUnavailable
+            })?;
             Ok(operation.status())
         }
-        Some("address") => address_request(&mut operation, input, journal),
+        Some("address") => address_request(lock, operation, input, journal),
         Some("receipt") => {
             let receipt = &input["receipt"];
             super::schema("hosted-cleanup-receipt", receipt)?;
