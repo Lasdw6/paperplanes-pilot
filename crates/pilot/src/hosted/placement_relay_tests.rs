@@ -11,7 +11,7 @@ use runtime_client::HttpRuntime;
 use std::fs;
 use tokio::net::TcpListener;
 
-pub(super) const FEATURES: &str = "/hosted/v1/features";
+pub(super) const FEATURES: &str = "/hosted/v1/features?placement=1";
 pub(super) const PLACE: &str = "/hosted/v1/placements";
 const CREATE_STATUS: &str = "/hosted/v1/create-status";
 const GET_SANDBOX: &str = "/hosted/v1/sandboxes/get";

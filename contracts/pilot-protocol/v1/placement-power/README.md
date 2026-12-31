@@ -65,6 +65,37 @@ named by the order. Empty-server receipts do not identify individual
 placements and cannot authorize one. Retained-disk starts remain same-host
 and require the runtime to verify the disk and stopped record.
 
+### Does this server wait for a confirmation?
+
+A runtime from 0.1.0-alpha.28 keeps its sandboxes after a reboot until the
+control plane has sent it a first valid placement order. From then on it waits
+for a signed confirmation after each reboot. Console must see `true` from a
+server before it moves or restores a sandbox away from it.
+
+Pilot offers `hosted.placement.confirmation.v1` together with
+`hosted.placement.v1`. When Console accepts both, each inventory report can
+carry one more field next to `placement_boot_id`:
+
+```json
+"placement_confirmation": {
+  "boot_id": "00000000-0000-4000-8000-000000000003",
+  "database_id": "00000000-0000-4000-8000-000000000009",
+  "waits_for_confirmation": true
+}
+```
+
+- `boot_id` is always present and equals `placement_boot_id` in the same report.
+- `database_id` names the runtime database that gave the answer. It is left out
+  when the runtime does not send one.
+- `waits_for_confirmation` is `true` only if the runtime said so for this boot.
+  Older runtimes do not say, and Pilot reports `false`.
+- If the field is missing, the last question to the runtime failed or its answer
+  could not be read. Treat that like `false`.
+
+Pilot asks again for every report. The answer belongs to that boot and database
+only, so do not carry a `true` over to another one. To change `false` to `true`,
+send any valid order and wait for a later report with `true`.
+
 ## Power
 
 `hosted.power.v1` adds optional `power` to inventory reports when the runtime

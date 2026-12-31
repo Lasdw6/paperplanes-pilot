@@ -292,6 +292,7 @@ impl Hosted {
         let placement_boot_id = self.placement_boot_id();
         if placement_boot_id.is_some() {
             capabilities.push(pilot_link::PLACEMENT_CAPABILITY);
+            capabilities.push(pilot_link::PLACEMENT_CONFIRMATION_CAPABILITY);
         }
         if self.power_enabled() {
             capabilities.push(pilot_link::POWER_CAPABILITY);

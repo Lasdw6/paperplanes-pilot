@@ -6,6 +6,7 @@ pub(crate) const SUBPROTOCOL: &str = "paperplanes.pilot.v1";
 pub(crate) const AUTHORITY_CAPABILITY: &str = "hosted.authority_proof.v1";
 pub const BACKUP_CAPABILITY: &str = "hosted.backup.v1";
 pub const PLACEMENT_CAPABILITY: &str = "hosted.placement.v1";
+pub const PLACEMENT_CONFIRMATION_CAPABILITY: &str = "hosted.placement.confirmation.v1";
 pub const POWER_CAPABILITY: &str = "hosted.power.v1";
 pub const TYPES_CAPABILITY: &str = "hosted.types.v1";
 pub const TYPE_SLEEP_CAPABILITY: &str = "hosted.types.sleep.v1";
@@ -65,6 +66,14 @@ impl HelloAck {
                     .capabilities
                     .iter()
                     .any(|feature| feature == TYPES_CAPABILITY))
+            && (!self
+                .capabilities
+                .iter()
+                .any(|feature| feature == PLACEMENT_CONFIRMATION_CAPABILITY)
+                || self
+                    .capabilities
+                    .iter()
+                    .any(|feature| feature == PLACEMENT_CAPABILITY))
             && self
                 .capabilities
                 .iter()

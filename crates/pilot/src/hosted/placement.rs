@@ -180,6 +180,24 @@ impl Hosted {
             .flatten()
     }
 
+    /// What the last probe said. Nothing while the runtime does not answer, because
+    /// its database may have been replaced since.
+    pub(crate) fn placement_confirmation(&self) -> Option<Value> {
+        let features = self.types.features();
+        if !self.placement_enabled || features.probe_failed {
+            return None;
+        }
+        let confirmation = features.confirmation?;
+        let mut report = json!({
+            "boot_id": features.placement_boot?,
+            "waits_for_confirmation": confirmation.waits,
+        });
+        if let Some(database) = confirmation.database {
+            report["database_id"] = json!(database);
+        }
+        Some(report)
+    }
+
     fn placement_journal_path(&self) -> PathBuf {
         self.enrollment
             .state_file

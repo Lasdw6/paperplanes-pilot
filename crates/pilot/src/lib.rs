@@ -584,6 +584,10 @@ impl<R: Runtime> Handler for Pilot<R> {
         self.hosted.as_ref()?.active_signer_set()
     }
 
+    fn hosted_placement_confirmation(&self) -> Option<Value> {
+        self.hosted.as_ref()?.placement_confirmation()
+    }
+
     async fn hosted_report(
         &self,
         epoch: u64,
