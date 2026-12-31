@@ -1,6 +1,6 @@
 # AWS provisioner controller v2
 
-The deployment stack installs Pilot v0.1.0-alpha.16, Terraform 1.14.3, the pinned
+The deployment stack installs Pilot v0.1.0-alpha.17, Terraform 1.14.3, the pinned
 runtime module and the fleet approval gate. It creates a customer-owned
 SSE-S3 bucket with versioning, public access blocking, a TLS-only policy and
 native S3 state locking. The controller has no inbound access.
@@ -432,9 +432,12 @@ limit create concurrency. The runtime retains disk commitments after
 sandbox retirement until authorized deletion. The node's default disk
 bandwidth policy sizes each sandbox's share for four active sandboxes.
 At higher density, provisioned EBS bandwidth and IOPS still bound
-aggregate performance.
+aggregate performance. With a runtime module that has `sandbox_disk_limits`
+(alpha.28 or later), the renderer turns it on for every new deployment. The
+server then tells the runtime what its sandbox volume can do. Turning it on for
+an existing deployment replaces the server and deletes its sandbox volume.
 
-For this setup flow, pin Pilot alpha.16 for both the controller and host.
+For this setup flow, pin Pilot alpha.17 for both the controller and host.
 The host installer checks the ceiling Pilot writes and rejects mismatches.
 Publish the updated controller bundle before the Console chooses limits
 that differ from the published defaults. Existing enrolled servers retain

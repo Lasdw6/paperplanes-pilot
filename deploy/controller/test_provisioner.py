@@ -45,7 +45,7 @@ from provisioner_summary import OHIO_ON_DEMAND, add_guided_prices
 import provisioner_bootstrap
 import provisioner_enrollment
 import provisioner_terraform
-from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, qualified_capacity, role_policies, template, with_public_readiness
+from render_provisioner import ACCOUNT, AMI, BUCKET, NAME, REGION, REVISION, qualified_capacity, role_policies, supports_disk_limits, template, with_public_readiness
 
 
 PINS = {"runtime_amis": {"us-east-1": "ami-123456789abcdef01", "us-east-2": "ami-123456789abcdef02"},
@@ -315,6 +315,17 @@ class CleanupAws:
 
 
 class ProvisionerTests(unittest.TestCase):
+    def test_disk_limits_need_a_runtime_module_that_knows_them(self):
+        for known in (True, False):
+            fields = {"max_sandboxes": {}} | ({"sandbox_disk_limits": {"type": "boolean"}} if known else {})
+            schema = json.dumps({"properties": {"deployment": {"properties": fields}}}).encode()
+            module = io.BytesIO()
+            with tarfile.open(fileobj=module, mode="w") as archive:
+                entry = tarfile.TarInfo("deploy/terraform/aws/deployment-v1.schema.json")
+                entry.size = len(schema)
+                archive.addfile(entry, io.BytesIO(schema))
+            self.assertIs(supports_disk_limits(module.getvalue()), known)
+
     def test_guided_limits_follow_the_reviewed_trust_for_both_instance_sizes(self):
         config = {key: "fixture" for key in (
             "aws_account", "console_account", "attempt", "state_bucket", "runtime_boundary", "zone_id",
@@ -334,6 +345,7 @@ class ProvisionerTests(unittest.TestCase):
         pins["deployment"] = pins["deployment"] | {
             "max_sandboxes": 3, "sandbox_volume_gib": 128, "host_count": 1,
             "build_digest": "sha256:" + "a" * 64, "profile_revision": "sha256:" + "b" * 64,
+            "sandbox_disk_limits": True,
         }
         trust = {"account_id": config["console_account"], "host_id": config["name"],
                  "data_origin": "https://sandbox.example", "placement": {"region": config["region"], "zone": "us-east-2a"},
@@ -355,6 +367,7 @@ class ProvisionerTests(unittest.TestCase):
                     document, host_config, manifest = provisioner_bootstrap.configure_installation(config, root, release, root)
                     local = json.loads(manifest.read_text())["deployment"]
                     self.assertEqual((local["instance_type"], local["max_sandboxes"]), (instance, slots))
+                    self.assertIs(local["sandbox_disk_limits"], True)
                     if scaled:
                         self.assertTrue(local["pin_agent_capacity"])
                         self.assertEqual({key: local[key] for key in storage}, storage)

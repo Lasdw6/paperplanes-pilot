@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.1.0-alpha.17
+
+Install fresh. Setups from earlier alphas are not carried over.
+
+- Pair the guided setup with runtime v0.1.0-alpha.28. A new server tells the
+  runtime what its sandbox volume can do, so saving one sandbox's memory leaves
+  room for the others.
+- Show backup problems and stuck cleanup from newer servers. Earlier versions
+  dropped the whole health report when it had a field they did not know.
+- Report a failed sandbox create as failed when the server gives a reason that
+  Pilot does not know. Before, the result was missing.
+- Support sleep settings per sandbox type, and show whether a server waits for a
+  confirmation after a reboot. Both need runtime v0.1.0-alpha.28 or later.
+
+Not offered yet:
+
+- Moving sandboxes between servers, and sleep and wake from the Console.
+- `pilot datacenter-remove --disk-lost`, which removes a data center server
+  whose sandbox disk is broken or gone. It leaves the disk alone.
+
 ## v0.1.0-alpha.16
 
 - Prepare a server plan on managers that reach AWS slowly. The manager sends

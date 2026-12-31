@@ -228,6 +228,12 @@ def supports_sandbox_internet(module_tar, runtime_tree, runtime_commit):
     return "internet" in profile_schema["$defs"]["EgressMode"].get("enum", [])
 
 
+def supports_disk_limits(module_tar):
+    with tarfile.open(fileobj=io.BytesIO(module_tar)) as supplied:
+        schema = json.load(supplied.extractfile("deploy/terraform/aws/deployment-v1.schema.json"))
+    return "sandbox_disk_limits" in schema["properties"]["deployment"]["properties"]
+
+
 def with_small_profile(module_tar, default_profile):
     profile = json.loads(default_profile)
     if profile["id"] != "agent" or profile["start"]["mode"] != "warm":
@@ -1245,6 +1251,9 @@ def main():
         parser.error("the runtime release requires a full commit pin")
     profile = subprocess.check_output(["git", "-C", str(args.runtime_tree), "show", runtime["commit"] + ":profiles/agent.json"])
     pins["sandbox_internet"] = supports_sandbox_internet(module, args.runtime_tree, runtime["commit"])
+    if supports_disk_limits(module):
+        # A new server tells the runtime what its sandbox volume can do.
+        pins["deployment"]["sandbox_disk_limits"] = True
     with tarfile.open(fileobj=io.BytesIO(module)) as archive:
         control_path = "deploy/terraform/aws/host/sandbox-internet.sh"
         pins["sandbox_internet_toggle"] = (pins["sandbox_internet"] and control_path in archive.getnames()
