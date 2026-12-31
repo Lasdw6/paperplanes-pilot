@@ -425,6 +425,69 @@
           "metadata": {}
         }
       }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "newer_snapshot:00000000-0000-4000-8000-00000000000a",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "unreadable_snapshot:00000000-0000-4000-8000-00000000000a",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "creation_failed",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
     }
   ],
   "invalid": [
@@ -853,6 +916,111 @@
           "lease_expires_at": "2026-12-28T16:00:00Z",
           "lease_maximum_at": "2026-12-28T16:05:00Z",
           "metadata": {}
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "newer_snapshot:",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "newer_snapshot:note.txt",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "unreadable_snapshot:00000000-0000-4000-8000-00000000000A",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "unreadable_snapshot:00000000-0000-4000-8000-00000000000a0",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "older_snapshot:00000000-0000-4000-8000-00000000000a",
+          "released_at": "2026-12-28T15:00:00Z"
         }
       }
     }

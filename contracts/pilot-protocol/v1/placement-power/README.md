@@ -38,6 +38,19 @@ The runtime owns the durable operation state:
   [alpha.27](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-server/src/runtime/placement.rs#L382-L498)
   [runtime pin](https://github.com/Lasdw6/Paperplanes/blob/70c703d364d4a2fd4615b1e0c00c351feab61940/crates/pp-server/src/runtime/placement.rs#L382-L498)
 
+A place can fail because of another snapshot of the same sandbox. Its `reason` then
+names that snapshot, exactly as in the runtime's placement contract:
+
+- `newer_snapshot:<snapshot-id>`: a newer committed snapshot exists. Reconcile it, then send
+  a new successor order with the original sources of all generations in between.
+- `unreadable_snapshot:<snapshot-id>`: a snapshot that could be newer cannot be read, so
+  the restore stopped. The runtime's log identifies the object for the operator.
+
+The ID is a lowercase UUID. `PlacementSnapshotFailure` in `schema.json` is the closed
+shape. `runtime.hosted.create_status` gives the same answer for the attempt, but only in a
+session that accepted `hosted.placement.v1`. In any other session, and for every other
+reason that the contract does not list, Pilot reports `creation_failed`.
+
 After a lost response, Pilot may already have dispatched the order. It keeps
 pending confirm and supersede orders beside its hosted state with the digest,
 boot and expiry of the latest envelope. A stale retry retires a matching

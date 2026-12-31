@@ -242,7 +242,18 @@ pub(super) async fn reconcile(hosted: &Hosted, epoch: u64) {
 }
 
 pub(super) async fn execute(hosted: &Hosted, legacy: &HttpRuntime, wire: &Value) -> HostedOutcome {
-    let request = serde_json::from_value::<HostedRequest>(wire.clone()).unwrap();
+    execute_in(hosted, legacy, wire, true).await
+}
+
+/// `placement` is whether the session's Console accepted `hosted.placement.v1`.
+async fn execute_in(
+    hosted: &Hosted,
+    legacy: &HttpRuntime,
+    wire: &Value,
+    placement: bool,
+) -> HostedOutcome {
+    let mut request = serde_json::from_value::<HostedRequest>(wire.clone()).unwrap();
+    request.placement = placement;
     hosted
         .execute(
             &request,
@@ -371,6 +382,60 @@ async fn a_failed_create_with_an_unknown_reason_reaches_the_console_as_failed() 
             Err((ErrorCode::ResultUnavailable, true))
         );
     }
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_placement_stopped_by_another_snapshot_names_it_to_a_placement_console() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let claims = fresh_claims("PlaceClaims", RELEASE_BOOT);
+    let wire = fixture.wire(Operation::Place, "current", &claims);
+    let attempt = fixture_entry("placement", "PlaceResponse")["result"]["attempt"].clone();
+    let status = json!({
+        "type":"hosted.request","op":"runtime.hosted.create_status","id":"snapshot-status",
+        "session_epoch":1,"params":{"attempt":attempt},
+    });
+    let failed = |reason: &str| {
+        json!({
+            "state":"failed","attempt":attempt,"reason":reason,
+            "released_at":"2026-12-31T15:26:39Z",
+        })
+    };
+    let newer = failed("newer_snapshot:0192f0c1-2b3c-7d4e-8f50-a1b2c3d4e5f6");
+    let unreadable = failed("unreadable_snapshot:0192f0c1-2b3c-7d4e-8f50-a1b2c3d4e5f7");
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(
+        listener,
+        vec![
+            ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+            ("POST", PLACE, 200, newer.clone()),
+            ("POST", PLACE, 200, unreadable.clone()),
+            ("POST", CREATE_STATUS, 200, newer.clone()),
+            ("POST", CREATE_STATUS, 200, unreadable.clone()),
+            ("POST", CREATE_STATUS, 200, unreadable.clone()),
+        ],
+    ));
+    let hosted = fixture.open();
+    reconcile(&hosted, 1).await;
+    for expected in [&newer, &unreadable] {
+        assert_eq!(
+            execute(&hosted, &fixture.legacy, &wire).await.as_ref(),
+            Ok(expected)
+        );
+    }
+    for expected in [&newer, &unreadable] {
+        assert_eq!(
+            execute_in(&hosted, &fixture.legacy, &status, true)
+                .await
+                .as_ref(),
+            Ok(expected)
+        );
+    }
+    // A Console without placement does not know these reasons.
+    assert_eq!(
+        execute_in(&hosted, &fixture.legacy, &status, false).await,
+        Ok(failed("creation_failed"))
+    );
     fake.await.unwrap();
 }
 
