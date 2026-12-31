@@ -495,7 +495,7 @@ class Gate:
             raise ValueError("apply credentials did not use the approved manifest session")
         return bound
 
-    def guarded_env(self, env, *, inventory=None):
+    def guarded_env(self, env):
         if not self.config.get("aws_transport"):
             if self.config.get("aws_guard"):
                 from aws_guard import GuardDenied
@@ -504,7 +504,7 @@ class Gate:
             return nullcontext(env)
         from aws_transport import guarded_environment
 
-        return guarded_environment(self.config, self.private, env, self.aws_caller(), inventory=inventory)
+        return guarded_environment(self.config, self.private, env, self.aws_caller())
 
     def aws_caller(self):
         return self.caller or (self.current["operation_id"] if self.current else "controller")
@@ -1698,22 +1698,32 @@ class Gate:
         return False
 
     def verify_teardown_inventory(self, env, receipt, *, for_removal=True):
-        from aws_transport import InventoryRequests
-
         deployment = self.config["deployment"]
         stack_arn = self.config["stack_arn"]
         account, region, name = (deployment[key] for key in ("account_id", "region", "name"))
         endpoint, state = deployment["endpoint"], deployment["state"]
-        requests = InventoryRequests() if self.config.get("aws_transport") else None
-        with self.guarded_env(env, inventory=requests) as scoped:
+        with self.guarded_env(env) as scoped:
             def call(*args):
                 command = self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", region,
                                               "--output", "json", *args)
-                deadline = time.monotonic() + 25
-                client = requests.cli(scoped, deadline) if requests is not None else nullcontext(scoped)
-                with client as cli_env:
-                    response = json.loads(run(*command, env=cli_env, timeout=max(0, deadline - time.monotonic()),
-                                              stderr=subprocess.PIPE))
+                deadline = time.monotonic() + 45
+                for attempt in range(2):
+                    try:
+                        output = run(*command, env=scoped, timeout=min(20, max(0, deadline - time.monotonic())),
+                                     stderr=subprocess.PIPE)
+                        break
+                    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+                        if attempt or error.stdout or (args[:2] == ("s3api", "get-object") and Path(args[-1]).exists()):
+                            raise
+                        if isinstance(error, subprocess.TimeoutExpired):
+                            if error.stderr:
+                                raise
+                        elif not re.fullmatch(
+                            r'(?:aws: \[ERROR\]: )?(?:Could not connect to the endpoint URL|(?:Connect|Read) timeout on endpoint URL)'
+                            r': "http://127\.0\.0\.1:[0-9]+(?:/[^"\r\n]*)?"', (error.stderr or "").strip(),
+                        ):
+                            raise
+                response = json.loads(output)
                 if not isinstance(response, dict):
                     raise ValueError("AWS returned an invalid inventory response.")
                 return response
@@ -1784,14 +1794,12 @@ class Gate:
                 recorded.update((kind, identifier) for kind, ids in recovery["attachments"].items() for identifier in ids)
             prefix = state["key"].rsplit("/", 1)[0] + "/"
             incomplete = None
-            # S3 version snapshots bracket both the version downloads and the live inventory.
             try:
                 versions = backend_versions(call, state["bucket"], account, prefix=prefix)
                 inspect_backend(call, state["bucket"], account, name, versions, recorded, early=bool(early),
                                 reviewed_launch=recovery["reservation"] if recovery else None)
             except INVENTORY_ERRORS as error:
                 incomplete = str(error) if type(error) is ValueError else "AWS backend versions could not be verified."
-            # Discover live resources in order. A later scan can see changes a previous scan missed.
             attachments = assert_inventory_empty(call, name, hostname, cidr, tracked, recorded, dns,
                                                  stack_arn=stack_arn, before_stack_removal=True, incomplete=incomplete,
                                                  same_range_blocks=False)

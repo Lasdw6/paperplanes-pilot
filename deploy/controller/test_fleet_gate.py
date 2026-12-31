@@ -61,7 +61,7 @@ class GateTests(unittest.TestCase):
                 "state": {"bucket": bucket, "key": f"installations/{name}/terraform.tfstate"},
             },
         }
-        gate.guarded_env = lambda env, **_options: nullcontext(env)
+        gate.guarded_env = nullcontext
         gate.scoped_command = Mock(return_value=["unused"])
         stack = {
             "StackId": stack_arn, "StackStatus": "DELETE_FAILED",

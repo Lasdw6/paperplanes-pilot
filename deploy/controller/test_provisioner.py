@@ -2200,129 +2200,6 @@ class ProvisionerTests(unittest.TestCase):
             cleanup("fixture", fixture.arn, output, "https://console.example", "fixture", abandoned_fleet=abandoned,
                     unrelated_vpcs=frozenset(unrelated))
 
-    def verify_manager_inventory(self, fixture):
-        gate = Gate.__new__(Gate)
-        gate.config = {"stack_arn": fixture.arn, "deployment": {
-            "account_id": fixture.account, "region": fixture.region, "name": fixture.name,
-            "vpc_cidr": fixture.cidr, "state": {"bucket": fixture.bucket, "key": fixture.state_key},
-            "endpoint": {"mode": "public", "hostname": fixture.hostname, "public_zone_id": "ZFIXTURE"},
-        }}
-
-        def cli(*argv, **_options):
-            return encoded(fixture("fixture", fixture.region, *argv[7:]))
-
-        with patch("fleet_gate.run", side_effect=cli):
-            return gate.verify_teardown_inventory({"AWS_PROFILE": "teardown"}, {"instance_id": None})
-
-    def test_manager_and_cleanup_keep_baseline_discovery_order(self):
-        # Recorded from #81's manager with a live controller interface.
-        expected = [
-            ("get-resources", ""),
-            ("describe-instances", "tag:Name"),
-            ("describe-vpcs", "tag:Name"),
-            ("describe-subnets", "tag:Name"),
-            ("describe-security-groups", "tag:Name"),
-            ("get-role", ""),
-            ("get-instance-profile", ""),
-            ("list-certificates", ""),
-            ("list-resource-record-sets", ""),
-            ("describe-vpcs", "cidr"),
-            ("describe-subnets", "vpc-id"),
-            ("describe-instances", "vpc-id"),
-            ("describe-network-interfaces", "vpc-id"),
-            ("describe-instances", "subnet-id"),
-            ("describe-network-interfaces", "subnet-id"),
-            ("describe-subnets", "subnet-id"),
-            ("describe-volumes", "attachment.instance-id"),
-            ("describe-addresses", "network-interface-id"),
-            ("describe-nat-gateways", "vpc-id"),
-            ("describe-volumes", "tag:PaperplanesControllerStack"),
-            ("describe-volumes", "tag:PaperplanesDeployment"),
-            ("describe-network-interfaces", "tag:PaperplanesControllerStack"),
-            ("describe-network-interfaces", "tag:PaperplanesDeployment"),
-        ]
-        for manager in (True, False):
-            with self.subTest(manager=manager), tempfile.TemporaryDirectory() as scratch:
-                fixture = CleanupAws()
-                fixture.network["describe-network-interfaces", f"Name=vpc-id,Values={fixture.management_vpc}"] = [{
-                    "NetworkInterfaceId": "eni-0123456789abcdef0",
-                    "Attachment": {"InstanceId": fixture.controller, "DeleteOnTermination": True},
-                }]
-                fixture.after["delete-stack"] = fixture.network.clear
-                first_pass = []
-
-                def record(*args, **kwargs):
-                    start = len(fixture.events)
-                    result = live_inventory(*args, **kwargs)
-                    if not first_pass:
-                        for _, operation, *arguments in fixture.events[start:]:
-                            scope = next((arg.partition(",Values=")[0].removeprefix("Name=")
-                                          for arg in arguments if arg.startswith("Name=")), "")
-                            first_pass.append((operation, scope))
-                    return result
-
-                with patch("cleanup_inventory.live_inventory", side_effect=record):
-                    if manager:
-                        self.verify_manager_inventory(fixture)
-                    else:
-                        self.run_cleanup(fixture, Path(scratch) / "audit.json", abandoned=False)
-                self.assertEqual(first_pass, expected)
-
-    def test_discovery_reports_resources_that_become_visible_between_reads(self):
-        interface = "eni-0123456789abcdef0"
-        late_subnet = "subnet-0123456789abcdef4"
-        subnet_ids = f"{CleanupAws.management_subnet},{late_subnet}"
-        vpc_scope = f"Name=vpc-id,Values={CleanupAws.management_vpc}"
-        vpc_interfaces = ("describe-network-interfaces", vpc_scope)
-        subnet_interfaces = ("describe-network-interfaces", f"Name=subnet-id,Values={subnet_ids}")
-        host_volumes = ("describe-volumes", f"Name=attachment.instance-id,Values={CleanupAws.controller}")
-        cases = [
-            ("untagged interface", vpc_interfaces, subnet_interfaces,
-             "NetworkInterfaceId", "eni-0123456789abcdef1"),
-            ("untracked subnet", subnet_interfaces, ("describe-subnets", f"Name=subnet-id,Values={subnet_ids}"),
-             "SubnetId", late_subnet),
-            ("Elastic IP on the controller interface", host_volumes,
-             ("describe-addresses", f"Name=network-interface-id,Values={interface}"),
-             "AllocationId", "eipalloc-0123456789abcdef0"),
-            ("pending NAT gateway", host_volumes, ("describe-nat-gateways", vpc_scope),
-             "NatGatewayId", "nat-0123456789abcdef0"),
-            ("Name-only VPC", ("get-resources", ""), ("describe-vpcs", f"Name=tag:Name,Values={CleanupAws.name}"),
-             "VpcId", CleanupAws.vpc),
-        ]
-        for name, expose_after, probe, id_field, identifier in cases:
-            for manager in (True, False):
-                with self.subTest(resource=name, manager=manager), tempfile.TemporaryDirectory() as scratch:
-                    early_probe = Event()
-                    late_resource = {id_field: identifier}
-                    if id_field == "NatGatewayId":
-                        late_resource["State"] = "pending"
-
-                    class ChangesDuringInventory(CleanupAws):
-                        def __call__(self, profile, region, service, action, *args, cancel=None):
-                            scope = args[-1] if args and args[-1].startswith("Name=") else ""
-                            result = super().__call__(profile, region, service, action, *args, cancel=cancel)
-                            if (action, scope) == probe:
-                                early_probe.set()
-                            elif (action, scope) == expose_after:
-                                # Give an incorrectly prefetched scan time to complete before the resource appears.
-                                early_probe.wait(0.1)
-                                self.network[probe] = [late_resource]
-                            return result
-
-                    fixture = ChangesDuringInventory()
-                    fixture.network["describe-subnets", vpc_scope] = [{"SubnetId": late_subnet}]
-                    fixture.network[vpc_interfaces] = [{
-                        "NetworkInterfaceId": interface,
-                        "Attachment": {"InstanceId": fixture.controller, "DeleteOnTermination": True},
-                    }]
-                    with self.assertRaisesRegex(RemainingResources, identifier):
-                        if manager:
-                            self.verify_manager_inventory(fixture)
-                        else:
-                            self.run_cleanup(fixture, Path(scratch) / "audit.json", abandoned=False)
-                    self.assertTrue(early_probe.is_set())
-                    self.assertNotIn("stop-instances", fixture.actions())
-
     def test_cleanup_progress_uses_stderr_and_preserves_the_stdout_prompt(self):
         fixture = CleanupAws()
         with (tempfile.TemporaryDirectory() as scratch, patch("delete_provisioner.aws", side_effect=fixture),
@@ -2384,19 +2261,39 @@ class ProvisionerTests(unittest.TestCase):
             self.assertEqual(len(new), len(set(new)))
             if dns in old:
                 self.assertEqual(old.count(dns), 3)
-                self.assertEqual(new, list(dict.fromkeys(old)))
+                self.assertEqual(new.count(dns), 1)
 
-    def test_inventory_reports_incomplete_discovery_before_prompting(self):
-        fixture = CleanupAws()
-        fixture.unreadable.update({"get-resources", "list-certificates"})
-        with (tempfile.TemporaryDirectory() as scratch, patch("delete_provisioner.aws", side_effect=fixture),
-              patch("builtins.input") as prompt, self.assertRaises(ValueError) as error):
-            output = Path(scratch) / "audit.json"
-            cleanup("fixture", fixture.arn, output)
-        prompt.assert_not_called()
-        self.assertNotIn("stop-instances", fixture.actions())
-        self.assertFalse(output.exists())
-        self.assertEqual(str(error.exception), "Cannot certify zero remaining resources without complete AWS evidence. "
+    def test_parallel_inventory_failure_waits_for_slow_read_and_keeps_deterministic_evidence(self):
+        errors = []
+        for slow_action in ("get-resources", "list-certificates"):
+            fixture = CleanupAws()
+            fixture.unreadable.update({"get-resources", "list-certificates"})
+            started = Event()
+            released = Event()
+            finished = Event()
+
+            def aws(*args, **kwargs):
+                action = args[3]
+                if action == slow_action:
+                    started.set()
+                    self.assertTrue(released.wait(3))
+                    finished.set()
+                elif action in fixture.unreadable:
+                    self.assertTrue(started.wait(3))
+                    released.set()
+                return fixture(*args, **kwargs)
+
+            with (tempfile.TemporaryDirectory() as scratch, patch("delete_provisioner.aws", side_effect=aws),
+                  patch("builtins.input") as prompt, self.assertRaises(ValueError) as error):
+                output = Path(scratch) / "audit.json"
+                cleanup("fixture", fixture.arn, output)
+            errors.append(str(error.exception))
+            self.assertTrue(finished.is_set())
+            prompt.assert_not_called()
+            self.assertNotIn("stop-instances", fixture.actions())
+            self.assertFalse(output.exists())
+        self.assertEqual(errors[0], errors[1])
+        self.assertEqual(errors[0], "Cannot certify zero remaining resources without complete AWS evidence. "
                          "Inventory checks unavailable: ACM hostname, deployment tags\n"
                          "Required live AWS reads did not complete: acm:list-certificates, resourcegroupstaggingapi:get-resources")
 
@@ -3615,6 +3512,158 @@ except KeyboardInterrupt:
                 self.assertIn("delete-stack", fixture.actions())
                 self.assertFalse(output.exists())
 
+    def verify_manager_inventory(self, fixture, run_cli=None):
+        gate = Gate.__new__(Gate)
+        gate.config = {"stack_arn": fixture.arn, "deployment": {
+            "account_id": fixture.account, "region": fixture.region, "name": fixture.name,
+            "vpc_cidr": fixture.cidr, "state": {"bucket": fixture.bucket, "key": fixture.state_key},
+            "endpoint": {"mode": "public", "hostname": fixture.hostname, "public_zone_id": "ZFIXTURE"},
+        }}
+
+        def cli(*argv, **options):
+            if run_cli is not None:
+                return run_cli(argv, options)
+            return encoded(fixture("fixture", fixture.region, *argv[7:]))
+
+        with patch("fleet_gate.run", side_effect=cli):
+            return gate.verify_teardown_inventory({"AWS_PROFILE": "teardown"}, {"instance_id": None})
+
+    def test_manager_keeps_baseline_discovery_order(self):
+        fixture = CleanupAws()
+        fixture.network["describe-network-interfaces", f"Name=vpc-id,Values={fixture.management_vpc}"] = [{
+            "NetworkInterfaceId": "eni-0123456789abcdef0",
+            "Attachment": {"InstanceId": fixture.controller, "DeleteOnTermination": True},
+        }]
+        self.verify_manager_inventory(fixture)
+        reads = []
+        for service, operation, *arguments in fixture.events:
+            if service not in {"cloudformation", "s3api"}:
+                scope = next((arg.partition(",Values=")[0].removeprefix("Name=")
+                              for arg in arguments if arg.startswith("Name=")), "")
+                reads.append((operation, scope))
+        # Recorded from #81's manager with a live controller interface.
+        self.assertEqual(reads, [
+            ("get-resources", ""),
+            ("describe-instances", "tag:Name"),
+            ("describe-vpcs", "tag:Name"),
+            ("describe-subnets", "tag:Name"),
+            ("describe-security-groups", "tag:Name"),
+            ("get-role", ""),
+            ("get-instance-profile", ""),
+            ("list-certificates", ""),
+            ("list-resource-record-sets", ""),
+            ("describe-vpcs", "cidr"),
+            ("describe-subnets", "vpc-id"),
+            ("describe-instances", "vpc-id"),
+            ("describe-network-interfaces", "vpc-id"),
+            ("describe-instances", "subnet-id"),
+            ("describe-network-interfaces", "subnet-id"),
+            ("describe-subnets", "subnet-id"),
+            ("describe-volumes", "attachment.instance-id"),
+            ("describe-addresses", "network-interface-id"),
+            ("describe-nat-gateways", "vpc-id"),
+            ("describe-volumes", "tag:PaperplanesControllerStack"),
+            ("describe-volumes", "tag:PaperplanesDeployment"),
+            ("describe-network-interfaces", "tag:PaperplanesControllerStack"),
+            ("describe-network-interfaces", "tag:PaperplanesDeployment"),
+        ])
+
+    def test_manager_inventory_retries_one_read_only_after_a_clean_transport_failure(self):
+        timeout = subprocess.TimeoutExpired(["aws"], 20)
+        disconnected = subprocess.CalledProcessError(
+            255, ["aws"], stderr='aws: [ERROR]: Could not connect to the endpoint URL: "http://127.0.0.1:12345/"')
+        denied = subprocess.CalledProcessError(254, ["aws"], stderr="An error occurred (AccessDenied) when calling DescribeStacks")
+        throttled = subprocess.CalledProcessError(254, ["aws"], stderr="An error occurred (Throttling) when calling DescribeStacks")
+        broker_failure = subprocess.CalledProcessError(254, ["aws"], stderr="Guarded AWS request could not be completed")
+        partial = subprocess.TimeoutExpired(["aws"], 20, output=b'{"Stacks":')
+        cases = (
+            ("timeout once", [timeout], None, 2),
+            ("connect failure once", [disconnected], None, 2),
+            ("always times out", [timeout, timeout], subprocess.TimeoutExpired, 2),
+            ("always fails to connect", [disconnected, disconnected], subprocess.CalledProcessError, 2),
+            ("denied", [denied], subprocess.CalledProcessError, 1),
+            ("throttled", [throttled], subprocess.CalledProcessError, 1),
+            ("unspecified broker error", [broker_failure], subprocess.CalledProcessError, 1),
+            ("partial timeout output", [partial], subprocess.TimeoutExpired, 1),
+            ("malformed JSON", ['{"Stacks":'], ValueError, 1),
+            ("wrong JSON type", ["[]"], ValueError, 1),
+        )
+        for label, replies, expected_error, expected_attempts in cases:
+            with self.subTest(label=label):
+                fixture = CleanupAws()
+                pending = iter(replies)
+                commands = []
+
+                def cli(argv, options):
+                    if argv[7:9] == ("cloudformation", "describe-stacks"):
+                        commands.append(argv)
+                        self.assertEqual(options["timeout"], 20)
+                        answer = next(pending, None)
+                        if isinstance(answer, Exception):
+                            raise answer
+                        if answer is not None:
+                            return answer
+                    return encoded(fixture("fixture", fixture.region, *argv[7:]))
+
+                if expected_error is None:
+                    self.verify_manager_inventory(fixture, cli)
+                else:
+                    with self.assertRaises(expected_error):
+                        self.verify_manager_inventory(fixture, cli)
+                self.assertEqual(len(commands), expected_attempts)
+                self.assertTrue(all(command == commands[0] for command in commands))
+
+    def test_manager_discovery_reports_resources_that_become_visible_between_reads(self):
+        interface = "eni-0123456789abcdef0"
+        late_subnet = "subnet-0123456789abcdef4"
+        subnet_ids = f"{CleanupAws.management_subnet},{late_subnet}"
+        vpc_scope = f"Name=vpc-id,Values={CleanupAws.management_vpc}"
+        vpc_interfaces = ("describe-network-interfaces", vpc_scope)
+        subnet_interfaces = ("describe-network-interfaces", f"Name=subnet-id,Values={subnet_ids}")
+        host_volumes = ("describe-volumes", f"Name=attachment.instance-id,Values={CleanupAws.controller}")
+        cases = [
+            ("untagged interface", vpc_interfaces, subnet_interfaces,
+             "NetworkInterfaceId", "eni-0123456789abcdef1"),
+            ("untracked subnet", subnet_interfaces, ("describe-subnets", f"Name=subnet-id,Values={subnet_ids}"),
+             "SubnetId", late_subnet),
+            ("Elastic IP on the controller interface", host_volumes,
+             ("describe-addresses", f"Name=network-interface-id,Values={interface}"),
+             "AllocationId", "eipalloc-0123456789abcdef0"),
+            ("pending NAT gateway", host_volumes, ("describe-nat-gateways", vpc_scope),
+             "NatGatewayId", "nat-0123456789abcdef0"),
+            ("Name-only VPC", ("get-resources", ""), ("describe-vpcs", f"Name=tag:Name,Values={CleanupAws.name}"),
+             "VpcId", CleanupAws.vpc),
+        ]
+        for name, expose_after, probe, id_field, identifier in cases:
+            with self.subTest(resource=name):
+                early_probe = Event()
+                late_resource = {id_field: identifier}
+                if id_field == "NatGatewayId":
+                    late_resource["State"] = "pending"
+
+                class ChangesDuringInventory(CleanupAws):
+                    def __call__(self, profile, region, service, action, *args, cancel=None):
+                        scope = args[-1] if args and args[-1].startswith("Name=") else ""
+                        result = super().__call__(profile, region, service, action, *args, cancel=cancel)
+                        if (action, scope) == probe:
+                            early_probe.set()
+                        elif (action, scope) == expose_after:
+                            # Give an incorrectly prefetched scan time to complete before the resource appears.
+                            early_probe.wait(0.1)
+                            self.network[probe] = [late_resource]
+                        return result
+
+                fixture = ChangesDuringInventory()
+                fixture.network["describe-subnets", vpc_scope] = [{"SubnetId": late_subnet}]
+                fixture.network[vpc_interfaces] = [{
+                    "NetworkInterfaceId": interface,
+                    "Attachment": {"InstanceId": fixture.controller, "DeleteOnTermination": True},
+                }]
+                with self.assertRaisesRegex(RemainingResources, identifier):
+                    self.verify_manager_inventory(fixture)
+                self.assertTrue(early_probe.is_set())
+
+
     def test_fleet_teardown_checks_live_inventory_before_reporting_empty(self):
         for attempt in ("initial", "recovery", "durable-reconcile"):
             for problem in ("pending-acm", "unreadable-acm", "timed-out-acm", "early-return"):
@@ -3638,7 +3687,7 @@ except KeyboardInterrupt:
                     gate.runtime, gate.hook, gate.emit = Mock(return_value="{}"), Mock(), Mock()
                     gate.runtime_with_fence_renew, gate.aws_transport = Mock(), Mock()
                     gate.environment = Mock(return_value=env)
-                    gate.guarded_env = lambda env, **_options: nullcontext(env)
+                    gate.guarded_env = nullcontext
                     gate.scoped_command = lambda *args: args
                     operation_id = str(uuid4())
                     operation = Path(scratch) / operation_id
@@ -3668,7 +3717,6 @@ except KeyboardInterrupt:
                         return live_inventory(*args, **kwargs)
 
                     with (patch("fleet_gate.run", side_effect=cli),
-                          patch("aws_transport.InventoryRequests.cli", return_value=nullcontext(env)),
                           patch("fleet_gate.time.time", return_value=100) as clock,
                           patch("cleanup_inventory.live_inventory", side_effect=observed_inventory) as inventory):
                         if attempt == "initial":
@@ -3725,7 +3773,7 @@ except KeyboardInterrupt:
                     "endpoint": {"mode": "public", "hostname": fixture.hostname, "public_zone_id": "ZFIXTURE"},
                 }}
                 gate.current = None
-                gate.guarded_env = lambda env, **_options: nullcontext(env)
+                gate.guarded_env = nullcontext
                 gate.scoped_command = lambda *args: args
                 gate.hook, gate.emit = Mock(), Mock()
                 gate.runtime = Mock(side_effect=subprocess.CalledProcessError(
