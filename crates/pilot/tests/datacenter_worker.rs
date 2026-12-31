@@ -54,4 +54,8 @@ cases! {
     requests_after_a_removal
     a_mount_missed_at_boot_is_tried_again
     a_renewed_certificate_is_loaded
+    an_activation_and_the_regular_check_never_wait_for_each_other
+    nobody_waits_for_the_lock_while_an_activation_is_checked
+    nobody_waits_for_the_lock_while_a_server_is_prepared
+    a_restart_finishes_a_saved_activation
 }

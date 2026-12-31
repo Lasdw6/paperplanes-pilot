@@ -2,7 +2,7 @@
 //! Every step can run again after an interruption. Formatting is the exception:
 //! once its handoff is recorded, the disk is only ever checked, never written.
 
-use super::worker::{Operation, Phase, Step, current, update};
+use super::worker::{Operation, Phase, Step, current, still_ready, update};
 use super::{Preparation, disk, prepare, sha256, text};
 use crate::datacenter::{Pending, install, invalid};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -1379,6 +1379,11 @@ pub(super) async fn open_admission(operation: &Operation) -> Result<bool, Failur
         return Err(denied(code, unit));
     }
     if fs::read(READY).ok().as_deref() != Some(operation.operation_id.as_bytes()) {
+        // A removal may have been accepted while these checks ran. Then creates stay closed.
+        let _lock = install::lock().map_err(fail("activation_pending"))?;
+        if !still_ready(operation).map_err(fail("activation_pending"))? {
+            return Err(denied("activation_pending", "the install is being removed"));
+        }
         let write = || -> io::Result<()> {
             let mut temp = tempfile::NamedTempFile::new_in("/run")?;
             temp.write_all(operation.operation_id.as_bytes())?;

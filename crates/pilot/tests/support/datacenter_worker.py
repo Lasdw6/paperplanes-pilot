@@ -4,6 +4,7 @@ Usage: datacenter_worker.py PILOT_BINARY REPOSITORY CASE
 """
 
 import base64
+import fcntl
 import hashlib
 import json
 import os
@@ -14,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 DISK = "0f2b8c1e-1111-4222-8333-444455556666"
@@ -128,6 +131,7 @@ class worker:
 
     def ask(self, request):
         with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(30)
             stream.connect(SOCKET)
             stream.sendall(json.dumps(request).encode())
             stream.shutdown(socket.SHUT_WR)
@@ -474,6 +478,167 @@ def case_a_renewed_certificate_is_loaded():
     with worker() as run:
         run.until(failed)
     assert loaded.read_text() == digest.hexdigest() and reload not in calls("systemctl")
+
+
+def openssl(*args, data=None):
+    return subprocess.run(["openssl", *args], input=data, check=True, capture_output=True).stdout
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def signing_key(name):
+    """A P-256 private key without its public half, which openssl works out itself."""
+    scalar = hashlib.sha256(f"paperplanes fixture {name}".encode()).digest()
+    key = bytes.fromhex("3041020100301306072a8648ce3d020106082a8648ce3d030107042730250201010420") + scalar
+    pem = openssl("pkey", "-inform", "DER", data=key)
+    point = openssl("pkey", "-pubout", "-outform", "DER", data=pem)[-64:]
+    return pem.decode(), {"kty": "EC", "crv": "P-256", "x": b64(point[:32]), "y": b64(point[32:])}
+
+
+def signed(kind, kid, name, claims):
+    write("/tmp/signer.pem", signing_key(name)[0])
+    text = ".".join(b64(json.dumps(part).encode()) for part in ({"alg": "ES256", "kid": kid, "typ": kind}, claims))
+    der = openssl("dgst", "-sha256", "-sign", "/tmp/signer.pem", data=text.encode())
+    size = der[3]
+    numbers = der[4:4 + size], der[6 + size:]
+    return f"{text}.{b64(b''.join(number[-32:].rjust(32, bytes(1)) for number in numbers))}"
+
+
+def finished_install():
+    """A finished setup that waits for the Console, and the Console's signed answer to it."""
+    plan = json.loads((FIXTURES / "install-plan.json").read_text())
+    completion = (FIXTURES / "local-completion.json").read_text()
+    trust = json.loads((FIXTURES / "hosted-trust.json").read_text())
+    signers = signed("pp-signers+jwt", trust["trust_root_id"], "trust root", {
+        "account_id": trust["account_id"], "root_id": trust["trust_root_id"], "version": 1,
+        "signers": [{"kid": "fixture-signer", "public_jwk": signing_key("hosted signer")[1]}]})
+    trust |= {
+        "root_public_jwk": signing_key("trust root")[1], "initial_signer_set": signers,
+        "placement": {"region": "data-center", "zone": "data-center", "labels": {}},
+        "customer_delete_keys": {"fixture-delete": signing_key("customer delete")[1]},
+        "profiles": [{
+            "profile_id": "agent", "profile_revision": "sha256-" + "a" * 64,
+            "lease_policy": {"default_seconds": 1800, "maximum_seconds": 86400},
+            "resources": {"slots": 1, "cpu_millis": 1000, "memory_bytes": 1 << 30, "disk_bytes": 1 << 30},
+            "warm_slots": 0, "binding_tier": "hosted", "data_operations": ["exec", "files:read", "files:write"]}]}
+    session = {"session_epoch": 1, "session_nonce": "nonce"}
+    proof = str(uuid.uuid4())
+    digest = hashlib.sha256((FIXTURES / "install-plan.json").read_bytes()).hexdigest()
+    seconds = int(time.time())
+    claims = {name: plan[name] for name in ("account_id", "host_id", "managed_pilot_id", "operation_id")} | session | {
+        "plan_sha256": digest, "proof_request_id": proof, "iat": seconds, "exp": seconds + 30,
+        "completion_sha256": hashlib.sha256(completion.encode()).hexdigest()}
+    stand_in("findmnt", f'#!/bin/bash\necho "xfs {plan["disk"]["filesystem_uuid"]} /"\n')
+    write("/var/mounted-at", "ActiveEnterTimestampMonotonic=5\n")
+    write("/var/print-sandboxes", "0")
+    write("/usr/local/sbin/paperplanes-datacenter-guard", GUARD, 0o755)
+    bound = {"proof_request_id": proof} | session
+    operation(
+        phase="local_complete", step="activate", local_removal=False, cutover_done=False, activation=None,
+        plan=plan, plan_sha256=digest, operation_id=plan["operation_id"], completion=completion, challenge=bound,
+        enrollment={"hosted_trust_bytes": b64(json.dumps(trust).encode())})
+    return bound, session | {
+        "verb": "managed", "action": "activate", "signed_set": signers,
+        "authorization": signed("pp-datacenter-activate+jwt", "fixture-signer", "hosted signer", claims)}
+
+
+# The regular check gets its answer while the one for the activation still runs.
+GUARD = """#!/bin/bash
+echo "guard $*" >>/var/calls
+if [[ $(grep -c ^guard /var/calls) == 1 ]]; then sleep 2; else sleep "$(cat /var/guard-takes 2>/dev/null || echo 0)"; fi
+"""
+
+
+def wait_for(reached, what):
+    deadline = time.time() + 60
+    while not reached():
+        assert time.time() < deadline, f"{what}: {journal()} {CALLS.read_text()}"
+        time.sleep(0.02)
+
+
+def install_lock_is_free():
+    try:
+        with open("/run/pilot-assess-install.lock", "rb+") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except FileNotFoundError:
+        # Whoever lets go of the lock deletes its file.
+        return True
+    except BlockingIOError:
+        return False
+    return True
+
+
+def case_an_activation_and_the_regular_check_never_wait_for_each_other():
+    bound, activate = finished_install()
+    ready = Path("/run/pilot-datacenter-ready")
+    write("/var/guard-takes", "6")
+    with worker() as run:
+        wait_for(lambda: calls("guard"), "the regular check never ran")
+        try:
+            answer = run.ask(activate)
+        except TimeoutError:
+            raise AssertionError(f"no answer to the activation: {journal()} {CALLS.read_text()}") from None
+        assert answer["Ok"]["phase"] == "ready" and ready.read_text() == journal()["operation_id"], answer
+        run.until(lambda saved: saved["cutover_done"])
+    assert journal()["activation"] == bound
+
+
+def case_nobody_waits_for_the_lock_while_an_activation_is_checked():
+    _, activate = finished_install()
+    write("/var/guard-takes", "4")
+    with worker() as run:
+        wait_for(lambda: calls("guard"), "the regular check never ran")
+        with ThreadPoolExecutor() as pool:
+            answer = pool.submit(run.ask, activate)
+            wait_for(lambda: len(calls("guard")) > 1, "the activation never checked the guard")
+            assert journal()["phase"] == "ready" and install_lock_is_free()
+            # A removal that is accepted right now wins. Creates stay closed.
+            saved = journal()
+            write(JOURNAL, json.dumps(saved | {"phase": "removing", "step": "drain"}), 0o600)
+            assert answer.result() == {"Err": "runtime_unavailable"}, answer.result()
+        assert not Path("/run/pilot-datacenter-ready").exists()
+
+
+def case_nobody_waits_for_the_lock_while_a_server_is_prepared():
+    assessment()
+    request = json.loads((FIXTURES / "prepare.json").read_text())
+    catalog = json.dumps({
+        "pilot": {}, "runtime": {}, "profiles_sha256": "", "profiles_off_sha256": "", "profiles_bytes": "",
+        "profiles_off_bytes": "", "guard_sha256": "", "proxy_sha256": "", "runtime_reserve_bytes": "1"})
+    request["catalog_sha256"] = hashlib.sha256(catalog.encode()).hexdigest()
+    write(f"/etc/paperplanes/datacenter-install-catalogs/{request['catalog_sha256']}.json", catalog)
+    key = openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256")
+    write("/var/lib/pilot-assess/client.key", key.decode(), 0o600)
+    # The check of this server is slow to answer.
+    with socket.socket(socket.AF_UNIX) as collector, worker() as run, ThreadPoolExecutor() as pool:
+        collector.bind("/run/pilot-assess-trigger.sock")
+        collector.listen(1)
+        collector.settimeout(30)
+        for changed, expected in ((False, "result_unavailable"), (True, "busy")):
+            answer = pool.submit(run.ask, request)
+            connection = collector.accept()[0]
+            assert install_lock_is_free()
+            if changed:
+                operation(phase="cancelled", step="prepare", local_removal=False)
+            connection.close()
+            assert answer.result() == {"Err": expected}, answer.result()
+
+
+def case_a_restart_finishes_a_saved_activation():
+    """The state a server is left in when it stops right after the activation was saved."""
+    bound, activate = finished_install()
+    saved = journal()
+    write(JOURNAL, json.dumps(saved | {
+        "phase": "ready", "step": "complete", "seq": saved["seq"] + 1, "activation": bound, "challenge": None}), 0o600)
+    ready = Path("/run/pilot-datacenter-ready")
+    with worker() as run:
+        saved = run.until(lambda saved: saved["cutover_done"])
+        assert ready.read_text() == journal()["operation_id"] and not failed(saved), saved
+        # The Console asks again until it sees an answer.
+        answer = run.ask(activate)["Ok"]
+        assert (answer["phase"], answer["seq"]) == ("ready", saved["seq"]), answer
 
 
 def inside(name):
