@@ -1563,6 +1563,24 @@ class GateTests(unittest.TestCase):
                     "kind": "prepare", "action": "teardown", "recovery": True, "revision": 7}}))
                 self.assertEqual(gate.complete_approved_teardown.called, not ignored)
 
+    def test_a_first_request_runs_again_after_a_crash_before_any_progress(self):
+        for folder, saved, same, runs in ((False, None, False, True), (True, None, False, True), (True, None, True, False),
+                                          (True, "superseded.json", False, False), (True, "deployment.json", False, False)):
+            for action in ("apply", "teardown"):
+                with self.subTest(folder=folder, saved=saved, same=same, action=action), tempfile.TemporaryDirectory() as scratch:
+                    gate = Gate.__new__(Gate)
+                    gate.private, gate.config = Path(scratch), {}
+                    request, other = str(uuid.uuid4()), str(uuid.uuid4())
+                    if folder:
+                        (gate.private / request).mkdir()
+                    if saved:
+                        write(gate.private / request / saved, "{}")
+                    gate.current = {"operation_id": request if same else other, "phase": "recovery_required"}
+                    gate.emit, gate.prepare = Mock(), Mock()
+                    self.assertTrue(gate.step({"operation_id": request, "command": {
+                        "kind": "prepare", "action": action, "revision": 7, "revision_json": "{}"}}))
+                    self.assertEqual(gate.prepare.called, runs)
+
     def test_a_newer_operation_marks_the_earlier_one_as_superseded(self):
         with tempfile.TemporaryDirectory() as scratch:
             base, first, second = Path(scratch), str(uuid.uuid4()), str(uuid.uuid4())
