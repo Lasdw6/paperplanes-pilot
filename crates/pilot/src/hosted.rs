@@ -1164,6 +1164,8 @@ async fn forward(
             HostedHttpError::Status(StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => {
                 (ErrorCode::Forbidden, false)
             }
+            // The delete was not accepted, so the Console may order it again.
+            HostedHttpError::SandboxBusy => (ErrorCode::Busy, false),
             HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
             _ => (ErrorCode::RuntimeUnavailable, true),
         })?;
@@ -1223,6 +1225,8 @@ fn mutation_failure(error: HostedHttpError) -> (ErrorCode, bool) {
             (ErrorCode::Forbidden, false)
         }
         HostedHttpError::Status(StatusCode::CONFLICT) => (ErrorCode::RuntimeConflict, true),
+        // The order was not carried out, so the Console may send it again.
+        HostedHttpError::SandboxBusy => (ErrorCode::Busy, false),
         HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
         _ => (ErrorCode::RuntimeUnavailable, true),
     }

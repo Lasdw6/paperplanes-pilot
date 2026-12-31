@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- When a sandbox cannot wake or be deleted yet because it is being saved or put to
+  sleep, tell the Console that the order was not carried out. The Console can then
+  order it again. A delete that the server accepted stays final.
+
 ## v0.1.0-alpha.17
 
 Install fresh. Setups from earlier alphas are not carried over.
