@@ -195,6 +195,16 @@ failed read. A runtime without types uses the enrolled profiles. Pilot uses thos
 until the first successful catalog read and retries an initial server error
 once after a short delay within the report budget.
 
+Type specs can use `sandbox-type-spec/v1` or `sandbox-type-spec/v2`. Pilot
+checks the runtime's current `sandbox_type_sleep` feature before forwarding
+a v2 write with its original sleep settings, on-wake command and revision.
+An older runtime receives no v2 write. Pilot returns
+`type_sleep_unavailable` to the caller, which means the sleep settings are
+unsupported by that server version. An older Pilot can still relay v1 writes
+to a newer runtime. Upgrade Pilot before installing v2 types, because a catalog
+with v2 entries requires a v2-aware Pilot to reconcile types.
+[Runtime v2 specification](https://github.com/Lasdw6/Paperplanes/blob/a1bc54a34419ec63abd179541ce90bf7537d91bc/contracts/runtime-api/sandbox-types/v2/README.md)
+
 Call runtime.hosted.type_list with empty params on its own lane to reconcile
 after reconnecting. Pilot reads the local runtime and returns the current record
 for each active or stopped type, sorted by type_id. Each row contains type_id,
