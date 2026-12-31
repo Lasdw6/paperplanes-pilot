@@ -257,6 +257,7 @@ def spot_in_use(aws):
 
 def attest_sweep_cleanup(aws):
     inventory = empty_inventory(aws, "ppr-capacity-*")
+    # The AWS CLI reads all pages by itself.
     stacks = [stack["StackName"] for stack in aws("cloudformation", "describe-stacks")["Stacks"]
               if stack["StackName"].startswith("ppr-capacity-")]
     if stacks:
@@ -276,6 +277,15 @@ def slower_results(result, earlier, margin):
     return slower
 
 
+def comparison_complete(record):
+    """Whether a result has all timings with and without the disk limits."""
+    comparison = record.get("comparison")
+    sides = [comparison.get(name) for name in ("with_limits", "without_limits")] if isinstance(comparison, dict) else [None]
+    return all(isinstance(side, dict) and side.get("burst_ms") and all(
+        isinstance(side.get(field), dict) and side[field].get("median_ms") and side[field].get("p95_ms")
+        for field in ("warm_create", "cold_create")) for side in sides)
+
+
 def workload_result(output):
     # The Nitro serial stream can insert a timestamp in the middle of a line.
     output = re.sub(r"\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+\]", "", output)
@@ -290,7 +300,7 @@ def workload_result(output):
             raise ValueError(f"Missing observations for {field}")
     for name, measured in re.findall(r"PAPERPLANES_CAPACITY_COMPARISON (without_limits|with_limits) (\{[^\r\n]+\})", output):
         result.setdefault("comparison", {})[name] = json.loads(measured)
-    if result.get("compared") and len(result.get("comparison", {})) != 2:
+    if result.get("compared") and not comparison_complete(result):
         raise ValueError("Missing the comparison without disk limits")
     return result
 
@@ -374,6 +384,8 @@ def qualify(args, aws, capacity, cost, attempt, guest_log):
                         "release_files_verified": True, "sandbox_disk_limits": args.sandbox_disk_limits,
                         "node_disk_settings": disk_limits(capacity) if args.sandbox_disk_limits else {},
                         "sandboxes_verified": capacity["max_sandboxes"]}
+            if args.sandbox_disk_limits:
+                expected["compared"] = True
             if args.mode in ("sequential", "sequential_and_burst"):
                 expected["sequential_sandboxes_verified"] = capacity["max_sandboxes"]
             if args.mode in ("burst", "sequential_and_burst"):
@@ -474,6 +486,23 @@ def run_candidate(args, aws, evidence_path, capacity, cost, reserve, refund, sto
             print(f"{args.instance_type} is slower, no more servers will start: " + "; ".join(slower), flush=True)
             stop.set()
         return not slower
+
+
+def summary(kind, path):
+    """One line about a size: how it was bought, how long it took and what makes its timings unfair."""
+    if not path.exists():
+        return f"{kind}: not started"
+    record = json.loads(path.read_bytes())
+    attempts = record.get("attempts", [])
+    bought = ", then ".join(f"{row.get('purchase', 'unknown')} in {row.get('zone', 'unknown')}" for row in attempts) or "no server"
+    if "failed" in record:
+        return f"{kind}: failed, {bought}: {record['failed']}"
+    line = f"{kind}: {'slower' if record['slower'] else 'passed'}, {bought}"
+    if seconds := record.get("seconds_since_boot"):
+        line += f", result {seconds} s after boot, the server ends itself after {INSTANCE_LIMIT_MINUTES * 60} s"
+    if early := [field for field, ready in record.get("template_ready", {}).items() if not ready]:
+        line += f", measured before the prepared image was ready: {', '.join(early)}"
+    return line
 
 
 def main():
@@ -581,6 +610,8 @@ def main():
                 except KeyboardInterrupt:
                     stop.set()
                     raise
+        for kind in types:
+            print(summary(kind, args.evidence / (kind + ".json") if args.sweep else args.evidence), flush=True)
         if args.sweep:
             inventory = attest_sweep_cleanup(aws)
             (args.evidence / "cleanup.json").write_text(json.dumps(inventory))

@@ -1128,6 +1128,7 @@ class ProvisionerTests(unittest.TestCase):
                       {"filesystem": "ext4"}, {"filesystem_reflink": False}, {"terraform_module_commit": "d" * 40}):
             with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
                 qualified_capacity(pins | {"runtime_capacity_acceptance": [*evidence[:-1], evidence[-1] | wrong]})
+        self.disk_limits_need_a_full_receipt(pins | {"deployment": pins["deployment"] | {"sandbox_disk_limits": True}}, evidence)
         regions = qualified_capacity(pins | {"runtime_capacity_acceptance": evidence})
         self.assertEqual(regions, {kind: ["us-east-2"] for kind in sizes})
         document = template(policy_fixture, pins, "https://example.test/release", "a" * 64, 12345,
@@ -1135,6 +1136,43 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual(document["Rules"]["QualifiedRuntimeRegion0"]["Assertions"][0]["Assert"],
                          {"Fn::Contains": [["us-east-2"], {"Ref": "AWS::Region"}]})
         self.assertEqual(document["Mappings"]["RuntimeTypes"]["c8i.xlarge"]["RuntimeMaxSandboxes"], "3")
+
+    def disk_limits_need_a_full_receipt(self, pins, old):
+        from capacity_acceptance import disk_limits
+
+        def qualify(rows):
+            return qualified_capacity(pins | {"runtime_capacity_acceptance": rows})
+
+        side = {"burst_ms": 200, "warm_create": {"median_ms": 100, "p95_ms": 110}, "cold_create": {"median_ms": 1300, "p95_ms": 1310}}
+        rows = [row | {"release_files_verified": True, "sandbox_disk_limits": True, "node_disk_settings": disk_limits(row),
+                       "comparison": {"with_limits": side, "without_limits": side}} for row in old]
+        with self.subTest("receipts from before the disk limits"), self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
+            qualify(old)
+        self.assertEqual(qualify(rows), {row["instance_type"]: ["us-east-2"] for row in rows})
+        other = rows[-1]["node_disk_settings"] | {"PP_NODE_DISK_WRITE_IOPS": "3000"}
+        for wrong in ({"release_files_verified": False}, {"sandbox_disk_limits": False}, {"node_disk_settings": {}},
+                      {"node_disk_settings": other}, {"comparison": None}, {"comparison": {"with_limits": side}},
+                      {"comparison": {"with_limits": side, "without_limits": side | {"cold_create": {}}}}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
+                qualify([*rows[:-1], rows[-1] | wrong])
+
+    def test_capacity_summary_names_every_purchase_and_unfair_timings(self):
+        from capacity_acceptance import summary
+
+        spot, demand = {"purchase": "spot", "zone": "us-east-2a"}, {"purchase": "on-demand", "zone": "us-east-2b"}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "c8i.2xlarge.json"
+            self.assertEqual(summary("c8i.2xlarge", path), "c8i.2xlarge: not started")
+            for record, expected in (
+                ({"slower": [], "attempts": [spot, demand], "seconds_since_boot": 480,
+                  "template_ready": {"burst": False, "warm_create": True}},
+                 "passed, spot in us-east-2a, then on-demand in us-east-2b, result 480 s after boot, "
+                 "the server ends itself after 1080 s, measured before the prepared image was ready: burst"),
+                ({"slower": ["x"], "attempts": [spot], "template_ready": {"burst": True}}, "slower, spot in us-east-2a"),
+                ({"failed": "no capacity", "attempts": [spot]}, "failed, spot in us-east-2a: no capacity"),
+            ):
+                path.write_text(json.dumps(record))
+                self.assertEqual(summary("c8i.2xlarge", path), "c8i.2xlarge: " + expected)
 
     def test_capacity_burst_submits_the_full_limit_before_any_create_finishes(self):
         import capacity_workload
@@ -1298,12 +1336,15 @@ class ProvisionerTests(unittest.TestCase):
     def test_capacity_comparison_must_arrive_complete(self):
         from capacity_acceptance import workload_result
 
-        lines = ['PAPERPLANES_CAPACITY_COMPARISON without_limits {"burst_ms":2[2026-12-31T17:49:15.184525]1}',
-                 'PAPERPLANES_CAPACITY_COMPARISON with_limits {"burst_ms":22}', 'PAPERPLANES_CAPACITY_RESULT {"compared":true}']
+        creates = {field: {"median_ms": 100, "p95_ms": 110} for field in ("warm_create", "cold_create")}
+        rest = json.dumps(creates)[1:]
+        lines = ['PAPERPLANES_CAPACITY_COMPARISON without_limits {"burst_ms":2[2026-12-31T17:49:15.184525]1,' + rest,
+                 'PAPERPLANES_CAPACITY_COMPARISON with_limits {"burst_ms":22,' + rest, 'PAPERPLANES_CAPACITY_RESULT {"compared":true}']
         self.assertEqual(workload_result("\n".join(lines))["comparison"],
-                         {"without_limits": {"burst_ms": 21}, "with_limits": {"burst_ms": 22}})
-        with self.assertRaisesRegex(ValueError, "Missing the comparison"):
-            workload_result("\n".join(lines[1:]))
+                         {"without_limits": {"burst_ms": 21} | creates, "with_limits": {"burst_ms": 22} | creates})
+        for incomplete in (lines[1:], [lines[0].replace("p95_ms", "other"), *lines[1:]]):
+            with self.assertRaisesRegex(ValueError, "Missing the comparison"):
+                workload_result("\n".join(incomplete))
 
     def test_capacity_checks_the_settings_of_the_running_node_and_kernel(self):
         import capacity_workload

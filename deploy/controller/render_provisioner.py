@@ -689,6 +689,8 @@ def offered_instance_types(pins):
 
 def qualified_capacity(pins):
     """Bind every offered size to completed AWS qualification for these pins."""
+    from capacity_acceptance import comparison_complete, disk_limits
+
     selected = offered_instance_types(pins)
     candidates = json.loads((HERE / "runtime-capacity-candidates.json").read_bytes())
     results = pins.pop("runtime_capacity_acceptance", [])
@@ -702,13 +704,16 @@ def qualified_capacity(pins):
         capacity = {field: candidate[field] for field in CAPACITY_FIELDS.values()}
         if kind in pins["hardware_capacity"] and pins["hardware_capacity"][kind] != capacity:
             raise ValueError(f"{kind} differs from the capacity pinned by the runtime module")
+        limited = pins["deployment"].get("sandbox_disk_limits") is True
+        limits = {"release_files_verified": True, "sandbox_disk_limits": True,
+                  "node_disk_settings": disk_limits(capacity)} if limited else {}
         hardware_amis = ({"us-east-2": pins["hardware_test_ami"]}
                          if pins.get("early_stack") else pins["runtime_amis"])
         approved = [
             region for region, ami in hardware_amis.items()
-            if any(record.get("purchase") in ("spot", "on-demand")
+            if any(record.get("purchase") in ("spot", "on-demand") and (not limited or comparison_complete(record))
                    and all(record.get(field) == value for field, value in {
-                **capacity, "instance_type": kind, "virtualization": selected[kind], "region": region, "ami_id": ami,
+                **capacity, **limits, "instance_type": kind, "virtualization": selected[kind], "region": region, "ami_id": ami,
                 "sandbox_creation": "sequential_and_burst", "over_limit_refused": True,
                 "sandboxes_verified": capacity["max_sandboxes"],
                 "sequential_sandboxes_verified": capacity["max_sandboxes"],

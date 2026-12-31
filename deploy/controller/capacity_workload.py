@@ -161,9 +161,14 @@ def node_journal():
                                    text=True, timeout=15)
 
 
+def template_ready():
+    """Whether the node can already start sandboxes from its prepared image."""
+    return "warm template prepared" in node_journal()
+
+
 def wait_for_template(started):
     """Wait until the node can start sandboxes from its template. Return the seconds since its start."""
-    while "warm template prepared" not in node_journal():
+    while not template_ready():
         if time.monotonic() - started > 180:
             raise RuntimeError("the node did not prepare its warm template")
         time.sleep(0.5)
@@ -264,10 +269,14 @@ def run(limit, tokens, mode, module_commit, tag, limits):
     if mode in ("sequential", "sequential_and_burst"):
         result["sequential_sandboxes_verified"] = exercise(limit, tokens)
         print(f"PAPERPLANES_CAPACITY_PROGRESS sequential={limit}", flush=True)
+    # Timings from before the template was ready cannot be compared with an earlier release.
+    result["template_ready"] = {}
     if mode in ("burst", "sequential_and_burst"):
+        result["template_ready"]["burst"] = template_ready()
         result["burst_sandboxes_verified"] = exercise(limit, tokens, burst=True, timings=result)
         print(f"PAPERPLANES_CAPACITY_PROGRESS burst={limit}", flush=True)
     if mode == "sequential_and_burst":
+        result["template_ready"]["warm_create"] = template_ready()
         result["warm_create"] = benchmark(tokens, "agent", "warm_pool_adopt")
         result["cold_create"] = benchmark(tokens, "agent-cold", "firecracker_boot")
         # Keep each payload short enough for the EC2 serial console.
@@ -279,7 +288,8 @@ def run(limit, tokens, mode, module_commit, tag, limits):
             result["compared"] = True
     verify_guest_files(tag)
     result["release_files_verified"] = True
-    result.update(sandboxes_verified=limit, over_limit_refused=True)
+    uptime = float(Path("/proc/uptime").read_text().split()[0])
+    result.update(sandboxes_verified=limit, over_limit_refused=True, seconds_since_boot=round(uptime))
     print("PAPERPLANES_CAPACITY_RESULT " + json.dumps(result, separators=(",", ":")), flush=True)
 
 
