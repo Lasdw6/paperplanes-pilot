@@ -13,6 +13,9 @@ impl Features {
         let Some(capabilities) = reply["capabilities"].as_array() else {
             return Self::default();
         };
+        if !capabilities.iter().all(Value::is_string) {
+            return Self::default();
+        }
         let supports = |name: &str| {
             capabilities
                 .iter()

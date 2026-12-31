@@ -1306,6 +1306,10 @@ async fn session<'a>(
         .as_ref()
         .filter(|session| session.supports(HostedOp::List))
         .map(|session| handler.hosted_report(session.epoch, 1, health, capacity));
+    let mut feature_probe = hosted
+        .as_ref()
+        .filter(|session| !session.supports(HostedOp::List))
+        .map(|_| handler.prepare_hosted_session());
 
     loop {
         tokio::select! {
@@ -1313,8 +1317,12 @@ async fn session<'a>(
             _ = shutdown.changed() => return Ok(None),
             _ = ingress_tick.tick() => ingress.finish_window(handler)?,
             _ = tick.tick() => {
-                if let Some(session) = &hosted && session.supports(HostedOp::List) && report.is_none() {
-                    report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity));
+                if let Some(session) = &hosted {
+                    if session.supports(HostedOp::List) && report.is_none() {
+                        report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity));
+                    } else if !session.supports(HostedOp::List) && feature_probe.is_none() {
+                        feature_probe = Some(handler.prepare_hosted_session());
+                    }
                 }
                 if let Some((_, sent)) = heartbeat {
                     if Instant::now() - sent >= HEARTBEAT_TIMEOUT {
@@ -1454,6 +1462,15 @@ async fn session<'a>(
                 send_value(socket, &response).await?;
                 if type_put && session.supports(HostedOp::List) {
                     report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity));
+                }
+            }
+            _ = async { feature_probe.as_mut().expect("pending feature probe").await }, if feature_probe.is_some() => {
+                feature_probe = None;
+                let session = hosted.as_ref().expect("hosted feature probe");
+                if handler.hosted_hello().is_some_and(|hello| {
+                    hello.capabilities != session.advertised_capabilities
+                }) {
+                    return Err(ConnectionError::HostedCapabilitiesChanged);
                 }
             }
             message = async { report.as_mut().expect("pending report").await }, if report.is_some() => {
