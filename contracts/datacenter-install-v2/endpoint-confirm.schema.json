@@ -11,12 +11,6 @@
       "maxLength": 36,
       "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     },
-    "signed_set": {
-      "type": "string",
-      "minLength": 64,
-      "maxLength": 8192,
-      "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"
-    },
     "authorization": {
       "type": "string",
       "minLength": 64,
@@ -27,7 +21,6 @@
   "required": [
     "verb",
     "operation_id",
-    "signed_set",
     "authorization"
   ],
   "additionalProperties": false

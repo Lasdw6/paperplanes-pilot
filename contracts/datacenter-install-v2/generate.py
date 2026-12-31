@@ -41,6 +41,10 @@ CADDY = {"type": "object", "additionalProperties": False, "required": ["version"
     "version": {"type": "string", "minLength": 5, "maxLength": 32, "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"},
     "archive_sha256": SHA}}
 JWS = {"type": "string", "minLength": 64, "maxLength": 8192, "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"}
+EC_POINT = {"type": "string", "minLength": 43, "maxLength": 43, "pattern": "^[A-Za-z0-9_-]+$"}
+VERIFIER = {"type": "object", "additionalProperties": False, "required": ["kid", "public_jwk"], "properties": {
+    "kid": ID, "public_jwk": {"type": "object", "additionalProperties": False, "required": ["kty", "crv", "x", "y"], "properties": {
+        "kty": {"const": "EC"}, "crv": {"const": "P-256"}, "x": EC_POINT, "y": EC_POINT}}}}
 B64 = {"type": "string", "minLength": 2, "pattern": "^[A-Za-z0-9_-]+$"}
 STATUS_ERRORS = ["address_unreachable", "address_wrong_host", "dns_pending", "dns_conflict", "acme_rate_limited"]
 
@@ -99,6 +103,8 @@ def jws(kind, kid, key, claims):
 
 
 ROOT, SIGNER = signer_key("trust root"), signer_key("hosted signer")
+# Only the job that looks at an address from outside has this key. The gateway does not.
+CHECKER = signer_key("endpoint verifier")
 PASSKEY = test_key("passkey")
 AUTHORITY = Ed25519PrivateKey.from_private_bytes(bytes.fromhex(
     json.loads((HERE.parent / "pilot-protocol/v1/authority-proof.json").read_text())["test_seed"]))
@@ -149,7 +155,8 @@ def schemas():
     plan["properties"]["schema"] = {"const": "paperplanes.datacenter-install-plan.v2"}
     plan["properties"]["data"] = managed
     plan["properties"]["caddy"] = CADDY
-    plan["required"].append("caddy")
+    plan["properties"]["endpoint_verifier"] = VERIFIER
+    plan["required"] += ["caddy", "endpoint_verifier"]
     out["install-plan"] = plan
 
     out["address-candidates"] = closed({"verb": {"const": "address-candidates"}})
@@ -172,7 +179,7 @@ def schemas():
         "phase": {"enum": ["prepared", "accepted", "issued", "active"]}})
 
     out["endpoint-confirm"] = closed({
-        "verb": {"const": "endpoint-confirm"}, "operation_id": UUID, "signed_set": JWS, "authorization": JWS})
+        "verb": {"const": "endpoint-confirm"}, "operation_id": UUID, "authorization": JWS})
     out["endpoint-confirm-claims"] = closed({
         "account_id": ID, "host_id": ID, "managed_pilot_id": ID, "operation_id": UUID, "endpoint_revision": INTEGER,
         "endpoint_sha256": SHA, "https_proof_sha256": SHA, "proof_request_id": UUID, "iat": INTEGER, "exp": INTEGER})
@@ -223,7 +230,7 @@ def schemas():
     out["endpoint-change"] = closed({
         "schema": {"const": "paperplanes.datacenter-endpoint-change.v1"}, **base,
         "purpose": {"enum": ["address_change", "own_to_managed", "managed_to_own"]},
-        "install_plan_sha256": SHA, "install_pin_sha256": SHA, "prep_sha256": SHA, "previous": data, "next": data,
+        "install_plan_sha256": SHA, "install_pin_sha256": SHA, "prep_sha256": SHA, "previous": data, "next": data, "endpoint_verifier": VERIFIER,
         "previous_hosted_trust_sha256": SHA, "hosted_trust_sha256": SHA, "issued_at_ms": INTEGER, "accept_by_ms": INTEGER})
     apply = read("apply.schema.json")["properties"]
     out["endpoint-apply"] = closed({
@@ -304,10 +311,11 @@ def fixtures():
             "warm_slots": 0, "binding_tier": "hosted", "data_operations": ["exec", "files:read", "files:write"]}])
     out["hosted-trust"] = compact(trust)
 
+    verifier = {"kid": "fixture-endpoint-verifier", "public_jwk": jwk(CHECKER)}
     plan = copy.deepcopy(old_plan)
     plan.update(schema="paperplanes.datacenter-install-plan.v2", operation_id=operation, prep_sha256=sha(out["prep"]),
                 install_pin_sha256=sha(out["pin"]), hosted_trust_sha256=sha(out["hosted-trust"]),
-                authority_pubkey=prep["authority_pubkey"], caddy=caddy, data={
+                authority_pubkey=prep["authority_pubkey"], caddy=caddy, endpoint_verifier=verifier, data={
                     "mode": "managed_public", "hostname": HOSTNAME, "addresses": ADDRESSES, "acme": "tls_alpn_01",
                     "ca_directory": STAGING, "acme_account_spki_sha256": account_spki,
                     "reachability_sha256": sha(out["endpoint-proof-prepared-body"])})
@@ -333,9 +341,8 @@ def fixtures():
                  "https_proof_sha256": issued, "proof_request_id": issued_request,
                  "iat": NOW // 1000, "exp": NOW // 1000 + 30}
     out["endpoint-confirm-claims"] = compact(confirmed)
-    confirm = lambda claims, kind="pp-datacenter-endpoint+jwt", key=SIGNER: compact({
-        "verb": "endpoint-confirm", "operation_id": operation, "signed_set": trust["initial_signer_set"],
-        "authorization": jws(kind, "fixture-signer", key, claims)})
+    confirm = lambda claims, kind="pp-datacenter-endpoint+jwt", kid=verifier["kid"], key=CHECKER: compact({
+        "verb": "endpoint-confirm", "operation_id": operation, "authorization": jws(kind, kid, key, claims)})
     out["endpoint-confirm"] = confirm(confirmed)
     out["status-confirmed"] = compact({"operation_id": operation, "plan_sha256": digest, "seq": 9, "phase": "staging",
                                        "step": "check_disk", "counts": {"installed_packages": len(plan["packages"]),
@@ -389,7 +396,7 @@ def fixtures():
               "prep_sha256": sha(out["endpoint-prep"]), "previous": plan["data"],
               "next": {**plan["data"], "addresses": NEXT_ADDRESSES,
                        "reachability_sha256": sha(out["endpoint-proof-change-body"])},
-              "previous_hosted_trust_sha256": trust_sha, "hosted_trust_sha256": trust_sha,
+              "previous_hosted_trust_sha256": trust_sha, "hosted_trust_sha256": trust_sha, "endpoint_verifier": verifier,
               "issued_at_ms": NOW, "accept_by_ms": NOW + 240_000}
     out["endpoint-change"] = compact(change)
     out["endpoint-apply"] = compact({"operation_id": change_id, "manifest": out["endpoint-change"],
@@ -408,6 +415,8 @@ def fixtures():
 
     changed = compact({**plan, "data": {**plan["data"], "addresses": NEXT_ADDRESSES}})
     production = compact({**plan, "data": {**plan["data"], "ca_directory": STAGING.replace("-staging", "")}})
+    gateway_key = compact({**plan, "endpoint_verifier": {"kid": verifier["kid"], "public_jwk": jwk(SIGNER)}})
+    gateway_kid = compact({**plan, "endpoint_verifier": {**verifier, "kid": "fixture-signer"}})
     vectors = {
         "now_ms": NOW, "authority_test_seed": AUTHORITY.private_bytes_raw().hex(), "passkey_test_seed": PASSKEY.private_bytes_raw().hex(),
         "caa": [f"0 issue \"letsencrypt.org; accounturi={ACCOUNT_URL}; validationmethods=tls-alpn-01\"", "0 issuewild \";\""],
@@ -415,6 +424,8 @@ def fixtures():
             {"name": "changed_address", "manifest": changed, "assertion": sign(out["install-plan"])},
             {"name": "signed_other_address", "manifest": changed, "assertion": sign(changed)},
             {"name": "signed_production_ca", "manifest": production, "assertion": sign(production)},
+            {"name": "signed_hosted_signer_as_verifier", "manifest": gateway_key, "assertion": sign(gateway_key)},
+            {"name": "signed_hosted_signer_kid_as_verifier", "manifest": gateway_kid, "assertion": sign(gateway_kid)},
             {"name": "other_key", "manifest": out["install-plan"], "assertion": sign(out["install-plan"], key=test_key("other"))},
             {"name": "no_user_verification", "manifest": out["install-plan"], "assertion": sign(out["install-plan"], flags=1)},
             {"name": "remove_approval", "manifest": out["install-plan"], "assertion": sign(out["remove-manifest"])}],
@@ -429,6 +440,9 @@ def fixtures():
                 ("other_operation", confirm({**confirmed, "operation_id": "c1a4e0b7-6b0d-4c58-a0c9-8d2b7e5f4a13"})),
                 ("too_long", confirm({**confirmed, "exp": confirmed["iat"] + 31})),
                 ("activation_type", confirm(confirmed, kind="pp-datacenter-activate+jwt")),
+                ("hosted_signer", confirm(confirmed, kid="fixture-signer", key=SIGNER)),
+                ("hosted_signer_with_verifier_kid", confirm(confirmed, key=SIGNER)),
+                ("other_kid", confirm(confirmed, kid="fixture-other")),
                 ("other_signer", confirm(confirmed, key=signer_key("other"))))],
         "refused_addresses": [
             [], ["10.0.0.1"], ["100.64.0.1"], ["127.0.0.1"], ["169.254.1.1"], ["172.16.0.1"], ["192.0.0.9"], ["192.0.2.1"],

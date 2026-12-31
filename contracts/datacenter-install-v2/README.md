@@ -58,7 +58,7 @@ The signature is Ed25519 by the host authority key, over these lines joined with
 
 ## Install
 
-The plan adds `data` and `caddy`. `data.ca_directory` must equal the one in the preparation. The server refuses the Let's Encrypt production directory for now, whoever signs it.
+The plan adds `data`, `caddy` and `endpoint_verifier`. `endpoint_verifier` is the public half of the key that signs `endpoint-confirm`. Only the job that checks addresses from outside may hold its private half. It must not be the trust root, a hosted data signer or a customer delete key, and its `kid` must not be one of theirs, because the gateway can sign with some of those. The server refuses such a plan with `approval_invalid`. `data.ca_directory` must equal the one in the preparation. The server refuses the Let's Encrypt production directory for now, whoever signs it.
 
 | Step | What the server does | What the Console does |
 | --- | --- | --- |
@@ -76,7 +76,7 @@ The waiting steps keep `phase=staging` and report `error_code` with `retry_at_ms
 
 1. The server answers an `issued` proof only in `checking_https`, after its own checks passed. Before that the answer is `busy`. It saves the digest of the exact `body` text, the `request_id` and the served key of every issued proof before it answers. The Console may ask for several.
 2. The Console connects to every address in the proof. The certificate must be valid for the name, and its key must be the one in the proof.
-3. The Console saves that result, then sends `endpoint-confirm` for that one proof. `authorization` is a compact JWS, ES256, `typ` `pp-datacenter-endpoint+jwt`, `kid` of the current hosted data signer, valid for at most 30 seconds, with `endpoint-confirm-claims` as its payload. `signed_set` is the current signer set. Both are verified against the trust document in the approved plan, exactly like the activation.
+3. The Console saves that result, then sends `endpoint-confirm` for that one proof. `authorization` is a compact JWS, ES256, `typ` `pp-datacenter-endpoint+jwt`, `kid` of `endpoint_verifier` in the approved plan, valid for at most 30 seconds, with `endpoint-confirm-claims` as its payload. The server accepts that one key and nothing else. The hosted data signers, which sign the activation, cannot confirm an address.
 4. The server checks every claim against its own record. The proof must be one it signed for this revision, at most 5 minutes old, and its key must still be the one served. It saves the proof digest and goes on to `check_disk`.
 
 | Case | Answer |
@@ -96,7 +96,7 @@ Losing the ACME account key or its files stops with `local_recovery_required`. T
 
 - `certificate` in the status holds the expiry of the certificate that is really served, whether it is trusted, and the last renewal error. The Console warns at 14 days and calls it urgent at 7. The server closes new sandboxes when the certificate is expired or not trusted. Running ones continue.
 - `activation-evidence` and `activation-ack-claims` add `endpoint_revision`, `endpoint_sha256` and `https_proof_sha256`. The endpoint digest is the accepted plan's for revision 1 and the committed change manifest's after that. The last one is the digest saved by `endpoint-confirm`. The server refuses evidence and a claim that name any other proof, also one it signed itself.
-- An `endpoint-change` manifest is approved like a plan. It names the base revision and both data objects. A stale base answers `runtime_conflict`. A change to a Paperplanes address is committed only after `endpoint-confirm` for the new revision, with the operation ID and manifest digest of the change. `own_to_managed` and `managed_to_own` also need an empty, drained server, and carry the new trust document in `hosted_trust_bytes`. Only `data_origin` may differ in it. `address_change` sends `null`.
+- An `endpoint-change` manifest is approved like a plan. It names the base revision and both data objects. A stale base answers `runtime_conflict`. A change to a Paperplanes address is committed only after `endpoint-confirm` for the new revision, with the operation ID and manifest digest of the change. It also carries `endpoint_verifier`, with the same rules as in the plan. That is the only way to change the key, so a new one always needs the owner's passkey. `own_to_managed` and `managed_to_own` also need an empty, drained server, and carry the new trust document in `hosted_trust_bytes`. Only `data_origin` may differ in it. `address_change` sends `null`.
 - A failed change goes back to the previous endpoint and checks it. Status then shows `restored`. If the server cannot tell, it shows `operator_recovery` and new sandboxes stay closed.
 - Removal names the current endpoint revision, its digest and the hostname. The server never needs to be reachable for the DNS records to go away.
 

@@ -270,6 +270,52 @@
         }
       ]
     },
+    "endpoint_verifier": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "kid",
+        "public_jwk"
+      ],
+      "properties": {
+        "kid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "public_jwk": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "kty",
+            "crv",
+            "x",
+            "y"
+          ],
+          "properties": {
+            "kty": {
+              "const": "EC"
+            },
+            "crv": {
+              "const": "P-256"
+            },
+            "x": {
+              "type": "string",
+              "minLength": 43,
+              "maxLength": 43,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            },
+            "y": {
+              "type": "string",
+              "minLength": 43,
+              "maxLength": 43,
+              "pattern": "^[A-Za-z0-9_-]+$"
+            }
+          }
+        }
+      }
+    },
     "previous_hosted_trust_sha256": {
       "type": "string",
       "minLength": 64,
@@ -309,6 +355,7 @@
     "prep_sha256",
     "previous",
     "next",
+    "endpoint_verifier",
     "previous_hosted_trust_sha256",
     "hosted_trust_sha256",
     "issued_at_ms",
