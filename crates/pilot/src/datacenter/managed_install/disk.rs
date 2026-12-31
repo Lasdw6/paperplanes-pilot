@@ -109,9 +109,12 @@ async fn inventory() -> io::Result<Inventory> {
     serde_json::from_slice(&stdout).map_err(io::Error::other)
 }
 
+/// The disks that can be offered. An error means that a disk could not be read, which says nothing
+/// about whether it is empty.
 pub(super) async fn eligible(report: &Value, key: &LabelKey) -> io::Result<Vec<Value>> {
     let inventory = inventory().await?;
     let mut eligible = Vec::new();
+    let mut unread = None;
     for item in &inventory.blockdevices {
         if !item.candidate()
             || inventory
@@ -132,10 +135,32 @@ pub(super) async fn eligible(report: &Value, key: &LabelKey) -> io::Result<Vec<V
         let Some(reported) = reported else {
             continue;
         };
-        match inspect(item, &alias, &reported["model"], key, false).await {
-            Ok((evidence, _)) => eligible.push(evidence),
-            Err(error) => tracing::info!(disk = alias, %error, "disk not offered"),
+        let mut tries = 0;
+        loop {
+            match inspect(item, &alias, &reported["model"], key, false).await {
+                Ok((evidence, _)) => eligible.push(evidence),
+                Err(error) if error.kind() == ErrorKind::InvalidData => {
+                    tracing::info!(disk = alias, %error, "disk not offered");
+                }
+                // The server is busy, or something changed while it was read.
+                Err(error) if tries < 3 && error.kind() != ErrorKind::TimedOut => {
+                    tracing::info!(disk = alias, %error, "disk could not be read, trying again");
+                    tries += 1;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(disk = alias, %error, "disk could not be read");
+                    unread = Some(error);
+                }
+            }
+            break;
         }
+    }
+    if let Some(error) = unread
+        && eligible.is_empty()
+    {
+        return Err(error);
     }
     if eligible.len() > 64 {
         return Err(io::Error::other("too many eligible disks"));
@@ -467,21 +492,8 @@ fn mounted(device: &str) -> io::Result<bool> {
         {
             continue;
         }
-        let pid = entry.path();
-        let namespace = match fs::read_link(pid.join("ns/mnt")) {
-            Ok(namespace) => namespace,
-            Err(error) if error.kind() == ErrorKind::NotFound && no_mount_namespace(&pid)? => {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        if checked.contains(&namespace) {
+        let Some((namespace, table)) = mounts(&entry.path(), &checked)? else {
             continue;
-        }
-        let table = match assessment::read(pid.join("mountinfo"), 1024 * 1024) {
-            Ok(table) => table,
-            Err(error) if error.kind() == ErrorKind::NotFound && !pid.try_exists()? => continue,
-            Err(error) => return Err(error),
         };
         if table
             .lines()
@@ -489,15 +501,42 @@ fn mounted(device: &str) -> io::Result<bool> {
         {
             return Ok(true);
         }
-        match fs::read_link(pid.join("ns/mnt")) {
-            Ok(current) if current == namespace => {
-                checked.insert(namespace);
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound && no_mount_namespace(&pid)? => {}
-            _ => return Err(ErrorKind::InvalidData.into()),
-        }
+        checked.insert(namespace);
     }
     Ok(false)
+}
+
+/// The mounts that a process sees and the namespace they belong to. Nothing for a process that has
+/// none or whose namespace is already checked.
+fn mounts(pid: &Path, checked: &HashSet<PathBuf>) -> io::Result<Option<(PathBuf, String)>> {
+    let look = || {
+        let namespace = fs::read_link(pid.join("ns/mnt"))?;
+        if checked.contains(&namespace) {
+            return Ok(None);
+        }
+        let table = assessment::read(pid.join("mountinfo"), 1024 * 1024)?;
+        if fs::read_link(pid.join("ns/mnt"))? != namespace {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(Some((namespace, table)))
+    };
+    let mut tries = 0;
+    loop {
+        let error: io::Error = match look() {
+            Ok(found) => return Ok(found),
+            Err(error) => error,
+        };
+        if no_mount_namespace(pid)? {
+            return Ok(None);
+        }
+        // A process that is ending loses its mounts a moment before it counts as ended.
+        tries += 1;
+        if tries == 20 {
+            tracing::info!(process = %pid.display(), %error, "cannot read the mounts of a process");
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 fn no_mount_namespace(pid: &Path) -> io::Result<bool> {
@@ -509,8 +548,10 @@ fn no_mount_namespace(pid: &Path) -> io::Result<bool> {
                     .strip_prefix("State:")
                     .is_some_and(|value| value.trim().starts_with('Z'))
         })),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(!pid.try_exists()?),
-        Err(error) => Err(error),
+        Err(error) => match pid.try_exists()? {
+            true => Err(error),
+            false => Ok(true),
+        },
     }
 }
 
@@ -587,6 +628,21 @@ async fn probe_within(limit: Duration, program: &str, args: &[&str]) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Processes start and end all the time while the disks are checked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_is_ending_does_not_fail_the_check() {
+        for _ in 0..1500 {
+            let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+            let pid = PathBuf::from(format!("/proc/{}", child.id()));
+            for _ in 0..40 {
+                mounts(&pid, &HashSet::new()).unwrap();
+            }
+            child.wait().unwrap();
+            assert!(mounts(&pid, &HashSet::new()).unwrap().is_none());
+        }
+    }
 
     #[test]
     fn partitions_are_found_among_plain_sysfs_files() {
