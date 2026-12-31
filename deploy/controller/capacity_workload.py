@@ -1,7 +1,9 @@
 """Exercise every advertised slot on the disposable EC2 test host."""
 from concurrent.futures import ThreadPoolExecutor, wait
+import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 from statistics import median
@@ -12,6 +14,13 @@ import time
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+
+
+NODE = "paperplanes-node.service"
+DISK_LIMITS = Path("/etc/systemd/system/paperplanes-node.service.d/30-disk-limits.conf")
+IO_MAX = Path("/sys/fs/cgroup/paperplanes-vms/io.max")
+ROOTFS = Path("/var/lib/paperplanes/assets/agent-rootfs.ext4")
+WORK = Path("/opt/ppr-capacity")
 
 
 class UnexpectedStatus(RuntimeError):
@@ -54,16 +63,18 @@ def delete(sandbox, admin):
             time.sleep(0.2)
 
 
-def exercise(limit, tokens, *, burst=False, timings=None):
-    operate, admin = tokens["operate"], tokens["admin"]
+def wait_healthy(token):
     for _ in range(40):
         try:
-            call("GET", "/v0/healthz", operate, 200)
-            break
-        except OSError:
+            return call("GET", "/v0/healthz", token, 200)
+        except (OSError, UnexpectedStatus):
             time.sleep(1)
-    else:
-        raise RuntimeError("runtime never responded to the health check")
+    raise RuntimeError("runtime never responded to the health check")
+
+
+def exercise(limit, tokens, *, burst=False, timings=None):
+    operate, admin = tokens["operate"], tokens["admin"]
+    wait_healthy(operate)
 
     def create():
         return call("POST", "/v0/sandboxes", operate, 201, {"profile_id": "agent"})["id"]
@@ -143,9 +154,93 @@ def benchmark(tokens, profile, phase):
             "observations_ms": series}
 
 
-def run(limit, tokens, mode, module_commit):
+def verify_disk_settings(expected):
+    """Compare the running node and the kernel limit on all sandboxes with the expected settings."""
+    pid = subprocess.check_output(["systemctl", "show", "--property", "MainPID", "--value", NODE], text=True).strip()
+    environment = Path(f"/proc/{pid}/environ").read_bytes().decode().split("\0")
+    settings = dict(entry.split("=", 1) for entry in environment if entry.startswith("PP_NODE_DISK_"))
+    if settings != expected:
+        raise RuntimeError(f"the running node has disk settings {settings}, expected {expected}")
+    _, *fields = IO_MAX.read_text().split()
+    kernel = dict(field.split("=") for field in fields)
+    if expected:
+        wanted = {"rbps": str(int(expected["PP_NODE_DISK_READ_MIB_PER_SEC"]) * 1024 ** 2),
+                  "wbps": str(int(expected["PP_NODE_DISK_WRITE_MIB_PER_SEC"]) * 1024 ** 2),
+                  "riops": "max", "wiops": expected["PP_NODE_DISK_WRITE_IOPS"]}
+        if kernel != wanted:
+            raise RuntimeError(f"the kernel limits sandboxes to {kernel}, expected {wanted}")
+    return kernel
+
+
+def measure_again(limit, tokens, expected):
+    """Restart the node with the current settings and repeat the timed creates."""
+    subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=30)
+    subprocess.run(["systemctl", "restart", NODE], check=True, timeout=120)
+    wait_healthy(tokens["operate"])
+    kernel = verify_disk_settings(expected)
+    time.sleep(20)  # Let the warm pool fill.
+    bursts = []
+    for _ in range(3):
+        timings = {}
+        exercise(limit, tokens, burst=True, timings=timings)
+        bursts.append(timings["burst_ms"])
+        time.sleep(5)
+    measured = {"kernel": kernel, "burst_ms": median(bursts), "bursts_ms": bursts}
+    for field, profile, phase in (("warm_create", "agent", "warm_pool_adopt"),
+                                  ("cold_create", "agent-cold", "firecracker_boot")):
+        series = benchmark(tokens, profile, phase)
+        measured[field] = {key: series[key] for key in ("samples", "median_ms", "p95_ms")}
+    return measured
+
+
+def compare_disk_limits(limit, tokens, limits):
+    """Repeat the timings without the limits and then with them again, on this same server."""
+    text = DISK_LIMITS.read_text()
+    DISK_LIMITS.unlink()
+    without = measure_again(limit, tokens, {})
+    DISK_LIMITS.write_text(text)
+    for name, measured in (("without_limits", without), ("with_limits", measure_again(limit, tokens, limits))):
+        print(f"PAPERPLANES_CAPACITY_COMPARISON {name} " + json.dumps(measured, separators=(",", ":")), flush=True)
+
+
+def digest(source):
+    result = hashlib.sha256()
+    while block := source.read(1024 ** 2):
+        result.update(block)
+    return result.hexdigest()
+
+
+def output_digest(*command):
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        result = digest(process.stdout)
+    if process.returncode:
+        raise RuntimeError(f"{command[0]} could not read the guest image")
+    return result
+
+
+def verify_guest_files(tag):
+    """Check the installed guest image and the pp-guest in it. Runs last, because it fills the page cache."""
+    sums = dict(reversed(line.split()) for line in (WORK / "SHA256SUMS").read_text().splitlines())
+    archive = WORK / "rootfs.ext4.zst"
+    subprocess.run(["curl", "-fsSL", "--retry", "3", "--proto", "=https", "-o", archive,
+                    f"https://github.com/Lasdw6/Paperplanes/releases/download/{tag}/{archive.name}"], check=True, timeout=180)
+    image = ROOTFS.resolve(strict=True)
+    with archive.open("rb") as packed, image.open("rb") as installed:
+        archive_digest, image_digest = digest(packed), digest(installed)
+    guest_digest = output_digest("debugfs", "-R", "cat /sbin/pp-guest", image)
+    print(f"PAPERPLANES_CAPACITY_FILE rootfs.ext4.zst {archive_digest}", flush=True)
+    print(f"PAPERPLANES_CAPACITY_FILE pp-guest {guest_digest}", flush=True)
+    if archive_digest != sums[archive.name] or image_digest != output_digest("zstd", "-dcq", archive):
+        raise RuntimeError("the guest image on this server is not the released file")
+    if guest_digest != sums["pp-guest"]:
+        raise RuntimeError("pp-guest in the guest image is not the released file")
+
+
+def run(limit, tokens, mode, module_commit, tag, limits):
     result = {"sandbox_creation": mode, "filesystem": "xfs", "filesystem_reflink": True,
-              "terraform_module_commit": module_commit}
+              "terraform_module_commit": module_commit, "sandbox_disk_limits": bool(limits), "node_disk_settings": limits}
+    wait_healthy(tokens["operate"])
+    result["kernel_disk_limits"] = verify_disk_settings(limits)
     if mode in ("sequential", "sequential_and_burst"):
         result["sequential_sandboxes_verified"] = exercise(limit, tokens)
         print(f"PAPERPLANES_CAPACITY_PROGRESS sequential={limit}", flush=True)
@@ -159,9 +254,15 @@ def run(limit, tokens, mode, module_commit):
         for field in ("warm_create", "cold_create"):
             observations = result[field].pop("observations_ms")
             print(f"PAPERPLANES_CAPACITY_OBSERVATIONS {field} " + json.dumps(observations, separators=(",", ":")), flush=True)
+        if limits:
+            compare_disk_limits(limit, tokens, limits)
+            result["compared"] = True
+    verify_guest_files(tag)
+    result["release_files_verified"] = True
     result.update(sandboxes_verified=limit, over_limit_refused=True)
     print("PAPERPLANES_CAPACITY_RESULT " + json.dumps(result, separators=(",", ":")), flush=True)
 
 
 if __name__ == "__main__":
-    run(int(sys.argv[1]), json.loads(Path(sys.argv[2]).read_bytes()), sys.argv[3], sys.argv[4])
+    run(int(sys.argv[1]), json.loads(Path(sys.argv[2]).read_bytes()), sys.argv[3], sys.argv[4], os.environ["RUNTIME_TAG"],
+        dict(entry.split("=", 1) for entry in os.environ["DISK_LIMITS"].split()))

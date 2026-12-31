@@ -4,6 +4,7 @@ import base64
 from contextlib import nullcontext
 from fnmatch import fnmatchcase
 from functools import partial
+import gzip
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import io
@@ -1209,6 +1210,106 @@ class ProvisionerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing observations"):
             workload_result(serial.splitlines()[-1])
 
+    def test_capacity_server_gets_the_disk_limits_of_the_terraform_module(self):
+        from argparse import Namespace
+        from capacity_acceptance import CATALOG, disk_limits, userdata
+
+        self.assertEqual(disk_limits(CATALOG["c8i.8xlarge"]), {
+            "PP_NODE_DISK_READ_MIB_PER_SEC": "267", "PP_NODE_DISK_WRITE_MIB_PER_SEC": "213", "PP_NODE_DISK_WRITE_IOPS": "2560"})
+        args = Namespace(runtime_tag="v0.1.0-alpha.28", runtime_commit="a" * 40, terraform_module_commit="b" * 40,
+                         runtime_checksums_sha256="c" * 64, mode="sequential_and_burst", sandbox_disk_limits=True)
+        for enabled, expected in (True, "DISK_LIMITS='PP_NODE_DISK_READ_MIB_PER_SEC=125 PP_NODE_DISK_WRITE_MIB_PER_SEC=100 "
+                                        "PP_NODE_DISK_WRITE_IOPS=2400'\n"), (False, "DISK_LIMITS=''\n"):
+            args.sandbox_disk_limits = enabled
+            packed = userdata(args, CATALOG["c8i.2xlarge"])
+            self.assertLess(len(packed), 16 * 1024)
+            self.assertIn(expected, gzip.decompress(packed).decode())
+
+    def test_capacity_aws_calls_leave_the_shared_lock_free_between_calls(self):
+        from contextlib import contextmanager
+        from capacity_acceptance import Aws
+
+        steps = []
+
+        @contextmanager
+        def lock(_path):
+            steps.append("lock")
+            yield
+            steps.append("unlock")
+
+        aws = Aws("123456789012")
+        answers = {"sts": {"Account": "123456789012"}, "ec2": {}}
+        with patch("capacity_acceptance.locked", lock), patch(
+            "capacity_acceptance.time.sleep", side_effect=lambda seconds: steps.append(seconds),
+        ), patch.object(aws, "invoke", side_effect=lambda *args: steps.append(args[0]) or answers[args[0]]):
+            aws("ec2", "describe-vpcs")
+            aws("ec2", "delete-vpc", change=True)
+            self.assertEqual(steps, ["lock", "ec2", "unlock", 3, "lock", "sts", "unlock", 3, "lock", "ec2", "unlock", 3])
+            answers["sts"] = {"Account": "210987654321"}
+            steps.clear()
+            with self.assertRaisesRegex(ValueError, "approved test account"):
+                aws("ec2", "delete-vpc", change=True)
+            self.assertNotIn("ec2", steps)
+
+    def test_capacity_sweep_stops_when_a_size_is_slower(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        from decimal import Decimal
+        from threading import Event
+
+        from capacity_acceptance import run_candidate
+
+        def timings(warm, cold, burst):
+            return {"warm_create": {"median_ms": warm, "p95_ms": warm}, "cold_create": {"median_ms": cold, "p95_ms": cold},
+                    "burst_ms": burst}
+
+        earlier = timings(100, 1000, 200)
+        cases = (
+            (timings(109, 1099, 249), timings(104, 1049, 219), timings(100, 1000, 200), []),
+            (timings(111, 1000, 200), earlier, earlier, ["than the earlier release: warm_create median_ms 111 against 100"]),
+            (timings(100, 1000, 251), earlier, earlier, ["than the earlier release: burst_ms 251 against 200"]),
+            (earlier, timings(100, 1060, 200), earlier, ["than without disk limits: cold_create median_ms 1060 against 1000"]),
+        )
+        for result, limited, unlimited, slower in cases:
+            args = Namespace(sweep=True, zone=None, purchase="on-demand", instance_type="c8i.2xlarge",
+                             earlier={"c8i.2xlarge": earlier})
+            offers = {"InstanceTypeOfferings": [{"Location": "us-east-2a"}]}
+            stop = Event()
+            measured = {**result, "comparison": {"with_limits": limited, "without_limits": unlimited}}
+            with self.subTest(slower=slower), tempfile.TemporaryDirectory() as folder, patch(
+                "capacity_acceptance.qualify", return_value=measured,
+            ), redirect_stdout(io.StringIO()):
+                report = Path(folder) / "qualification.json"
+                passed = run_candidate(args, Mock(return_value=offers), report, {}, Decimal(1), Mock(), Mock(), stop)
+                self.assertEqual((passed, stop.is_set()), (not slower, bool(slower)))
+                self.assertEqual(json.loads(report.read_text())["slower"], slower)
+
+    def test_capacity_comparison_must_arrive_complete(self):
+        from capacity_acceptance import workload_result
+
+        lines = ['PAPERPLANES_CAPACITY_COMPARISON without_limits {"burst_ms":2[2026-12-31T17:49:15.184525]1}',
+                 'PAPERPLANES_CAPACITY_COMPARISON with_limits {"burst_ms":22}', 'PAPERPLANES_CAPACITY_RESULT {"compared":true}']
+        self.assertEqual(workload_result("\n".join(lines))["comparison"],
+                         {"without_limits": {"burst_ms": 21}, "with_limits": {"burst_ms": 22}})
+        with self.assertRaisesRegex(ValueError, "Missing the comparison"):
+            workload_result("\n".join(lines[1:]))
+
+    def test_capacity_checks_the_settings_of_the_running_node_and_kernel(self):
+        import capacity_workload
+
+        limits = {"PP_NODE_DISK_READ_MIB_PER_SEC": "125", "PP_NODE_DISK_WRITE_MIB_PER_SEC": "100", "PP_NODE_DISK_WRITE_IOPS": "2400"}
+        environment = b"PATH=/bin\0" + b"\0".join(f"{key}={value}".encode() for key, value in limits.items()) + b"\0"
+        kernel = "259:1 rbps=131072000 wbps=104857600 riops=max wiops=2400\n"
+        with patch.object(capacity_workload.subprocess, "check_output", return_value="42\n"), patch.object(
+            capacity_workload.Path, "read_bytes", return_value=environment,
+        ), patch.object(capacity_workload.Path, "read_text", return_value=kernel) as limit:
+            self.assertEqual(capacity_workload.verify_disk_settings(limits)["wiops"], "2400")
+            with self.assertRaisesRegex(RuntimeError, "running node has disk settings"):
+                capacity_workload.verify_disk_settings({})
+            limit.return_value = kernel.replace("104857600", "524288000")
+            with self.assertRaisesRegex(RuntimeError, "kernel limits sandboxes"):
+                capacity_workload.verify_disk_settings(limits)
+
     def test_capacity_sweep_tries_other_spot_zones_before_on_demand(self):
         from argparse import Namespace
         from contextlib import redirect_stdout
@@ -1218,7 +1319,7 @@ class ProvisionerTests(unittest.TestCase):
         from capacity_acceptance import SpotUnavailable, run_candidate
 
         attempts = [("spot", "us-east-2b"), ("spot", "us-east-2c"), ("on-demand", "us-east-2b")]
-        args = Namespace(sweep=True, zone="us-east-2b", purchase="spot", instance_type="r8i.4xlarge")
+        args = Namespace(sweep=True, zone="us-east-2b", purchase="spot", instance_type="r8i.4xlarge", earlier={})
         offers = {"InstanceTypeOfferings": [{"Location": zone} for zone in ("us-east-2b", "us-east-2c")]}
         reserve, refund = Mock(return_value=True), Mock()
         cost = Decimal("0.64")

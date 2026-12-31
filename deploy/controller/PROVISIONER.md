@@ -649,8 +649,25 @@ python deploy/controller/capacity_acceptance.py --sweep `
   --runtime-tag $RuntimeTag --runtime-commit $RuntimeCommit `
   --runtime-checksums-sha256 $RuntimeChecksumsSha256 `
   --terraform-module-commit $TerraformModuleCommit `
-  --purchase spot --parallel 3 --budget-usd 8 --evidence ohio-capacity
+  --sandbox-disk-limits --earlier deploy/controller/runtime-capacity.alpha27-ohio.json `
+  --purchase spot --parallel 3 --budget-usd 10 --evidence ohio-capacity
 ```
+
+`--sandbox-disk-limits` writes the same disk settings on the server as the
+Terraform module does for `sandbox_disk_limits`, and stops if the module has
+another rule. The server checks that the running node process and the kernel
+have these limits. After the qualification it repeats the timed creates without
+the limits and then with them again, so the setting can be judged apart from
+the release. `--earlier` compares each size with the results of an earlier
+release. The first size runs alone. A failure there, or any size that is slower
+than the margins in `capacity_acceptance.py`, stops the sweep from starting
+more servers.
+
+Every server also compares the running program, the kernel, the guest image and
+the `pp-guest` inside it with the release's `SHA256SUMS`, and fails on a
+difference. AWS calls run one at a time under the shared lock, with three
+seconds between them, and status is read every 30 seconds. At the end the sweep
+checks that no resource with a `ppr-capacity-` tag and no test stack is left.
 
 For one candidate, replace `--sweep` with the instance type and `--both`,
 omit `--parallel`, and pass a new JSON file to `--evidence`. To rerun part of the sweep, supply

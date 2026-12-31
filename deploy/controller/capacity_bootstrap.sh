@@ -70,12 +70,43 @@ Path("/opt/ppr-capacity/token-hashes.json").write_text(json.dumps([
     {"scope": scope, "sha256": hashlib.sha256(token.encode()).hexdigest()} for scope, token in tokens.items()
 ]))
 PY
-stage=install
+stage=limits
 install -d -m 0755 /etc/systemd/system/paperplanes-node.service.d
+if [[ -n "$DISK_LIMITS" ]]; then
+  # Write what the pinned module writes, and stop if the module changed its rule.
+  git -C "$work/runtime" show "$TERRAFORM_MODULE_COMMIT:deploy/terraform/aws/compute.tf" >"$work/compute.tf"
+  for rule in 'paperplanes-node.service.d/30-disk-limits.conf"' \
+    '"PP_NODE_DISK_READ_MIB_PER_SEC=${coalesce(var.deployment.sandbox_volume_throughput, 125)}",' \
+    '"PP_NODE_DISK_WRITE_MIB_PER_SEC=${floor(coalesce(var.deployment.sandbox_volume_throughput, 125) * 4 / 5)}",' \
+    '"PP_NODE_DISK_WRITE_IOPS=${floor(coalesce(var.deployment.sandbox_volume_iops, 3000) * 4 / 5)}",'; do
+    grep -Fq "$rule" "$work/compute.tf"
+  done
+  read -ra limits <<<"$DISK_LIMITS"
+  { echo '[Service]'; printf 'Environment=%s\n' "${limits[@]}"; } \
+    >/etc/systemd/system/paperplanes-node.service.d/30-disk-limits.conf
+fi
+stage=install
 printf '[Service]\nEnvironment=RUST_LOG=info,pp_create=info,pp_exec=warn,pp_http=warn\nEnvironment=NO_COLOR=1\n' \
   >/etc/systemd/system/paperplanes-node.service.d/capacity-timing.conf
 timeout 600 bash "$work/runtime/install/install.sh" --release "$RUNTIME_TAG" \
   --release-checksums-sha256 "$RUNTIME_CHECKSUMS" --token-config "$work/token-hashes.json" \
   --max-sandboxes "$SLOTS" --profiles-dir "$work/profiles" --sandbox-dir /var/lib/paperplanes-sandboxes
+stage=files
+curl -fsSL --retry 3 --proto '=https' -o "$work/SHA256SUMS" \
+  "https://github.com/Lasdw6/Paperplanes/releases/download/$RUNTIME_TAG/SHA256SUMS"
+printf '%s  %s\n' "$RUNTIME_CHECKSUMS" "$work/SHA256SUMS" | sha256sum --check --strict --status
+released() {
+  local digest
+  digest=$(sha256sum <"$2")
+  printf 'PAPERPLANES_CAPACITY_FILE %s %s\n' "$1" "${digest%% *}"
+  grep -Fxq "${digest%% *}  $1" "$work/SHA256SUMS" || {
+    echo "RuntimeError: $1 on this server is not the released file" >&2
+    return 1
+  }
+}
+released paperplanes "/proc/$(systemctl show --property MainPID --value paperplanes-node.service)/exe"
+released vmlinux /var/lib/paperplanes/assets/linux-x86_64.vmlinux
+released guest-protocol /var/lib/paperplanes/assets/agent-rootfs.pp-guest
+released upgrade-compat.json /var/lib/paperplanes/assets/upgrade-compat.json
 stage=workload
 # WORKLOAD

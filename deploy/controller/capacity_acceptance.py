@@ -6,6 +6,7 @@ from contextlib import contextmanager
 from copy import copy
 from datetime import datetime, timezone
 from decimal import Decimal
+import gzip
 import json
 import os
 from pathlib import Path
@@ -26,6 +27,12 @@ REGIONS = ("us-east-2", "us-east-1", "us-west-2", "eu-west-1")
 STACK_LIMIT_MINUTES = 8
 INSTANCE_LIMIT_MINUTES = 18
 ALLOCATION_MINS = STACK_LIMIT_MINUTES + INSTANCE_LIMIT_MINUTES
+CALL_PAUSE_SECONDS = 3
+POLL_SECONDS = 30
+# How much slower a result may be than the earlier release on the same size, and
+# than the same server without disk limits. A full burst is a single measurement.
+RELEASE_MARGIN = {"median_ms": 1.10, "p95_ms": 1.15, "burst_ms": 1.25}
+LIMITS_MARGIN = {"median_ms": 1.05, "p95_ms": 1.10, "burst_ms": 1.10}
 SWEEP_TYPES = tuple(f"{family}.{size}xlarge" for family in ("c8i", "m8i", "r8i") for size in (2, 4, 8))
 
 
@@ -84,28 +91,52 @@ class Aws:
             raise AwsError(" ".join(args[:2]), answer.stderr)
         return json.loads(answer.stdout) if answer.stdout else {}
 
+    def paced(self, *args):
+        """Make one call under the shared lock, then leave the lock free for a while."""
+        with self.thread_lock:
+            try:
+                with locked(self.lock):
+                    return self.invoke(*args)
+            finally:
+                time.sleep(CALL_PAUSE_SECONDS)
+
     def __call__(self, *args, change=False):
-        with self.thread_lock, locked(self.lock):
-            if change or args == ("sts", "get-caller-identity"):
-                result = self.invoke("sts", "get-caller-identity")
-                if result["Account"] != self.account:
-                    raise ValueError("AWS account differs from the approved test account")
-                if not change:
-                    return result
-            return self.invoke(*args)
+        identity = ("sts", "get-caller-identity")
+        if change or args == identity:
+            result = self.paced(*identity)
+            if result["Account"] != self.account:
+                raise ValueError("AWS account differs from the approved test account")
+            if not change:
+                return result
+        return self.paced(*args)
+
+
+def disk_limits(capacity):
+    """The node settings that the runtime's Terraform module writes for sandbox_disk_limits."""
+    throughput, iops = capacity["sandbox_volume_throughput"], capacity["sandbox_volume_iops"]
+    return {"PP_NODE_DISK_READ_MIB_PER_SEC": str(throughput),
+            "PP_NODE_DISK_WRITE_MIB_PER_SEC": str(throughput * 4 // 5),
+            "PP_NODE_DISK_WRITE_IOPS": str(iops * 4 // 5)}
 
 
 def userdata(args, capacity):
-    return ("#!/bin/bash\nset -euo pipefail\numask 077\n"
+    limits = disk_limits(capacity) if args.sandbox_disk_limits else {}
+    script = ("#!/bin/bash\nset -euo pipefail\numask 077\n"
             f"shutdown -P +{INSTANCE_LIMIT_MINUTES}\n" +
             f"export RUNTIME_TAG={shlex.quote(args.runtime_tag)} RUNTIME_COMMIT={args.runtime_commit} "
             f"TERRAFORM_MODULE_COMMIT={args.terraform_module_commit} "
             f"RUNTIME_CHECKSUMS={args.runtime_checksums_sha256} SLOTS={capacity['max_sandboxes']} "
-            f"DISK_GIB={capacity['sandbox_volume_gib']} CREATE_MODE={args.mode}\n" +
+            f"DISK_GIB={capacity['sandbox_volume_gib']} CREATE_MODE={args.mode} "
+            f"DISK_LIMITS={shlex.quote(' '.join(f'{key}={value}' for key, value in limits.items()))}\n" +
             (HERE / "capacity_bootstrap.sh").read_text() +
             '\npython3 /root/ppr-capacity-workload.py "$SLOTS" /root/ppr-capacity-tokens.json "$CREATE_MODE" "$TERRAFORM_MODULE_COMMIT"\n').replace(
                 "# WORKLOAD", "cat >/root/ppr-capacity-workload.py <<'PY_WORKLOAD'\n" +
                 (HERE / "capacity_workload.py").read_text() + "PY_WORKLOAD").encode()
+    # EC2 accepts 16 KiB. Cloud-init unpacks a compressed script.
+    packed = gzip.compress(script, mtime=0)
+    if len(packed) > 16 * 1024:
+        raise ValueError("the server script is larger than EC2 accepts")
+    return packed
 
 
 def template(args, capacity, zone, ami, run, spot_ceiling):
@@ -172,13 +203,13 @@ def wait_stack(aws, stack, pending, deadline):
         if (pending == "create" and status != "CREATE_IN_PROGRESS"
                 or pending == "delete" and status in {"DELETE_COMPLETE", "DELETE_FAILED"}):
             return result
-        time.sleep(8)
+        time.sleep(POLL_SECONDS)
     raise TimeoutError(f"stack {pending} did not finish")
 
 
 def attest_cleanup(aws, run, stack):
     aws("cloudformation", "delete-stack", "--stack-name", stack, change=True)
-    result = wait_stack(aws, stack, "delete", time.monotonic() + 300)
+    result = wait_stack(aws, stack, "delete", time.monotonic() + 600)
     if result["StackStatus"] != "DELETE_COMPLETE":
         raise RuntimeError(f"{run} cleanup failed with {result['StackStatus']}")
     tag = f"Name=tag:ppr.test,Values={run}"
@@ -187,12 +218,19 @@ def attest_cleanup(aws, run, stack):
     if spot:
         aws("ec2", "cancel-spot-instance-requests", "--spot-instance-request-ids",
             *(request["SpotInstanceRequestId"] for request in spot), change=True)
-        deadline = time.monotonic() + 120
+        deadline = time.monotonic() + 180
         while spot and time.monotonic() < deadline:
-            time.sleep(5)
+            time.sleep(POLL_SECONDS)
             spot = aws("ec2", "describe-spot-instance-requests", "--filters", tag, spot_state)["SpotInstanceRequests"]
         if spot:
             raise RuntimeError(f"{run} still has {len(spot)} active Spot requests")
+    return empty_inventory(aws, run)
+
+
+def empty_inventory(aws, run):
+    """Prove that nothing with this test tag is left. The tag may end in a wildcard."""
+    tag = f"Name=tag:ppr.test,Values={run}"
+    spot_state = "Name=state,Values=open,active"
     operations = (
         ("describe-instances", "Reservations", ["Name=instance-state-name,Values=pending,running,stopping,stopped"]),
         ("describe-volumes", "Volumes", []), ("describe-network-interfaces", "NetworkInterfaces", []),
@@ -208,6 +246,27 @@ def attest_cleanup(aws, run, stack):
     return {key: 0 for _, key, _ in operations}
 
 
+def attest_sweep_cleanup(aws):
+    inventory = empty_inventory(aws, "ppr-capacity-*")
+    stacks = [stack["StackName"] for stack in aws("cloudformation", "describe-stacks")["Stacks"]
+              if stack["StackName"].startswith("ppr-capacity-")]
+    if stacks:
+        raise RuntimeError(f"test stacks remain: {', '.join(stacks)}")
+    return {**inventory, "Stacks": 0}
+
+
+def slower_results(result, earlier, margin):
+    """List the measurements that are slower than an earlier run by more than the margin."""
+    slower = []
+    for field in ("warm_create", "cold_create"):
+        for value in ("median_ms", "p95_ms"):
+            if result[field][value] > earlier[field][value] * margin[value]:
+                slower.append(f"{field} {value} {result[field][value]:g} against {earlier[field][value]:g}")
+    if result["burst_ms"] > earlier["burst_ms"] * margin["burst_ms"]:
+        slower.append(f"burst_ms {result['burst_ms']:g} against {earlier['burst_ms']:g}")
+    return slower
+
+
 def workload_result(output):
     # The Nitro serial stream can insert a timestamp in the middle of a line.
     output = re.sub(r"\[\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d+\]", "", output)
@@ -220,6 +279,10 @@ def workload_result(output):
     for field in ("warm_create", "cold_create"):
         if field in result and len(result[field].get("observations_ms", [])) != result[field]["samples"]:
             raise ValueError(f"Missing observations for {field}")
+    for name, measured in re.findall(r"PAPERPLANES_CAPACITY_COMPARISON (without_limits|with_limits) (\{[^\r\n]+\})", output):
+        result.setdefault("comparison", {})[name] = json.loads(measured)
+    if result.get("compared") and len(result.get("comparison", {})) != 2:
+        raise ValueError("Missing the comparison without disk limits")
     return result
 
 
@@ -239,7 +302,7 @@ def console_result(aws, instance, deadline, guest_log):
             progress = ", ".join(re.findall(r"PAPERPLANES_CAPACITY_PROGRESS ([a-z]+=\d+)", output))
             raise RuntimeError(f"guest bootstrap or sandbox workload failed at {failure[1]}{detail}"
                                + (f"; verified {progress}" if progress else ""))
-        time.sleep(10)
+        time.sleep(POLL_SECONDS)
     raise TimeoutError("instance did not finish the sandbox workload")
 
 
@@ -299,6 +362,8 @@ def qualify(args, aws, capacity, cost, attempt, guest_log):
             workload = console_result(aws, instance, started + ALLOCATION_MINS * 60, guest_log)
             expected = {"sandbox_creation": args.mode, "filesystem": "xfs", "filesystem_reflink": True,
                         "terraform_module_commit": args.terraform_module_commit, "over_limit_refused": True,
+                        "release_files_verified": True, "sandbox_disk_limits": args.sandbox_disk_limits,
+                        "node_disk_settings": disk_limits(capacity) if args.sandbox_disk_limits else {},
                         "sandboxes_verified": capacity["max_sandboxes"]}
             if args.mode in ("sequential", "sequential_and_burst"):
                 expected["sequential_sandboxes_verified"] = capacity["max_sandboxes"]
@@ -388,9 +453,18 @@ def run_candidate(args, aws, evidence_path, capacity, cost, reserve, refund, sto
                 stop.set()
             return False
         evidence["attempts"] = attempts
+        evidence["slower"] = slower = []
+        if earlier := args.earlier.get(args.instance_type):
+            slower += [f"than the earlier release: {row}" for row in slower_results(evidence, earlier, RELEASE_MARGIN)]
+        if comparison := evidence.get("comparison"):
+            slower += [f"than without disk limits: {row}" for row in slower_results(
+                comparison["with_limits"], comparison["without_limits"], LIMITS_MARGIN)]
         print(json.dumps(evidence, default=str), file=report)
         print(json.dumps(evidence, default=str), flush=True)
-        return True
+        if slower:
+            print(f"{args.instance_type} is slower, no more servers will start: " + "; ".join(slower), flush=True)
+            stop.set()
+        return not slower
 
 
 def main():
@@ -407,6 +481,10 @@ def main():
     parser.add_argument("--runtime-commit", required=True)
     parser.add_argument("--runtime-checksums-sha256", required=True)
     parser.add_argument("--terraform-module-commit", required=True)
+    parser.add_argument("--sandbox-disk-limits", action="store_true",
+                        help="limit sandbox disk use as the Terraform module does, and compare with an unlimited runtime")
+    parser.add_argument("--earlier", type=Path, metavar="RECEIPTS",
+                        help="results of an earlier release; stop the sweep when a size is slower")
     parser.add_argument("--zone", choices=tuple(f"{REGION}{letter}" for letter in "abcdef"))
     parser.add_argument("--purchase", choices=("spot", "on-demand"), default="spot")
     workload = parser.add_mutually_exclusive_group()
@@ -429,6 +507,9 @@ def main():
     if not args.sweep and args.instance_type not in CATALOG:
         parser.error("choose a candidate instance type or specify --sweep")
     args.mode = "sequential_and_burst" if args.sweep else (args.mode or "sequential")
+    if args.sandbox_disk_limits and args.mode != "sequential_and_burst":
+        parser.error("--sandbox-disk-limits needs --both or --sweep")
+    args.earlier = {row["instance_type"]: row for row in json.loads(args.earlier.read_bytes())["qualified"]} if args.earlier else {}
     types = tuple(dict.fromkeys(args.only or SWEEP_TYPES)) if args.sweep else (args.instance_type,)
     if args.probe_xlarge:
         types += ("c8i.xlarge",)
@@ -480,12 +561,19 @@ def main():
             return run_candidate(candidate, aws, destination, CATALOG[kind], costs[kind], reserve, refund, stop)
 
         print(f"Primary attempts maximum estimate USD {minimum_budget}; at most {parallel} hosts", flush=True)
-        with ThreadPoolExecutor(max_workers=parallel) as workers:
-            try:
-                passed = list(workers.map(run, types))
-            except KeyboardInterrupt:
-                stop.set()
-                raise
+        # The first server shows whether the setup works before any others start.
+        passed = [run(types[0])]
+        if passed[0]:
+            with ThreadPoolExecutor(max_workers=parallel) as workers:
+                try:
+                    passed += workers.map(run, types[1:])
+                except KeyboardInterrupt:
+                    stop.set()
+                    raise
+        if args.sweep:
+            inventory = attest_sweep_cleanup(aws)
+            (args.evidence / "cleanup.json").write_text(json.dumps(inventory))
+            print(json.dumps({"cleanup_inventory_of_all_tests": inventory}), flush=True)
         print(f"Maximum estimate for reserved attempts USD {args.budget_usd - remaining:.2f}", flush=True)
         if not all(passed):
             raise SystemExit(1)
