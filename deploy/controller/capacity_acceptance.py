@@ -27,6 +27,8 @@ REGIONS = ("us-east-2", "us-east-1", "us-west-2", "eu-west-1")
 STACK_LIMIT_MINUTES = 8
 INSTANCE_LIMIT_MINUTES = 18
 ALLOCATION_MINS = STACK_LIMIT_MINUTES + INSTANCE_LIMIT_MINUTES
+# A result this late leaves too little time for a larger size, which starts more sandboxes.
+LATEST_RESULT_SECONDS = (INSTANCE_LIMIT_MINUTES - 4) * 60
 CALL_PAUSE_SECONDS = 3
 POLL_SECONDS = 30
 # How much slower a result may be than the earlier release on the same size, and
@@ -485,24 +487,45 @@ def run_candidate(args, aws, evidence_path, capacity, cost, reserve, refund, sto
         if slower:
             print(f"{args.instance_type} is slower, no more servers will start: " + "; ".join(slower), flush=True)
             stop.set()
-        return not slower
+        late = evidence.get("seconds_since_boot", 0) > LATEST_RESULT_SECONDS
+        if late:
+            print(f"{args.instance_type} had less than 4 minutes left, no more servers will start", flush=True)
+            stop.set()
+        return not slower and not late
 
 
 def summary(kind, path):
     """One line about a size: how it was bought, how long it took and what makes its timings unfair."""
     if not path.exists():
         return f"{kind}: not started"
-    record = json.loads(path.read_bytes())
+    try:
+        record = json.loads(path.read_bytes())
+    except ValueError:
+        record = {}  # The file stays empty when the run is interrupted.
     attempts = record.get("attempts", [])
     bought = ", then ".join(f"{row.get('purchase', 'unknown')} in {row.get('zone', 'unknown')}" for row in attempts) or "no server"
     if "failed" in record:
         return f"{kind}: failed, {bought}: {record['failed']}"
+    if "slower" not in record:
+        return f"{kind}: unfinished"
     line = f"{kind}: {'slower' if record['slower'] else 'passed'}, {bought}"
     if seconds := record.get("seconds_since_boot"):
         line += f", result {seconds} s after boot, the server ends itself after {INSTANCE_LIMIT_MINUTES * 60} s"
     if early := [field for field, ready in record.get("template_ready", {}).items() if not ready]:
         line += f", measured before the prepared image was ready: {', '.join(early)}"
     return line
+
+
+def finish(args, aws, types):
+    """Prove that nothing is left in AWS, then print the summary, also when the proof fails."""
+    try:
+        if args.sweep:
+            inventory = attest_sweep_cleanup(aws)
+            (args.evidence / "cleanup.json").write_text(json.dumps(inventory))
+            print(json.dumps({"cleanup_inventory_of_all_tests": inventory}), flush=True)
+    finally:
+        for kind in types:
+            print(summary(kind, args.evidence / (kind + ".json") if args.sweep else args.evidence), flush=True)
 
 
 def main():
@@ -602,20 +625,17 @@ def main():
 
         print(f"Primary attempts maximum estimate USD {minimum_budget}; at most {parallel} hosts", flush=True)
         # The first server shows whether the setup works before any others start.
-        passed = [run(types[0])]
-        if passed[0]:
-            with ThreadPoolExecutor(max_workers=parallel) as workers:
-                try:
-                    passed += workers.map(run, types[1:])
-                except KeyboardInterrupt:
-                    stop.set()
-                    raise
-        for kind in types:
-            print(summary(kind, args.evidence / (kind + ".json") if args.sweep else args.evidence), flush=True)
-        if args.sweep:
-            inventory = attest_sweep_cleanup(aws)
-            (args.evidence / "cleanup.json").write_text(json.dumps(inventory))
-            print(json.dumps({"cleanup_inventory_of_all_tests": inventory}), flush=True)
+        try:
+            passed = [run(types[0])]
+            if passed[0]:
+                with ThreadPoolExecutor(max_workers=parallel) as workers:
+                    try:
+                        passed += workers.map(run, types[1:])
+                    except BaseException:
+                        stop.set()
+                        raise
+        finally:
+            finish(args, aws, types)
         print(f"Maximum estimate for reserved attempts USD {args.budget_usd - remaining:.2f}", flush=True)
         if not all(passed):
             raise SystemExit(1)

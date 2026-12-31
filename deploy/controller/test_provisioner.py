@@ -1170,9 +1170,46 @@ class ProvisionerTests(unittest.TestCase):
                  "the server ends itself after 1080 s, measured before the prepared image was ready: burst"),
                 ({"slower": ["x"], "attempts": [spot], "template_ready": {"burst": True}}, "slower, spot in us-east-2a"),
                 ({"failed": "no capacity", "attempts": [spot]}, "failed, spot in us-east-2a: no capacity"),
+                ({"attempts": [spot]}, "unfinished"),
             ):
                 path.write_text(json.dumps(record))
                 self.assertEqual(summary("c8i.2xlarge", path), "c8i.2xlarge: " + expected)
+
+    def test_capacity_sweep_proves_the_cleanup_with_unfinished_records(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        from capacity_acceptance import finish
+
+        lines = ["c8i.2xlarge: unfinished", "c8i.4xlarge: unfinished", "c8i.8xlarge: not started"]
+        for left in (None, RuntimeError("test stacks remain")):
+            with self.subTest(left=left), tempfile.TemporaryDirectory() as folder, patch(
+                "capacity_acceptance.attest_sweep_cleanup", side_effect=[left or {"Stacks": 0}],
+            ) as proof, redirect_stdout(io.StringIO()) as printed:
+                folder = Path(folder)
+                (folder / "c8i.2xlarge.json").write_text("")
+                (folder / "c8i.4xlarge.json").write_text('{"run": "ppr-cap')
+                args = Namespace(sweep=True, evidence=folder)
+                with self.assertRaisesRegex(RuntimeError, "stacks remain") if left else nullcontext():
+                    finish(args, None, ("c8i.2xlarge", "c8i.4xlarge", "c8i.8xlarge"))
+                proof.assert_called_once()
+                self.assertEqual((folder / "cleanup.json").exists(), not left)
+                self.assertEqual(printed.getvalue().splitlines()[-3:], lines)
+
+    def test_capacity_sweep_stops_when_little_time_is_left(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        from decimal import Decimal
+        from threading import Event
+        from capacity_acceptance import run_candidate
+
+        offers = {"InstanceTypeOfferings": [{"Location": "us-east-2a"}]}
+        for seconds, late in ((840, False), (841, True)):
+            args, stop = Namespace(sweep=True, zone=None, purchase="on-demand", instance_type="c8i.2xlarge", earlier={}), Event()
+            with self.subTest(seconds=seconds), tempfile.TemporaryDirectory() as folder, patch(
+                "capacity_acceptance.qualify", return_value={"seconds_since_boot": seconds},
+            ), redirect_stdout(io.StringIO()):
+                passed = run_candidate(args, Mock(return_value=offers), Path(folder) / "result.json", {}, Decimal(1), Mock(), Mock(), stop)
+                self.assertEqual((passed, stop.is_set()), (not late, late))
 
     def test_capacity_burst_submits_the_full_limit_before_any_create_finishes(self):
         import capacity_workload

@@ -669,7 +669,8 @@ release is unfair.
 
 The first size runs alone. A failure there, or any size that is slower
 than the margins in `capacity_acceptance.py`, stops the sweep from starting
-more servers. At the end the sweep prints a line for each size with every
+more servers. So does a result that comes less than four minutes before the
+server ends itself. At the end the sweep prints a line for each size with every
 purchase option it tried and the seconds from boot to the result.
 
 Every server also compares the running program, the kernel, the guest image and
