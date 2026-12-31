@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
@@ -20,7 +21,7 @@ from fleet_gate import FORMAT, Gate, deployment_for, digest, encoded, write
 from render_provisioner import (
     ACCOUNT, archive_files, bundle, bundle_receipt, enabled_setup_regions, regional_capacity, require_regional_setup_receipts, template,
 )
-from test_provisioner import policy_fixture
+from test_provisioner import PINS, policy_fixture
 
 
 REGION = "us-east-2"
@@ -44,6 +45,26 @@ def pins():
             "c8i.4xlarge": dict(zip(CAPACITY, (16, 161, 3000, 139), strict=True)),
         },
     }
+
+
+def resource_references(node):
+    if isinstance(node, list):
+        for child in node:
+            yield from resource_references(child)
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "Ref":
+                yield value
+            elif key == "Fn::GetAtt":
+                yield value[0] if isinstance(value, list) else value.split(".", 1)[0]
+            elif key == "Fn::Sub":
+                script, variables = value if isinstance(value, list) else (value, {})
+                for placeholder in re.findall(r"\$\{([^}!][^}]*)\}", script):
+                    if placeholder not in variables:
+                        yield placeholder.split(".", 1)[0]
+                yield from resource_references(variables)
+            else:
+                yield from resource_references(value)
 
 
 class EarlyStackTests(unittest.TestCase):
@@ -364,6 +385,45 @@ transport.dispatch.assert_called_once()
         self.assertIn("ManagedRuntimeZone", legacy["Resources"])
         self.assertNotIn("RuntimeSelectionMode", legacy["Outputs"])
         self.assertNotIn('AvailabilityZoneId', legacy['Resources']['ManagementSubnet']['Properties'])
+
+    def test_runtime_boundary_deletes_before_manager_dependencies_in_all_templates(self):
+        private_endpoint = {"hostname": "runtime.example.test", "key_parameter": "/paperplanes/test/key", "tag": "ppr-test"}
+
+        def policies(deployment):
+            return policy_fixture(deployment | {"endpoint": {"certificate_mode": "acm-dns"}})
+
+        for base in (PINS, self.pins):
+            for private in ({}, {"test_private_endpoint": private_endpoint}):
+                for backups in ({}, {"sandbox_backups": True},
+                                {"sandbox_backups": True, "backup_cleanup_binary_sha256": "b" * 64}):
+                    with self.subTest(early=base.get("early_stack", False), private=bool(private), backups=backups):
+                        rendered = template(policies, base | private | backups, "https://example.test/bundle", "a" * 64, 1)
+                        resources = rendered["Resources"]
+                        graph = {}
+                        for name, resource in resources.items():
+                            explicit = resource.get("DependsOn", [])
+                            if isinstance(explicit, str):
+                                explicit = [explicit]
+                            self.assertLessEqual(set(explicit), resources.keys())
+                            graph[name] = set(explicit) | (set(resource_references(resource["Properties"])) & resources.keys())
+
+                        def prerequisites(name, path=()):
+                            self.assertNotIn(name, path, " -> ".join((*path, name)))
+                            return graph[name].union(*(prerequisites(parent, (*path, name)) for parent in graph[name]))
+
+                        for name in graph:
+                            prerequisites(name)
+                        # The retained backup bucket policy has no live deletion to block.
+                        self.assertEqual(prerequisites("RuntimeBoundary"),
+                                         resources.keys() - {"RuntimeBoundary", "SandboxBackupBucketPolicy"})
+                        self.assertNotIn("ControllerProfile", prerequisites("Controller"))
+                        script, substitutions = resources["ControllerLaunch"]["Properties"]["LaunchTemplateData"][
+                            "UserData"]["Fn::Base64"]["Fn::Sub"]
+                        self.assertIn('"runtime_boundary": "${RuntimeBoundaryArn}"', script)
+                        self.assertEqual(substitutions["RuntimeBoundaryArn"], {"Fn::Sub": [
+                            "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${BoundaryName}",
+                            {"BoundaryName": resources["RuntimeBoundary"]["Properties"]["ManagedPolicyName"]},
+                        ]})
 
     @staticmethod
     def receipt_archive(files):

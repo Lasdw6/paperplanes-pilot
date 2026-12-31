@@ -1,5 +1,5 @@
+from contextlib import nullcontext
 from functools import partial
-import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 import zipfile
 
 from bootstrap import request
+from aws_guard import GuardDenied
 from cleanup_inventory import RemainingResources
 from fleet_gate import LIMIT, PILOT, Gate, deployment_for, digest, encoded, read, read_request, run, still_in_aws, teardown_finding, write
 from fleet_host import Host
@@ -25,6 +26,85 @@ from provisioner_terraform import TF_SHA256, TF_URL
 
 
 class GateTests(unittest.TestCase):
+    def test_a_failed_stack_delete_blocks_initial_launch_and_relaunch(self):
+        gate = Gate.__new__(Gate)
+        arn = "arn:aws:cloudformation:us-east-2:123456789012:stack/ppr-example/fixture"
+        gate.config = {"aws_transport": True, "stack_arn": arn}
+        gate.environment = Mock(return_value={"AWS_PROFILE": "teardown"})
+        gate.launch_ledger = Mock(return_value={"active": None})
+        gate.latest_unfinished_apply = Mock(return_value=None)
+        gate.managed_state = Mock(return_value=({}, False))
+        gate.verify_nothing_left = Mock()
+        gate.aws = Mock(return_value=Mock(stdout=json.dumps({"Stacks": [{"StackId": arn, "StackStatus": "DELETE_FAILED"}]})))
+        for planning, version in ((True, (None, 0)), (False, ("existing-lineage", 1))):
+            with self.subTest(planning=planning), self.assertRaisesRegex(GuardDenied, "deletion failed.*Remove any remaining server"):
+                gate.verify_relaunch({}, version=version, planning=planning)
+        gate.launch_ledger.assert_not_called()
+        gate.aws.assert_called_with({"AWS_PROFILE": "teardown"}, "cloudformation", "describe-stacks",
+                                    "--stack-name", arn, "--output", "json", check=True, timeout=45)
+        gate.aws.return_value.stdout = json.dumps({"Stacks": [{"StackId": arn, "StackStatus": "CREATE_COMPLETE"}]})
+        gate.verify_relaunch({}, version=(None, 0), planning=True)
+        gate.launch_ledger.assert_called_once_with({})
+
+    def test_teardown_can_verify_inventory_after_the_runtime_boundary_blocks_stack_deletion(self):
+        account = "123456789012"
+        stack_arn = f"arn:aws:cloudformation:us-east-2:{account}:stack/ppr-example/fixture"
+        name, bucket, hostname, cidr = "ppr-example", "example-state", "runtime.example.test", "10.40.0.0/16"
+        boundary = f"arn:aws:iam::{account}:policy/{name}-runtime-boundary"
+        gate = Gate.__new__(Gate)
+        gate.config = {
+            "stack_arn": stack_arn, "pilot_id": "fixture", "deployment": {
+                "account_id": account, "region": "us-east-2", "name": name, "vpc_cidr": cidr,
+                "runtime_permissions_boundary_arn": boundary,
+                "endpoint": {"mode": "private", "hostname": hostname},
+                "state": {"bucket": bucket, "key": f"installations/{name}/terraform.tfstate"},
+            },
+        }
+        gate.guarded_env = nullcontext
+        gate.scoped_command = Mock(return_value=["unused"])
+        stack = {
+            "StackId": stack_arn, "StackStatus": "DELETE_FAILED",
+            "Parameters": [{"ParameterKey": key, "ParameterValue": value} for key, value in {
+                "RuntimeHostname": hostname, "RuntimeVpcCidr": cidr, "RuntimeEndpointMode": "private",
+                "SetupAttemptId": "fixture"}.items()],
+        }
+        resources = [{"LogicalResourceId": logical, "ResourceType": kind, "PhysicalResourceId": physical,
+                      "ResourceStatus": "CREATE_COMPLETE"}
+                     for logical, kind, physical in (
+                         ("Controller", "AWS::EC2::Instance", "i-example"),
+                         ("StateBucket", "AWS::S3::Bucket", bucket),
+                         ("ManagementVpc", "AWS::EC2::VPC", "vpc-example"),
+                         ("ManagementSubnet", "AWS::EC2::Subnet", "subnet-example"),
+                     )]
+        for stack_status, boundary_status, policy_arn, controller_status, allowed in (
+            ("DELETE_FAILED", "DELETE_FAILED", boundary, "CREATE_COMPLETE", True),
+            ("DELETE_FAILED", "CREATE_COMPLETE", boundary, "CREATE_COMPLETE", False),
+            ("DELETE_FAILED", "DELETE_FAILED", boundary + "-other", "CREATE_COMPLETE", False),
+            ("DELETE_FAILED", "DELETE_FAILED", boundary, "DELETE_COMPLETE", False),
+            ("DELETE_IN_PROGRESS", "DELETE_FAILED", boundary, "CREATE_COMPLETE", False),
+        ):
+            with self.subTest(stack_status=stack_status, boundary_status=boundary_status,
+                              policy_arn=policy_arn, controller_status=controller_status):
+                stack["StackStatus"] = stack_status
+                resources[0]["ResourceStatus"] = controller_status
+                boundary_resource = {"LogicalResourceId": "RuntimeBoundary", "ResourceType": "AWS::IAM::ManagedPolicy",
+                                     "PhysicalResourceId": policy_arn, "ResourceStatus": boundary_status}
+                with (patch("fleet_gate.run", return_value=json.dumps({"Stacks": [stack]})),
+                      patch("fleet_gate.stack_resources", return_value=[*resources, boundary_resource]),
+                      patch("fleet_gate.backend_versions", return_value={}),
+                      patch("fleet_gate.inspect_backend"),
+                      patch("fleet_gate.assert_inventory_empty", return_value=set()) as verify):
+                    env, receipt = {"AWS_PROFILE": "teardown"}, {"instance_id": None}
+                    if allowed:
+                        with self.assertRaisesRegex(ValueError, "verify the inventory scope"):
+                            gate.verify_teardown_inventory(env, receipt, for_removal=False)
+                        self.assertEqual(gate.verify_teardown_inventory(env, receipt), set())
+                        verify.assert_called_once()
+                    else:
+                        with self.assertRaisesRegex(ValueError, "verify the inventory scope"):
+                            gate.verify_teardown_inventory(env, receipt)
+                        verify.assert_not_called()
+
     def test_unreadable_requests_are_rejected_before_the_next_approval_and_removal(self):
         config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40, "host_id": "host"}
         revision = encoded({"host": {"fixture": "parser failure"}})
@@ -496,6 +576,58 @@ class GateTests(unittest.TestCase):
             self.assertEqual(host.api.call_args_list, [call('revoke', {'instance_id': old}, timeout=10),
                                                        call('revoke', {'instance_id': replacement}, timeout=10)])
 
+    def test_apply_prepares_elb_role_only_for_an_approved_public_endpoint(self):
+        from aws_transport import ElbApprovalExpired
+
+        for mode, existing_network, approved, expired in (("public", False, True, False), ("private", False, True, False),
+                                                          ("public", True, True, False), ("public", False, False, False),
+                                                          ("public", False, True, True)):
+            with self.subTest(mode=mode, existing_network=existing_network, approved=approved), tempfile.TemporaryDirectory() as scratch:
+                gate = Gate.__new__(Gate)
+                gate.private = Path(scratch)
+                gate.config = {"aws_transport": {"apply": ["iam:CreateServiceLinkedRole"]},
+                               "deployment": {"endpoint": {"mode": mode}, "existing_network": existing_network}}
+                operation = gate.private / "operation"
+                operation.mkdir()
+                manifest = {"action": "apply", "state_lineage": "state", "state_serial": 1, "plan_sha256": "b" * 64,
+                            "expires_at_ms": 9999999999999}
+                exact = encoded(manifest)
+                write(operation / "prepared.json", exact)
+                frame = {"operation_id": operation.name, "command": {"manifest": exact}}
+                env = {"AWS_PROFILE": "apply"}
+                gate.environment = Mock(return_value=env)
+                gate.state_version = Mock(return_value=("state", 1))
+                gate.verify_execute_approvals = Mock(return_value=approved)
+                gate.hook, gate.onboarding_time, gate.verify_relaunch, gate.emit = Mock(), Mock(), Mock(), Mock()
+                gate.capture_handoff, gate.verify_host = Mock(), Mock()
+                calls = Mock()
+                gate.aws_transport = Mock(return_value=calls.transport)
+                gate.runtime = calls.runtime
+
+                def prepare_role(expiration):
+                    self.assertEqual(expiration, manifest["expires_at_ms"])
+                    gate.verify_execute_approvals.assert_called_once()
+                    gate.emit.assert_not_called()
+                    self.assertFalse((operation / "dispatch.json").exists())
+                    if expired:
+                        raise ElbApprovalExpired()
+
+                calls.transport.ensure_elb_service_role.side_effect = prepare_role
+                self.assertEqual(gate.execute_plan(frame, operation), approved)
+                expected = [call.runtime({**env, "PPR_TF_LOCK_OWNER": operation.name}, "apply-approved",
+                                         operation / "plan.tfplan", "--sha256", manifest["plan_sha256"])]
+                if expired:
+                    self.assertEqual(read(operation / "execute-cancelled.json"), digest(exact))
+                    self.assertFalse((operation / "dispatch.json").exists())
+                    gate.emit.assert_called_once_with(frame, "recovery_required")
+                    expected = []
+                if mode == "public" and not existing_network and approved:
+                    gate.aws_transport.assert_called_once_with(env)
+                    expected.insert(0, call.transport.ensure_elb_service_role(manifest["expires_at_ms"]))
+                else:
+                    gate.aws_transport.assert_not_called()
+                self.assertEqual(calls.method_calls, expected if approved else [])
+
     def test_inconclusive_durable_reconcile_stays_in_inbox_without_emitting_a_result(self):
         with tempfile.TemporaryDirectory() as scratch:
             base = Path(scratch)
@@ -587,10 +719,8 @@ class GateTests(unittest.TestCase):
                                                     'revision_json': revision, 'recovery': recovery}})
                     self.assertEqual(gate.current['phase'], 'prepared')
 
-                def execute(teardown=False):
+                def execute():
                     exact = gate.current['manifest']
-                    if teardown:
-                        write(gate.private / frame['operation_id'] / 'teardown-confirmation.json', digest(exact))
                     return gate.step({**frame, 'command': {'kind': 'execute', 'manifest': exact, 'assertion': {}}})
 
                 def ec2(argv, **_options):
@@ -622,7 +752,7 @@ class GateTests(unittest.TestCase):
                     approved = json.loads(gate.current['manifest'])
                     self.assertEqual(approved['delete_targets'], [target])
                     self.assertEqual(approved['host_instance_id'], instance)
-                    self.assertTrue(execute(teardown=True))
+                    self.assertTrue(execute())
                     if instance:
                         self.assertEqual(gate.current['phase'], 'recovery_required')
                         clock.return_value = 115
@@ -741,6 +871,58 @@ class GateTests(unittest.TestCase):
                 self.assertFalse(pending.exists())
                 self.assertFalse(request.exists())
 
+    def test_new_check_reads_aws_and_reports_a_resource_recreated_after_removal(self):
+        from test_provisioner import CleanupAws
+
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox"):
+                (base / directory).mkdir()
+            fixture = CleanupAws()
+            config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40,
+                      "host_id": "fixture-host", "stack_arn": fixture.arn, "deployment": {
+                          "account_id": fixture.account, "region": fixture.region, "name": fixture.name,
+                          "vpc_cidr": fixture.cidr, "state": {"bucket": fixture.bucket, "key": fixture.state_key},
+                          "endpoint": {"mode": "public", "hostname": fixture.hostname, "public_zone_id": "ZFIXTURE"},
+                      }}
+            gate = Gate(config, base, verify_paths=False)
+            operation_id, check_id = str(uuid.uuid4()), str(uuid.uuid4())
+            frame = {"type": "fleet.operation.request", "account_id": config["account_id"], "pilot_id": config["pilot_id"],
+                     "operation_id": operation_id, "revision_sha256": "b" * 64}
+            operation = gate.private / operation_id
+            operation.mkdir()
+            receipt = operation / "receipt.json"
+            write(receipt, {"instance_id": None})
+            write(operation / "original-teardown.json", encoded({
+                "operation_id": operation_id, "revision_sha256": frame["revision_sha256"], "action": "teardown",
+                "receipt_sha256": digest(receipt.read_bytes()),
+            }))
+            gate.emit(frame, "empty", inventory_verified=True)
+            gate = Gate(config, base, verify_paths=False)
+            gate.environment = Mock(return_value={"AWS_PROFILE": "teardown"})
+            gate.runtime = Mock(return_value="{}")
+            gate.hook = Mock()
+
+            interface = "eni-0123456789abcdef0"
+            fixture.network[("describe-network-interfaces", f"Name=vpc-id,Values={fixture.management_vpc}")] = [
+                {"NetworkInterfaceId": interface},
+            ]
+            request = gate.inbox / f"{operation_id}.reconcile-{check_id}.json"
+            write(request, {**frame, "command": {"kind": "reconcile", "check_id": check_id, "durable_result": True}})
+
+            def cli(*argv, **_options):
+                return encoded(fixture("test", fixture.region, *argv[7:]))
+
+            with patch("fleet_gate.run", side_effect=cli):
+                gate.process_inbox(request)
+            self.assertIn("describe-network-interfaces", fixture.actions())
+            self.assertTrue(request.exists())
+            self.assertFalse((gate.results / f"{check_id}.json").exists())
+            finding = read(operation / "verify-empty-retry.json")
+            self.assertEqual(finding["check"], check_id)
+            self.assertIn(interface, finding["detail"])
+            gate.hook.assert_not_called()
+
     def test_unsnapshotted_empty_result_is_rechecked_on_restart_and_before_replay(self):
         for boundary in ("restart", "unreadable snapshot", "inbox replay"):
             with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as scratch:
@@ -786,22 +968,23 @@ class GateTests(unittest.TestCase):
                     gate.process_inbox(request)
                     self.assertTrue(request.exists())
                     self.assertFalse(pending.exists())
-                    self.assertEqual(read(gate.progress), prior)
+                    self.assertEqual(read(gate.progress), {**prior, "sequence": 5, "reason": "verify_empty_inconclusive"})
                     gate.hook.assert_not_called()
                     gate.verify_teardown_inventory.assert_called_once_with({}, receipt)
                     clock.return_value = 115
                     gate.process_inbox(request)
                 self.assertFalse(request.exists())
                 self.assertEqual(gate.verify_teardown_inventory.call_count, 2)
-                self.assertEqual(read(pending), interrupted_result)
-                self.assertEqual(read(pending.with_suffix(".snapshot")), interrupted_result)
-                self.assertEqual(read(gate.progress), interrupted_result)
+                confirmed_result = {**interrupted_result, "sequence": 6}
+                self.assertEqual(read(pending), confirmed_result)
+                self.assertEqual(read(pending.with_suffix(".snapshot")), confirmed_result)
+                self.assertEqual(read(gate.progress), confirmed_result)
                 gate = Gate(config, base, verify_paths=False)
                 gate.verify_teardown_inventory = Mock(side_effect=AssertionError("a committed result was rechecked"))
                 write(request, frame)
                 gate.process_inbox(request)
                 self.assertFalse(request.exists())
-                self.assertEqual(read(pending), interrupted_result)
+                self.assertEqual(read(pending), confirmed_result)
 
     def test_invalid_frames_are_retained_in_private_quarantine(self):
         with tempfile.TemporaryDirectory() as scratch:
@@ -978,13 +1161,15 @@ class GateTests(unittest.TestCase):
         vpc = {"mode": "managed", "type": "aws_vpc", "instances": [{"attributes": {"id": "vpc-1"}}]}
         free, held = {"Tags": ours}, {"Tags": ours, "AssociationId": "eipassoc-1"}
 
-        def attempt(resources=(eip,), described=(free, None), serial=2, lineage="fleet-lineage", after=2, target=address, ids=(allocation,)):
+        def attempt(resources=(eip,), described=(free, None), serial=2, lineage="fleet-lineage", after=2, target=address,
+                    ids=(allocation,), expires_at_ms=9999999999999):
             with tempfile.TemporaryDirectory() as scratch, patch("fleet_gate.run") as run, patch("fleet_gate.time.sleep"), \
                     patch("builtins.print") as log:
                 receipt = Path(scratch) / "receipt.json"
                 write(receipt, {"ids": {"aws_eip": list(ids)}})
                 manifest = {"receipt_sha256": digest(receipt.read_bytes()), "state_lineage": "fleet-lineage", "state_serial": 1,
-                            "delete_targets": [{"address": target, "id": allocation}], "region": "us-east-2"}
+                            "delete_targets": [{"address": target, "id": allocation}], "region": "us-east-2",
+                            "expires_at_ms": expires_at_ms}
                 gate = Gate.__new__(Gate)
                 gate.config = {"deployment": {"name": "fleet", "owner": "operator"}}
                 gate.terraform = Mock(side_effect=lambda env, *args: {
@@ -1003,6 +1188,7 @@ class GateTests(unittest.TestCase):
                 return run.call_count, len(forgot), *kept
 
         self.assertEqual(attempt(), (1, 1))
+        self.assertEqual(attempt(expires_at_ms=1), (0, 0, "approval_expired"))
         self.assertEqual(attempt([eip, *empty]), (1, 1))
         self.assertEqual(attempt(empty), (0, 0))
         self.assertEqual(attempt(described=[held, held, free, None]), (1, 1))
@@ -1082,7 +1268,7 @@ class GateTests(unittest.TestCase):
         revision["network"]["egress"] = "nat"
         self.assertEqual(deployment_for(revision, config), {"deployment": local})
 
-    def test_teardown_requires_the_exact_local_confirmation_before_dispatch(self):
+    def test_standalone_teardown_uses_the_pinned_passkey(self):
         with tempfile.TemporaryDirectory() as scratch:
             operation = Path(scratch)
             operation_id = str(uuid.uuid4())
@@ -1104,26 +1290,82 @@ class GateTests(unittest.TestCase):
             frame = {"operation_id": operation_id, "revision_sha256": manifest["revision_sha256"],
                      "command": {"manifest": exact, "assertion": {}}}
             with patch("fleet_gate.run") as run:
-                self.assertFalse(gate.execute(frame, operation))
-                gate.runtime.assert_not_called()
-                gate.emit.assert_called_once_with(frame, "waiting_for_confirmation")
-                gate.emit.reset_mock()
-                run.reset_mock()
                 with self.assertRaises(ValueError):
                     gate.execute({**frame, "command": {**frame["command"], "manifest": exact + " "}}, operation)
                 run.assert_not_called()
-                write(operation / "teardown-confirmation.json", hashlib.sha256((exact + " ").encode()).hexdigest())
-                with self.assertRaises(ValueError):
+                gate.config.pop("passkeys")
+                write(operation / "teardown-confirmation.json", digest(exact))
+                with self.assertRaises(KeyError):
                     gate.execute(frame, operation)
+                run.assert_not_called()
                 gate.runtime.assert_not_called()
-                write(operation / "teardown-confirmation.json", hashlib.sha256(exact.encode()).hexdigest())
+                gate.config["passkeys"] = "/fake/trust"
+                write(operation / "teardown-confirmation.json", digest(exact + " "))
                 gate.execute(frame, operation)
+                run.assert_called_once_with(PILOT, "verify-fleet-approval", "--trust", "/fake/trust",
+                                            data=encoded({"manifest": exact, "assertion": {}}), timeout=5)
             self.assertEqual([call.args[1] for call in gate.runtime.call_args_list], ["destroy", "verify-empty"])
             self.assertEqual([call.args[1] for call in gate.emit.call_args_list], ["destroying", "empty"])
             self.assertEqual([call.args[0] for call in gate.hook.call_args_list],
                              ["drain-check", "teardown-fence-begin", "teardown-complete"])
 
-    def test_drain_refusal_prevents_terraform_dispatch_with_both_approvals(self):
+    def test_manager_teardown_executes_from_prepared_or_waiting_with_only_the_passkey(self):
+        for phase in ("prepared", "waiting_for_confirmation"):
+            for verdict in ("valid", "expired", "altered", "revision", "rejected", "malformed"):
+                with self.subTest(phase=phase, verdict=verdict), tempfile.TemporaryDirectory() as scratch:
+                    gate = Gate.__new__(Gate)
+                    gate.private = Path(scratch)
+                    operation = gate.private / str(uuid.uuid4())
+                    operation.mkdir()
+                    gate.config = {"aws_transport": {"plan": ["ec2:DescribeInstances"]}, "passkeys": "/fake/trust"}
+                    if phase == "waiting_for_confirmation":
+                        gate.config["teardown_parameter"] = "/paperplanes/ppr-0123456789abcdef/teardown"
+                        gate.config["aws_transport"]["plan"].append("ssm:GetParameter")
+                    gate.aws = Mock(side_effect=AssertionError("the legacy parameter must not be read"))
+                    gate.emit = Mock()
+                    gate.controller_instance_gone = Mock(return_value=True)
+                    gate.environment = Mock(return_value={})
+                    gate.terraform = Mock(return_value='{"lineage":"fixture-state","serial":1}')
+                    gate.finish_teardown = Mock(return_value=True)
+                    write(operation / "receipt.json", {"instance_id": "i-0123456789abcdef0"})
+                    manifest = {
+                        "operation_id": operation.name, "action": "teardown",
+                        "revision_sha256": "b" * 64 if verdict == "revision" else "a" * 64,
+                        "expires_at_ms": 1 if verdict == "expired" else 9999999999999,
+                        "plan_sha256": "c" * 64,
+                        "receipt_sha256": digest((operation / "receipt.json").read_bytes()),
+                        "state_lineage": "fixture-state", "state_serial": 1,
+                    }
+                    if verdict == "malformed":
+                        manifest["expires_at_ms"] = float("inf")
+                    exact = encoded(manifest)
+                    write(operation / "prepared.json", exact)
+                    assertion = {"fixture": True}
+                    frame = {"operation_id": operation.name, "revision_sha256": "a" * 64, "command": {
+                        "kind": "execute", "manifest": exact + " " if verdict == "altered" else exact,
+                        "assertion": assertion,
+                    }}
+                    gate.current = {**frame, "phase": phase}
+                    with patch("fleet_gate.run") as verify:
+                        if verdict == "rejected":
+                            verify.side_effect = subprocess.CalledProcessError(1, [str(PILOT), "verify-fleet-approval"])
+                        self.assertTrue(gate.step(frame))
+                    gate.aws.assert_not_called()
+                    if verdict in {"valid", "rejected"}:
+                        verify.assert_called_once_with(PILOT, "verify-fleet-approval", "--trust", "/fake/trust",
+                                                       data=encoded({"manifest": exact, "assertion": assertion}), timeout=5)
+                    else:
+                        verify.assert_not_called()
+                    if verdict == "valid":
+                        gate.finish_teardown.assert_called_once_with(
+                            frame, operation, manifest, {"PPR_TF_LOCK_OWNER": operation.name}, True)
+                        gate.emit.assert_called_once_with(frame, "destroying")
+                    else:
+                        self.assertFalse((operation / "dispatch.json").exists())
+                        gate.finish_teardown.assert_not_called()
+                        self.assertEqual(gate.emit.call_args.args[1], "recovery_required")
+
+    def test_drain_refusal_prevents_terraform_dispatch_after_passkey_approval(self):
         with tempfile.TemporaryDirectory() as scratch:
             operation = Path(scratch)
             gate = Gate.__new__(Gate)
@@ -1135,7 +1377,6 @@ class GateTests(unittest.TestCase):
             frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": "a" * 64,
                      "command": {"manifest": exact, "assertion": {}}}
             write(operation / "prepared.json", exact)
-            write(operation / "teardown-confirmation.json", digest(exact))
             with patch("fleet_gate.run"), self.assertRaises(subprocess.CalledProcessError):
                 gate.execute(frame, operation)
             gate.hook.assert_has_calls([
@@ -1168,6 +1409,59 @@ class GateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'protected or retained'):
                 host.drain(str(receipt))
             host.remote.assert_not_called()
+
+    def test_teardown_prepare_reports_http_drain_refusal_without_console_response_body(self):
+        from contextlib import redirect_stdout
+        import fleet_host
+
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            (base / "private").mkdir()
+            (base / "inbox").mkdir()
+            config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40,
+                      "host_id": "fixture", "host_helper": "fleet_host.py", "aws_guard": {"on": True}}
+            gate = Gate(config, base, verify_paths=False)
+            frame = {"operation_id": str(uuid.uuid4()), "revision_sha256": "b" * 64,
+                     "command": {"kind": "prepare", "action": "teardown"}}
+            host = Host.__new__(Host)
+            host.cache = base / "enrolled.json"
+            host.account, host.region, host.name = "123456789012", "us-east-2", "fixture"
+            host.instance = Mock()
+            host.api = Mock(side_effect=HTTPError("https://fixture.example", 409, "private fixture message", {}, None))
+            host.remote = Mock()
+            instance_id = "i-0123456789abcdef0"
+            write(host.cache, {"instance_id": instance_id, "host_key": "fixture"})
+
+            def prepare(_frame, operation):
+                receipt = operation / "receipt.json"
+                write(receipt, {"account_id": host.account, "region": host.region,
+                                "name": host.name, "instance_id": instance_id})
+                return gate.hook("drain-check", receipt)
+
+            def run_helper(*command, **_options):
+                output = io.StringIO()
+                with (patch("fleet_host.sys.argv", list(command)),
+                      patch("fleet_host.os.umask"),
+                      patch("fleet_host.protected", return_value="{}"),
+                      patch("fleet_host.Host", return_value=host), redirect_stdout(output)):
+                    try:
+                        fleet_host.main()
+                    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                        raise subprocess.CalledProcessError(1, command) from error
+                return output.getvalue()
+
+            gate.prepare = prepare
+            with patch("fleet_gate.run", side_effect=run_helper), patch("builtins.print", side_effect=print) as journal:
+                self.assertTrue(gate.step(frame))
+            self.assertEqual(gate.current["phase"], "recovery_required")
+            denial = read(gate.private / "aws-guard-denial.json")
+            self.assertEqual(denial["operation_id"], frame["operation_id"])
+            self.assertEqual(denial["code"], "teardown_drain")
+            self.assertIn("HTTP 409", denial["message"])
+            self.assertNotIn("private fixture message", denial["message"])
+            self.assertTrue(any("HTTP 409" in str(entry.args[0]) for entry in journal.call_args_list))
+            host.remote.assert_not_called()
+
 
     def test_hosted_profile_uses_the_same_digest_as_the_terraform_contract(self):
         host = Host.__new__(Host)
@@ -1268,7 +1562,6 @@ class GateTests(unittest.TestCase):
             write(operation / "prepared.json", exact)
             write(operation / "dispatch.json", digest(exact))
             write(operation / "teardown-fence.json", {"destroy_started": True, "fence_token": "token"})
-            write(operation / "teardown-confirmation.json", digest(exact))
             with patch("fleet_gate.run"), self.assertRaises(ValueError):
                 gate.execute(frame, operation)
 
@@ -1284,7 +1577,7 @@ class GateTests(unittest.TestCase):
             gate.hook.assert_called_once_with("teardown-fence-begin", fence)
             self.assertTrue(read(fence)["destroy_started"])
 
-    def test_pending_destroy_start_waits_for_approvals_before_replay(self):
+    def test_pending_destroy_start_requires_passkey_approval_before_replay(self):
         with tempfile.TemporaryDirectory() as scratch:
             operation_id = str(uuid.uuid4())
             operation = Path(scratch) / operation_id
@@ -1301,8 +1594,9 @@ class GateTests(unittest.TestCase):
             gate.emit = Mock()
             frame = {"operation_id": operation_id, "revision_sha256": manifest["revision_sha256"],
                      "command": {"manifest": exact, "assertion": {}}}
-            with patch("fleet_gate.run"):
-                self.assertFalse(gate.execute(frame, operation))
+            with patch("fleet_gate.run", side_effect=subprocess.CalledProcessError(1, [str(PILOT)])), \
+                    self.assertRaises(subprocess.CalledProcessError):
+                gate.execute(frame, operation)
             gate.hook.assert_not_called()
             self.assertTrue(read(operation / "teardown-fence.json")["destroy_started_pending"])
 
@@ -1333,7 +1627,6 @@ class GateTests(unittest.TestCase):
             write(operation / "prepared.json", exact)
             write(operation / "dispatch.json", digest(exact))
             write(operation / "teardown-fence.json", {"destroy_started_pending": True, "fence_token": "token"})
-            write(operation / "teardown-confirmation.json", digest(exact))
             with patch("fleet_gate.run") as run:
                 self.assertTrue(gate.execute(frame, operation))
             run.assert_any_call(PILOT, "verify-fleet-approval", "--trust", gate.config["passkeys"],
@@ -1426,7 +1719,6 @@ class GateTests(unittest.TestCase):
             write(operation / "prepared.json", exact)
             write(operation / "dispatch.json", digest(exact))
             write(operation / "teardown-fence.json", {"destroy_started": True, "fence_token": "token"})
-            write(operation / "teardown-confirmation.json", digest(exact))
             with patch("fleet_gate.run"):
                 self.assertTrue(gate.execute(frame, operation))
             self.assertEqual([call.args[1] for call in gate.runtime.call_args_list], ["destroy", "verify-empty"])
@@ -1501,6 +1793,11 @@ class GateTests(unittest.TestCase):
                         {"address": residual["address"], "id": "vpc-other"}]})
                 with self.assertRaisesRegex(ValueError, "original approved teardown"):
                     gate.assert_residual_teardown(json.loads(original), {**plan, "host_instance_id": "i-00000000000000000"})
+                late = {"address": "recovery.aws_nat_gateway.host", "id": "nat-0123456789abcdef0"}  # AWS showed it only after the approval.
+                gate.assert_residual_teardown(json.loads(original), {**plan, "delete_targets": [late, *plan["delete_targets"]]})
+                with self.assertRaisesRegex(ValueError, "original approved teardown"):
+                    gate.assert_residual_teardown(json.loads(original), {**plan, "delete_targets": [
+                        late | {"address": "recovery.aws_instance.host"}, *plan["delete_targets"]]})
                 self.assertEqual(receipt.read_bytes(), original_receipt)
                 self.assertEqual(read(operation / "original-teardown.json"), original)
                 gate.hook.assert_not_called()
@@ -1508,8 +1805,6 @@ class GateTests(unittest.TestCase):
                 execute_path = Path(scratch) / f"{operation_id}.execute.json"
                 write(execute_path, execute)
                 gate.current = {**frame, "phase": "prepared"}
-                self.assertFalse(gate.step(read_request(execute_path, gate.config)))
-                write(operation / "teardown-confirmation.json", digest(exact))
                 self.assertTrue(gate.step(read_request(execute_path, gate.config)))
                 verify.assert_called_with(PILOT, "verify-fleet-approval", "--trust", gate.config["passkeys"],
                                           data=encoded({"manifest": exact, "assertion": execute["command"]["assertion"]}), timeout=5)
@@ -1563,6 +1858,24 @@ class GateTests(unittest.TestCase):
                     "kind": "prepare", "action": "teardown", "recovery": True, "revision": 7}}))
                 self.assertEqual(gate.complete_approved_teardown.called, not ignored)
 
+    def test_a_first_request_runs_again_after_a_crash_before_any_progress(self):
+        for folder, saved, same, runs in ((False, None, False, True), (True, None, False, True), (True, None, True, False),
+                                          (True, "superseded.json", False, False), (True, "deployment.json", False, False)):
+            for action in ("apply", "teardown"):
+                with self.subTest(folder=folder, saved=saved, same=same, action=action), tempfile.TemporaryDirectory() as scratch:
+                    gate = Gate.__new__(Gate)
+                    gate.private, gate.config = Path(scratch), {}
+                    request, other = str(uuid.uuid4()), str(uuid.uuid4())
+                    if folder:
+                        (gate.private / request).mkdir()
+                    if saved:
+                        write(gate.private / request / saved, "{}")
+                    gate.current = {"operation_id": request if same else other, "phase": "recovery_required"}
+                    gate.emit, gate.prepare = Mock(), Mock()
+                    self.assertTrue(gate.step({"operation_id": request, "command": {
+                        "kind": "prepare", "action": action, "revision": 7, "revision_json": "{}"}}))
+                    self.assertEqual(gate.prepare.called, runs)
+
     def test_a_newer_operation_marks_the_earlier_one_as_superseded(self):
         with tempfile.TemporaryDirectory() as scratch:
             base, first, second = Path(scratch), str(uuid.uuid4()), str(uuid.uuid4())
@@ -1588,6 +1901,7 @@ class GateTests(unittest.TestCase):
             gate.environment, gate.state_version = Mock(return_value={}), Mock(return_value=(lineage, 3 if lineage else 0))
             gate.interrupted_launch = Mock(return_value=("launch", {}, "approval"))
             gate.recovery_receipt = Mock(return_value={"instance_id": "i-0123456789abcdef0", "interrupted_launch": {
+                "approval": "e" * 64,
                 "instance_id": "i-0123456789abcdef0", "orphan": orphan, "drain_required": False, "attachments": {}}})
             gate.terraform = Mock(return_value="{}")
             gate.runtime = Mock(return_value=encoded({
@@ -1623,7 +1937,6 @@ class GateTests(unittest.TestCase):
                     setattr(gate, name, Mock())
                 gate.environment, gate.state_version = Mock(return_value={}), Mock(return_value=("l", 3))
                 gate.interrupted_launch = Mock(return_value=None)
-                gate.approved_teardown = Mock(return_value={"action": "teardown"})
                 gate.ordinary_receipt = Mock(return_value={"instance_id": "i-0123456789abcdef0"})
                 gate.controller_instance_gone = Mock(return_value=True)
                 gate.managed_state = Mock(return_value=({}, tracked))
@@ -1634,6 +1947,8 @@ class GateTests(unittest.TestCase):
                 revision = encoded({"estimates": {}})
                 frame = {"operation_id": operation.name, "revision_sha256": digest(revision), "command": {
                     "kind": "prepare", "action": "teardown", "revision": 1, "revision_json": revision, "recovery": True}}
+                original = {"action": "teardown", "operation_id": operation.name, "revision_sha256": frame["revision_sha256"]}
+                gate.approved_teardown = Mock(return_value=original)
                 with patch("fleet_gate.deployment_for", return_value={"deployment": {}}):
                     self.assertIs(gate.prepare_plan(frame, operation), tracked)
                 applies = [call for call in gate.terraform.call_args_list if call.args[1] == "apply"]
@@ -1646,7 +1961,12 @@ class GateTests(unittest.TestCase):
                     self.assertIs(gate.prepare_plan(frame, operation), True)
                 gate.terraform.assert_not_called()
                 self.assertEqual(gate.finish_detached_address.call_args.args,
-                                 ({"PPR_TF_LOCK_OWNER": operation.name}, operation / "receipt.json", {"action": "teardown"}))
+                                 ({"PPR_TF_LOCK_OWNER": operation.name}, operation / "receipt.json", original))
+                original["revision_sha256"] = "0" * 64
+                gate.finish_detached_address.reset_mock()
+                with patch("fleet_gate.deployment_for", return_value={"deployment": {}}), self.assertRaisesRegex(ValueError, "original approval"):
+                    gate.prepare_plan(frame, operation)
+                gate.finish_detached_address.assert_not_called()
 
     def test_a_launch_above_the_reviewed_price_says_so(self):
         self.assertEqual(self.prepare_guarded("apply")["action"], "apply")
@@ -1705,6 +2025,41 @@ class GateTests(unittest.TestCase):
                 "instance_id": instance, "operation_id": operation.name, "manifest_sha256": digest(original),
             })
 
+    def test_first_inconclusive_inventory_after_destroy_keeps_retry_progress(self):
+        with tempfile.TemporaryDirectory() as scratch, patch("fleet_gate.time.time", return_value=100) as clock:
+            gate = Gate.__new__(Gate)
+            gate.private, gate.group, gate.config = Path(scratch), None, {}
+            gate.progress = gate.private / "progress.json"
+            operation = gate.private / str(uuid.uuid4())
+            operation.mkdir()
+            frame = {"operation_id": operation.name, "revision_sha256": "a" * 64}
+            gate.current = {**frame, "phase": "destroying", "sequence": 1}
+            receipt = operation / "receipt.json"
+            write(receipt, {"instance_id": "i-0123456789abcdef0"})
+            manifest = {**frame, "plan_sha256": "b" * 64, "receipt_sha256": digest(receipt.read_bytes()),
+                        "expires_at_ms": 9999999999999, "delete_targets": []}
+            write(operation / "original-teardown.json", encoded(manifest))
+            gate.runtime_with_fence_renew, gate.runtime, gate.hook = Mock(), Mock(), Mock()
+            still_visible = RemainingResources("left", ["arn:aws:iam::123456789012:instance-profile/fleet-runtime"])
+            gate.verify_teardown_inventory = Mock(side_effect=[still_visible, []])
+
+            self.assertTrue(gate.finish_teardown(frame, operation, manifest, {}, host_gone=True))
+            self.assertEqual(read(gate.progress), {**frame, "phase": "recovery_required", "sequence": 2,
+                                                  "reason": "verify_empty_inconclusive"})
+            retry = operation / "verify-empty-retry.json"
+            saved = read(retry)
+            self.assertEqual((saved["attempts"], saved["after"], saved["code"]), (1, 115, "remaining"))
+            gate.hook.assert_not_called()
+            clock.return_value = 114
+            self.assertFalse(gate.complete_approved_teardown(frame, operation, {}))
+            self.assertEqual(gate.verify_teardown_inventory.call_count, 1)
+            clock.return_value = 115
+            self.assertTrue(gate.complete_approved_teardown(frame, operation, {}))
+            self.assertEqual(read(gate.progress), {**frame, "phase": "empty", "sequence": 3})
+            self.assertFalse(retry.exists())
+            gate.runtime_with_fence_renew.assert_called_once()
+            gate.hook.assert_called_once_with("teardown-complete", operation / "teardown-handoff.json")
+
     def test_inconclusive_aws_verification_keeps_recovery_request_for_completion(self):
         with tempfile.TemporaryDirectory() as scratch:
             wire = (Path(__file__).resolve().parents[2] / "contracts/fleet-operation-requests.ndjson").read_text().splitlines()[1]
@@ -1713,7 +2068,8 @@ class GateTests(unittest.TestCase):
             gate.verify_teardown_inventory = Mock()
             gate.private = Path(scratch)
             gate.config = {key: frame[key] for key in ("account_id", "pilot_id")}
-            gate.current = {**frame, "phase": "recovery_required"}
+            gate.current = {**frame, "phase": "recovery_required", "sequence": 1}
+            gate.progress, gate.group = gate.private / "progress.json", None
             operation = gate.private / frame["operation_id"]
             operation.mkdir()
             receipt = operation / "receipt.json"
@@ -1726,12 +2082,13 @@ class GateTests(unittest.TestCase):
             gate.environment = Mock(return_value={})
             unavailable = subprocess.CalledProcessError(1, ["verify-empty"], stderr="AWS request timed out")
             gate.runtime = Mock(side_effect=[unavailable, unavailable, unavailable, "{}"])
-            gate.prepare, gate.emit, gate.hook = Mock(), Mock(), Mock()
+            gate.prepare, gate.emit, gate.hook = Mock(), Mock(wraps=gate.emit), Mock()
             with patch('fleet_gate.time.time', return_value=100) as clock, patch('builtins.print') as log:
                 gate.process_inbox(request)
                 self.assertTrue(request.exists())
                 gate.prepare.assert_not_called()
-                gate.emit.assert_not_called()
+                diagnostic = {key: frame[key] for key in ('operation_id', 'revision_sha256')}
+                gate.emit.assert_called_once_with(diagnostic, 'recovery_required', reason='verify_empty_inconclusive')
                 gate.process_inbox(request)
                 self.assertTrue(request.exists())
                 self.assertEqual(gate.runtime.call_count, 1)
@@ -1741,10 +2098,11 @@ class GateTests(unittest.TestCase):
                 gate.process_inbox(request)
                 self.assertTrue(request.exists())
                 self.assertEqual(gate.runtime.call_count, 3)
-                diagnostic = {key: frame[key] for key in ('operation_id', 'revision_sha256')}
                 gate.emit.assert_called_once_with(diagnostic, 'recovery_required', reason='verify_empty_inconclusive')
-                self.assertEqual([json.loads(event.args[0])['retry_seconds'] for event in log.call_args_list], [15, 30, 60])
-                self.assertTrue(all(json.loads(event.args[0])['failure'] == 'CalledProcessError' for event in log.call_args_list))
+                events = [json.loads(event.args[0]) for event in log.call_args_list]
+                retries = [event for event in events if 'retry_seconds' in event]
+                self.assertEqual([event['retry_seconds'] for event in retries], [15, 30, 60])
+                self.assertTrue(all(event['failure'] == 'CalledProcessError' for event in retries))
                 saved = read(operation / 'verify-empty-retry.json')
                 self.assertEqual((saved['code'], saved['checked'], saved['after']), ('unverified', 145, 205))
                 self.assertEqual(saved['detail'], 'The check that AWS deleted every resource in the plan did not finish.')
@@ -1761,7 +2119,8 @@ class GateTests(unittest.TestCase):
             gate = Gate.__new__(Gate)
             gate.private = Path(scratch)
             gate.config = {**{key: frame[key] for key in ("account_id", "pilot_id")}, "deployment": {"name": "fleet"}}
-            gate.current = {**frame, "phase": "recovery_required"}
+            gate.current = {**frame, "phase": "recovery_required", "sequence": 1}
+            gate.progress, gate.group = gate.private / "progress.json", None
             operation = gate.private / frame["operation_id"]
             operation.mkdir()
             receipt, retry = operation / "receipt.json", operation / "verify-empty-retry.json"
@@ -1779,7 +2138,7 @@ class GateTests(unittest.TestCase):
             tracked = subprocess.CalledProcessError(1, ["verify-empty"], stderr="Terraform still tracks resources in this deployment.")
             gate.environment, gate.verify_teardown_inventory = Mock(return_value={}), Mock()
             gate.runtime = Mock(side_effect=[left, left, left, tracked])
-            gate.prepare, gate.emit, gate.hook = Mock(), Mock(), Mock()
+            gate.prepare, gate.emit, gate.hook = Mock(), Mock(wraps=gate.emit), Mock()
             with patch("fleet_gate.time.time", return_value=100) as clock, patch("builtins.print"):
                 for moment in (100, 115, 145):
                     clock.return_value = moment

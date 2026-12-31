@@ -71,6 +71,9 @@ def check(check_id, action, detail, remediation):
     except CandidateError as error:
         return {"id": "candidate", "ok": False, "detail": str(error), "remediation": remediation,
                 "candidate_error": error.code}
+    except GuardDenied as error:
+        message = str(error) if check_id == "aws_guard:stack_status" else detail + " check failed"
+        return {"id": check_id, "ok": False, "detail": message, "remediation": remediation}
     except (OSError, HTTPException, KeyError, TypeError, ValueError, ElementTree.ParseError, subprocess.SubprocessError):
         return {"id": check_id, "ok": False, "detail": detail + " check failed", "remediation": remediation}
     finally:
@@ -640,6 +643,16 @@ def checks(config, host_config, candidate=None, *, deadline=None):
         ("approval_gate", approval_gate, "Local approval gate", "Check the approval gate service on the controller."),
         ("trust", lambda: trust(gate, make_host()), "Customer trust", "Verify the owner passkey and hosted data trust enrolled in this stack."),
     ]
+    last = None
+    denial = STATE / "private/aws-guard-denial.json"
+    if candidate is None and config.get("aws_guard") and denial.exists():
+        saved = read(denial)
+        if (gate.current and gate.current.get("phase") != "empty" and gate.current["operation_id"] == saved.get("operation_id")
+                and saved.get("until", float("inf")) > time.time()):
+            last = saved
+    if last and last["code"] == "stack_status":
+        pending.append(("aws_guard:stack_status", gate.verify_launch_stack, "AWS stack status",
+                        "Check the manager stack in CloudFormation before launching a server."))
     if kind and (not early or candidate is not None):
         pending.append(("quota:" + kind, lambda: vcpu_quota(make_host(), capabilities=candidate is None),
                         "EC2 regional vCPU quota", "Request the required EC2 quota or free capacity."))
@@ -712,15 +725,11 @@ def checks(config, host_config, candidate=None, *, deadline=None):
         else:
             readiness.extend(network.result())
     server_gone = False
-    denial = STATE / "private/aws-guard-denial.json"
-    if candidate is None and config.get("aws_guard") and denial.exists():
-        last = read(denial)
-        if (gate.current and gate.current.get("phase") != "empty" and gate.current["operation_id"] == last.get("operation_id")
-                and last.get("until", float("inf")) > time.time()):
-            detail = f"{last['action']}: {last['message']}" if last.get("action") else last["message"]
-            server_gone = last.get("removal") is True and left_without_server(detail)
-            readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": detail,
-                              "remediation": "Review the stack limits and the customer CloudWatch audit log."})
+    if last and last["code"] != "stack_status":
+        detail = f"{last['action']}: {last['message']}" if last.get("action") else last["message"]
+        server_gone = last.get("removal") is True and left_without_server(detail)
+        readiness.append({"id": "aws_guard:" + last["code"], "ok": False, "detail": detail,
+                          "remediation": "Review the stack limits and the customer CloudWatch audit log."})
     if (candidate is None and config.get("aws_transport") and gate.current
             and gate.current.get("phase") in {"quarantined", "recovery_required", "preparing",
                                               "prepared", "waiting_for_confirmation", "destroying"}):

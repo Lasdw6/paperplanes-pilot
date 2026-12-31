@@ -13,7 +13,6 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 import tarfile
 import tempfile
 import threading
@@ -21,7 +20,8 @@ import time
 import uuid
 
 from cleanup_inventory import (
-    INVENTORY_ERRORS, RemainingResources, assert_inventory_empty, backend_versions, inspect_backend, resource_ids, stack_resources,
+    INVENTORY_ERRORS, STACK_READY, RemainingResources, assert_inventory_empty, backend_versions, inspect_backend,
+    only_failed_stack_resource, resource_ids, stack_resources,
 )
 
 STATE = Path("/var/lib/paperplanes-fleet-ops")
@@ -47,7 +47,7 @@ def listed(items, limit=5):
 REMOVAL_ORDER = [(label, re.compile(pattern if ":" in pattern else rf"(?:arn:aws[\w-]*:ec2:\S*/)?({pattern}-\w+)")) for label, pattern in (
     ("server", "i"), ("load balancer", r"arn:\S+:loadbalancer/\w+/([^/\s]+)"), ("target group", r"arn:\S+:targetgroup/([^/\s]+)"),
     ("NAT gateway", "nat"), ("VPC endpoint", "vpce"), ("network interface", "eni"), ("VPC", "vpc"),
-    ("subnet", "subnet"), ("route table", "rtb"), ("security group", "sg"), ("internet gateway", "igw"),
+    ("subnet", "subnet"), ("route table association", "rtbassoc"), ("route table", "rtb"), ("security group", "sg"), ("internet gateway", "igw"),
     ("Elastic IP", "eipalloc"), ("volume", "vol"), ("instance profile", r"arn:\S+:instance-profile/(\S+)"),
     ("role", r"arn:\S+:role/(\S+)"), ("certificate", r"arn:\S+:certificate/(\S+)"), ("launch template", "lt"), ("key pair", "key"))]
 # https://docs.aws.amazon.com/vpc/latest/userguide/delete-vpc.html
@@ -79,6 +79,18 @@ def still_in_aws(items, owners=None, limit=870):
     while count > 1 and len(listed(rows, count)) > limit - len(step) - 16:
         count -= 1
     return f"Still in AWS: {listed(rows, count)}.{step}"
+
+
+def labelled(item):
+    return next((label + " " for label, pattern in REMOVAL_ORDER if pattern.match(item)), "") + item
+
+
+def aws_refusal(stderr):
+    """The code of an AWS CLI error, and its text unless that can name a role or account."""
+    match = re.search(r"\((\w+)\) when calling the \w+ operation(?: \([^)]*\))?: ([^\n]*)", stderr or "")
+    if not match:
+        return ""
+    return f" ({match[1]})" if "nauthorized" in match[1] or "Denied" in match[1] else f" ({match[1]}: {match[2].strip().rstrip('.')[:200]})"
 
 
 def teardown_finding(error, deleted):
@@ -778,6 +790,16 @@ class Gate:
         if action == "internet-close" and result.get("superseded") is True:
             return result
         if result.get("verified") is not True:
+            if action == "drain-check":
+                from aws_guard import GuardDenied
+
+                status = result.get("http_status")
+                if result.get("code") == "drain_console" and type(status) is int and 300 <= status < 600:
+                    raise GuardDenied("teardown_drain", f"The Console refused the server removal check (HTTP {status}). "
+                                      "Try again. If it keeps happening, contact support.")
+                if result.get("code") == "drain_blocked":
+                    raise GuardDenied("teardown_drain", "The server still has sandboxes or retained files. "
+                                      "Remove them before preparing the server removal again.")
             if result.get("code") == HostOperationsSetupError.code:
                 raise HostOperationsSetupError("guided host operations setup failed")
             if result.get("code") == SandboxInternetCheckError.code:
@@ -849,7 +871,12 @@ class Gate:
             return
         fields = ("operation_id", "revision_sha256", "aws_account_id", "region", "stack_arn", "installation",
                   "host_id", "module_commit", "deployment_sha256", "state_lineage")
-        allowed = {(target["address"], target["id"]) for target in original["delete_targets"]}
+        from interrupted_launch import NETWORK
+
+        # The owner signs this list too. It can add what the launch created, if AWS showed it only later.
+        allowed = {(target["address"], target["id"]) for target in original["delete_targets"]} | {
+            (target["address"], target["id"]) for target in candidate["delete_targets"]
+            if target["address"].startswith("recovery.") and target["address"].split(".")[1] in NETWORK}
         if (any(original[key] != candidate[key] for key in fields)
                 or ("host_instance_id" in original and ("host_instance_id" not in candidate or
                                                         original["host_instance_id"] != candidate["host_instance_id"]))
@@ -1015,14 +1042,14 @@ class Gate:
 
             clear_lock(self, env)
 
-    def verify_nothing_left(self, bound=None):
+    def verify_nothing_left(self, bound=None, *, for_removal=False):
         from aws_guard import GuardDenied
 
         selected = self.config
         try:
             # Look for the earlier server under its own hostname and zone.
             self.config = bound or selected
-            self.verify_teardown_inventory(self.environment("teardown"), {"instance_id": None})
+            self.verify_teardown_inventory(self.environment("teardown"), {"instance_id": None}, for_removal=for_removal)
         except INVENTORY_ERRORS as error:
             left = getattr(error, "remaining", None)
             message = "The check for anything left behind did not finish. Retry."
@@ -1041,8 +1068,28 @@ class Gate:
     def report_empty(self):
         from aws_guard import GuardDenied
 
-        self.verify_nothing_left()
+        self.verify_nothing_left(for_removal=True)
         raise GuardDenied("recovery_identity", "AWS inventory is empty. Prepare a new launch.")
+
+    def verify_launch_stack(self):
+        from aws_guard import GuardDenied, remaining_request_time
+
+        stack_arn = self.config["stack_arn"]
+        try:
+            env = self.environment("teardown")
+            result = self.aws(env, "cloudformation", "describe-stacks",
+                              "--stack-name", stack_arn, "--output", "json", check=True, timeout=remaining_request_time(45))
+            answer = json.loads(result.stdout)
+            stack, = answer["Stacks"]
+            if stack["StackId"] != stack_arn or answer.get("NextToken"):
+                raise ValueError("AWS returned a different stack")
+            status = stack["StackStatus"]
+        except INVENTORY_ERRORS as error:
+            raise GuardDenied("stack_status", "The manager could not verify the AWS stack. Check its status in AWS before launching a server.") from error
+        if status in {"DELETE_IN_PROGRESS", "DELETE_FAILED"}:
+            raise GuardDenied("stack_status", "AWS is deleting this stack or its deletion failed. Remove any remaining server here, then finish deleting the stack in AWS.")
+        if status not in STACK_READY:
+            raise GuardDenied("stack_status", "The AWS stack is not ready. Check its status in AWS before launching a server.")
 
     def verify_relaunch(self, env, *, version, planning=False, bound=None):
         """Refuse a launch over an earlier one. Planning leaves the full AWS check to dispatch unless a launch
@@ -1051,6 +1098,8 @@ class Gate:
             return
         from aws_guard import GuardDenied
 
+        if self.config.get("stack_arn"):
+            self.verify_launch_stack()
         ledger, unfinished = self.launch_ledger(env), self.latest_unfinished_apply()
         if ledger["active"] or version != (None, 0) and self.managed_state(env)[1]:
             raise GuardDenied("recovery_identity", "The approved server may be running and incurring AWS charges. "
@@ -1064,7 +1113,7 @@ class Gate:
         return state, any(row["mode"] == "managed" and row["instances"] for row in state["resources"])
 
     def recovery_receipt(self, env, tfvars, version, source, original):
-        from interrupted_launch import attachments, discover, enrollment_may_have_started
+        from interrupted_launch import attachments, discover, enrollment_may_have_started, launch_limits
         from aws_guard import GuardDenied
 
         launch, manifest, approval = source
@@ -1110,6 +1159,8 @@ class Gate:
                         "reservation": active, "instance_id": identifier, "orphan": bool(identifier and not tracked),
                         "attachments": attachments(live), "drain_required": bool(identifier and (
                             drain or enrollment_may_have_started(launch, identifier)))}
+        recovery = {**recovery, "limits": launch_limits(manifest)}
+        recovery["network"] = self.recovered_network(env, recovery, receipt["ids"])
         return {**receipt, "instance_id": recovery["instance_id"], "interrupted_launch": recovery}
 
     def check_interrupted_instance(self, recovery, active, live, *, released=False):
@@ -1140,6 +1191,119 @@ class Gate:
                 return
             time.sleep(5)
         raise GuardDenied("recovery_identity", f"AWS has not confirmed termination of {identifier}.")
+
+    def network_record(self, recovery=None):
+        """Every unsaved item that a removal of this launch found, kept until AWS is empty."""
+        path = getattr(self, "private", STATE / "private") / "recovered-network.json"
+        record = read(path) if path.exists() else {}
+        if recovery and record.get("approval") != recovery["approval"]:
+            record = {"approval": recovery["approval"], "ids": {}, "network": []}
+        return path, record
+
+    def recovered_network(self, env, recovery, ids):
+        from interrupted_launch import unsaved_network
+
+        path, record = self.network_record(recovery)
+        found = []
+        try:
+            found = unsaved_network(self, env, ids, recovery.get("limits", {"planned": {}, "from": 0, "to": 0}), record)
+            return found
+        finally:
+            # Saved before anything is deleted: nothing else still names an address or gateway once it is detached.
+            write(path, record | {"ids": record["ids"] or ids, "network": record["network"] + [item for item in found if item not in record["network"]]})
+
+    def check_unsaved_network(self, env, receipt, manifest):
+        """Nothing is deleted while AWS shows more of this launch than the approved list."""
+        from aws_guard import GuardDenied
+        from interrupted_launch import network_targets
+
+        document = read(receipt)
+        now = {"network": self.recovered_network(env, document["interrupted_launch"], document["ids"])}
+        if late := [target["id"] for target in network_targets(now) if target not in manifest["delete_targets"]]:
+            raise GuardDenied("recovery_identity", f"AWS now also shows {listed(late)} from this launch. "
+                              "Approve the new list, which includes it.")
+
+    def note_refusal(self, env, manifest, recovery, message, hold=3600):
+        """Remember what AWS did not delete, and what the network looked like."""
+        from interrupted_launch import network_facts
+
+        path, record = self.network_record(recovery)
+        try:
+            facts = network_facts(self, env, manifest["delete_targets"])
+        except INVENTORY_ERRORS:
+            facts, hold = None, min(hold, 600)
+        write(path, record | {"refused": {"targets": manifest["delete_targets"], "facts": facts, "message": message, "until": time.time() + hold}})
+
+    def check_refusal(self, env, recovery, targets):
+        """Don't ask the owner to approve again what AWS just refused, while nothing in the network changed."""
+        from aws_guard import GuardDenied
+        from interrupted_launch import network_facts
+
+        refused = self.network_record(recovery)[1].get("refused")
+        # The hold ends by itself: a cause outside this network does not show here.
+        if not refused or time.time() >= refused["until"] or any(target not in refused["targets"] for target in targets):
+            return
+        if refused["facts"] is None:
+            raise GuardDenied("recovery_identity", refused["message"] + " Try again in a few minutes.")
+        if network_facts(self, env, refused["targets"]) == refused["facts"]:
+            raise GuardDenied("recovery_identity", refused["message"] + " Nothing in this network has changed since. "
+                              "Resolve this in AWS, or try again later.")
+
+    def release_security_groups(self, env, manifest, saved):
+        """Two groups that refer to each other can't be deleted. Drop such rules between approved groups that Terraform never saved."""
+        groups = {target["id"] for target in manifest["delete_targets"] if target["id"].startswith("sg-")}
+        if len(groups) < 2:
+            return
+        reply = self.aws(env, "ec2", "describe-security-group-rules", "--filters", "Name=group-id,Values=" + ",".join(sorted(groups)),
+                         "--output", "json", timeout=30, check=True)
+        for rule in json.loads(reply.stdout)["SecurityGroupRules"]:
+            if (rule["SecurityGroupRuleId"] not in saved
+                    and rule.get("ReferencedGroupInfo", {}).get("GroupId") in groups - {rule["GroupId"]}):
+                self.aws(env, "ec2", "revoke-security-group-" + ("egress" if rule["IsEgress"] else "ingress"), "--group-id", rule["GroupId"],
+                         "--security-group-rule-ids", rule["SecurityGroupRuleId"], timeout=30)
+
+    def send_delete(self, env, *args):
+        """Why AWS did not accept a deletion, or None."""
+        try:
+            reply = self.aws(env, "ec2", *args, timeout=30)
+        except subprocess.TimeoutExpired:
+            return " (no answer in 30 seconds)"
+        return None if reply.returncode == 0 else aws_refusal(reply.stderr)
+
+    def delete_unsaved_network(self, env, recovery):
+        """Delete the approved resources that Terraform never saved, checking the tags and network again each time."""
+        from aws_guard import GuardDenied
+        from interrupted_launch import NETWORK, address_user, associations, owned_item
+
+        for item in recovery.get("network", []):
+            identifier, started, accepted = item["id"], time.monotonic(), False
+            command, flag = NETWORK[item["kind"]]
+            left = still_in_aws([identifier]).removesuffix(" Delete it.")
+            while row := owned_item(self, env, item):
+                deleting = accepted or row.get("State") == "deleting"
+                if not deleting:
+                    if item["kind"] == "aws_route_table" and (late := associations(row)):
+                        raise GuardDenied("recovery_identity", left + f" It now also has {listed(sorted(late))}. Nothing more was deleted. "
+                                          "Review the new list.")
+                    if item["kind"] == "aws_internet_gateway" and row["Attachments"]:
+                        self.send_delete(env, "detach-internet-gateway", flag, identifier, "--vpc-id", item["vpc"])
+                    if user := address_user(row):
+                        # AWS can release an address that a customer's server uses by now.
+                        refusal, reason = "", f" {user} uses it, so it was not released."
+                    else:
+                        refusal = self.send_delete(env, command, flag, identifier)
+                        deleting = accepted = refusal is None
+                        reason = f" AWS refused to delete it{refusal}."
+                # AWS can refuse while it still creates a NAT gateway. A deletion that it accepted takes a minute or two.
+                waited = time.monotonic() - started
+                if waited > (240 if deleting else 60):
+                    raise GuardDenied("aws_unavailable" if not deleting and "no answer" in refusal else "recovery_identity",
+                                      left + (" AWS has not finished deleting it." if deleting else reason))
+                if waited > 60:
+                    write(self.private / "aws-guard-denial.json", {"code": "remaining", "operation_id": self.current["operation_id"],
+                                                                   "message": left + " AWS is still deleting it."})
+                time.sleep(5)
+            self.forget_blockers()
 
     def prepare_plan(self, frame, operation):
         from early_stack import ACTIVE as BOUND, scoped
@@ -1206,6 +1370,8 @@ class Gate:
             self.clear_terraform_lock(env)
             self.init_backend(env, backend, tfvars, reuse=action == "apply")
             original = self.approved_teardown(operation) if action == "teardown" and recovery else None
+            if original and (original["operation_id"], original["revision_sha256"]) != (operation.name, frame["revision_sha256"]):
+                raise ValueError("teardown recovery did not match the original approval")
             if original and self.config.get("aws_transport") and self.finish_detached_address(
                     {**self.environment("teardown"), "PPR_TF_LOCK_OWNER": operation.name}, receipt, original):
                 # The approved removal was cut off with only its address left, or with nothing.
@@ -1259,9 +1425,10 @@ class Gate:
                     self.release_teardown_fence(operation)
                 return bool(self.complete_approved_teardown(frame, operation))
             if action == "teardown" and launch_recovery:
-                from interrupted_launch import reviewed_targets
+                from interrupted_launch import network_targets, reviewed_targets
 
-                targets += reviewed_targets(launch_recovery)
+                targets = network_targets(launch_recovery) + targets + reviewed_targets(launch_recovery)
+                self.check_refusal(env, launch_recovery, targets)
             if action == "teardown" and not targets and recovery and original and not launch_recovery:
                 if fence_acquired:
                     self.release_teardown_fence(operation)
@@ -1309,26 +1476,21 @@ class Gate:
                     raise error from release_error
             raise
 
-    def teardown_approval(self, operation):
-        local = operation / "teardown-confirmation.json"
-        parameter = self.config.get("teardown_parameter")
-        if not parameter:
-            return read(local) if local.exists() else None
-        try:
-            env = self.environment("plan")
-            result = self.aws(env, "ssm", "get-parameter", "--name", parameter, "--output", "json", timeout=30, check=True).stdout
-            return json.loads(result)["Parameter"]["Value"]
-        except subprocess.SubprocessError:
-            return None
+    @staticmethod
+    def plan_receipt(operation, manifest):
+        receipt = operation / "receipt.json"
+        return receipt if digest(receipt.read_bytes()) == manifest["receipt_sha256"] else operation / "plan-receipt.json"
 
     def finish_teardown(self, frame, operation, manifest, env, host_gone):
         saved = operation / "plan.tfplan"
         receipt = operation / "receipt.json"
-        plan_receipt = receipt if digest(receipt.read_bytes()) == manifest["receipt_sha256"] else operation / "plan-receipt.json"
-        recovery = read(plan_receipt).get("interrupted_launch")
+        plan_receipt = self.plan_receipt(operation, manifest)
+        recovery, ids = (read(plan_receipt).get(key) for key in ("interrupted_launch", "ids"))
+        approved = {**env, "PPR_AWS_APPROVED_DELETES": [target["id"] for target in manifest["delete_targets"]]
+                    + (ids or {}).get("aws_key_pair", [])} if self.config.get("aws_transport") else env
         run_destroy = True
         if recovery:
-            from interrupted_launch import discover, enrollment_may_have_started, reviewed_targets
+            from interrupted_launch import discover, enrollment_may_have_started, network_targets, reviewed_targets
             from aws_guard import GuardDenied
 
             exact = read(operation / "prepared.json")
@@ -1340,22 +1502,42 @@ class Gate:
             if not recovery["drain_required"] and enrollment_may_have_started(
                     self.private / recovery["operation_id"], recovery["instance_id"]):
                 raise GuardDenied("recovery_identity", "The host enrollment changed after the removal review.")
-            supplemental = reviewed_targets(recovery)
+            supplemental = network_targets(recovery) + reviewed_targets(recovery)
             if any(target not in manifest["delete_targets"] for target in supplemental):
                 raise ValueError("the recovery resources were not reviewed")
             original = read(operation / "original-teardown.json")
+            if manifest["expires_at_ms"] <= time.time() * 1000:
+                raise ValueError("approval expired before interrupted teardown")
             write(operation / "interrupted-teardown-dispatched.json", digest(original))
-            self.terminate_interrupted_instance(env, recovery, live)
+            try:
+                self.terminate_interrupted_instance(approved, recovery, live)
+                self.release_security_groups(approved, manifest, {name for names in (ids or {}).values() for name in names})
+                self.delete_unsaved_network(approved, recovery)
+            except (GuardDenied, subprocess.SubprocessError) as error:
+                if not isinstance(error, GuardDenied):
+                    error = GuardDenied("aws_unavailable", "AWS did not answer or refused a request, so the removal is not complete.")
+                # AWS may answer again soon, but the owner must not sign the same list in a loop.
+                self.note_refusal(env, manifest, recovery, str(error), 600 if error.code == "aws_unavailable" else 3600)
+                raise error
             run_destroy = any(target not in supplemental for target in manifest["delete_targets"])
         if run_destroy:
+            if manifest["expires_at_ms"] <= time.time() * 1000:
+                raise ValueError("approval expired before destroy")
             try:
                 self.runtime_with_fence_renew(
                     operation,
-                    env, "destroy", saved, "--sha256", manifest["plan_sha256"],
+                    approved, "destroy", saved, "--sha256", manifest["plan_sha256"],
                     "--receipt", plan_receipt, "--receipt-sha256", manifest["receipt_sha256"], host_gone=host_gone,
                 )
+            except subprocess.TimeoutExpired:
+                if recovery:
+                    self.note_refusal(env, manifest, recovery, "AWS did not finish the removal in time.", 600)
+                raise
             except subprocess.CalledProcessError:
-                if not self.finish_detached_address(env, plan_receipt, manifest):
+                if not self.finish_detached_address(approved, plan_receipt, manifest):
+                    denial = self.private / "aws-guard-denial.json"
+                    if recovery and denial.exists() and read(denial)["code"] == "remaining":
+                        self.note_refusal(env, manifest, recovery, read(denial)["message"])
                     if self.config.get("aws_transport"):
                         # An out-of-state dependency can prevent Terraform from
                         # ever reaching its own empty-inventory check.
@@ -1364,13 +1546,20 @@ class Gate:
                         except RemainingResources as finding:
                             self.defer_completion(frame, operation, "verify-empty", finding, "verify_empty_inconclusive",
                                                   teardown_finding(finding, False), self.newest_waiting_check(frame, operation))
+                            self.forget_blockers()
                         except INVENTORY_ERRORS:
                             pass  # Preserve the original destroy failure.
                     raise
-        if not self.complete_approved_teardown(frame, operation, env):
-            # The destroy plan already ran. Only the completion path may retry.
+        if not self.complete_approved_teardown(frame, operation, env) and (self.current or {}).get("phase") != "recovery_required":
+            # Completion may already have reported why it is retrying.
             self.emit(frame, "recovery_required")
         return True
+
+    def forget_blockers(self):
+        """Drop the first report of what blocked a removal, once it is gone or the full check names it."""
+        denial = self.private / "aws-guard-denial.json"
+        if denial.exists() and read(denial)["code"] == "remaining":
+            denial.unlink()
 
     def sync_teardown_fence(self, operation):
         fence_state = operation / "teardown-fence.json"
@@ -1382,21 +1571,13 @@ class Gate:
         if state.get("destroy_started_pending") is True:
             self.hook("teardown-fence-begin", fence_state)
 
-    def verify_execute_approvals(self, frame, operation, exact, manifest, command):
+    def verify_execute_approvals(self, frame, exact, manifest, command):
+        expires_at = manifest["expires_at_ms"]
         if (command["manifest"] != exact or manifest["revision_sha256"] != frame["revision_sha256"]
-                or manifest["expires_at_ms"] <= time.time() * 1000):
+                or type(expires_at) is not int or expires_at <= time.time() * 1000):
             raise ValueError("approval did not match prepared bytes or expired")
         run(PILOT, "verify-fleet-approval", "--trust", self.config["passkeys"],
             data=encoded({"manifest": exact, "assertion": command["assertion"]}), timeout=5)
-        if manifest["action"] == "teardown":
-            independently_approved = self.teardown_approval(operation)
-            if (not independently_approved or independently_approved == "unapproved"
-                    or (self.config.get("teardown_parameter") and independently_approved != digest(exact))):
-                if self.current["phase"] != "waiting_for_confirmation":
-                    self.emit(frame, "waiting_for_confirmation")
-                return False
-            if independently_approved != digest(exact):
-                raise ValueError("local destructive approval does not match this manifest")
         return True
 
     def teardown_destroy_can_resume(self, operation, frame, exact, manifest, host_gone):
@@ -1438,7 +1619,7 @@ class Gate:
         dispatch = operation / "internet-dispatch.json"
         if internet and dispatch.exists() and self.current and self.current["phase"] != "prepared":
             return True
-        if not self.verify_execute_approvals(frame, operation, exact, manifest, command):
+        if not self.verify_execute_approvals(frame, exact, manifest, command):
             return False
         if internet:
             write(dispatch, digest(exact))
@@ -1483,6 +1664,8 @@ class Gate:
                 state_version = self.state_version(env)
             if state_version != (manifest["state_lineage"], manifest["state_serial"]):
                 raise ValueError("state changed after the saved plan was prepared")
+            if launch_recovery:
+                self.check_unsaved_network(env, self.plan_receipt(operation, manifest), manifest)
             if action == "apply":
                 self.verify_relaunch(env, version=state_version)
             if action == "apply" and self.config.get("bundled_module"):
@@ -1495,9 +1678,24 @@ class Gate:
                 if self.config.get("aws_transport"):
                     env = {**env, "PPR_AWS_LAUNCH_APPROVAL": {"plan_sha256": manifest["plan_sha256"],
                            "host_count": count, "expires_at_ms": manifest["expires_at_ms"]}}
-                (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
             if manifest["expires_at_ms"] <= time.time() * 1000:
                 raise ValueError("approval expired during verification")
+            if action == "apply" and guarded:
+                deployment = self.config["deployment"]
+                if (deployment.get("endpoint", {}).get("mode") == "public" and not deployment.get("existing_network")
+                        and "iam:CreateServiceLinkedRole" in guarded["apply"]):
+                    from aws_transport import ElbApprovalExpired
+
+                    # Keep the prepared snapshot active for Pilot's independent heartbeat.
+                    # A restart can replay this step while there is no Terraform dispatch fence.
+                    try:
+                        self.aws_transport(env).ensure_elb_service_role(manifest["expires_at_ms"])
+                    except ElbApprovalExpired:
+                        write(cancelled, digest(exact))
+                        self.emit(frame, "recovery_required")
+                        return True
+            if action == "apply" and self.config.get("aws_guard"):
+                (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
             if action == "teardown" and not original:
                 write(operation / "original-teardown.json", exact)
             if early:
@@ -1593,6 +1791,8 @@ class Gate:
             if any(tags.get(key) != value for key, value in expected.items()):
                 return "address_tags"
             if not address.get("AssociationId"):
+                if manifest["expires_at_ms"] <= time.time() * 1000:
+                    return "approval_expired"
                 with self.guarded_env(env) as scoped:
                     run(*self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", manifest["region"],
                                              "ec2", "release-address", "--allocation-id", allocation), env=scoped, timeout=30)
@@ -1659,12 +1859,13 @@ class Gate:
             {"checked": now, "code": code, "detail": detail, "check": check} if finding else {}))
         print(encoded({"operation_id": operation.name, "command": command, "failure": type(error).__name__,
                        "attempt": attempts, "retry_seconds": delay} | ({"detail": detail} if finding else {})), flush=True)
-        if attempts >= 3 and (getattr(self, "current", None) or {}).get("reason") != reason:
+        if ((reason == "verify_empty_inconclusive" or attempts >= 3)
+                and (getattr(self, "current", None) or {}).get("reason") != reason):
             # Report the obstacle without completing the pending reconcile request.
             self.emit({key: frame[key] for key in ("operation_id", "revision_sha256")}, "recovery_required", reason=reason)
         return False
 
-    def verify_teardown_inventory(self, env, receipt):
+    def verify_teardown_inventory(self, env, receipt, *, for_removal=True):
         deployment = self.config["deployment"]
         stack_arn = self.config["stack_arn"]
         account, region, name = (deployment[key] for key in ("account_id", "region", "name"))
@@ -1673,45 +1874,80 @@ class Gate:
             def call(*args):
                 command = self.scoped_command("aws", "--profile", env["AWS_PROFILE"], "--region", region,
                                               "--output", "json", *args)
-                response = json.loads(run(*command, env=scoped, timeout=45, stderr=subprocess.PIPE))
+                deadline = time.monotonic() + 45
+                for attempt in range(2):
+                    try:
+                        output = run(*command, env=scoped, timeout=min(20, max(0, deadline - time.monotonic())),
+                                     stderr=subprocess.PIPE)
+                        break
+                    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as error:
+                        if attempt or error.stdout or (args[:2] == ("s3api", "get-object") and Path(args[-1]).exists()):
+                            raise
+                        if isinstance(error, subprocess.TimeoutExpired):
+                            if error.stderr:
+                                raise
+                        elif not re.fullmatch(
+                            r'(?:aws: \[ERROR\]: )?(?:Could not connect to the endpoint URL|(?:Connect|Read) timeout on endpoint URL)'
+                            r': "http://127\.0\.0\.1:[0-9]+(?:/[^"\r\n]*)?"', (error.stderr or "").strip(),
+                        ):
+                            raise
+                response = json.loads(output)
                 if not isinstance(response, dict):
                     raise ValueError("AWS returned an invalid inventory response.")
                 return response
 
             answer = call("cloudformation", "describe-stacks", "--stack-name", stack_arn)
             stack, = answer["Stacks"]
-            tracked = resource_ids(stack_resources(call, stack_arn))
-            parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack["Parameters"]}
-            outputs = {row["OutputKey"]: row["OutputValue"] for row in stack["Outputs"]}
+            resources = stack_resources(call, stack_arn)
+            tracked = resource_ids(resources)
+            status = stack["StackStatus"]
+            # An early stack delete can fail on the policy still used by the runtime.
+            # The customer must still be able to finish their approved server removal.
+            boundary_delete_failed = for_removal and status == "DELETE_FAILED" and only_failed_stack_resource(
+                resources, "RuntimeBoundary", "AWS::IAM::ManagedPolicy",
+                deployment.get("runtime_permissions_boundary_arn"), STACK_READY)
+            parameters = {row["ParameterKey"]: row["ParameterValue"] for row in stack.get("Parameters", [])}
+            outputs = {row["OutputKey"]: row["OutputValue"] for row in stack.get("Outputs", [])}
+            # DescribeStacks can omit outputs after deletion fails. Check the
+            # installed attempt, bucket and endpoint against the same stack's
+            # parameters and live resource records before reading its inventory.
+            without_outputs = boundary_delete_failed and not outputs
             hostname, cidr = parameters.get("RuntimeHostname"), parameters.get("RuntimeVpcCidr")
             mode = parameters.get("RuntimeEndpointMode")
             expected_mode = ("private" if endpoint["mode"] == "private" else
                              "managed" if endpoint.get("managed_public_zone") else "byo")
             early = self.config.get("early_stack")
             if early:
-                managed_zone = outputs.get("ManagedRuntimeZoneId")
-                if (outputs.get("RuntimeSelectionMode") != "plan" or managed_zone != early["managed_zone_id"]
-                        or tracked.get("ManagedRuntimeZone") != ["AWS::Route53::HostedZone", managed_zone]
+                if (tracked.get("ManagedRuntimeZone") != ["AWS::Route53::HostedZone", early["managed_zone_id"]]
+                        or not without_outputs and (outputs.get("RuntimeSelectionMode") != "plan"
+                                                    or outputs.get("ManagedRuntimeZoneId") != early["managed_zone_id"])
                         or hostname != early["hostname"] or mode is not None):
                     raise ValueError("CloudFormation could not verify plan-selected runtime settings.")
                 mode = expected_mode
-            if (stack["StackId"] != stack_arn or answer.get("NextToken") or stack["StackStatus"] not in {
-                    "CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE"}
-                    or outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2"
-                    or outputs.get("Installation") != name or not hostname or (not early and hostname != endpoint["hostname"])
-                    or outputs.get("RuntimeHostname") != hostname
-                    or not cidr or cidr != deployment["vpc_cidr"] or outputs.get("RuntimeVpcCidr") != cidr
-                    or mode != expected_mode
-                    or tracked.get("Controller") != ["AWS::EC2::Instance", outputs.get("ControllerInstanceId")]
+            controller = tracked.get("Controller", (None, None))
+            if (stack["StackId"] != stack_arn or answer.get("NextToken") or not (status in STACK_READY or boundary_delete_failed)
+                    or not hostname or (not early and hostname != endpoint["hostname"])
+                    or not cidr or cidr != deployment["vpc_cidr"] or mode != expected_mode
+                    or controller[0] != "AWS::EC2::Instance" or not controller[1]
                     or tracked.get("StateBucket") != ["AWS::S3::Bucket", state["bucket"]]
-                    or outputs.get("StateBucket") != state["bucket"]
                     or not tracked.get("ManagementVpc") or not tracked.get("ManagementSubnet")):
+                raise ValueError("CloudFormation could not verify the inventory scope for this deployment.")
+            if without_outputs:
+                if parameters.get("SetupAttemptId") != self.config["pilot_id"]:
+                    raise ValueError("CloudFormation could not verify the installed setup attempt.")
+            elif (outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2"
+                    or outputs.get("Installation") != name or outputs.get("RuntimeHostname") != hostname
+                    or outputs.get("RuntimeVpcCidr") != cidr or outputs.get("ControllerInstanceId") != controller[1]
+                    or outputs.get("StateBucket") != state["bucket"]):
                 raise ValueError("CloudFormation could not verify the inventory scope for this deployment.")
             if early:
                 zone = endpoint.get("public_zone_id")
                 hostname = endpoint["hostname"]
             else:
-                zone = outputs.get("ManagedRuntimeZoneId") if mode == "managed" else parameters.get("PublicZoneId")
+                if mode == "managed":
+                    zone = endpoint.get("public_zone_id") if without_outputs else outputs.get("ManagedRuntimeZoneId")
+                else:
+                    zone = parameters.get("PublicZoneId")
             if mode != "private" and (not zone or zone != endpoint["public_zone_id"] or (
                     mode == "managed" and tracked.get("ManagedRuntimeZone") != ["AWS::Route53::HostedZone", zone])):
                 raise ValueError("CloudFormation could not verify the runtime hosted zone.")
@@ -1724,6 +1960,11 @@ class Gate:
                 recorded.add(("aws_instance", instance_id))
             if recovery:
                 recorded.update((kind, identifier) for kind, ids in recovery["attachments"].items() for identifier in ids)
+            # Only their ID still finds these if they lost their tags. Everything else is found through the network.
+            record = self.network_record()[1]
+            recorded.update(("aws_eip", identifier) for identifier in record.get("addresses", []))
+            recorded.update((item["kind"], item["id"]) for item in record.get("network", [])
+                            if item["kind"] in {"aws_eip", "aws_internet_gateway"})
             prefix = state["key"].rsplit("/", 1)[0] + "/"
             incomplete = None
             try:
@@ -1876,6 +2117,8 @@ class Gate:
         (operation / "teardown-complete-retry.json").unlink(missing_ok=True)
         if self.config.get("aws_transport") and (launch := self.latest_unfinished_apply()):
             write(launch[0] / "interrupted-launch-removed.json", operation.name)
+        if self.config.get("aws_transport"):
+            self.network_record()[0].unlink(missing_ok=True)
         self.emit(frame, "empty", inventory_verified=True)
         if self.config.get("sandbox_internet_toggle") is True:
             self.stop_internet_recovery()
@@ -2045,7 +2288,9 @@ class Gate:
                            "failure": "saved_apply_unavailable"}), flush=True)
             return True
         if kind == "prepare":
-            if not recovery_prepare and operation.exists():
+            if (not recovery_prepare and operation.exists()
+                    and (prior and prior["operation_id"] == frame["operation_id"] or any(operation.iterdir()))):
+                # Console repeats this request until it sees progress. An empty folder is left by a crash before that.
                 return True
             if not recovery_prepare and self.busy_for_prepare(prior, frame):
                 self.report_busy(prior)
@@ -2070,9 +2315,6 @@ class Gate:
                     self.emit(frame, "preparing")
                 return self.prepare(frame, operation) is not False
             elif kind == "execute" and prior["phase"] in {"prepared", "waiting_for_confirmation", "recovery_required"}:
-                if prior["phase"] == "waiting_for_confirmation" and not self.config.get("teardown_parameter"):
-                    if not (operation / "teardown-confirmation.json").exists():
-                        return False
                 return self.execute(frame, operation)
             elif kind == "reconcile" and (durable_result or prior["phase"] in ACTIVE | {"prepared", "quarantined", "recovery_required"}):
                 check = str(uuid.UUID(command["check_id"]))
@@ -2115,7 +2357,14 @@ class Gate:
                             or previous.get("operation_id") != frame["operation_id"] or not previous.get("action")):
                         write(denial, {"code": error.code, "message": str(error),
                                        "operation_id": frame["operation_id"], "removal": command.get("action") == "teardown"})
-            detail = str(error) if getattr(error, "code", None) in {"recovery_identity", "terraform_lock"} else None
+                elif kind == "prepare" and command["action"] == "teardown":
+                    denial = self.private / "aws-guard-denial.json"
+                    previous = read(denial) if denial.exists() else {}
+                    if previous.get("operation_id") != frame["operation_id"]:
+                        write(denial, {"code": "teardown_prepare", "operation_id": frame["operation_id"], "removal": True,
+                                       "message": "The manager could not prepare the AWS removal plan. "
+                                                  "Check the manager service log, then try again."})
+            detail = str(error) if getattr(error, "code", None) in {"recovery_identity", "terraform_lock", "teardown_drain"} else None
             print(encoded({"operation_id": frame["operation_id"], "command": kind,
                            "failure": type(error).__name__, "tool": tool} | ({"detail": detail} if detail else {})), flush=True)
             if isinstance(error, SandboxInternetCheckError):
@@ -2249,14 +2498,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--review-teardown", type=uuid.UUID)
-    parser.add_argument("--confirm-teardown", type=uuid.UUID)
-    parser.add_argument("--manifest-sha256")
     parser.add_argument("--acknowledge-audit-event", type=uuid.UUID)
     parser.add_argument("--audit-phase", choices=("intent", "result", "denial"))
     args = parser.parse_args()
     os.umask(0o077)
     if args.acknowledge_audit_event or args.audit_phase:
-        if not args.acknowledge_audit_event or not args.audit_phase or args.review_teardown or args.confirm_teardown:
+        if not args.acknowledge_audit_event or not args.audit_phase or args.review_teardown:
             parser.error("supply the audit event UUID and phase independently of teardown commands")
         from aws_guard import AwsGuard
 
@@ -2266,20 +2513,13 @@ if __name__ == "__main__":
         except (OSError, ValueError) as error:
             parser.error(str(error))
         raise SystemExit(0)
-    if args.review_teardown or args.confirm_teardown:
-        operation = STATE / "private" / str(args.review_teardown or args.confirm_teardown)
+    if args.review_teardown:
+        operation = STATE / "private" / str(args.review_teardown)
         manifest = read(operation / "prepared.json")
         if json.loads(manifest)["action"] != "teardown":
             parser.error("expected a prepared teardown manifest")
-        if args.review_teardown:
-            print(json.dumps(json.loads(manifest), indent=2))
-            print(digest(manifest))
-        elif args.manifest_sha256 != digest(manifest) or not sys.stdin.isatty():
-            parser.error("confirmation must match the exact reviewed manifest")
-        else:
-            if input("Enter the reviewed manifest SHA-256 to confirm teardown: ").strip() != args.manifest_sha256:
-                parser.error("teardown confirmation did not match")
-            write(operation / "teardown-confirmation.json", args.manifest_sha256)
+        print(json.dumps(json.loads(manifest), indent=2))
+        print(digest(manifest))
         raise SystemExit(0)
     with (STATE / "private/gate.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -48,6 +48,10 @@ AUTHORIZATION_CODES = {
     "UnauthorizedOperationException",
 }
 READ_ACTION = re.compile(r"(?:Describe|Get|List|Head)[A-Z]")
+ELB_SERVICE = "elasticloadbalancing.amazonaws.com"
+
+ELB_ROLE_SETTLE_SECONDS = 60
+ELB_ROLE_REQUEST_SECONDS = 8
 # Only the controller's scoped permission probe uses EC2 DryRun.
 EC2_DRY_RUN_ACTIONS = {"CreateVpc"}
 SPOT_MARKET_OPTIONS = {
@@ -55,6 +59,11 @@ SPOT_MARKET_OPTIONS = {
     "InstanceMarketOptions.SpotOptions.InstanceInterruptionBehavior": "terminate",
     "InstanceMarketOptions.SpotOptions.SpotInstanceType": "one-time",
 }
+
+
+class ElbApprovalExpired(GuardDenied):
+    def __init__(self):
+        super().__init__("approval", "Review and approve a new plan before preparing the load balancer.")
 
 
 def isolated_command(command, scope=None):
@@ -287,13 +296,24 @@ def read_operation(service, method, url, headers, body):
 
 # Terraform deletes the VPC last, after everything it tracks, so in a normal removal the first request succeeds.
 # It would otherwise retry in silence for minutes when something it does not track is still in the network.
-VPC_BLOCKED_SECONDS = 60
-VPC_BLOCKED = (b"<Response><Errors><Error><Code>PaperplanesVpcStillInUse</Code><Message>The network still contains resources "
+NETWORK_BLOCKED_SECONDS = 60
+NETWORK_BLOCKED = (b"<Response><Errors><Error><Code>PaperplanesVpcStillInUse</Code><Message>The network still contains resources "
                b"that this removal does not track.</Message></Error></Errors></Response>")
 
 
+# An approved removal can delete only what its list names.
+APPROVED_DELETES = {
+    "DeleteNatGateway": "NatGatewayId", "DeleteRouteTable": "RouteTableId", "DeleteSecurityGroup": "GroupId",
+    "DeleteSubnet": "SubnetId", "DetachInternetGateway": "InternetGatewayId", "DeleteInternetGateway": "InternetGatewayId",
+    "DeleteVpc": "VpcId", "ReleaseAddress": "AllocationId", "TerminateInstances": "InstanceId.1",
+    "DeleteVpcEndpoints": "VpcEndpointId.1", "DeleteLaunchTemplate": "LaunchTemplateId", "DeleteKeyPair": "KeyName",
+    "DisassociateRouteTable": "AssociationId",
+    "RevokeSecurityGroupIngress": "GroupId", "RevokeSecurityGroupEgress": "GroupId",
+}
+
+
 class GuardedTransport:
-    def __init__(self, config, private, phase, caller, session, *, launch_approval=None,
+    def __init__(self, config, private, phase, caller, session, *, launch_approval=None, approved_deletes=None,
                  upstream=http_aws, credential_source=instance_credentials, lock_owner=None, lock_scope=None):
         self.config = config
         self.guard = AwsGuard(config, private, caller)
@@ -308,7 +328,8 @@ class GuardedTransport:
         self.launch_approval = launch_approval
         self.lock_owner = lock_owner
         self.lock_scope = lock_scope
-        self.vpc_blocked_since = None
+        self.approved_deletes = approved_deletes
+        self.network_blocked_since = {}
         self.ssm_session = None
         self.ssm_commands = {}
 
@@ -384,6 +405,89 @@ class GuardedTransport:
         if status != 200 or caller is None:
             raise GuardDenied("role", "AWS could not verify the scoped customer session.")
         return {key: caller.findtext("{*}" + key, "") for key in ("Account", "Arn")}
+
+    def ensure_elb_service_role(self, expires_at_ms):
+        """Use the approved apply role, and finish IAM propagation before Terraform."""
+        marker = self.guard.private / "elb-service-role-wait.json"
+        waiting = read(marker) if marker.exists() else None
+
+        def require_approval(seconds=0):
+            if expires_at_ms <= (time.time() + seconds) * 1000:
+                raise ElbApprovalExpired()
+
+        if waiting is not None and waiting["ready_after"] is not None:
+            ready_after = waiting["ready_after"]
+        else:
+            possibly_created = waiting is not None
+            parameters = {"Action": "CreateServiceLinkedRole", "Version": "2010-05-08", "AWSServiceName": ELB_SERVICE}
+            headers = {"content-type": "application/x-www-form-urlencoded"}
+            body = urlencode(parameters).encode()
+
+            for attempt in range(2):
+                require_approval(ELB_ROLE_SETTLE_SECONDS)
+                dispatched = False
+
+                def before_dispatch(_event):
+                    nonlocal dispatched
+                    require_approval(ELB_ROLE_SETTLE_SECONDS)
+                    if waiting is None and not possibly_created:
+                        write(marker, {"ready_after": None})
+                        try:
+                            require_approval(ELB_ROLE_SETTLE_SECONDS)
+                        except ElbApprovalExpired:
+                            marker.unlink()
+                            raise
+                    dispatched = True
+
+                deadline = time.monotonic() + ELB_ROLE_REQUEST_SECONDS
+                if request_deadline.get() is not None:
+                    deadline = min(deadline, request_deadline.get())
+                token = request_deadline.set(deadline)
+                try:
+                    self.authorize("iam", "CreateServiceLinkedRole", parameters, headers, body)
+                    credentials = self.role_credentials()
+                    status, reply_headers, reply = self.forward("iam", "CreateServiceLinkedRole", credentials, "POST", "/",
+                                                               headers, body, before_dispatch=before_dispatch)
+                except ElbApprovalExpired:
+                    raise
+                except GuardDenied as error:
+                    # Leave Terraform to run its own guarded requests if this optional probe was refused.
+                    print(json.dumps({"operation_id": self.guard.caller, "command": "prepare-elb-role", "code": error.code}), flush=True)
+                    possibly_created |= dispatched
+                    break
+                except (OSError, HTTPException):
+                    possibly_created |= dispatched
+                else:
+                    if status == 200:
+                        possibly_created = True
+                        break
+                    code = aws_error_code("iam", reply_headers, reply)
+                    uncertain = status >= 500 or code in {"ServiceFailure", "RequestTimeout", "RequestTimeoutException"}
+                    throttled = status == 429 or code.startswith("Throttl") or code in {"TooManyRequestsException", "RequestLimitExceeded"}
+                    possibly_created |= uncertain
+                    if not possibly_created:
+                        marker.unlink(missing_ok=True)
+                    if not uncertain and not throttled:
+                        # The audited result records the AWS code. A definitive refusal
+                        # (including an already-existing role) leaves the answer to ELB.
+                        break
+                finally:
+                    request_deadline.reset(token)
+                if attempt == 0:
+                    time.sleep(1)
+            if not possibly_created:
+                require_approval()
+                return
+            ready_after = time.time() + ELB_ROLE_SETTLE_SECONDS
+            write(marker, {"ready_after": ready_after})
+
+        # A lost reply or an interrupted wait uses the same persisted propagation deadline.
+        delay = max(0, min(ELB_ROLE_SETTLE_SECONDS, ready_after - time.time()))
+        require_approval(delay)
+        if delay:
+            time.sleep(delay)
+        require_approval()
+        marker.unlink()
 
     def role_credentials(self, tags=None):
         tag_set = tuple(sorted((tags or {}).items()))
@@ -527,6 +631,12 @@ class GuardedTransport:
             raise GuardDenied("network", "EC2 must create the stack-reviewed VPC CIDR.")
         elif service == "ec2" and operation == "RunInstances":
             return self.authorize_launch(parameters)
+        elif (service == "ec2" and self.approved_deletes is not None and operation in APPROVED_DELETES
+              and (parameters.get(APPROVED_DELETES[operation]) not in self.approved_deletes
+                   or any(key.endswith(".2") for key in parameters))):
+            identifier = parameters.get(APPROVED_DELETES[operation], "")
+            raise GuardDenied("resource", "The approved removal does not list this resource" + (
+                f": {identifier}." if re.fullmatch(r"[\w-]{1,80}", identifier) else "."))
         elif service == "ec2" and operation == "CreateVpcEndpoint":
             if (not self.config.get("sandbox_backup") or parameters.get("VpcEndpointType") != "Gateway"
                     or parameters.get("ServiceName") != f"com.amazonaws.{self.deployment['region']}.s3"):
@@ -574,7 +684,7 @@ class GuardedTransport:
             name = parameters.get("Name")
             is_test_key = (self.phase == "host" and name and name == self.config.get("test_runtime_key_parameter")
                            and parameters.get("WithDecryption") is True)
-            if not is_test_key and name != self.config["teardown_parameter"]:
+            if not is_test_key:
                 raise GuardDenied("resource", "The SSM parameter is outside this installation.")
         elif service == "route53" and self.config.get("early_stack"):
             return self.authorize_early_dns(operation, parameters["path"], body)
@@ -923,6 +1033,10 @@ class GuardedTransport:
             dry_run = supports_dry_run and parameters.get("DryRun") == "true"
             before_dispatch, complete = self.authorize(service, operation, parameters, headers, body,
                                                        dry_run=dry_run) or (None, None)
+            if operation == "DeleteKeyPair" and self.approved_deletes is not None:
+                # Terraform deletes by name. Somebody can reuse the name at any moment, but never the ID.
+                target, body = "/", urlencode({key: value for key, value in parameters.items() if key != "KeyName"} | {
+                    "Action": operation, "Version": "2016-11-15", "KeyPairId": self.approved_key_pair(parameters.get("KeyName", ""))}).encode()
         except GuardDenied as error:
             self.deny(service, operation, error, ids)
             raise
@@ -970,16 +1084,59 @@ class GuardedTransport:
                 if self.guard.caller != "controller":
                     self.save_denial(service, operation, "aws_access_denied",
                                      f"AWS denied this request ({code or 'HTTP 403'}). Review the role and account policies.")
-            if operation == "DeleteVpc" and code == "DependencyViolation":
-                self.vpc_blocked_since = self.vpc_blocked_since or time.monotonic()
-                if time.monotonic() - self.vpc_blocked_since >= VPC_BLOCKED_SECONDS:
-                    return 400, {"content-type": "text/xml"}, VPC_BLOCKED
+            if operation in {"DeleteVpc", "DeleteSubnet", "DetachInternetGateway"} and code == "DependencyViolation":
+                since = self.network_blocked_since.setdefault(operation, time.monotonic())
+                if (time.monotonic() - since >= NETWORK_BLOCKED_SECONDS
+                        and (operation == "DeleteVpc" or self.report_blockers(operation, parameters))):
+                    return 400, {"content-type": "text/xml"}, NETWORK_BLOCKED
         if complete:
             complete(response[0], response[2])
         if service == "ssm" and operation == "SendCommand" and response[0] == 200:
             command_id = json.loads(response[2])["Command"]["CommandId"]
             self.ssm_commands[command_id] = parameters["InstanceIds"][0]
         return response
+
+    def approved_key_pair(self, name):
+        identifier = self.ec2_inventory("DescribeKeyPairs", "KeyName.1", name, "keySet/item").findtext("keyPairId")
+        if identifier not in self.approved_deletes:
+            raise GuardDenied("resource", f"The key pair {name[:80]} was replaced after the launch. Delete it in AWS, then try again.")
+        return identifier
+
+    def try_query(self, *args, **parameters):
+        try:
+            return self.query(*args, **parameters)
+        except (GuardDenied, OSError, HTTPException):
+            return None, None
+
+    def report_blockers(self, operation, parameters):
+        """Name what keeps a subnet or gateway in use. AWS removes the interfaces of a deleted load balancer by itself."""
+        from fleet_gate import still_in_aws
+
+        scope = ("subnet-id", parameters.get("SubnetId")) if operation == "DeleteSubnet" else ("vpc-id", parameters.get("VpcId"))
+        found = []
+        for action, rows, field in (("DescribeNatGateways", "natGatewaySet", "natGatewayId"),
+                                    ("DescribeNetworkInterfaces", "networkInterfaceSet", "networkInterfaceId")):
+            page = {}
+            while not found and page is not None:
+                status, document = self.try_query("ec2", action, "2016-11-15",
+                                                  **{"Filter.1.Name": scope[0], "Filter.1.Value.1": scope[1]}, **page)
+                if status != 200:
+                    break  # The other read can still name what is there.
+                for row in document.findall(f"{{*}}{rows}/{{*}}item"):
+                    name = row.findtext("{*}" + field)
+                    if balancer := re.fullmatch(r"ELB ((?:app|net|gwy)/[\w-]+/[a-f0-9]+)", row.findtext("{*}description") or ""):
+                        name = f"arn:aws:elasticloadbalancing:{self.region}:{self.deployment['account_id']}:loadbalancer/{balancer[1]}"
+                        if self.try_query("elasticloadbalancing", "DescribeLoadBalancers", "2015-12-01",
+                                          **{"LoadBalancerArns.member.1": name})[0] != 200:
+                            continue
+                    if row.findtext("{*}state") != "deleted":
+                        found.append(name)
+                token = document.findtext("{*}nextToken")
+                page = {"NextToken": token} if token else None
+        if found:
+            write(self.guard.private / "aws-guard-denial.json",
+                  {"code": "remaining", "message": still_in_aws(found), "operation_id": self.guard.caller})  # Shown while Terraform stops.
+        return bool(found)
 
     def deny(self, service, operation, error, resources=()):
         # Refused by design: the gate releases the address itself once the NAT gateway is gone.
@@ -1060,6 +1217,7 @@ def guarded_environment(config, private, env, caller, transport=None):
     session = env.get("PPR_AWS_SESSION", "ppr-controller")
     transport = transport or GuardedTransport(config, private, phase, caller, session,
                                                launch_approval=env.get("PPR_AWS_LAUNCH_APPROVAL"),
+                                               approved_deletes=env.get("PPR_AWS_APPROVED_DELETES"),
                                                lock_owner=env.get("PPR_TF_LOCK_OWNER"),
                                                lock_scope=env.get("PPR_TF_LOCK_SCOPE"))
     with tempfile.TemporaryDirectory(dir=private) as directory, contextlib.ExitStack() as servers:
@@ -1079,6 +1237,7 @@ def guarded_environment(config, private, env, caller, transport=None):
                   "AWS_ENDPOINT_URL": "http://127.0.0.1:1",
                   "TF_CLI_CONFIG_FILE": str(private / "terraform.rc")}
         scoped.pop("PPR_AWS_LAUNCH_APPROVAL", None)
+        scoped.pop("PPR_AWS_APPROVED_DELETES", None)
         scoped.pop("PPR_TF_LOCK_OWNER", None)
         scoped.pop("PPR_TF_LOCK_SCOPE", None)
         for service, aliases in AWS_ENDPOINTS.items():

@@ -1,6 +1,6 @@
 # AWS provisioner controller v2
 
-The deployment stack installs Pilot v0.1.0-alpha.14, Terraform 1.14.3, the pinned
+The deployment stack installs Pilot v0.1.0-alpha.15, Terraform 1.14.3, the pinned
 runtime module and the fleet approval gate. It creates a customer-owned
 SSE-S3 bucket with versioning, public access blocking, a TLS-only policy and
 native S3 state locking. The controller has no inbound access.
@@ -223,10 +223,8 @@ and Ubuntu or `bind-utils` on Amazon Linux). Update your Pilot checkout
 before running the cleanup tool so it can read `PPR_CLEANUP_TOKEN`.
 
 Empty the runtime and prepare a Fleet teardown in the console. Review the
-exact manifest and approve it with the owner passkey. Write the SHA-256 of the
-exact reviewed manifest to the stack's `TeardownApprovalParameter` using your
-AWS identity. The controller can read that parameter. Only the customer's
-AWS identity can write it. Keep the controller enrolled while the gate acquires
+resources, type `DELETE` followed by the installation ID, and approve the
+exact manifest with the owner passkey. Keep the controller enrolled while the gate acquires
 the runtime teardown fence, destroys the approved resources, verifies the
 original cleanup receipt, and revokes the runtime host certificate. If the
 Runtime reports tagged volumes or interfaces, Fleet confirms that each one is
@@ -429,7 +427,7 @@ bandwidth policy sizes each sandbox's share for four active sandboxes.
 At higher density, provisioned EBS bandwidth and IOPS still bound
 aggregate performance.
 
-For this setup flow, pin Pilot alpha.14 for both the controller and host.
+For this setup flow, pin Pilot alpha.15 for both the controller and host.
 The host installer checks the ceiling Pilot writes and rejects mismatches.
 Publish the updated controller bundle before the Console chooses limits
 that differ from the published defaults. Existing enrolled servers retain

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import hashlib
 from copy import deepcopy
 from http.client import HTTPConnection
@@ -18,7 +19,7 @@ from uuid import UUID
 from xml.etree import ElementTree
 
 from aws_guard import AuditExpired, AwsGuard
-from aws_transport import DeadlineConnection, GuardDenied, GuardedTransport, deadline_addresses, http_exchange, metadata_request, request_deadline
+from aws_transport import DeadlineConnection, ElbApprovalExpired, GuardDenied, GuardedTransport, deadline_addresses, http_exchange, metadata_request, request_deadline
 from fleet_gate import read, write
 
 
@@ -41,6 +42,182 @@ class GuardedTransportTests(unittest.TestCase):
         self.transport.role_credentials = Mock(return_value={"SessionToken": "temporary-test-value"})
         self.transport.guard.audit = Mock()
         self.transport.guard.deliver = Mock()
+
+    def elb_transport(self):
+        config = self.transport.config
+        config["deployment"]["name"] = "test"
+        config["aws_transport"]["apply"] = ["iam:CreateServiceLinkedRole", "elasticloadbalancing:CreateLoadBalancer"]
+        transport = GuardedTransport(config, self.private, "apply", "test-console-id", "fixture", upstream=self.upstream)
+        transport.role_credentials = self.transport.role_credentials
+        transport.guard.audit = Mock()
+        transport.guard.deliver = Mock()
+        return transport
+
+    @staticmethod
+    def elb_already_exists():
+        return 400, {}, (b"<ErrorResponse><Error><Code>InvalidInput</Code><Message>Service role name "
+                         b"AWSServiceRoleForElasticLoadBalancing has been taken in this account, "
+                         b"please try a different suffix.</Message></Error></ErrorResponse>")
+
+    @staticmethod
+    def create_load_balancer(transport):
+        body = urlencode({"Action": "CreateLoadBalancer", "Version": "2015-12-01", "Name": "test-public",
+                          "Subnets.member.1": "subnet-0123456789abcdef0"}).encode()
+        return transport.dispatch("elasticloadbalancing", "POST", "/", {"content-type": "application/x-www-form-urlencoded"}, body)
+
+    def test_new_elb_role_waits_a_full_minute_after_the_reply(self):
+        transport = self.elb_transport()
+        marker = self.private / "elb-service-role-wait.json"
+        with patch("aws_transport.time.time", return_value=1000) as clock, patch("aws_transport.time.sleep") as sleep:
+            def create(*_args):
+                clock.return_value = 1009
+                return 200, {}, b"<CreateServiceLinkedRoleResponse/>"
+
+            def wait(seconds):
+                self.assertEqual(read(marker), {"ready_after": 1069})
+                clock.return_value += seconds
+
+            self.upstream.side_effect = create
+            sleep.side_effect = wait
+            transport.ensure_elb_service_role(1100000)
+        sleep.assert_called_once_with(60)
+        self.assertFalse(marker.exists())
+        request = self.upstream.call_args.args
+        self.assertEqual(request[0], "iam")
+        self.assertEqual(parse_qs(request[-1].decode()), {"Action": ["CreateServiceLinkedRole"], "Version": ["2010-05-08"],
+                                                        "AWSServiceName": ["elasticloadbalancing.amazonaws.com"]})
+
+    def test_existing_elb_role_waits_zero_seconds(self):
+        transport = self.elb_transport()
+        self.upstream.return_value = self.elb_already_exists()
+        with patch("aws_transport.time.time", return_value=1000), patch("aws_transport.time.sleep") as sleep:
+            transport.ensure_elb_service_role(1100000)
+        sleep.assert_not_called()
+        self.upstream.assert_called_once()
+        self.assertFalse((self.private / "elb-service-role-wait.json").exists())
+
+    def test_elb_role_wait_resumes_after_restart(self):
+        transport = self.elb_transport()
+        marker = self.private / "elb-service-role-wait.json"
+        self.upstream.return_value = 200, {}, b"<CreateServiceLinkedRoleResponse/>"
+        with patch("aws_transport.time.time", return_value=1000) as clock, patch("aws_transport.time.sleep") as sleep:
+            sleep.side_effect = [InterruptedError("reboot during propagation wait"), None]
+            with self.assertRaises(InterruptedError):
+                transport.ensure_elb_service_role(1100000)
+            self.assertEqual(read(marker), {"ready_after": 1060})
+            clock.return_value = 1020
+            self.elb_transport().ensure_elb_service_role(1100000)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [60, 40])
+        self.upstream.assert_called_once()
+        self.assertFalse(marker.exists())
+
+    def test_lost_elb_role_reply_waits_from_the_existing_role_confirmation(self):
+        transport = self.elb_transport()
+        marker = self.private / "elb-service-role-wait.json"
+        with patch("aws_transport.time.time", return_value=1000) as clock, patch("aws_transport.time.sleep") as sleep:
+            self.upstream.side_effect = KeyboardInterrupt
+            with self.assertRaises(KeyboardInterrupt):
+                transport.ensure_elb_service_role(1200000)
+            self.assertEqual(read(marker), {"ready_after": None})
+
+            def already_exists(*_args):
+                clock.return_value = 1040
+                return self.elb_already_exists()
+
+            def wait(seconds):
+                self.assertEqual(read(marker), {"ready_after": 1100})
+                clock.return_value += seconds
+
+            self.upstream.side_effect = already_exists
+            sleep.side_effect = wait
+            clock.return_value = 1030
+            self.elb_transport().ensure_elb_service_role(1200000)
+        sleep.assert_called_once_with(60)
+        self.assertFalse(marker.exists())
+
+    def test_elb_role_does_not_dispatch_when_audit_uses_the_remaining_approval_time(self):
+        transport = self.elb_transport()
+        with patch("aws_transport.time.time", return_value=1000) as clock, patch("aws_transport.time.sleep") as sleep:
+            with self.assertRaises(ElbApprovalExpired):
+                transport.ensure_elb_service_role(1059000)
+            transport.guard.deliver.side_effect = lambda *_args: setattr(clock, "return_value", 1071)
+            with self.assertRaises(ElbApprovalExpired):
+                transport.ensure_elb_service_role(1070000)
+        transport.role_credentials.assert_called_once()
+        self.upstream.assert_not_called()
+        sleep.assert_not_called()
+        self.assertFalse((self.private / "elb-service-role-wait.json").exists())
+
+    def test_approval_expiring_during_elb_wait_requires_a_fresh_approval(self):
+        transport = self.elb_transport()
+        marker = self.private / "elb-service-role-wait.json"
+        self.upstream.return_value = 200, {}, b"<CreateServiceLinkedRoleResponse/>"
+        with patch("aws_transport.time.time", return_value=1000) as clock, patch("aws_transport.time.sleep") as sleep:
+            sleep.side_effect = lambda _: setattr(clock, "return_value", 1090)
+            with self.assertRaises(ElbApprovalExpired):
+                transport.ensure_elb_service_role(1080000)
+            self.assertEqual(read(marker), {"ready_after": 1060})
+            self.elb_transport().ensure_elb_service_role(1200000)
+        sleep.assert_called_once_with(60)
+        self.upstream.assert_called_once()
+        self.assertFalse(marker.exists())
+
+    def test_transient_elb_role_failures_retry_then_leave_the_answer_to_terraform(self):
+        throttled = (429, {}, b"<ErrorResponse><Error><Code>Throttling</Code></Error></ErrorResponse>")
+        unavailable = (500, {}, b"<ErrorResponse><Error><Code>ServiceFailure</Code></Error></ErrorResponse>")
+        refused = (403, {}, b"<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>")
+        for first, final, waits in ((throttled, self.elb_already_exists(), [1]), (throttled, throttled, [1]),
+                                    (unavailable, unavailable, [1, 60]), (unavailable, self.elb_already_exists(), [1, 60]),
+                                    (TimeoutError("IAM request timed out"), refused, [1, 60])):
+            with self.subTest(first=first, final=final):
+                transport = self.elb_transport()
+                self.upstream.reset_mock()
+                self.upstream.side_effect = [first, final]
+                with patch("aws_transport.time.time", return_value=1000), patch("aws_transport.time.sleep") as sleep:
+                    transport.ensure_elb_service_role(1200000)
+                self.assertEqual([call.args[0] for call in sleep.call_args_list], waits)
+                self.assertEqual(self.upstream.call_count, 2)
+                self.assertFalse((self.private / "elb-service-role-wait.json").exists())
+
+    def test_elb_role_authorization_refusal_leaves_the_answer_to_terraform(self):
+        transport = self.elb_transport()
+        self.upstream.return_value = 403, {}, b"<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>"
+        with patch("aws_transport.time.time", return_value=1000), patch("aws_transport.time.sleep") as sleep:
+            transport.ensure_elb_service_role(1100000)
+        self.upstream.assert_called_once()
+        sleep.assert_not_called()
+
+    def test_definitive_elb_role_errors_are_audited_and_leave_the_answer_to_terraform(self):
+        for status, code, message in ((400, "InvalidInput", "A role with this name is present already."),
+                                      (409, "LimitExceeded", "This response carries customer-specific details.")):
+            with self.subTest(code=code):
+                transport = self.elb_transport()
+                self.upstream.reset_mock()
+                self.upstream.return_value = status, {}, (
+                    f"<ErrorResponse><Error><Code>{code}</Code><Message>{message}</Message></Error></ErrorResponse>".encode())
+                with patch("aws_transport.time.time", return_value=1000), patch("aws_transport.time.sleep") as sleep:
+                    transport.ensure_elb_service_role(1100000)
+                sleep.assert_not_called()
+                self.upstream.assert_called_once()
+                self.assertFalse((self.private / "elb-service-role-wait.json").exists())
+                events = [event for batch in transport.guard.deliver.call_args_list for event in batch.args[0]]
+                result = next(event for event in events if event["phase"] == "result")
+                self.assertEqual(result["error_code"], code)
+                self.assertNotIn(message, json.dumps(events))
+
+    def test_broker_returns_the_first_elb_denial_even_after_recent_role_creation(self):
+        transport = self.elb_transport()
+        write(self.private / "elb-service-role-created.json", 1000)
+        denied = (403, {}, b"<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>")
+        self.upstream.side_effect = [denied, OSError("a second request would be unsafe")]
+        with patch("aws_transport.time.time", return_value=1000), patch("aws_transport.time.sleep") as sleep:
+            self.assertEqual(self.create_load_balancer(transport), denied)
+        sleep.assert_not_called()
+        self.upstream.assert_called_once()
+        self.assertEqual(read(self.private / "aws-guard-denial.json"), {
+            "code": "aws_access_denied", "action": "elasticloadbalancing:CreateLoadBalancer", "operation_id": "test-console-id",
+            "message": "AWS denied this request (AccessDenied). Review the role and account policies.",
+        })
 
     def test_pinned_gateway_and_inline_policy_provider_calls(self):
         from render_provisioner import role_policies, template, transport_operations
@@ -338,12 +515,14 @@ class GuardedTransportTests(unittest.TestCase):
     def test_private_runtime_key_is_scoped_to_decrypted_read_by_host_role(self):
         transport = self.transport
         name = "/paperplanes/acceptance/ppr-accept-12345678/tls-key"
+        old_teardown = "/paperplanes/test/teardown"
         transport.config["test_runtime_key_parameter"] = name
-        transport.config["teardown_parameter"] = "/paperplanes/test/teardown"
+        transport.config["teardown_parameter"] = old_teardown
         transport.config["aws_transport"]["host"] = ["ssm:GetParameter"]
         transport.config["aws_transport"]["apply"].append("ssm:GetParameter")
         headers = {"x-amz-target": "AmazonSSM.GetParameter"}
-        for phase, requested, decrypt in (("apply", name, True), ("host", name, False), ("host", name + "x", True)):
+        for phase, requested, decrypt in (("apply", name, True), ("host", name, False), ("host", name + "x", True),
+                                           ("apply", old_teardown, False)):
             transport.phase = phase
             with self.assertRaises(GuardDenied):
                 transport.dispatch("ssm", "POST", "/", headers,
@@ -386,11 +565,78 @@ class GuardedTransportTests(unittest.TestCase):
             return status, b"PaperplanesVpcStillInUse" in body
 
         self.upstream.return_value = used
+        self.transport.report_blockers = Mock(return_value=False)
         self.assertEqual([send("DeleteSubnet", 0), send("DeleteVpc", 100), send("DeleteVpc", 159), send("DeleteSubnet", 500)],
                          [(400, False)] * 4)
+        self.transport.report_blockers.return_value = True
+        self.assertEqual([send("DeleteSubnet", 501), send("DetachInternetGateway", 501), send("DetachInternetGateway", 561)],
+                         [(400, True), (400, False), (400, True)])
         self.assertEqual(send("DeleteVpc", 160), (400, True))  # Terraform repeats only DependencyViolation.
         self.upstream.return_value = (200, {}, b"<DeleteVpcResponse/>")
         self.assertEqual(send("DeleteVpc", 170), (200, False))
+
+    def test_a_blocked_removal_names_what_is_in_the_network(self):
+        def answer(gateways="", interfaces="", status=200, balancer=400):
+            def query(_service, action, _version, **parameters):
+                if action == "DescribeLoadBalancers":
+                    return balancer, None
+                if action == "DescribeNatGateways":
+                    if status is None:
+                        raise GuardDenied("aws_unavailable", "throttled")
+                    return status, ElementTree.fromstring(f'<r xmlns="http://x/"><natGatewaySet>{gateways}</natGatewaySet></r>')
+                more = "" if "NextToken" in parameters or "<!--page-->" not in interfaces else "<nextToken>2</nextToken>"
+                rows = interfaces.split("<!--page-->")["NextToken" in parameters]
+                return 200, ElementTree.fromstring(f'<r xmlns="http://x/"><networkInterfaceSet>{rows}</networkInterfaceSet>{more}</r>')
+
+            self.transport.query = Mock(side_effect=query)
+            (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
+            found = self.transport.report_blockers("DetachInternetGateway", {"VpcId": "vpc-1"})
+            return found and read(self.private / "aws-guard-denial.json")["message"]
+
+        gateway = "<item><natGatewayId>nat-0123456789abcdef0</natGatewayId><state>{}</state></item>"
+        interface = "<item><networkInterfaceId>eni-0123456789abcdef0</networkInterfaceId><description>{}</description></item>"
+        self.assertEqual(answer(gateway.format("pending"), interface.format("")), "Still in AWS: NAT gateway nat-0123456789abcdef0. Delete it.")
+        self.assertEqual(answer(gateway.format("deleted"), interface.format("mine")),
+                         "Still in AWS: network interface eni-0123456789abcdef0. Delete it.")
+        balancer = interface.format("ELB app/fleet/0123456789abcdef")
+        self.assertFalse(answer(gateway.format("deleted"), balancer))
+        self.assertEqual(answer("", balancer, balancer=200), "Still in AWS: load balancer fleet. Delete it.")
+        self.assertFalse(answer(gateway.format("pending"), status=503))
+        for status in (503, None):
+            self.assertIn("eni-0123456789abcdef0", answer("", interface.format("mine"), status=status))
+        self.assertIn("eni-0123456789abcdef0", answer("", balancer + "<!--page-->" + interface.format("on the second page")))
+
+    def test_an_approved_removal_deletes_only_what_its_list_names(self):
+        self.transport.phase = "teardown"
+        actions = {"DeleteNatGateway": "NatGatewayId", "DeleteRouteTable": "RouteTableId", "DeleteSecurityGroup": "GroupId",
+                   "DeleteSubnet": "SubnetId", "DetachInternetGateway": "InternetGatewayId", "DeleteInternetGateway": "InternetGatewayId",
+                   "DeleteVpc": "VpcId", "ReleaseAddress": "AllocationId", "TerminateInstances": "InstanceId.1",
+                   "DeleteVpcEndpoints": "VpcEndpointId.1", "DeleteLaunchTemplate": "LaunchTemplateId", "DeleteKeyPair": "KeyName",
+                   "DisassociateRouteTable": "AssociationId", "RevokeSecurityGroupIngress": "GroupId", "RevokeSecurityGroupEgress": "GroupId"}
+        self.transport.ec2_inventory = Mock(return_value=ElementTree.fromstring("<item><keyPairId>listed-2</keyPairId></item>"))
+        self.transport.config["aws_transport"]["teardown"] = ["ec2:" + action for action in actions]
+        for action, field in actions.items():
+            with self.subTest(action):
+                self.transport.approved_deletes = ["listed-1", "listed-2"]
+                self.transport.authorize("ec2", action, {field: "listed-1"}, {}, b"")
+                for parameters in ({field: "other-1"}, {}, {field: "listed-1", field.replace(".1", ".2") + ("" if "." in field else ".2"): "other-1"}):
+                    with self.assertRaisesRegex(GuardDenied, "does not list"):
+                        self.transport.authorize("ec2", action, parameters, {}, b"")
+
+    def test_a_key_pair_that_was_replaced_under_the_approved_name_is_kept(self):
+        self.transport.phase = "teardown"
+        self.transport.config["aws_transport"]["teardown"] = ["ec2:DeleteKeyPair", "ec2:DescribeKeyPairs"]
+        self.transport.approved_deletes = ["demo-operator", "key-0123456789abcdef0"]
+        tags = "".join(f"<item><key>{key}</key><value>{value}</value></item>" for key, value in self.transport.guard.limits["required_tags"].items())
+        for live, allowed in (("key-0123456789abcdef0", True), ("key-1123456789abcdef0", False)):
+            self.upstream.reset_mock()
+            self.upstream.return_value = (200, {}, f'<r><keySet><item><keyPairId>{live}</keyPairId><keyName>demo-operator</keyName>'
+                                                   f'<tagSet>{tags}</tagSet></item></keySet></r>'.encode())
+            with self.subTest(live), (nullcontext() if allowed else self.assertRaisesRegex(GuardDenied, "demo-operator was replaced")):
+                self.transport.dispatch("ec2", "POST", "/", {}, b"Action=DeleteKeyPair&Version=2016-11-15&KeyName=demo-operator")
+            deletes = [body for body in (parse_qs(call.args[-1].decode()) for call in self.upstream.call_args_list) if body["Action"] == ["DeleteKeyPair"]]
+            # By ID: the name can be reused between the check and the deletion.
+            self.assertEqual(deletes, [{"Action": ["DeleteKeyPair"], "Version": ["2016-11-15"], "KeyPairId": [live]}] if allowed else [])
 
     def test_the_expected_address_refusal_is_not_shown_as_a_permission_problem(self):
         for action, shown in (("DisassociateAddress", False), ("DeleteSnapshot", True)):
