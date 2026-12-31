@@ -48,6 +48,11 @@ AUTHORIZATION_CODES = {
     "UnauthorizedOperationException",
 }
 READ_ACTION = re.compile(r"(?:Describe|Get|List|Head)[A-Z]")
+ELB_SERVICE = "elasticloadbalancing.amazonaws.com"
+ELB_ROLE = "AWSServiceRoleForElasticLoadBalancing"
+ELB_ROLE_AGE = 180
+ELB_ROLE_SETTLE = 10
+ELB_CREATE_RETRY = 90
 # Only the controller's scoped permission probe uses EC2 DryRun.
 EC2_DRY_RUN_ACTIONS = {"CreateVpc"}
 SPOT_MARKET_OPTIONS = {
@@ -384,6 +389,70 @@ class GuardedTransport:
         if status != 200 or caller is None:
             raise GuardDenied("role", "AWS could not verify the scoped customer session.")
         return {key: caller.findtext("{*}" + key, "") for key in ("Account", "Arn")}
+
+    def ensure_elb_service_role(self):
+        """Create the one account-wide role with the already approved apply credentials."""
+        pending = self.guard.private / "elb-service-role-pending.json"
+        created = self.guard.private / "elb-service-role-created.json"
+        now = time.time()
+        previous = read(pending) if pending.exists() else None
+        if previous is None or not 0 <= now - previous < ELB_CREATE_RETRY:
+            previous = None
+            write(pending, now)
+        status, document = self.query("iam", "CreateServiceLinkedRole", "2010-05-08", AWSServiceName=ELB_SERVICE)
+        code = document.findtext(".//{*}Code")
+        taken = f"Service role name {ELB_ROLE} has been taken in this account"
+        message = (document.findtext(".//{*}Message") or "").rstrip(".")
+        existing = status == 400 and code == "InvalidInput" and message in {taken, taken + ", please try a different suffix"}
+        if status == 200:
+            write(created, time.time())
+        elif not existing:
+            if 400 <= status < 500:
+                pending.unlink(missing_ok=True)
+            if code in AUTHORIZATION_CODES:
+                # An account policy can deny role creation while allowing ELB to use an existing role.
+                # Let CreateLoadBalancer give the final answer in that case.
+                return
+            raise GuardDenied("aws_unavailable", "AWS could not prepare the Elastic Load Balancing service-linked role.")
+        confirmed = read(created) if created.exists() else None
+        if previous is not None and (confirmed is None or confirmed < previous) and existing:
+            # A crash may have lost the creation reply. Allow propagation here, without
+            # treating an already-existing role as evidence for retrying ELB denials.
+            ready_after = previous + ELB_CREATE_RETRY
+        else:
+            ready_after = confirmed + ELB_ROLE_SETTLE if confirmed is not None else 0
+        delay = ready_after - time.time()
+        if 0 < delay <= ELB_CREATE_RETRY:
+            time.sleep(delay)
+        pending.unlink(missing_ok=True)
+
+    def retry_elb_create(self, response, resend):
+        def denied(answer):
+            return 400 <= answer[0] < 500 and aws_error_code("elasticloadbalancing", answer[1], answer[2]) == "AccessDenied"
+
+        created = self.guard.private / "elb-service-role-created.json"
+        if not denied(response) or not created.exists():
+            return response
+        age = time.time() - read(created)
+        if not 0 <= age < ELB_ROLE_AGE:
+            return response
+
+        # ELBv2 CreateLoadBalancer is idempotent with the exact same settings.
+        # Retry only a definitive denial. A lost reply or other error leaves this loop.
+        deadline = time.monotonic() + min(ELB_CREATE_RETRY, ELB_ROLE_AGE - age)
+        if request_deadline.get() is not None:
+            deadline = min(deadline, request_deadline.get())
+        token = request_deadline.set(deadline)
+        try:
+            delay = 2
+            while denied(response) and time.monotonic() + delay < deadline:
+                time.sleep(delay)
+                self.consume_mutation()
+                response = resend()
+                delay = min(delay * 2, 10)
+        finally:
+            request_deadline.reset(token)
+        return response
 
     def role_credentials(self, tags=None):
         tag_set = tuple(sorted((tags or {}).items()))
@@ -956,9 +1025,16 @@ class GuardedTransport:
         try:
             tags = self.dns_tags() if self.config.get("early_stack") and service in {"route53", "acm"} else None
             credentials = self.role_credentials(tags) if tags else self.role_credentials()
-            response = self.forward(service, operation, credentials, method, target, headers, body, ids,
+
+            def send():
+                return self.forward(service, operation, credentials, method, target, headers, body, ids,
                                     include_returned, mutation=not READ_ACTION.match(operation) and not dry_run,
                                     before_dispatch=before_dispatch)
+
+            response = send()
+            if (self.phase == "apply" and (service, operation) == ("elasticloadbalancing", "CreateLoadBalancer")
+                    and parameters.get("Version") == "2015-12-01" and parameters.get("Name")):
+                response = self.retry_elb_create(response, send)
         except GuardDenied as error:
             self.deny(service, operation, error, ids)
             raise

@@ -42,6 +42,129 @@ class GuardedTransportTests(unittest.TestCase):
         self.transport.guard.audit = Mock()
         self.transport.guard.deliver = Mock()
 
+    def elb_transport(self):
+        config = self.transport.config
+        config["deployment"]["name"] = "test"
+        config["aws_transport"]["apply"] = ["iam:CreateServiceLinkedRole", "elasticloadbalancing:CreateLoadBalancer"]
+        transport = GuardedTransport(config, self.private, "apply", "test-console-id", "fixture", upstream=self.upstream)
+        transport.role_credentials = self.transport.role_credentials
+        transport.guard.audit = Mock()
+        transport.guard.deliver = Mock()
+        return transport
+
+    @staticmethod
+    def elb_already_exists():
+        return 400, {}, (b"<ErrorResponse><Error><Code>InvalidInput</Code><Message>Service role name "
+                         b"AWSServiceRoleForElasticLoadBalancing has been taken in this account, "
+                         b"please try a different suffix.</Message></Error></ErrorResponse>")
+
+    @staticmethod
+    def create_load_balancer(transport):
+        body = urlencode({"Action": "CreateLoadBalancer", "Version": "2015-12-01", "Name": "test-public",
+                          "Subnets.member.1": "subnet-0123456789abcdef0"}).encode()
+        return transport.dispatch("elasticloadbalancing", "POST", "/", {"content-type": "application/x-www-form-urlencoded"}, body)
+
+    def test_first_elb_create_waits_for_role_and_retries_identical_denials(self):
+        transport = self.elb_transport()
+        denied = (403, {}, b"<ErrorResponse><Error><Code>AccessDenied</Code><Message>An unknown error occurred</Message></Error></ErrorResponse>")
+        self.upstream.side_effect = [(200, {}, b"<CreateServiceLinkedRoleResponse/>"), denied, denied,
+                                    (200, {}, b"<CreateLoadBalancerResponse/>")]
+        with patch("aws_transport.time.time", return_value=1000), patch("aws_transport.time.sleep") as sleep:
+            transport.ensure_elb_service_role()
+            self.assertEqual(read(self.private / "elb-service-role-created.json"), 1000)
+            self.assertEqual(self.create_load_balancer(transport)[0], 200)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [10, 2, 4])
+        iam, *elb = [call.args for call in self.upstream.call_args_list]
+        self.assertEqual(iam[0], "iam")
+        self.assertEqual(parse_qs(iam[-1].decode()), {"Action": ["CreateServiceLinkedRole"], "Version": ["2010-05-08"],
+                                                     "AWSServiceName": ["elasticloadbalancing.amazonaws.com"]})
+        self.assertEqual(len(elb), 3)
+        self.assertEqual(elb, [elb[0]] * 3)
+        self.assertEqual(len(read(self.private / "aws-mutations.json")), 4)
+        self.assertFalse((self.private / "aws-guard-denial.json").exists())
+
+    def test_old_elb_role_preserves_the_first_real_denial(self):
+        transport = self.elb_transport()
+        write(self.private / "elb-service-role-created.json", 600)
+        denied = (403, {}, b"<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>")
+        self.upstream.side_effect = [self.elb_already_exists(), denied]
+        with patch("aws_transport.time.time", return_value=1000), patch("aws_transport.time.sleep") as sleep:
+            transport.ensure_elb_service_role()
+            self.assertEqual(self.create_load_balancer(transport), denied)
+        sleep.assert_not_called()
+        self.assertEqual(self.upstream.call_count, 2)
+        self.assertEqual(read(self.private / "elb-service-role-created.json"), 600)
+        self.assertEqual(read(self.private / "aws-guard-denial.json"), {
+            "code": "aws_access_denied", "action": "elasticloadbalancing:CreateLoadBalancer", "operation_id": "test-console-id",
+            "message": "AWS denied this request (AccessDenied). Review the role and account policies.",
+        })
+
+    def test_restart_during_role_creation_recovers_without_inventing_creation_evidence(self):
+        transport = self.elb_transport()
+        pending = self.private / "elb-service-role-pending.json"
+        self.upstream.side_effect = [OSError("connection lost after IAM created the role"), self.elb_already_exists(),
+                                    self.elb_already_exists(), (200, {}, b"<CreateLoadBalancerResponse/>")]
+        with patch("aws_transport.time.time", return_value=1000) as clock, patch("aws_transport.time.sleep") as sleep:
+            with self.assertRaises(OSError):
+                transport.ensure_elb_service_role()
+            self.assertEqual(read(pending), 1000)
+            clock.return_value = 1005
+            restarted = self.elb_transport()
+            restarted.ensure_elb_service_role()
+            self.assertFalse(pending.exists())
+            sleep.assert_called_once_with(85)
+            clock.return_value = 1090
+            restarted.ensure_elb_service_role()
+            self.assertEqual(self.create_load_balancer(restarted)[0], 200)
+        sleep.assert_called_once()
+        self.assertFalse((self.private / "elb-service-role-created.json").exists())
+
+    def test_restart_after_confirmed_role_creation_still_retries_elb_denials(self):
+        transport = self.elb_transport()
+        denied = (403, {}, b"<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>")
+        self.upstream.side_effect = [(200, {}, b"<CreateServiceLinkedRoleResponse/>"), self.elb_already_exists(),
+                                    denied, (200, {}, b"<CreateLoadBalancerResponse/>")]
+        with patch("aws_transport.time.time", return_value=1000) as clock, patch("aws_transport.time.sleep") as sleep:
+            sleep.side_effect = [InterruptedError("reboot during propagation wait"), None, None]
+            with self.assertRaises(InterruptedError):
+                transport.ensure_elb_service_role()
+            clock.return_value = 1005
+            restarted = self.elb_transport()
+            restarted.ensure_elb_service_role()
+            self.assertEqual(self.create_load_balancer(restarted)[0], 200)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [10, 5, 2])
+        self.assertEqual(read(self.private / "elb-service-role-created.json"), 1000)
+
+    def test_elb_create_does_not_retry_an_ambiguous_answer(self):
+        transport = self.elb_transport()
+        write(self.private / "elb-service-role-created.json", 1000)
+        denied = (403, {}, b"<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>")
+        self.upstream.side_effect = [denied, OSError("lost response after dispatch")]
+        with patch("aws_transport.time.time", return_value=1000), patch("aws_transport.time.sleep") as sleep:
+            with self.assertRaises(OSError):
+                self.create_load_balancer(transport)
+        sleep.assert_called_once_with(2)
+        self.assertEqual(self.upstream.call_count, 2)
+
+    def test_elb_retry_stops_at_its_time_budget(self):
+        transport = self.elb_transport()
+        write(self.private / "elb-service-role-created.json", 1000)
+        denied = (403, {}, b"<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>")
+        self.upstream.return_value = denied
+        elapsed = 0
+
+        def sleep(seconds):
+            nonlocal elapsed
+            elapsed += seconds
+
+        with (patch("aws_transport.time.time", return_value=1000),
+              patch("aws_transport.time.monotonic", side_effect=lambda: elapsed),
+              patch("aws_transport.time.sleep", side_effect=sleep)):
+            self.assertEqual(self.create_load_balancer(transport), denied)
+        self.assertGreater(self.upstream.call_count, 1)
+        self.assertGreaterEqual(elapsed, 80)
+        self.assertLessEqual(elapsed, 90)
+
     def test_pinned_gateway_and_inline_policy_provider_calls(self):
         from render_provisioner import role_policies, template, transport_operations
         from test_provisioner import PINS, policy_fixture

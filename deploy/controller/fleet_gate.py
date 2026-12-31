@@ -1495,9 +1495,17 @@ class Gate:
                 if self.config.get("aws_transport"):
                     env = {**env, "PPR_AWS_LAUNCH_APPROVAL": {"plan_sha256": manifest["plan_sha256"],
                            "host_count": count, "expires_at_ms": manifest["expires_at_ms"]}}
-                (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
             if manifest["expires_at_ms"] <= time.time() * 1000:
                 raise ValueError("approval expired during verification")
+            if action == "apply" and guarded:
+                deployment = self.config["deployment"]
+                if (deployment.get("endpoint", {}).get("mode") == "public" and not deployment.get("existing_network")
+                        and "iam:CreateServiceLinkedRole" in guarded["apply"]):
+                    self.aws_transport(env).ensure_elb_service_role()
+                    if manifest["expires_at_ms"] <= time.time() * 1000:
+                        raise ValueError("approval expired during load balancer preparation")
+            if action == "apply" and self.config.get("aws_guard"):
+                (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
             if action == "teardown" and not original:
                 write(operation / "original-teardown.json", exact)
             if early:
