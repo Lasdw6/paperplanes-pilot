@@ -4,6 +4,7 @@ Usage: datacenter_worker.py PILOT_BINARY REPOSITORY CASE
 """
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -545,6 +547,28 @@ def case_an_address_is_proven_on_port_443_only():
         assert cancelled["Ok"]["phase"] == "cancelled" and listening() == [], cancelled
         assert run.ask(v2(proof_request(prep))) == {"Err": "forbidden"}
     assert journal()["managed"]["keys"] is None and not calls(), CALLS.read_text()
+
+
+def case_a_nonce_stays_used_when_the_power_fails_during_its_proof():
+    prep, _ = prepared_address()
+    for _ in range(25):
+        request, before = proof_request(prep), journal()["managed"]["signed"]
+        with worker() as run:
+            def ask():
+                with contextlib.suppress(OSError, ValueError):
+                    run.ask(v2(request))
+            asking = threading.Thread(target=ask)
+            asking.start()
+            deadline = time.time() + 60
+            while request["nonce"] not in [nonce for nonce, _ in journal()["managed"]["nonces"]]:
+                assert time.time() < deadline, "the nonce was never saved"
+        asking.join()
+        early = journal()["managed"]["signed"] == before
+        with worker() as run:
+            assert run.ask(v2(request)) == {"Err": "approval_replayed"}
+        if early:
+            return
+    raise AssertionError("the nonce was never saved before the proof was made")
 
 
 def case_a_used_port_is_left_alone():

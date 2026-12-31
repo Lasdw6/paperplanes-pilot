@@ -86,7 +86,13 @@ impl Managed {
         }
     }
 
-    /// Use a nonce up. It is saved before the signed answer leaves this server.
+    /// Use the nonce of a proof request up. The caller saves that before it does anything else,
+    /// so a power cut cannot make the same nonce work again.
+    pub(super) fn begin(&mut self, input: &Value, now: u64) -> Result<(), ErrorCode> {
+        let expires = super::number(&input["expires_at_ms"])?;
+        self.spend(text(&input["nonce"])?, expires, now)
+    }
+
     fn spend(&mut self, nonce: &str, expires: u64, now: u64) -> Result<(), ErrorCode> {
         if expires <= now || expires > now.saturating_add(PROOF_MS) {
             return Err(ErrorCode::ApprovalExpired);
@@ -476,7 +482,6 @@ pub(super) async fn prove(
     if input["revision"] != 1 {
         return Err(ErrorCode::NotFound);
     }
-    managed.spend(nonce, expires, unix_ms())?;
     let hostname = text(&subject.prep["hostname"])?;
     let addresses = addresses(&subject.prep["addresses"])?;
     let key = &managed.keys.as_ref().ok_or(ErrorCode::Forbidden)?.proof_pem;

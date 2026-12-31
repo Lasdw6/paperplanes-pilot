@@ -38,6 +38,7 @@ struct Block {
     physical: Option<u64>,
     ro: Option<bool>,
     rm: Option<bool>,
+    rota: Option<bool>,
     fstype: Option<String>,
     mountpoints: Option<Vec<Option<String>>>,
     #[serde(default)]
@@ -61,11 +62,22 @@ impl Block {
             .then_some((size, logical, physical))
     }
 
+    /// A drive that the kernel reaches itself. A volume of a RAID controller has no transport,
+    /// and a drive in a USB case has its own.
+    fn direct(&self) -> bool {
+        match self.tran.as_deref() {
+            Some("nvme") => true,
+            // A spinning disk is too slow for sandboxes.
+            Some("sata" | "sas") => self.rota == Some(false),
+            _ => false,
+        }
+    }
+
     fn candidate(&self) -> bool {
         (1..=64).contains(&self.kname.len())
             && self.kname.bytes().all(|byte| byte.is_ascii_alphanumeric())
             && self.kind == "disk"
-            && self.tran.as_deref() == Some("nvme")
+            && self.direct()
             && self.ro == Some(false)
             && self.rm == Some(false)
             && self.children.is_empty()
@@ -87,7 +99,7 @@ async fn inventory() -> io::Result<Inventory> {
             "--bytes",
             "--tree=KNAME",
             "--output",
-            "KNAME,TYPE,WWN,SERIAL,TRAN,SIZE,LOG-SEC,PHY-SEC,RO,RM,FSTYPE,MOUNTPOINTS",
+            "KNAME,TYPE,WWN,SERIAL,TRAN,SIZE,LOG-SEC,PHY-SEC,RO,RM,ROTA,FSTYPE,MOUNTPOINTS",
         ],
     )
     .await?;
@@ -149,6 +161,7 @@ async fn inspect(
         || !directory_empty(&sysfs.join("holders"))?
         || !directory_empty(&sysfs.join("slaves"))?
         || has_partition(&sysfs)?
+        || behind_a_controller(&sysfs)?
     {
         return Err(ErrorKind::InvalidData.into());
     }
@@ -428,6 +441,20 @@ fn has_partition(path: &Path) -> io::Result<bool> {
     Ok(false)
 }
 
+/// Some RAID controllers show their volumes with a drive's transport. The kernel still marks them.
+fn behind_a_controller(sysfs: &Path) -> io::Result<bool> {
+    let device = sysfs.join("device");
+    let volume = match fs::read_to_string(device.join("raid_level")) {
+        Ok(level) => !matches!(level.trim(), "" | "N/A"),
+        Err(error) if error.kind() == ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+    };
+    let usb = sysfs
+        .iter()
+        .any(|part| part.as_encoded_bytes().starts_with(b"usb"));
+    Ok(volume || usb || device.join("raid_devices").try_exists()?)
+}
+
 fn mounted(device: &str) -> io::Result<bool> {
     let mut checked = HashSet::new();
     for entry in fs::read_dir("/proc")? {
@@ -570,6 +597,64 @@ mod tests {
         fs::create_dir(sysfs.path().join("nvme0n1p1")).unwrap();
         fs::write(sysfs.path().join("nvme0n1p1/partition"), "1").unwrap();
         assert!(has_partition(sysfs.path()).unwrap());
+    }
+
+    #[test]
+    fn only_solid_state_drives_without_a_controller_are_offered() {
+        let offered = |changes: &Value| {
+            let mut disk = json!({
+                "kname": "sda", "type": "disk", "wwn": "0x5002538f00000001", "serial": "S0000000001",
+                "tran": "sata", "size": 960_197_124_096_u64, "log-sec": 512, "phy-sec": 4096,
+                "ro": false, "rm": false, "rota": false, "fstype": null, "mountpoints": [null],
+            });
+            let fields = changes.as_object().unwrap().clone();
+            disk.as_object_mut().unwrap().extend(fields);
+            serde_json::from_value::<Block>(disk).unwrap().candidate()
+        };
+        for good in [
+            json!({}),
+            json!({"tran": "sas"}),
+            json!({"wwn": null}),
+            json!({"kname": "nvme0n1", "tran": "nvme"}),
+            json!({"kname": "nvme0n1", "tran": "nvme", "rota": null}),
+        ] {
+            assert!(offered(&good), "{good}");
+        }
+        for bad in [
+            json!({"rota": true}),
+            json!({"rota": null}),
+            json!({"rm": true}),
+            json!({"ro": true}),
+            json!({"tran": "usb"}),
+            json!({"tran": "ata"}),
+            json!({"tran": "iscsi"}),
+            json!({"tran": "fc"}),
+            json!({"tran": null}),
+            json!({"wwn": null, "serial": null}),
+            json!({"type": "mpath"}),
+            json!({"fstype": "mpath_member"}),
+            json!({"children": [{"kname": "sda1"}]}),
+        ] {
+            assert!(!offered(&bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_volume_of_a_raid_controller_is_refused() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let device = sysfs.path().join("device");
+        fs::create_dir(&device).unwrap();
+        assert!(!behind_a_controller(sysfs.path()).unwrap());
+        fs::write(device.join("raid_level"), "N/A\n").unwrap();
+        assert!(!behind_a_controller(sysfs.path()).unwrap());
+        fs::write(device.join("raid_level"), "RAID 1(1+0)\n").unwrap();
+        assert!(behind_a_controller(sysfs.path()).unwrap());
+        fs::remove_file(device.join("raid_level")).unwrap();
+        fs::create_dir(device.join("raid_devices")).unwrap();
+        assert!(behind_a_controller(sysfs.path()).unwrap());
+        let usb = sysfs.path().join("usb2/2-1/host6/block/sdb");
+        fs::create_dir_all(&usb).unwrap();
+        assert!(behind_a_controller(&usb).unwrap());
     }
 
     #[test]

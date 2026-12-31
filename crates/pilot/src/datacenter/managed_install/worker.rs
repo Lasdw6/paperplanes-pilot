@@ -799,10 +799,9 @@ fn dispatch(
         }
         "status" => false,
         "endpoint-proof" => {
-            let answer = prove_address(&mut operation, input, request_id);
-            // A refused request can still have used its nonce up.
+            let answer = prove_address(&mut operation, input, request_id, &journal)?;
             save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
-            return answer;
+            return Ok(answer);
         }
         "cancel" => {
             let cancelled = operation.cancel();
@@ -895,6 +894,7 @@ fn prove_address(
     operation: &mut Operation,
     input: &Value,
     request_id: &str,
+    journal: &Path,
 ) -> Result<Value, ErrorCode> {
     if uuid::Uuid::parse_str(request_id)
         .ok()
@@ -905,6 +905,9 @@ fn prove_address(
     if operation.phase != Phase::Prepared {
         return Err(ErrorCode::Forbidden);
     }
+    let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
+    managed.begin(input, unix_ms())?;
+    save_operation(journal, operation).map_err(|_| ErrorCode::Internal)?;
     let prep = super::Preparation::from_response(Wire::V2, &operation.prep)?;
     let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
     let keys = operation.keys.as_ref().ok_or(ErrorCode::NotFound)?;
