@@ -561,6 +561,8 @@ async fn drive() {
 
 /// Everything a finished step wrote reaches the disk before the journal says that it is finished.
 /// A power cut would otherwise leave a saved step with empty files, and nothing repeats that step.
+/// A failed or interrupted step needs no flush. It runs again from its start, and replaces or
+/// refuses what the earlier attempt left.
 async fn flush(finished: bool) -> io::Result<()> {
     if finished {
         tokio::task::spawn_blocking(rustix::fs::sync).await?;
@@ -591,7 +593,6 @@ async fn advance(check: bool) -> io::Result<bool> {
             }
             let pending = install::load_pending()?.ok_or_else(invalid)?;
             let result = executor::step(&operation, &pending).await;
-            flush(result.is_ok()).await?;
             if let Err(failure) = &result {
                 executor::log(failure, &json!(operation.step));
             }
@@ -600,6 +601,7 @@ async fn advance(check: bool) -> io::Result<bool> {
                 Ok((_, step)) => *step != Step::CheckingHttps || operation.step != *step,
                 Err(_) => false,
             };
+            flush(next).await?;
             update(|saved| {
                 saved.footprint_sha256 = executor::footprint(saved)
                     .ok()
