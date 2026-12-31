@@ -315,7 +315,17 @@ impl StateFile {
             ),
             Err(error) => return Err(EnrollmentError::Journal(error)),
         };
-        fs2::FileExt::try_lock_exclusive(&lock).map_err(EnrollmentError::Journal)?;
+        let locked = fs2::FileExt::try_lock_exclusive(&lock);
+        // A test that starts a program shares its open files with it for a moment, and with them
+        // the locks that other tests just gave back.
+        #[cfg(test)]
+        let locked = (0..200).fold(locked, |locked, _| {
+            locked.or_else(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                fs2::FileExt::try_lock_exclusive(&lock)
+            })
+        });
+        locked.map_err(EnrollmentError::Journal)?;
         Ok((lock, created))
     }
 
