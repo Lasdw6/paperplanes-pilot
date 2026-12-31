@@ -78,6 +78,7 @@ pub(super) struct Enrollment {
     root_public_jwk: Value,
     pub initial_signer_set: String,
     pub delete_issuer: String,
+    bootstrap_issuer: Option<String>,
     pub customer_delete_keys: BTreeMap<String, Value>,
     pub profiles: Vec<Value>,
     pub placement: Value,
@@ -116,22 +117,40 @@ impl Enrollment {
         Ok((enrollment, bytes))
     }
 
+    pub(super) fn bootstrap_issuer(&self) -> &str {
+        self.bootstrap_issuer
+            .as_deref()
+            .unwrap_or(&self.delete_issuer)
+    }
+
+    pub(super) fn signer_revocation_path(&self, kid: &str) -> PathBuf {
+        let context = (&self.account_id, &self.host_id, &self.trust_root_id, kid);
+        let digest = Sha256::digest(serde_json::to_vec(&context).expect("string tuple"));
+        self.state_file
+            .with_file_name(format!("revoked-{}", hex::encode(digest)))
+    }
+
     pub(super) fn validate(&self, identity: &Identity) -> Result<(), EnrollmentError> {
         let mut ids = HashSet::new();
         let origin = Url::parse(&self.data_origin).map_err(|_| EnrollmentError::Invalid)?;
-        let issuer = Url::parse(&self.delete_issuer).map_err(|_| EnrollmentError::Invalid)?;
+        let valid_issuer = |raw: &str| {
+            Url::parse(raw).is_ok_and(|issuer| {
+                issuer.scheme() == "https"
+                    && issuer.has_host()
+                    && issuer.username().is_empty()
+                    && issuer.password().is_none()
+                    && issuer.fragment().is_none()
+                    && issuer.query().is_none()
+            })
+        };
         if self.account_id != identity.account_id
             || !valid_identifier(&self.host_id)
             || !valid_identifier(&self.trust_root_id)
             || !self.data_listener_enabled
             || origin.scheme() != "https"
             || origin.origin().ascii_serialization() != self.data_origin
-            || issuer.scheme() != "https"
-            || !issuer.has_host()
-            || !issuer.username().is_empty()
-            || issuer.password().is_some()
-            || issuer.fragment().is_some()
-            || issuer.query().is_some()
+            || !valid_issuer(&self.delete_issuer)
+            || !valid_issuer(self.bootstrap_issuer())
             || [
                 &self.state_file,
                 &self.lifecycle_token_file,
@@ -231,7 +250,16 @@ pub(super) fn verified_claims<'a>(
     purpose: &str,
     key: impl FnOnce(&str) -> Option<&'a Value>,
 ) -> Option<Value> {
-    if compact.len() > 8192 {
+    verified_claims_bounded(compact, purpose, 8192, key)
+}
+
+pub(super) fn verified_claims_bounded<'a>(
+    compact: &str,
+    purpose: &str,
+    maximum: usize,
+    key: impl FnOnce(&str) -> Option<&'a Value>,
+) -> Option<Value> {
+    if compact.len() > maximum {
         return None;
     }
     let (input, signature) = compact.rsplit_once('.')?;

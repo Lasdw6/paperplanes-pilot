@@ -23,9 +23,32 @@ The reconcile ack still requires the existing signed revocation watermark.
 
 Use a signed-order envelope with `signed_order` and `budget`. Replays carry
 the same target and order, with a refreshed signature, boot ID or budget when
-allowed by the runtime contract. Use the existing `runtime.hosted.create_status`
-with the signed place operation ID as both the attempt key and operation ID.
-After a lost response, a valid receipt may already be durable at the runtime.
+allowed by the runtime contract. Every replay must be safe to dispatch again.
+The runtime owns the durable operation state:
+
+- Place uses the signed operation ID as both the attempt key and operation ID.
+  The runtime fingerprints the order and reuses the stored attempt. Pending
+  can become ready. Read that attempt with `runtime.hosted.create_status`.
+  [alpha.27](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-store/src/hosted.rs#L235-L250)
+  [runtime pin](https://github.com/Lasdw6/Paperplanes/blob/70c703d364d4a2fd4615b1e0c00c351feab61940/crates/pp-store/src/hosted.rs#L235-L250)
+- Confirm writes the same target and boot as long as the placement is current.
+  Supersede durably confirms retirement for the target and successor. Replay
+  uses that retirement record and reads the latest final-snapshot information,
+  which can become available after an earlier receipt.
+  [alpha.27](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-server/src/runtime/placement.rs#L382-L498)
+  [runtime pin](https://github.com/Lasdw6/Paperplanes/blob/70c703d364d4a2fd4615b1e0c00c351feab61940/crates/pp-server/src/runtime/placement.rs#L382-L498)
+
+After a lost response, Pilot may already have dispatched the order. It keeps
+pending confirm and supersede orders beside its hosted state with the digest,
+boot and expiry of the latest envelope. A stale retry retires a matching
+journal entry only when it is the same envelope or the recorded envelope is
+itself stale. Pilot reports the earlier dispatch as uncertain. Reissue the
+same logical order with current authorization to recover its outcome. Pilot
+checks any ready place receipt against the currently running generation.
+
+Pilot verifies placement JWS with the installed hosted signer set. The issuer
+comes from the enrollment's `bootstrap_issuer` field and defaults to its
+`delete_issuer` when both issuers use the same value.
 
 Pilot policy for cross-host snapshots requires a signed attestation of runtime
 retirement or observed instance termination for every source generation

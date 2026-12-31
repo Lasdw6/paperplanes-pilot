@@ -4,6 +4,9 @@ use std::{collections::HashMap, sync::LazyLock};
 
 const PILOT: &str = "https://schemas.paperplanes.sh/pilot/v1.json";
 const TYPES: &str = "https://schemas.paperplanes.sh/pilot/v1/hosted-types.schema.json";
+const EXTENSIONS: &str =
+    "https://schemas.paperplanes.sh/pilot/v1/hosted-placement-power.schema.json";
+const PLACEMENT: &str = "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json";
 const RUNTIME: &str = "https://schemas.paperplanes.sh/runtime/hosted-v1.json";
 
 static VALIDATORS: LazyLock<HashMap<String, Validator>> = LazyLock::new(|| {
@@ -29,6 +32,26 @@ static VALIDATORS: LazyLock<HashMap<String, Validator>> = LazyLock::new(|| {
         .keys()
         .cloned()
         .collect();
+    let extensions: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/pilot-protocol/v1/placement-power/schema.json"
+    ))
+    .expect("hosted placement and power schema");
+    let placement: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/pilot-protocol/v1/placement-power/runtime-placement.schema.json"
+    ))
+    .expect("vendored runtime placement schema");
+    let extension_defs: Vec<_> = extensions["$defs"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    let placement_defs: Vec<_> = placement["$defs"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
     let registry = Registry::new()
         .draft(jsonschema::Draft::Draft202012)
         .add(PILOT, pilot)
@@ -37,6 +60,10 @@ static VALIDATORS: LazyLock<HashMap<String, Validator>> = LazyLock::new(|| {
         .expect("Hosted types schema URI")
         .add(RUNTIME, runtime)
         .expect("runtime schema URI")
+        .add(EXTENSIONS, extensions)
+        .expect("Pilot placement and power schema URI")
+        .add(PLACEMENT, placement)
+        .expect("runtime placement schema URI")
         .prepare()
         .expect("local hosted schema registry");
     pilot_defs
@@ -44,12 +71,25 @@ static VALIDATORS: LazyLock<HashMap<String, Validator>> = LazyLock::new(|| {
         .map(|name| (PILOT, name))
         .chain(
             [
+                "CreateOutcome",
                 "PublicJwk",
                 "SignerSetClaims",
                 "DeleteAuthorizationClaims",
                 "RevokeAccess",
             ]
             .map(|name| (RUNTIME, name.to_owned())),
+        )
+        .chain(extension_defs.into_iter().map(|name| (EXTENSIONS, name)))
+        .chain(
+            placement_defs
+                .into_iter()
+                .filter(|name| {
+                    matches!(
+                        name.as_str(),
+                        "PlaceClaims" | "ConfirmClaims" | "SupersedeClaims"
+                    )
+                })
+                .map(|name| (PLACEMENT, name)),
         )
         .chain(type_defs.into_iter().map(|name| (TYPES, name)))
         .map(|(base, name)| {

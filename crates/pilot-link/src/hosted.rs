@@ -29,6 +29,7 @@ pub struct HostedHello<'a> {
     pub host_id: &'a str,
     pub runtime_revision: &'a str,
     pub revocation_sequence: u64,
+    pub placement_boot_id: Option<uuid::Uuid>,
     pub capabilities: Vec<&'static str>,
 }
 
@@ -92,6 +93,12 @@ pub enum HostedOp {
     Delete,
     #[serde(rename = "runtime.hosted.install_signers")]
     InstallSigners,
+    #[serde(rename = "runtime.hosted.place")]
+    Place,
+    #[serde(rename = "runtime.hosted.confirm")]
+    Confirm,
+    #[serde(rename = "runtime.hosted.supersede")]
+    Supersede,
     #[serde(rename = "runtime.hosted.type_put")]
     TypePut,
     #[serde(rename = "runtime.hosted.type_list")]
@@ -113,6 +120,9 @@ impl HostedOp {
             Self::RevokeAccess => "runtime.hosted.revoke_access",
             Self::Delete => "runtime.hosted.delete",
             Self::InstallSigners => "runtime.hosted.install_signers",
+            Self::Place => "runtime.hosted.place",
+            Self::Confirm => "runtime.hosted.confirm",
+            Self::Supersede => "runtime.hosted.supersede",
             Self::TypePut => "runtime.hosted.type_put",
             Self::TypeList => "runtime.hosted.type_list",
         }
@@ -125,6 +135,7 @@ impl HostedOp {
             Self::RevokeAccess => "hosted.revocation.v1",
             Self::Delete => "hosted.customer_delete.v1",
             Self::InstallSigners => "hosted.signers.v1",
+            Self::Place | Self::Confirm | Self::Supersede => PLACEMENT_CAPABILITY,
             Self::TypePut | Self::TypeList => TYPES_CAPABILITY,
             _ => "hosted.lifecycle.v1",
         }
@@ -134,6 +145,10 @@ impl HostedOp {
         matches!(self.lane(), 2..=4)
     }
 
+    pub fn placement_reconciliation(self) -> bool {
+        matches!(self, Self::Confirm | Self::Supersede)
+    }
+
     pub(crate) fn lane(self) -> usize {
         match self {
             Self::Get
@@ -141,8 +156,8 @@ impl HostedOp {
             | Self::CreateStatus
             | Self::SnapshotList
             | Self::SnapshotGet => 0,
-            Self::SnapshotRestore => 3,
-            Self::RevokeAccess | Self::InstallSigners => 1,
+            Self::SnapshotRestore | Self::Place => 3,
+            Self::RevokeAccess | Self::InstallSigners | Self::Confirm | Self::Supersede => 1,
             Self::TypePut => 4,
             Self::TypeList => 5,
             _ => 2,
@@ -217,4 +232,6 @@ pub(crate) struct ReconcileAck {
     pub inventory_sequence: u64,
     pub revocation_sequence: u64,
     pub revocation_watermark: String,
+    pub placement_boot_id: Option<uuid::Uuid>,
+    pub placement_orders: Option<Vec<String>>,
 }

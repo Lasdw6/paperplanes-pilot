@@ -411,6 +411,10 @@ pub trait Handler: Sync {
 
     fn hosted_signer_ack(&self, _digest: &str, _kid: &str) {}
 
+    fn hosted_placement_ready(&self) -> bool {
+        true
+    }
+
     fn hosted_signer_set(&self) -> Option<String> {
         None
     }
@@ -999,6 +1003,8 @@ struct HostedSession {
     signed_watermark: bool,
     busy: [bool; 6],
     advertised_capabilities: Vec<&'static str>,
+    placement_boot_id: Option<Uuid>,
+    placement_receipts: HashSet<String>,
 }
 
 impl HostedSession {
@@ -1010,6 +1016,19 @@ impl HostedSession {
         if !ack.valid(hello) || !hello.capabilities.contains(&hosted::AUTHORITY_CAPABILITY) {
             return Err(ConnectionError::Negotiation);
         }
+        let placement_boot_id = if ack
+            .capabilities
+            .iter()
+            .any(|cap| cap == PLACEMENT_CAPABILITY)
+        {
+            Some(
+                hello
+                    .placement_boot_id
+                    .ok_or(ConnectionError::Negotiation)?,
+            )
+        } else {
+            None
+        };
         Ok(Self {
             host_id: hello.host_id.to_owned(),
             epoch: ack.session_epoch,
@@ -1020,6 +1039,8 @@ impl HostedSession {
             signed_watermark: false,
             busy: [false; 6],
             advertised_capabilities: hello.capabilities.clone(),
+            placement_boot_id,
+            placement_receipts: HashSet::new(),
         })
     }
 
@@ -1033,6 +1054,27 @@ impl HostedSession {
             .any(|feature| feature == capability)
     }
 
+    fn placement_reconciliation_matches(&self, ack: &hosted::ReconcileAck) -> bool {
+        match (
+            &self.placement_boot_id,
+            &ack.placement_boot_id,
+            &ack.placement_orders,
+        ) {
+            (None, None, None) => true,
+            (Some(boot), Some(ack_boot), Some(orders)) => {
+                let ids: HashSet<_> = orders.iter().collect();
+                boot == ack_boot
+                    && orders.len() <= 1000
+                    && ids.len() == orders.len()
+                    && ids.len() == self.placement_receipts.len()
+                    && ids
+                        .into_iter()
+                        .all(|id| self.placement_receipts.contains(id))
+            }
+            _ => false,
+        }
+    }
+
     fn reconciliation_matches(
         &self,
         ack: &hosted::ReconcileAck,
@@ -1043,6 +1085,7 @@ impl HostedSession {
             && ack.host_id == self.host_id
             && (1..=self.inventory_sequence).contains(&ack.inventory_sequence)
             && !self.busy[1]
+            && self.placement_reconciliation_matches(ack)
             && self.signed_watermark
             && verified(
                 self.epoch,
@@ -1149,6 +1192,10 @@ impl HostedSession {
                 {
                     Some(ErrorCode::UnsupportedOp)
                 } else if self.busy[lane]
+                    || (request.op.placement_reconciliation()
+                        && !self.reconciled
+                        && self.placement_receipts.len() >= 1000
+                        && !self.placement_receipts.contains(&request.id))
                     || (request.op.requires_reconciliation() && (!self.reconciled || self.busy[1]))
                 {
                     Some(ErrorCode::Busy)
@@ -1183,9 +1230,11 @@ impl HostedSession {
             "host.reconcile.ack" => {
                 let ack: hosted::ReconcileAck =
                     serde_json::from_str(text).map_err(|_| ConnectionError::Message)?;
-                if !self.reconciliation_matches(&ack, |epoch, nonce, through, proof| {
-                    handler.hosted_revocations_verified(epoch, nonce, through, proof)
-                }) {
+                if !handler.hosted_placement_ready()
+                    || !self.reconciliation_matches(&ack, |epoch, nonce, through, proof| {
+                        handler.hosted_revocations_verified(epoch, nonce, through, proof)
+                    })
+                {
                     return Err(ConnectionError::Message);
                 }
                 self.reconciled = true;
@@ -1459,6 +1508,18 @@ async fn session<'a>(
                 let session = hosted.as_mut().expect("hosted request");
                 session.busy[lane] = false;
                 let type_put = response["op"] == HostedOp::TypePut.as_str() && response["status"] == "ok";
+                if matches!(response["op"].as_str(), Some("runtime.hosted.confirm" | "runtime.hosted.supersede")) {
+                    if session.reconciled && !handler.hosted_placement_ready() {
+                        session.reconciled = false;
+                        session.placement_receipts.clear();
+                        status.send_modify(|state| state.hosted_reconciled = false);
+                    }
+                    if !session.reconciled && response["status"] == "ok"
+                        && let Some(id) = response["id"].as_str()
+                    {
+                        session.placement_receipts.insert(id.to_owned());
+                    }
+                }
                 send_value(socket, &response).await?;
                 if type_put && session.supports(HostedOp::List) {
                     report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity));
@@ -1479,8 +1540,12 @@ async fn session<'a>(
                 let session = hosted.as_mut().expect("hosted report");
                 if handler.hosted_hello().is_some_and(|hello| {
                     hello.capabilities != session.advertised_capabilities
+                        || (session.placement_boot_id.is_some() && session.placement_boot_id != hello.placement_boot_id)
                 }) {
                     return Err(ConnectionError::HostedCapabilitiesChanged);
+                }
+                if let Some(boot) = session.placement_boot_id {
+                    snapshot["placement_boot_id"] = json!(boot);
                 }
                 if session.has_capability(SIGNER_REPORT_CAPABILITY)
                     && let Some(active) = handler.hosted_signer_set()
@@ -1679,6 +1744,7 @@ mod tests {
                     host_id: "host",
                     runtime_revision: "revision",
                     revocation_sequence: 0,
+                    placement_boot_id: None,
                     capabilities: if self.0.load(Ordering::Acquire) {
                         CAPS.to_vec()
                     } else {
@@ -1805,6 +1871,7 @@ mod tests {
             host_id: "host",
             runtime_revision: "revision",
             revocation_sequence: 0,
+            placement_boot_id: None,
             capabilities: vec![
                 hosted::AUTHORITY_CAPABILITY,
                 "hosted.inventory.v1",

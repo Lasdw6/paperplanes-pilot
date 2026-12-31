@@ -1,0 +1,663 @@
+use super::*;
+use pilot_proto::valid_identifier;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
+use uuid::Uuid;
+
+// Each enrolled sandbox can have a confirmation and a supersession pending.
+const ORDERS_PER_SANDBOX: usize = 2;
+const JOURNAL_BYTES_PER_ORDER: usize = 448;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum Operation {
+    Place,
+    Confirm,
+    Supersede,
+}
+
+impl Operation {
+    pub(super) fn from_op(op: HostedOp) -> Option<Self> {
+        match op {
+            HostedOp::Place => Some(Self::Place),
+            HostedOp::Confirm => Some(Self::Confirm),
+            HostedOp::Supersede => Some(Self::Supersede),
+            _ => None,
+        }
+    }
+
+    fn contract(
+        self,
+    ) -> (
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+    ) {
+        match self {
+            Self::Place => (
+                "PlaceRequest",
+                "PlaceClaims",
+                "PlaceResponse",
+                "pp-placement-place+jwt",
+                "/hosted/v1/placements",
+            ),
+            Self::Confirm => (
+                "ConfirmRequest",
+                "ConfirmClaims",
+                "ConfirmResponse",
+                "pp-placement-confirm+jwt",
+                "/hosted/v1/placements/confirm",
+            ),
+            Self::Supersede => (
+                "SupersedeRequest",
+                "SupersedeClaims",
+                "SupersedeResponse",
+                "pp-placement-supersede+jwt",
+                "/hosted/v1/placements/supersede",
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Eq, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Pending {
+    sandbox: Uuid,
+    generation: u64,
+    // A confirmation has no successor. A supersede names the next placement.
+    successor_host: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    envelope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    boot_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    expires_at: Option<u64>,
+}
+
+impl Pending {
+    fn same_order(&self, other: &Self) -> bool {
+        self.sandbox == other.sandbox
+            && self.generation == other.generation
+            && self.successor_host == other.successor_host
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    account: String,
+    host: String,
+    pending: BTreeSet<Pending>,
+    #[serde(skip)]
+    limit: usize,
+}
+
+impl Journal {
+    fn read(
+        path: &Path,
+        account: &str,
+        host: &str,
+        max_sandboxes: u32,
+    ) -> Result<Self, (ErrorCode, bool)> {
+        let failed = (ErrorCode::Internal, false);
+        let limit = (max_sandboxes as usize).saturating_mul(ORDERS_PER_SANDBOX);
+        // Keep journals written under a higher enrollment limit readable after resizing.
+        match state::open_journal(path) {
+            Ok(bytes) => {
+                let mut journal: Self = serde_json::from_reader(bytes).map_err(|_| failed)?;
+                if journal.account != account || journal.host != host {
+                    return Err(failed);
+                }
+                journal.limit = limit;
+                Ok(journal)
+            }
+            Err(EnrollmentError::MissingJournal) => Ok(Self {
+                account: account.to_owned(),
+                host: host.to_owned(),
+                pending: BTreeSet::new(),
+                limit,
+            }),
+            Err(_) => Err(failed),
+        }
+    }
+
+    fn save(&self, path: &Path, dispatched: bool) -> Result<(), (ErrorCode, bool)> {
+        // One atomic replace makes either the old or the new pending set durable.
+        let failed = (ErrorCode::Internal, dispatched);
+        let mut bytes = serde_json::to_vec(self).map_err(|_| failed)?;
+        if bytes.len() > 512 + self.pending.len().saturating_mul(JOURNAL_BYTES_PER_ORDER) {
+            return Err(failed);
+        }
+        bytes.push(b'\n');
+        state::write(path, &bytes, false).map_err(|_| (ErrorCode::Internal, dispatched))
+    }
+
+    fn record(&mut self, order: &Pending) -> Result<bool, (ErrorCode, bool)> {
+        if self.pending.contains(order) {
+            return Ok(false);
+        }
+        let existing = self
+            .pending
+            .iter()
+            .find(|pending| pending.same_order(order));
+        if let Some(existing) = existing.cloned() {
+            self.pending.remove(&existing);
+        } else if self.pending.len() >= self.limit {
+            return Err((ErrorCode::Busy, false));
+        }
+        self.pending.insert(order.clone());
+        Ok(true)
+    }
+
+    fn retire_stale(&mut self, incoming: &Pending, boot: Uuid, now: u64) -> bool {
+        let before = self.pending.len();
+        self.pending.retain(|pending| {
+            !pending.same_order(incoming)
+                || !(pending.envelope == incoming.envelope
+                    || pending.boot_id.is_some_and(|recorded| recorded != boot)
+                    || pending.expires_at.is_some_and(|expires| expires <= now))
+        });
+        self.pending.len() != before
+    }
+
+    fn acknowledge(&mut self, receipt: &Pending) {
+        self.pending.retain(|pending| {
+            !pending.same_order(receipt)
+                && !(receipt.successor_host.is_some()
+                    && pending.successor_host.is_none()
+                    && pending.sandbox == receipt.sandbox
+                    && pending.generation <= receipt.generation)
+        });
+    }
+}
+
+impl Hosted {
+    pub(super) fn placement_boot_id(&self) -> Option<Uuid> {
+        self.placement_enabled
+            .then(|| self.types.features().placement_boot)
+            .flatten()
+    }
+
+    fn placement_journal_path(&self) -> PathBuf {
+        self.enrollment
+            .state_file
+            .with_added_extension("placements")
+    }
+
+    fn placement_journal(&self) -> Result<Journal, (ErrorCode, bool)> {
+        Journal::read(
+            &self.placement_journal_path(),
+            &self.enrollment.account_id,
+            &self.enrollment.host_id,
+            self.enrollment.max_sandboxes,
+        )
+    }
+
+    pub(crate) fn placement_ready(&self) -> bool {
+        self.placement_journal()
+            .is_ok_and(|journal| journal.pending.is_empty())
+    }
+
+    fn verify_placement_order(&self, raw: &str, typ: &str, schema: &str) -> Option<Value> {
+        let state = self.state.lock().ok()?;
+        let installed = state.get()?;
+        let signers = self
+            .enrollment
+            .signer_claims(installed.signed_set.as_deref()?)?;
+        let claims = enrollment::verified_claims_bounded(raw, typ, 63 * 1024, |kid| {
+            if !valid_identifier(kid)
+                || installed.last_revocation.as_ref().and_then(revoked_signer) == Some(kid)
+                || self
+                    .enrollment
+                    .signer_revocation_path(kid)
+                    .try_exists()
+                    .unwrap_or(true)
+            {
+                return None;
+            }
+            signers["signers"]
+                .as_array()?
+                .iter()
+                .find(|key| key["kid"] == kid)?
+                .get("public_jwk")
+        })?;
+        let issued = claims["iat"].as_u64()?;
+        let expires = claims["exp"].as_u64()?;
+        let target = &claims["target"];
+        (valid(schema, &claims)
+            && claims["iss"] == self.enrollment.bootstrap_issuer()
+            && self.bound(target)
+            && sandbox_id(target).is_some()
+            && parse_uuid(&claims["boot_id"]).is_some()
+            && (1..=300).contains(&expires.saturating_sub(issued)))
+        .then_some(claims)
+    }
+
+    pub(super) async fn place_order(
+        &self,
+        operation: Operation,
+        wire: &Value,
+        budget: Budget,
+        cancelled: impl FnOnce() -> bool,
+        legacy: &impl Runtime,
+        audit_dispatch: impl FnOnce(Option<String>) -> Result<(), ErrorCode>,
+    ) -> HostedOutcome {
+        let features = self.types.features();
+        if self.placement_enabled && features.probe_failed {
+            return Err((ErrorCode::RuntimeUnavailable, false));
+        }
+        let Some(boot) = features.placement_boot.filter(|_| self.placement_enabled) else {
+            return Err((ErrorCode::UnsupportedOp, false));
+        };
+        let (request_schema, claims_schema, response_schema, typ, path) = operation.contract();
+        if !valid(request_schema, wire) {
+            return Err((ErrorCode::InvalidParams, false));
+        }
+        let params = &wire["params"];
+        let raw = params["signed_order"].as_str().expect("validated order");
+        let denied = (ErrorCode::Forbidden, false);
+        let claims = self
+            .verify_placement_order(raw, typ, claims_schema)
+            .ok_or(denied)?;
+        let target = &claims["target"];
+        let order = &claims["order"];
+        if !placement_order_valid(operation, target, order)
+            || serde_json::to_vec(&claims).is_ok_and(|bytes| {
+                self.runtime.contains_credential(&bytes) || legacy.contains_credential(&bytes)
+            })
+        {
+            return Err(denied);
+        }
+        let order_boot = parse_uuid(&claims["boot_id"]).expect("validated boot");
+        let expires_at = claims["exp"].as_u64().expect("validated expiry");
+        let pending = (operation != Operation::Place).then(|| Pending {
+            sandbox: sandbox_id(target).expect("validated sandbox"),
+            generation: target["generation"].as_u64().expect("validated generation"),
+            successor_host: order["successor"]["host_id"].as_str().map(str::to_owned),
+            envelope: hex::encode(Sha256::digest(raw)),
+            boot_id: Some(order_boot),
+            expires_at: Some(expires_at),
+        });
+        let now = unix_ms() / 1000;
+        if claims["iat"].as_u64().unwrap() > now.saturating_add(30) {
+            return Err(denied);
+        }
+        let stale = if order_boot != boot {
+            Some(ErrorCode::RuntimeConflict)
+        } else if expires_at <= now {
+            Some(ErrorCode::DeadlineExceeded)
+        } else {
+            None
+        };
+        if let Some(code) = stale {
+            if let Some(order) = &pending {
+                let mut journal = self.placement_journal()?;
+                if journal.retire_stale(order, boot, now) {
+                    // Retire blocked envelopes while preserving the earlier dispatch's
+                    // uncertainty. A fresh order can recover its durable runtime receipt.
+                    journal.save(&self.placement_journal_path(), true)?;
+                    return Err((code, true));
+                }
+            }
+            return Err((code, false));
+        }
+        if operation == Operation::Place {
+            #[cfg(unix)]
+            if !self.datacenter_open(wire["session_epoch"].as_u64().unwrap_or_default()) {
+                return Err((ErrorCode::RuntimeUnavailable, false));
+            }
+            if !self.placement_ready() || !self.data_ready.load(Ordering::Acquire) {
+                return Err((ErrorCode::Busy, false));
+            }
+        }
+        budget.remaining()?;
+        audit_dispatch(None).map_err(|code| (code, false))?;
+        if cancelled() {
+            return Err((ErrorCode::Cancelled, false));
+        }
+        let journal_path = self.placement_journal_path();
+        let mut journal = if let Some(order) = &pending {
+            let mut journal = self.placement_journal()?;
+            let was_pending = journal.pending.iter().any(|entry| entry.same_order(order));
+            if journal.record(order)? {
+                #[cfg(all(test, unix))]
+                crash_tests::checkpoint(crash_tests::Boundary::BeforeJournal);
+                journal.save(&journal_path, was_pending)?;
+                #[cfg(all(test, unix))]
+                crash_tests::checkpoint(crash_tests::Boundary::AfterJournal);
+            }
+            Some((journal, was_pending))
+        } else {
+            None
+        };
+        let remaining = budget.remaining()?;
+        let request = json!({"signed_order": raw, "budget": {
+            "deadline_ms": params["budget"]["deadline_ms"],
+            "remaining_ms": remaining.as_millis() as u64,
+        }});
+        let reply = self
+            .runtime
+            .send(
+                Method::POST,
+                path,
+                HostedCredential::Lifecycle,
+                &request,
+                remaining,
+            )
+            .await;
+        let result = match reply {
+            Ok(result) => result,
+            Err(error) => {
+                if matches!(
+                    error,
+                    HostedHttpError::Status(
+                        StatusCode::FORBIDDEN
+                            | StatusCode::UNAUTHORIZED
+                            | StatusCode::BAD_REQUEST
+                            | StatusCode::UNPROCESSABLE_ENTITY
+                    )
+                ) && let (Some(order), Some((journal, was_pending))) = (&pending, &mut journal)
+                {
+                    // A definite refusal retires this envelope even on retry.
+                    journal.pending.remove(order);
+                    journal.save(&journal_path, *was_pending)?;
+                    return Err((mutation_failure(error).0, *was_pending));
+                }
+                return Err(mutation_failure(error));
+            }
+        };
+        let mut response = wire.clone();
+        response["type"] = json!("hosted.response");
+        response.as_object_mut().unwrap().remove("params");
+        response["status"] = json!("ok");
+        response["result"] = result;
+        let result = &response["result"];
+        if !valid(response_schema, &response)
+            || serde_json::to_vec(result).is_ok_and(|bytes| {
+                self.runtime.contains_credential(&bytes) || legacy.contains_credential(&bytes)
+            })
+        {
+            return Err((ErrorCode::ResultUnavailable, true));
+        }
+        if operation == Operation::Place {
+            let attempt = &result["attempt"];
+            if !self.bound(attempt)
+                || attempt["attempt_key"] != order["operation_id"]
+                || attempt["operation_id"] != order["operation_id"]
+            {
+                return Err((ErrorCode::ResultUnavailable, true));
+            }
+            if result["state"] == "ready" {
+                let sandbox = &result["sandbox"];
+                if !same_target(&sandbox["target"], target)
+                    || sandbox["profile_id"] != order["profile_id"]
+                    || sandbox["profile_revision"] != order["profile_revision"]
+                    || sandbox["revision"].as_u64() <= order["revision_floor"].as_u64()
+                {
+                    return Err((ErrorCode::ResultUnavailable, true));
+                }
+                self.check_live_placement(sandbox, &budget).await?;
+            }
+        } else {
+            if !same_target(&result["target"], target)
+                || parse_uuid(&result["boot_id"]) != Some(boot)
+                || result["final_snapshot"]["generation"].as_u64() > target["generation"].as_u64()
+            {
+                return Err((ErrorCode::ResultUnavailable, true));
+            }
+            if let (Some(order), Some((journal, _))) = (&pending, &mut journal) {
+                #[cfg(all(test, unix))]
+                crash_tests::checkpoint(crash_tests::Boundary::BeforeAcknowledgement);
+                journal.acknowledge(order);
+                journal.save(&journal_path, true)?;
+            }
+        }
+        Ok(response.as_object_mut().unwrap().remove("result").unwrap())
+    }
+
+    pub(super) async fn check_live_placement(
+        &self,
+        sandbox: &Value,
+        budget: &Budget,
+    ) -> Result<(), (ErrorCode, bool)> {
+        let unavailable = (ErrorCode::ResultUnavailable, true);
+        if !self.sandbox(sandbox) {
+            return Err(unavailable);
+        }
+        let target = &sandbox["target"];
+        let timeout = budget
+            .remaining()
+            .map_err(|_| unavailable)?
+            .min(Duration::from_secs(5));
+        let current = self
+            .forward(HostedOp::Get, &json!({"target": target}), timeout)
+            .await
+            .map_err(|_| unavailable)?;
+        if !self.sandbox(&current)
+            || !same_target(&current["target"], target)
+            || current["state"] != "running"
+        {
+            return Err(unavailable);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn mutation_failure(error: HostedHttpError) -> (ErrorCode, bool) {
+    match error {
+        HostedHttpError::Status(StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY) => {
+            (ErrorCode::InvalidParams, false)
+        }
+        HostedHttpError::Status(StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => {
+            (ErrorCode::Forbidden, false)
+        }
+        HostedHttpError::Status(StatusCode::CONFLICT) => (ErrorCode::RuntimeConflict, true),
+        HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
+        _ => (ErrorCode::RuntimeUnavailable, true),
+    }
+}
+
+fn parse_uuid(value: &Value) -> Option<Uuid> {
+    Uuid::parse_str(value.as_str()?)
+        .ok()
+        .filter(|id| !id.is_nil())
+}
+
+fn sandbox_id(target: &Value) -> Option<Uuid> {
+    parse_uuid(&target["sandbox_id"])
+}
+
+fn same_sandbox(first: &Value, second: &Value) -> bool {
+    first["account_id"] == second["account_id"]
+        && sandbox_id(first).is_some()
+        && sandbox_id(first) == sandbox_id(second)
+}
+
+fn same_target(first: &Value, second: &Value) -> bool {
+    same_sandbox(first, second)
+        && first["host_id"] == second["host_id"]
+        && first["generation"] == second["generation"]
+}
+
+fn next_generation(first: &Value, second: &Value) -> bool {
+    same_sandbox(first, second)
+        && first["generation"]
+            .as_u64()
+            .and_then(|generation| generation.checked_add(1))
+            == second["generation"].as_u64()
+}
+
+fn released(fence: &Value) -> bool {
+    matches!(
+        fence["kind"].as_str(),
+        Some("runtime_released" | "instance_terminated")
+    )
+}
+
+fn placement_order_valid(operation: Operation, target: &Value, order: &Value) -> bool {
+    match operation {
+        Operation::Confirm => true,
+        Operation::Supersede => next_generation(target, &order["successor"]),
+        Operation::Place => {
+            let previous = &order["predecessor"];
+            let source = &order["source"];
+            if !next_generation(previous, target) {
+                return false;
+            }
+            if source["kind"] == "retained_disk" {
+                return order["fence"]["kind"] == "local_retained_disk"
+                    && previous["host_id"] == target["host_id"]
+                    && order["fallback"].is_null();
+            }
+            if !released(&order["fence"]) || parse_uuid(&source["snapshot_id"]).is_none() {
+                return false;
+            }
+            let fallback = &order["fallback"];
+            if fallback.is_null() {
+                return source["generation"] == previous["generation"]
+                    && previous["host_id"] != target["host_id"];
+            }
+            let release = &fallback["snapshot_release"];
+            let Some(chain) = fallback["superseded"].as_array() else {
+                return false;
+            };
+            let mut latest = &release["target"];
+            if !released(&release["fence"])
+                || parse_uuid(&fallback["latest_confirmed_snapshot_id"])
+                    != parse_uuid(&source["snapshot_id"])
+                || latest["generation"] != source["generation"]
+            {
+                return false;
+            }
+            for entry in chain {
+                if !released(&entry["fence"]) || !next_generation(latest, &entry["target"]) {
+                    return false;
+                }
+                latest = &entry["target"];
+            }
+            same_target(latest, previous)
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+#[path = "placement_crash_tests.rs"]
+mod crash_tests;
+
+#[cfg(test)]
+#[path = "placement_relay_tests.rs"]
+pub(super) mod relay_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claims() -> Value {
+        let fixtures: Value = serde_json::from_str(include_str!(
+            "../../../../contracts/pilot-protocol/v1/placement-power/fixtures/placement.json"
+        ))
+        .unwrap();
+        fixtures["valid"][0]["value"].clone()
+    }
+
+    #[test]
+    fn a_signed_shape_still_needs_the_next_generation_and_qualified_fence() {
+        let mut claims = claims();
+        let applies = |claims: &Value| {
+            placement_order_valid(Operation::Place, &claims["target"], &claims["order"])
+        };
+        assert!(applies(&claims));
+        for kind in ["instance_stopped", "owner_destroyed", "unreachable"] {
+            claims["order"]["fence"]["kind"] = json!(kind);
+            assert!(!applies(&claims));
+        }
+        claims["order"]["fence"]["kind"] = json!("runtime_released");
+        assert!(applies(&claims));
+        claims["target"]["generation"] = json!(3);
+        assert!(!applies(&claims));
+        claims["target"]["generation"] = json!(2);
+        claims["target"]["account_id"] = json!("another-account");
+        assert!(!applies(&claims));
+    }
+
+    #[test]
+    fn only_an_exact_or_independently_stale_pending_envelope_is_retired() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("placements");
+        let current_boot = Uuid::from_u128(1);
+        let order = Pending {
+            sandbox: Uuid::from_u128(2),
+            generation: 1,
+            successor_host: None,
+            envelope: "first-envelope".into(),
+            boot_id: Some(current_boot),
+            expires_at: Some(20),
+        };
+        let incoming = Pending {
+            envelope: "different-expired-envelope".into(),
+            expires_at: Some(9),
+            ..order.clone()
+        };
+        let mut journal = Journal::read(&path, "account", "host", 1).unwrap();
+        journal.record(&order).unwrap();
+        assert!(!journal.retire_stale(&incoming, current_boot, 10));
+        assert!(journal.retire_stale(&incoming, current_boot, 20));
+
+        let legacy_order = Pending {
+            boot_id: None,
+            expires_at: None,
+            ..order
+        };
+        journal.record(&legacy_order).unwrap();
+        assert!(!journal.retire_stale(&incoming, Uuid::from_u128(3), 30));
+        assert!(journal.retire_stale(&legacy_order, Uuid::from_u128(3), 30));
+    }
+
+    #[test]
+    fn pending_orders_survive_a_reload_until_a_matching_receipt_is_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("placements");
+        let mut journal = Journal::read(&path, "account", "host", 256).unwrap();
+        let confirm = Pending {
+            sandbox: Uuid::from_u128(1),
+            generation: 1,
+            successor_host: None,
+            envelope: "signed-confirm".into(),
+            boot_id: None,
+            expires_at: None,
+        };
+        let supersede = Pending {
+            successor_host: Some("next".into()),
+            ..confirm.clone()
+        };
+        let unrelated = Pending {
+            sandbox: Uuid::from_u128(2),
+            ..confirm.clone()
+        };
+        journal
+            .pending
+            .extend([confirm.clone(), supersede.clone(), unrelated.clone()]);
+        for n in 3..=240 {
+            journal
+                .record(&Pending {
+                    sandbox: Uuid::from_u128(n),
+                    ..confirm.clone()
+                })
+                .unwrap();
+        }
+        journal.save(&path, false).unwrap();
+        let resized = Journal::read(&path, "account", "host", 10).unwrap();
+        assert_eq!(resized.pending.len(), 241);
+        assert!(Journal::read(&path, "account", "other", 256).is_err());
+        let mut restarted = Journal::read(&path, "account", "host", 256).unwrap();
+        assert_eq!(restarted.pending.len(), 241);
+        restarted.acknowledge(&supersede);
+        restarted.save(&path, true).unwrap();
+        let restarted = Journal::read(&path, "account", "host", 256).unwrap();
+        assert!(!restarted.pending.contains(&confirm));
+        assert!(!restarted.pending.contains(&supersede));
+        assert!(restarted.pending.contains(&unrelated));
+    }
+}

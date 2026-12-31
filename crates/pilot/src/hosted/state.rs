@@ -476,13 +476,9 @@ fn journal_error(error: io::Error) -> EnrollmentError {
     }
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, EnrollmentError> {
-    if !path.symlink_metadata().map_err(journal_error)?.is_file() {
-        return Err(EnrollmentError::Invalid);
-    }
+pub(super) fn read(path: &Path) -> Result<Vec<u8>, EnrollmentError> {
     let mut bytes = Vec::new();
-    File::open(path)
-        .map_err(journal_error)?
+    open_journal(path)?
         .take(MAX_STATE_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(EnrollmentError::Journal)?;
@@ -492,7 +488,16 @@ fn read(path: &Path) -> Result<Vec<u8>, EnrollmentError> {
     Ok(bytes)
 }
 
-fn encode(record: &impl Serialize) -> io::Result<Vec<u8>> {
+pub(super) fn open_journal(path: &Path) -> Result<io::BufReader<File>, EnrollmentError> {
+    if !path.symlink_metadata().map_err(journal_error)?.is_file() {
+        return Err(EnrollmentError::Invalid);
+    }
+    File::open(path)
+        .map(io::BufReader::new)
+        .map_err(journal_error)
+}
+
+pub(super) fn encode(record: &impl Serialize) -> io::Result<Vec<u8>> {
     let mut bytes = serde_json::to_vec(record)?;
     if bytes.len() >= MAX_STATE_BYTES {
         return Err(io::Error::other("hosted state journal is full"));
@@ -501,7 +506,7 @@ fn encode(record: &impl Serialize) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn write(path: &Path, bytes: &[u8], initialize: bool) -> io::Result<()> {
+pub(super) fn write(path: &Path, bytes: &[u8], initialize: bool) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("expected journal directory"))?;

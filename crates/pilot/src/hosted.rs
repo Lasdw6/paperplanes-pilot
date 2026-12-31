@@ -6,6 +6,7 @@ mod enrollment;
 mod features;
 pub(crate) mod health;
 pub(crate) mod operations;
+mod placement;
 pub(super) mod schema;
 mod state;
 mod state_authorization;
@@ -14,9 +15,8 @@ mod types;
 pub use enrollment::EnrollmentError;
 use enrollment::{Enrollment, verified_claims};
 use pilot_link::{
-    BACKUP_CAPABILITY, CAPACITY_CAPABILITY, Cancellation, HEALTH_CAPABILITY,
-    HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
-    OPERATIONS_CAPABILITY, SIGNED_RELEASES_CAPABILITY,
+    BACKUP_CAPABILITY, CAPACITY_CAPABILITY, HEALTH_CAPABILITY, HostAuthorityChallenge, HostedHello,
+    HostedOp, HostedOutcome, HostedRequest, OPERATIONS_CAPABILITY, SIGNED_RELEASES_CAPABILITY,
 };
 use pilot_proto::{ErrorCode, Identity, MAX_SAFE_JSON_INTEGER, Op, Params, unix_ms};
 use reqwest::{Method, StatusCode};
@@ -127,6 +127,7 @@ pub struct Hosted {
     signer_ack: Mutex<Option<SignerAck>>,
     pub(crate) mutation: AsyncMutex<()>,
     types: types::Types,
+    placement_enabled: bool,
     datacenter: bool,
     activated_epoch: AtomicU64,
 }
@@ -257,6 +258,7 @@ impl Hosted {
             signer_ack: Mutex::new(None),
             mutation: AsyncMutex::new(()),
             types: types::Types::default(),
+            placement_enabled: std::env::var("PILOT_HOSTED_PLACEMENT").as_deref() == Ok("1"),
             #[cfg(unix)]
             datacenter: datacenter::managed(),
             #[cfg(not(unix))]
@@ -287,9 +289,8 @@ impl Hosted {
                 }]
             .to_vec();
         let features = self.types.features();
-        if std::env::var("PILOT_HOSTED_PLACEMENT").as_deref() == Ok("1")
-            && features.placement_boot.is_some()
-        {
+        let placement_boot_id = self.placement_boot_id();
+        if placement_boot_id.is_some() {
             capabilities.push(pilot_link::PLACEMENT_CAPABILITY);
         }
         if std::env::var("PILOT_HOSTED_POWER").as_deref() == Ok("1") && features.power {
@@ -299,6 +300,7 @@ impl Hosted {
             host_id: &self.enrollment.host_id,
             runtime_revision: &REVISION,
             revocation_sequence: self.revocation_sequence().unwrap_or(0),
+            placement_boot_id,
             capabilities,
         }
     }
@@ -599,7 +601,7 @@ impl Hosted {
         request: &HostedRequest,
         received_ms: u64,
         received_at: Instant,
-        cancellation: &Cancellation,
+        cancelled: impl Fn() -> bool,
         legacy: &impl Runtime,
         audit_dispatch: impl FnOnce(Option<String>) -> Result<(), ErrorCode>,
     ) -> HostedOutcome {
@@ -626,6 +628,22 @@ impl Hosted {
             "type": request.kind, "session_epoch": request.session_epoch,
             "id": request.id, "op": op.as_str(), "params": params,
         });
+        if let Some(operation) = placement::Operation::from_op(op) {
+            if request.signer_set_version.is_some() {
+                return Err((ErrorCode::InvalidParams, false));
+            }
+            let result = self
+                .place_order(
+                    operation,
+                    &wire,
+                    Budget::new(&params["budget"], received_ms, received_at, RESTORE_TIMEOUT),
+                    cancelled,
+                    legacy,
+                    audit_dispatch,
+                )
+                .await?;
+            return Ok(result);
+        }
         if matches!(op, HostedOp::TypePut | HostedOp::TypeList) {
             let budget = Budget::new(&Value::Null, received_ms, received_at, RPC_TIMEOUT);
             let remaining = budget.remaining()?;
@@ -639,9 +657,9 @@ impl Hosted {
             }
             audit_dispatch(None).map_err(|code| (code, false))?;
             if op == HostedOp::TypePut {
-                return self.put_type(params, &budget, cancellation).await;
+                return self.put_type(params, &budget, cancelled).await;
             }
-            if cancellation.is_cancelled() {
+            if cancelled() {
                 return Err((ErrorCode::Cancelled, false));
             }
             return self.types.list(&self.runtime, remaining).await;
@@ -776,7 +794,7 @@ impl Hosted {
         budget.remaining()?;
         audit_dispatch(key_id).map_err(|code| (code, false))?;
         tokio::task::yield_now().await;
-        if cancellation.is_cancelled() {
+        if cancelled() {
             return Err((ErrorCode::Cancelled, false));
         }
         if let Some(proof) = delete_authorization {
@@ -803,6 +821,20 @@ impl Hosted {
         if op == HostedOp::InstallSigners {
             return self.install_signers(&body, remaining).await;
         }
+        if op == HostedOp::RevokeAccess {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| (ErrorCode::Internal, false))?;
+            let current = state.get().ok_or((ErrorCode::Internal, false))?;
+            if let Some(previous) = &current.last_revocation {
+                self.remember_signer_revocation(previous, false)?;
+            }
+            if body["sequence"].as_u64() > Some(current.revocation_sequence()) {
+                // The runtime may apply the revocation even if its reply is lost.
+                self.remember_signer_revocation(&body, false)?;
+            }
+        }
         let result = self
             .forward_bounded(op, &mut body, &budget, remaining)
             .await?;
@@ -813,8 +845,18 @@ impl Hosted {
         {
             return Err((ErrorCode::ResultUnavailable, true));
         }
+        if op == HostedOp::CreateStatus
+            && result["state"] == "ready"
+            && result["sandbox"]["target"]["generation"]
+                .as_u64()
+                .is_some_and(|generation| generation > 1)
+        {
+            self.check_live_placement(&result["sandbox"], &budget)
+                .await?;
+        }
         match op {
             HostedOp::RevokeAccess => {
+                self.remember_signer_revocation(&body, true)?;
                 let sequence = result["sequence"].as_u64().unwrap();
                 let applied = self
                     .revocation_sequence()
@@ -829,6 +871,21 @@ impl Hosted {
             _ => {}
         }
         Ok(result)
+    }
+
+    fn remember_signer_revocation(
+        &self,
+        record: &Value,
+        dispatched: bool,
+    ) -> Result<(), (ErrorCode, bool)> {
+        if let Some(kid) = revoked_signer(record) {
+            let path = self.enrollment.signer_revocation_path(kid);
+            let failed = (ErrorCode::Internal, dispatched);
+            if !path.try_exists().map_err(|_| failed)? {
+                state::write(&path, b"revoked\n", false).map_err(|_| failed)?;
+            }
+        }
+        Ok(())
     }
 
     fn profile(&self, id: &str) -> Option<&Value> {
@@ -882,7 +939,11 @@ impl Hosted {
 
     fn matches_result(&self, op: HostedOp, request: &Value, result: &Value) -> bool {
         match op {
-            HostedOp::TypePut | HostedOp::TypeList => false,
+            HostedOp::TypePut
+            | HostedOp::TypeList
+            | HostedOp::Place
+            | HostedOp::Confirm
+            | HostedOp::Supersede => false,
             HostedOp::Create | HostedOp::CreateStatus => {
                 result["attempt"] == request["attempt"]
                     && (result["state"] != "ready"
@@ -1017,7 +1078,11 @@ async fn forward(
         HostedOp::RevokeAccess => (Method::POST, "/hosted/v1/revocations", Lifecycle),
         HostedOp::Delete => (Method::POST, "/hosted/v1/sandboxes/delete", CustomerDelete),
         HostedOp::InstallSigners => (Method::PUT, "/hosted/v1/signer-set", TrustAdmin),
-        HostedOp::TypePut | HostedOp::TypeList => return Err((ErrorCode::UnsupportedOp, false)),
+        HostedOp::TypePut
+        | HostedOp::TypeList
+        | HostedOp::Place
+        | HostedOp::Confirm
+        | HostedOp::Supersede => return Err((ErrorCode::UnsupportedOp, false)),
     };
     let extended = op == HostedOp::List && body["include_disk_released"] == true;
     let mut legacy_body;
@@ -1071,6 +1136,12 @@ async fn forward(
         return Err((ErrorCode::ResultUnavailable, true));
     }
     Ok(result)
+}
+
+fn revoked_signer(record: &Value) -> Option<&str> {
+    (record["kind"] == "signer")
+        .then(|| record["subject_id"].as_str())
+        .flatten()
 }
 
 struct Budget {

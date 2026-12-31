@@ -289,9 +289,9 @@ impl Hosted {
         &self,
         mut body: Value,
         budget: &Budget,
-        cancellation: &Cancellation,
+        cancelled: impl FnOnce() -> bool,
     ) -> HostedOutcome {
-        if cancellation.is_cancelled() {
+        if cancelled() {
             return Err((ErrorCode::Cancelled, false));
         }
         // The runtime checks proof against its current pins only when

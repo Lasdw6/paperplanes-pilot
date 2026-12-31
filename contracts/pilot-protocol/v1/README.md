@@ -178,8 +178,9 @@ change, Pilot reconnects and negotiates them again.
 The placement and power offers are off by default. For protocol integration,
 set `PILOT_HOSTED_PLACEMENT=1` to offer `hosted.placement.v1` when the runtime
 reports it with a boot ID. Set `PILOT_HOSTED_POWER=1` to offer `hosted.power.v1`
-when the runtime reports `sandbox_sleep_wake`. These switches start with
-negotiation support. Hosted operation forwarding is added separately.
+when the runtime reports `sandbox_sleep_wake`. See
+[Hosted placement and power](placement-power/README.md) for the negotiated
+operations. Power forwarding follows separately.
 
 ## Sandbox types
 
