@@ -3804,7 +3804,7 @@ except KeyboardInterrupt:
                 if attachment == "verified":
                     gate.emit.assert_called_once_with(frame, "empty", inventory_verified=True)
                 else:
-                    gate.emit.assert_not_called()
+                    gate.emit.assert_called_once_with(frame, "recovery_required", reason="verify_empty_inconclusive")
                     gate.hook.assert_not_called()
 
     def test_zero_resource_emitters_use_live_inventory_in_the_same_invocation(self):

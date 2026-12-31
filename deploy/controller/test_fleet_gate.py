@@ -2036,7 +2036,8 @@ class GateTests(unittest.TestCase):
             gate.current = {**frame, "phase": "destroying", "sequence": 1}
             receipt = operation / "receipt.json"
             write(receipt, {"instance_id": "i-0123456789abcdef0"})
-            manifest = {**frame, "plan_sha256": "b" * 64, "receipt_sha256": digest(receipt.read_bytes())}
+            manifest = {**frame, "plan_sha256": "b" * 64, "receipt_sha256": digest(receipt.read_bytes()),
+                        "expires_at_ms": 9999999999999, "delete_targets": []}
             write(operation / "original-teardown.json", encoded(manifest))
             gate.runtime_with_fence_renew, gate.runtime, gate.hook = Mock(), Mock(), Mock()
             still_visible = RemainingResources("left", ["arn:aws:iam::123456789012:instance-profile/fleet-runtime"])

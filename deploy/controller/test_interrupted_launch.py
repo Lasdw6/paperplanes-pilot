@@ -195,7 +195,8 @@ class InterruptedLaunchTests(unittest.TestCase):
         write(operation / "receipt.json", {"ids": {"aws_vpc": [VPC], "aws_key_pair": ["key-0123456789abcdef0"]}, "interrupted_launch": gate.recovery | {
             "plan": PLAN, "drain_required": True, "orphan": False, "attachments": {}, "instance_id": None}})
         (operation / "plan.tfplan").write_bytes(b"plan")
-        manifest = {"receipt_sha256": digest((operation / "receipt.json").read_bytes()), "plan_sha256": digest(b"plan"), "delete_targets": targets}
+        manifest = {"receipt_sha256": digest((operation / "receipt.json").read_bytes()), "plan_sha256": digest(b"plan"),
+                    "delete_targets": targets, "expires_at_ms": 9999999999999}
         for name, value in (("prepared", encoded(manifest)), ("dispatch", digest(encoded(manifest))), ("original-teardown", encoded(manifest))):
             write(operation / f"{name}.json", value)
         gate.config["aws_transport"] = {"on": 1}
