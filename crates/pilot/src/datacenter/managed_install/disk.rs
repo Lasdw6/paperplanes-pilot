@@ -322,7 +322,9 @@ pub(super) async fn formatted(approved: &Value, key: &LabelKey, check: bool) -> 
         ));
     }
     // A second disk with this UUID could be mounted instead of the approved one.
-    let (status, devices) = probe(
+    // This reads every disk, so one slow disk must not fail it at boot.
+    let (status, devices) = probe_within(
+        Duration::from_secs(30),
         "/usr/sbin/blkid",
         &[
             "-c",
@@ -524,6 +526,10 @@ fn configured(path: &Path, device: u64) -> io::Result<bool> {
 }
 
 async fn probe(program: &str, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
+    probe_within(Duration::from_secs(6), program, args).await
+}
+
+async fn probe_within(limit: Duration, program: &str, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
     let mut command = Command::new(program);
     let mut child = command
         .args(args)
@@ -536,7 +542,7 @@ async fn probe(program: &str, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
         .spawn()?;
     let output = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
     let mut bytes = Vec::new();
-    timeout(Duration::from_secs(6), async {
+    timeout(limit, async {
         output
             .take(PROBE_LIMIT as u64 + 1)
             .read_to_end(&mut bytes)

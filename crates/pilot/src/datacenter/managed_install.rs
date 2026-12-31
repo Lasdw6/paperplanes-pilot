@@ -323,17 +323,12 @@ pub(super) struct Context<'a> {
     pub(super) gateway_override: Option<&'a Url>,
 }
 
-pub(super) struct AcceptedPlan {
-    pub(super) value: Value,
-    pub(super) hosted_trust: Vec<u8>,
-}
-
 pub(super) fn verify_install(
     input: &Value,
     prep: &Preparation,
     context: &Context<'_>,
     now: u64,
-) -> Result<AcceptedPlan, ErrorCode> {
+) -> Result<Value, ErrorCode> {
     let raw = text(&input["manifest"])?;
     let plan = document("install-plan", raw.as_bytes(), PLAN_BYTES)?;
     freshness(&plan, now)?;
@@ -426,10 +421,7 @@ pub(super) fn verify_install(
     {
         return Err(ErrorCode::ApprovalInvalid);
     }
-    Ok(AcceptedPlan {
-        value: plan,
-        hosted_trust,
-    })
+    Ok(plan)
 }
 
 /// Everything the owner approved must still be what this server prepared.
@@ -618,10 +610,6 @@ mod tests {
 
         let apply = request(wire!("fixtures/apply.json").as_bytes()).unwrap();
         let verified = verify_install(&apply, &prep, &context, now).unwrap();
-        assert_eq!(
-            verified.hosted_trust,
-            wire!("fixtures/hosted-trust.json").as_bytes()
-        );
         assert!(matches!(
             verify_install(&apply, &prep, &context, now + APPROVAL_MS),
             Err(ErrorCode::ApprovalExpired)
@@ -652,18 +640,8 @@ mod tests {
         let manifest: Value = serde_json::from_str(wire!("fixtures/remove-manifest.json")).unwrap();
         let digest = sha256(wire!("fixtures/install-plan.json"));
         let footprint = text(&manifest["footprint_sha256"]).unwrap();
-        assert!(verify_remove(&remove, &verified.value, &digest, footprint, &pin, now).is_ok());
-        assert!(
-            verify_remove(
-                &remove,
-                &verified.value,
-                &digest,
-                &"a".repeat(64),
-                &pin,
-                now
-            )
-            .is_err()
-        );
+        assert!(verify_remove(&remove, &verified, &digest, footprint, &pin, now).is_ok());
+        assert!(verify_remove(&remove, &verified, &digest, &"a".repeat(64), &pin, now).is_err());
     }
 
     #[test]

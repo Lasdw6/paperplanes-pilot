@@ -6,13 +6,13 @@ use super::worker::{Operation, Phase, Step, current, update};
 use super::{Preparation, disk, prepare, sha256, text};
 use crate::datacenter::{Pending, install, invalid};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use pilot_proto::ErrorCode;
+use pilot_proto::{ErrorCode, unix_ms};
 use reqwest::Method;
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Stdio,
     time::Duration,
@@ -25,6 +25,10 @@ const READY: &str = "/run/pilot-datacenter-ready";
 const RUNTIME: &str = "http://127.0.0.1:8080";
 const DOWNLOADS: &str = "https://github.com/Lasdw6/Paperplanes/releases/download";
 const SOURCE_ARCHIVE: &str = "paperplanes-datacenter-source.tar.gz";
+/// Loaded by the proxy that runs now. systemd deletes this folder when the proxy stops.
+const PROXY_STATE: &str = "/run/paperplanes-datacenter-proxy";
+/// A paused plan older than this needs a new approval before it can format the disk.
+const PLAN_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 const PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// The staged release, its unpacked image and the installed copies on the OS disk.
 const OS_HEADROOM: u64 = 12 * 1024 * 1024 * 1024;
@@ -120,6 +124,35 @@ async fn host(args: &[&str]) -> io::Result<()> {
     run("/usr/bin/bash", &all, Duration::from_secs(600)).await
 }
 
+/// The exit status and the lines a host step prints for the worker.
+async fn host_answer(args: &[&str]) -> io::Result<(Option<i32>, Vec<String>)> {
+    let answer = command("/usr/bin/bash")
+        .arg(staged("source/install/datacenter-host.sh"))
+        .args(args)
+        .stderr(Stdio::inherit())
+        .output();
+    let answer = timeout(Duration::from_secs(600), answer)
+        .await
+        .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
+    let lines = String::from_utf8_lossy(&answer.stdout)
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    Ok((answer.status.code(), lines))
+}
+
+/// Run a removal step and remember what it kept, so the owner can be shown the list.
+async fn host_keeps(step: &str) -> io::Result<()> {
+    let (code, kept) = host_answer(&[step]).await?;
+    if code != Some(0) {
+        return Err(io::Error::other(format!("{step} stopped with {code:?}")));
+    }
+    for item in &kept {
+        tracing::info!(item, "kept on this server");
+    }
+    update(|saved| saved.keep(kept))
+}
+
 fn file_sha256(path: &Path) -> io::Result<String> {
     install::binary_digest(path)
 }
@@ -180,6 +213,12 @@ pub(super) async fn step(
     pending: &Pending,
 ) -> Result<(Phase, Step), Failure> {
     let plan = plan(operation)?;
+    if !operation.format_handoff_recorded && too_old(plan, unix_ms()) {
+        return Err(denied(
+            "disk_changed",
+            "the approval is more than a day old",
+        ));
+    }
     // A restart can resume here before the server has mounted the disk.
     if matches!(
         operation.step,
@@ -260,6 +299,12 @@ pub(super) async fn step(
         Step::Activate => (Phase::LocalComplete, Step::Activate),
         _ => return Err(denied("local_recovery_required", "unexpected step")),
     })
+}
+
+fn too_old(plan: &Value, now: u64) -> bool {
+    plan["issued_at_ms"]
+        .as_u64()
+        .is_none_or(|issued| now.saturating_sub(issued) > PLAN_AGE_MS)
 }
 
 async fn download(url: &str, path: &Path, digest: &str) -> Result<(), Failure> {
@@ -466,23 +511,13 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
         }
         files.push(path);
     }
+    check_formatter(&directory)
+        .await
+        .map_err(fail("package_plan_changed"))?;
     update(|saved| saved.packages_started = true).map_err(fail("package_plan_changed"))?;
     // Keep new services stopped, but never replace a policy the owner already has.
-    let policy = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o755)
-        .open(POLICY)
-        .and_then(|mut file| {
-            file.set_permissions(fs::Permissions::from_mode(0o755))?;
-            file.write_all(POLICY_BODY)?;
-            file.sync_all()
-        });
-    if let Err(error) = policy
-        && !(error.kind() == io::ErrorKind::AlreadyExists && own_policy())
-    {
-        return Err(fail("package_plan_changed")(error));
-    }
+    install::put_file(Path::new(POLICY), POLICY_BODY, 0, 0o755)
+        .map_err(fail("package_plan_changed"))?;
     let mut apt = command("/usr/bin/apt-get");
     apt.args([
         "install",
@@ -529,9 +564,8 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
             .and_then(|status| status),
         Err(error) => Err(error),
     };
-    if own_policy() {
-        fs::remove_file(POLICY).map_err(fail("package_plan_changed"))?;
-    }
+    install::take_back_file(Path::new(POLICY), POLICY_BODY)
+        .map_err(fail("package_plan_changed"))?;
     if !done.map_err(fail("package_plan_changed"))?.success() {
         return Err(denied("package_plan_changed", "package install failed"));
     }
@@ -541,14 +575,38 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
 const POLICY_BODY: &[u8] =
     b"#!/bin/sh\n# Paperplanes install: keep new services stopped\nexit 101\n";
 
-fn own_policy() -> bool {
-    fs::read(POLICY).is_ok_and(|body| body == POLICY_BODY)
+/// Only one build of the formatter is proven. Find out before the first package is installed.
+async fn check_formatter(packages: &Path) -> io::Result<()> {
+    let package = packages.join("xfsprogs.deb");
+    let unpacked = tempfile::tempdir_in(packages)?;
+    let mut formatter = PathBuf::from("/usr/sbin/mkfs.xfs");
+    if package.try_exists()? {
+        run(
+            "/usr/bin/dpkg-deb",
+            &[
+                "--extract",
+                package.to_str().ok_or_else(invalid)?,
+                unpacked.path().to_str().ok_or_else(invalid)?,
+            ],
+            Duration::from_secs(60),
+        )
+        .await?;
+        formatter = ["usr/sbin/mkfs.xfs", "sbin/mkfs.xfs"]
+            .map(|path| unpacked.path().join(path))
+            .into_iter()
+            .find(|path| path.is_file())
+            .ok_or_else(invalid)?;
+    }
+    #[cfg(target_arch = "x86_64")]
+    super::formatter::qualified_at(&formatter)?;
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = formatter;
+    Ok(())
 }
 
 async fn finish_packages(packages: &[Value]) -> Result<(), Failure> {
-    if own_policy() {
-        fs::remove_file(POLICY).map_err(fail("package_plan_changed"))?;
-    }
+    install::take_back_file(Path::new(POLICY), POLICY_BODY)
+        .map_err(fail("package_plan_changed"))?;
     for package in packages {
         if !installed(package).await {
             return Err(denied(
@@ -725,14 +783,15 @@ async fn install_runtime(
     put(&inputs.join("hosted-trust.json"), &trust).map_err(fail(bad))?;
     let plan_sha256 = operation.plan_sha256.as_deref().unwrap_or_default();
     let probe_token = field(&prep.value, "probe_token")?;
-    let hosted = json!({
+    let stage = json!({
+        "filesystem_uuid": plan["disk"]["filesystem_uuid"],
         "hosted_trust_sha256": plan["hosted_trust_sha256"],
         "console_origin": pending.console.origin().ascii_serialization(),
         "probe_token": probe_token,
         "probe_digest": probe_digest(probe_token, plan_sha256),
     });
-    let hosted_file = inputs.join("hosted.json");
-    put(&hosted_file, hosted.to_string().as_bytes()).map_err(fail(bad))?;
+    let stage_file = inputs.join("stage.json");
+    put(&stage_file, stage.to_string().as_bytes()).map_err(fail(bad))?;
     let reserve = field(plan, "runtime_reserve_bytes")?
         .parse::<u64>()
         .map_err(|_| denied(bad, "reserve"))?
@@ -744,9 +803,7 @@ async fn install_runtime(
         &[
             &path(&staged("source/install/install.sh")),
             "--managed-staging",
-            field(&plan["disk"], "filesystem_uuid")?,
-            "--managed-hosted",
-            &path(&hosted_file),
+            &path(&stage_file),
             "--release",
             field(&plan["runtime"], "tag")?,
             "--release-checksums-sha256",
@@ -873,6 +930,48 @@ pub(super) async fn renew_guard(operation: &Operation) -> Result<bool, Failure> 
         .await
         .map_err(fail("firewall_conflict"))?;
     Ok(false)
+}
+
+/// Serve a certificate the owner renewed. The old one stays in use while the new files are not valid.
+pub(super) async fn renew_certificate(operation: &Operation) -> Result<(), Failure> {
+    if !Path::new(PROXY_STATE).exists() {
+        return Ok(());
+    }
+    let loaded = Path::new(PROXY_STATE).join("certificate.sha256");
+    let digest = prepare::certificate_digest().map_err(fail("tls_invalid"))?;
+    if fs::read_to_string(&loaded).is_ok_and(|found| found == digest) {
+        return Ok(());
+    }
+    prepare::verify_certificate(field(&plan(operation)?["data"], "hostname")?)
+        .await
+        .map_err(refused("tls_invalid"))?;
+    run(
+        "/usr/bin/systemctl",
+        &["reload", UNITS[4]],
+        Duration::from_secs(60),
+    )
+    .await
+    .map_err(fail("https_unreachable"))?;
+    fs::write(loaded, digest).map_err(fail("https_unreachable"))
+}
+
+/// A slow disk can miss its mount at boot, and systemd does not try again. A disk that was
+/// mounted on this boot and then went away stays closed.
+pub(super) async fn retry_boot_mount() {
+    let state = output(
+        "/usr/bin/systemctl",
+        &["show", "--property=ActiveEnterTimestampMonotonic", UNITS[0]],
+    )
+    .await;
+    if state.is_ok_and(|state| never_mounted(&state))
+        && let Err(error) = host(&["start"]).await
+    {
+        tracing::warn!(%error, "the sandbox disk is still not mounted");
+    }
+}
+
+fn never_mounted(state: &[u8]) -> bool {
+    state.trim_ascii() == b"ActiveEnterTimestampMonotonic=0"
 }
 
 async fn configure_https(operation: &Operation, plan: &Value) -> Result<(), Failure> {
@@ -1140,6 +1239,7 @@ async fn enroll(operation: &Operation, plan: &Value, pending: &Pending) -> Resul
     let missing = || denied(failed, "saved credentials");
     let enrollment = operation.enrollment.as_ref().ok_or_else(missing)?;
     let keys = operation.keys.as_ref().ok_or_else(missing)?;
+    install::clear_setup_leftovers(Path::new("/etc/pilot")).map_err(fail(failed))?;
     let directory = staged("enroll");
     private_directory(&directory).map_err(fail(failed))?;
     let mut bundle = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
@@ -1335,27 +1435,56 @@ pub(super) async fn removal_step(operation: &Operation) -> Result<(Phase, Step),
     Ok(match operation.step {
         Step::Drain => {
             close_admission();
-            match active_sandboxes().await {
-                Ok(0) => {}
-                Ok(count) => return Err(denied("workloads_active", &count.to_string())),
-                Err(error) if error.kind() == io::ErrorKind::NotConnected => {}
-                Err(error) => return Err(fail(unconfirmed)(error)),
+            if unpacked {
+                let (code, _) = host_answer(&["drain"]).await.map_err(fail(unconfirmed))?;
+                if code != Some(0) {
+                    let count = active_sandboxes().await.map_err(fail(unconfirmed))?;
+                    update(|saved| saved.active_sandboxes = Some(count))
+                        .map_err(fail(unconfirmed))?;
+                    // Without a record it is a leftover, which the restarted runtime clears itself.
+                    let code = if count > 0 {
+                        "workloads_active"
+                    } else {
+                        unconfirmed
+                    };
+                    return Err(denied(code, &format!("{count} sandboxes")));
+                }
+            }
+            (Phase::Removing, Step::ClearDisk)
+        }
+        // Saved on its own, before the units that find and mount the disk are deleted.
+        Step::ClearDisk => {
+            if unpacked {
+                let uuid = field(&plan(operation)?["disk"], "filesystem_uuid")?;
+                host(&["clear-disk", uuid])
+                    .await
+                    .map_err(fail("disk_mount_failed"))?;
             }
             (Phase::Removing, Step::RemoveRuntime)
         }
         Step::RemoveRuntime => {
+            install::take_back_file(Path::new(POLICY), POLICY_BODY).map_err(fail(unconfirmed))?;
             if unpacked {
-                host(&["remove-runtime"]).await.map_err(fail(unconfirmed))?;
+                host_keeps("remove-runtime")
+                    .await
+                    .map_err(fail(unconfirmed))?;
             }
             (Phase::Removing, Step::HandBackDisk)
         }
         Step::HandBackDisk => {
             if unpacked {
-                host(&["hand-back-disk"]).await.map_err(fail(unconfirmed))?;
+                host_keeps("hand-back-disk")
+                    .await
+                    .map_err(fail(unconfirmed))?;
             }
             if operation.reports_itself() {
                 remove_managed_pilot(operation).await?;
             }
+            (Phase::Removing, Step::ClearFiles)
+        }
+        // The scripts above are part of what this deletes, so it must not run them again.
+        Step::ClearFiles => {
+            let _lock = install::lock().map_err(fail(unconfirmed))?;
             install::clear_install_files().map_err(fail(unconfirmed))?;
             (Phase::Removed, Step::Complete)
         }
@@ -1435,6 +1564,21 @@ mod tests {
             .insert(1, json!({"priority": 100, "src": "10.9.0.0", "table": "7"}));
         assert!(scope(&policy, &routes()).is_none());
         assert!(scope(&rules(), &json!([])).is_none());
+    }
+
+    #[test]
+    fn a_plan_paused_for_a_day_cannot_reach_the_disk() {
+        let plan = json!({"issued_at_ms": 1_000});
+        assert!(!too_old(&plan, 1_000 + PLAN_AGE_MS));
+        assert!(too_old(&plan, 1_001 + PLAN_AGE_MS));
+        assert!(too_old(&json!({}), 1_000));
+    }
+
+    #[test]
+    fn only_a_mount_that_never_worked_on_this_boot_is_retried() {
+        assert!(never_mounted(b"ActiveEnterTimestampMonotonic=0\n"));
+        assert!(!never_mounted(b"ActiveEnterTimestampMonotonic=8123456\n"));
+        assert!(!never_mounted(b""));
     }
 
     #[test]

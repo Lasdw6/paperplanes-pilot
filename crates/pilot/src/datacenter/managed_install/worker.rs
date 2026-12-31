@@ -54,7 +54,10 @@ pub(super) struct Operation {
     pub(super) canary_attempt: u32,
     pub(super) completion: Option<String>,
     error_code: Option<String>,
-    active_sandboxes: Option<u64>,
+    pub(super) active_sandboxes: Option<u64>,
+    /// Changed files and folders that removal left in place.
+    #[serde(default)]
+    kept: Vec<String>,
     challenge: Option<Value>,
     activation: Option<Value>,
     cutover_done: bool,
@@ -105,9 +108,22 @@ pub(super) enum Step {
     EnrollManaged,
     Activate,
     Drain,
+    ClearDisk,
     RemoveRuntime,
     HandBackDisk,
+    ClearFiles,
     Complete,
+}
+
+impl Step {
+    /// The Console knows fewer removal steps than this server has to save.
+    fn shown(self) -> Self {
+        match self {
+            Self::ClearDisk => Self::RemoveRuntime,
+            Self::ClearFiles => Self::HandBackDisk,
+            step => step,
+        }
+    }
 }
 
 impl Operation {
@@ -116,7 +132,7 @@ impl Operation {
             "operation_id": self.operation_id,
             "seq": self.seq,
             "phase": self.phase,
-            "step": self.step,
+            "step": self.step.shown(),
             "plan_sha256": self.plan_sha256,
         });
         if let Some(digest) = &self.footprint_sha256 {
@@ -159,6 +175,13 @@ impl Operation {
     fn observe_internet(&mut self, enabled: bool, reason: Option<&str>) {
         self.internet_enabled = Some(enabled);
         self.internet_off_reason = reason.map(str::to_owned);
+    }
+
+    /// A step can run again after an interruption, so an item may be named twice.
+    pub(super) fn keep(&mut self, items: Vec<String>) {
+        self.kept.extend(items);
+        self.kept.sort_unstable();
+        self.kept.dedup();
     }
 
     fn remove(&mut self, digest: Option<String>) -> Result<(), ErrorCode> {
@@ -228,9 +251,6 @@ impl Operation {
             return Ok(false);
         }
         if !matches!(self.phase, Phase::Stopped | Phase::Retryable) {
-            return Err(ErrorCode::Forbidden);
-        }
-        if self.format_handoff_recorded && matches!(self.step, Step::FormatDisk) {
             return Err(ErrorCode::Forbidden);
         }
         self.stop_at_boundary = false;
@@ -307,7 +327,11 @@ pub(super) fn update(change: impl FnOnce(&mut Operation)) -> io::Result<()> {
     let journal = Path::new(JOURNAL);
     let mut operation = read_operation(journal)?.ok_or_else(invalid)?;
     let (before, seq) = (operation.status(), operation.seq);
+    let saved = serde_json::to_vec(&operation).map_err(io::Error::other)?;
     change(&mut operation);
+    if serde_json::to_vec(&operation).map_err(io::Error::other)? == saved {
+        return Ok(());
+    }
     if operation.seq == seq && operation.status() != before {
         operation.seq += 1;
     }
@@ -522,6 +546,7 @@ const RECEIPT_REPLY_MS: u64 = 60 * 1000;
 /// customer creates as soon as one of them can no longer be proven.
 async fn watch(operation: &Operation) -> io::Result<()> {
     let ready = operation.phase == Phase::Ready;
+    executor::retry_boot_mount().await;
     let opened = if ready {
         executor::open_admission(operation).await
     } else {
@@ -529,6 +554,10 @@ async fn watch(operation: &Operation) -> io::Result<()> {
     };
     if let Err(failure) = &opened {
         executor::log(failure, &json!(operation.step));
+    }
+    let certificate = executor::renew_certificate(operation).await;
+    if let Err(failure) = &certificate {
+        executor::log(failure, &json!("certificate"));
     }
     let cutover = ready && !operation.cutover_done && opened.is_ok() && {
         let done = executor::finish_cutover().await;
@@ -549,7 +578,7 @@ async fn watch(operation: &Operation) -> io::Result<()> {
         saved.active_sandboxes = active.or(saved.active_sandboxes);
         match opened {
             Ok(internet) => {
-                saved.error_code = None;
+                saved.error_code = certificate.err().map(|failure| failure.code.into());
                 if internet {
                     saved.observe_internet(true, None);
                 } else if saved.internet_profile == Some(true) {
@@ -614,6 +643,12 @@ fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
                 && matches!(existing.phase, Phase::Cancelled | Phase::Removed)
         })
     {
+        // The record of a removal has to outlive the Pilot it still has to delete.
+        if previous
+            .is_some_and(|existing| existing.phase == Phase::Removed && !existing.pilot_removed)
+        {
+            return Err(ErrorCode::Busy);
+        }
         let spki = assessment_spki()?;
         let (prep, keys) = tokio::runtime::Handle::current().block_on(async {
             timeout(
@@ -638,22 +673,16 @@ fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
         save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
         return Ok(operation.prep);
     }
-    let mut operation = match previous {
-        // Preparation can fail before anything is saved. The owner can still cancel it.
-        previous
-            if verb == "cancel"
-                && previous.as_ref().is_none_or(|existing| {
-                    matches!(existing.phase, Phase::Cancelled | Phase::Removed)
-                        && input["operation_id"] != existing.operation_id
-                }) =>
-        {
-            Operation {
-                operation_id: super::text(&input["operation_id"])?.to_owned(),
-                ..Operation::default()
-            }
+    if verb == "cancel"
+        && let Some((unsaved, save)) =
+            cancel_unsaved(super::text(&input["operation_id"])?, previous.as_ref())
+    {
+        if save {
+            save_operation(&journal, &unsaved).map_err(|_| ErrorCode::Internal)?;
         }
-        previous => previous.ok_or(ErrorCode::NotFound)?,
-    };
+        return Ok(unsaved.status());
+    }
+    let mut operation = previous.ok_or(ErrorCode::NotFound)?;
     if input["operation_id"] != operation.operation_id {
         return Err(ErrorCode::NotFound);
     }
@@ -696,11 +725,10 @@ fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
             super::prepare::verify_managed_credentials(
                 input,
                 operation.keys.as_ref().ok_or(ErrorCode::NotFound)?,
-                &verified.value,
+                &verified,
                 &pending,
             )?;
-            debug_assert!(!verified.hosted_trust.is_empty());
-            operation.plan = Some(verified.value);
+            operation.plan = Some(verified);
             operation.plan_sha256 = Some(digest);
             operation.enrollment = Some(input["enrollment"].clone());
             operation.active_sandboxes = Some(0);
@@ -747,6 +775,24 @@ fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
         save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
     }
     Ok(operation.status())
+}
+
+/// Preparation can fail before anything is saved, and the owner can still cancel it.
+/// Returns that cancelled operation and whether it may take the place of the saved record.
+/// The record of a removal stays, because it still guards the disconnect.
+fn cancel_unsaved(id: &str, saved: Option<&Operation>) -> Option<(Operation, bool)> {
+    if saved.is_some_and(|existing| {
+        existing.operation_id == id || !matches!(existing.phase, Phase::Cancelled | Phase::Removed)
+    }) {
+        return None;
+    }
+    let mut unsaved = Operation {
+        operation_id: id.to_owned(),
+        ..Operation::default()
+    };
+    unsaved.cancel();
+    let save = saved.is_none_or(|existing| existing.phase != Phase::Removed);
+    Some((unsaved, save))
 }
 
 /// Requests from the hosted Pilot on this server. The socket admits only its group.
@@ -914,6 +960,12 @@ pub(in crate::datacenter) async fn remove_locally(plan_sha256: &str) -> Result<(
             shown = Some(state);
         }
         if operation.phase == Phase::Removed {
+            if !operation.kept.is_empty() {
+                println!("Kept because they were changed or hold other files:");
+                for item in &operation.kept {
+                    println!("  {item}");
+                }
+            }
             break;
         }
         if operation.error_code.as_deref() == Some("workloads_active") {
@@ -963,6 +1015,37 @@ mod tests {
         let mut unsaved = Operation::default();
         assert!(unsaved.cancel());
         assert_eq!(unsaved.seq, 1);
+    }
+
+    #[test]
+    fn cancelling_an_unknown_operation_never_replaces_a_removal_record() {
+        assert!(cancel_unsaved("new", None).unwrap().1);
+        assert!(
+            cancel_unsaved("new", Some(&operation(Phase::Cancelled)))
+                .unwrap()
+                .1
+        );
+        let (answer, save) = cancel_unsaved("new", Some(&operation(Phase::Removed))).unwrap();
+        assert!(!save);
+        assert_eq!((answer.phase, answer.seq), (Phase::Cancelled, 1));
+        assert!(cancel_unsaved("new", Some(&operation(Phase::Ready))).is_none());
+        assert!(cancel_unsaved("fixture", Some(&operation(Phase::Removed))).is_none());
+    }
+
+    #[test]
+    fn removal_steps_are_saved_exactly_but_shown_under_shared_names() {
+        let mut state = operation(Phase::Removing);
+        for (step, saved, shown) in [
+            (Step::ClearDisk, "clear_disk", "remove_runtime"),
+            (Step::ClearFiles, "clear_files", "hand_back_disk"),
+        ] {
+            state.step = step;
+            assert_eq!(json!(state)["step"], saved);
+            assert_eq!(state.status()["step"], shown);
+        }
+        state.keep(vec!["/b".into(), "/a".into()]);
+        state.keep(vec!["/a".into()]);
+        assert_eq!(state.kept, ["/a", "/b"]);
     }
 
     #[test]
@@ -1091,12 +1174,14 @@ mod tests {
     }
 
     #[test]
-    fn resume_does_not_repeat_an_uncertain_format() {
-        let mut state = operation(Phase::Retryable);
+    fn a_healthy_disk_can_continue_after_an_interrupted_format() {
+        let mut state = operation(Phase::Stopped);
         state.step = Step::FormatDisk;
         state.format_handoff_recorded = true;
+        // With the handoff saved, this step only checks the disk.
+        assert_eq!(state.resume(&json!("plan")), Ok(true));
+        assert!(state.format_handoff_recorded);
+        state.phase = Phase::OperatorRecovery;
         assert_eq!(state.resume(&json!("plan")), Err(ErrorCode::Forbidden));
-        assert_eq!(state.phase, Phase::Retryable);
-        assert_eq!(state.seq, 1);
     }
 }

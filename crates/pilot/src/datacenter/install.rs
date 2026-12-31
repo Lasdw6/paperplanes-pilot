@@ -162,26 +162,39 @@ pub(super) fn discard_pending() -> io::Result<()> {
     remove_empty_dir(Path::new(STAGE))
 }
 
-/// Everything the install worker keeps besides its journal.
+/// Everything the install worker keeps besides its journal. A power cut can leave any part
+/// of it, so nothing here may depend on another file still being there.
 pub(super) fn clear_install_files() -> io::Result<()> {
-    let stage = Path::new(STAGE);
-    for name in ["source", "artifacts", "packages", "apt", "inputs", "enroll"] {
-        if exists(&stage.join(name))? {
-            fs::remove_dir_all(stage.join(name))?;
+    clear_install_files_at(Path::new(STAGE))
+}
+
+fn clear_install_files_at(stage: &Path) -> io::Result<()> {
+    if !exists(stage)? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(stage)? {
+        let entry = entry?;
+        if !["state.json", ".state.new", "managed-install.json"]
+            .iter()
+            .any(|kept| entry.file_name() == *kept)
+        {
+            remove_state(&entry.path())?;
         }
     }
-    for name in [
-        "runtime-operate",
-        "runtime-admin",
-        "runtime-operator",
-        "runtime-lifecycle",
-        "runtime-customer-delete",
-        "runtime-trust-admin",
-        "runtime-ownership.json",
-        "runtime-ownership.lock",
-        "baseline.json",
-    ] {
-        remove_file(&stage.join(name))?;
+    Ok(())
+}
+
+/// Setup writes keys through temporary files next to their final place.
+pub(super) fn clear_setup_leftovers(directory: &Path) -> io::Result<()> {
+    if !exists(directory)? {
+        return Ok(());
+    }
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name.len() == 10 && name.as_encoded_bytes().starts_with(b".tmp") {
+            remove_state(&entry.path())?;
+        }
     }
     Ok(())
 }
@@ -430,7 +443,16 @@ fn temporary_path(path: &Path) -> io::Result<PathBuf> {
     Ok(path.with_file_name(format!(".{name}.pilot-assess-new")))
 }
 
-fn put_file(path: &Path, bytes: &[u8], gid: u32, mode: u32) -> io::Result<()> {
+/// Remove a file that `put_file` wrote, and the copy a power cut can leave next to it.
+pub(super) fn take_back_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    remove_file(&temporary_path(path)?)?;
+    if fs::read(path).is_ok_and(|found| found == bytes) {
+        remove_file(path)?;
+    }
+    Ok(())
+}
+
+pub(super) fn put_file(path: &Path, bytes: &[u8], gid: u32, mode: u32) -> io::Result<()> {
     let scratch = temporary_path(path)?;
     remove_file(&scratch)?;
     if let Ok(metadata) = fs::symlink_metadata(path) {
@@ -725,6 +747,7 @@ pub(super) fn remove_managed_pilot(pilot_id: &str) -> io::Result<()> {
     ] {
         remove_file(&config.join(name))?;
     }
+    clear_setup_leftovers(config)?;
     match remove_empty_dir(config) {
         Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {
             tracing::warn!("/etc/pilot was kept because it holds other files");
@@ -833,6 +856,49 @@ mod tests {
         fs::write(&sentinel, "normal Pilot").unwrap();
         assert!(refuse_normal_install_at(root.path()).is_err());
         assert_eq!(fs::read_to_string(&sentinel).unwrap(), "normal Pilot");
+    }
+
+    #[test]
+    fn install_files_are_cleared_from_any_interrupted_state() {
+        let stage = tempfile::tempdir().unwrap();
+        let path = |name: &str| stage.path().join(name);
+        // A power cut in an earlier attempt left this folder without its scripts.
+        fs::create_dir_all(path("source/install")).unwrap();
+        fs::create_dir_all(path(".tmpAbC123/inputs")).unwrap();
+        for name in ["baseline.json", ".runtime-ownership-x", "runtime-admin"] {
+            fs::write(path(name), "x").unwrap();
+        }
+        for name in ["state.json", "managed-install.json"] {
+            fs::write(path(name), "kept").unwrap();
+        }
+        clear_install_files_at(stage.path()).unwrap();
+        clear_install_files_at(stage.path()).unwrap();
+        let mut left: Vec<_> = fs::read_dir(stage.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["managed-install.json", "state.json"]);
+    }
+
+    #[test]
+    fn interrupted_setup_leaves_no_keys_or_service_policy() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = |name: &str| folder.path().join(name);
+        fs::create_dir(path(".tmpAbC123")).unwrap();
+        fs::write(path(".tmpAbC123/pilot-client.key"), "key").unwrap();
+        fs::write(path(".tmpdir"), "the owner's").unwrap();
+        clear_setup_leftovers(folder.path()).unwrap();
+        assert!(!path(".tmpAbC123").exists() && path(".tmpdir").exists());
+
+        let policy = path("policy-rc.d");
+        fs::write(path(".policy-rc.d.pilot-assess-new"), "part").unwrap();
+        fs::write(&policy, "ours").unwrap();
+        take_back_file(&policy, b"ours").unwrap();
+        assert!(!policy.exists() && !path(".policy-rc.d.pilot-assess-new").exists());
+        fs::write(&policy, "the owner's").unwrap();
+        take_back_file(&policy, b"ours").unwrap();
+        assert!(policy.exists());
     }
 
     #[test]

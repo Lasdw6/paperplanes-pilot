@@ -270,6 +270,14 @@ fn verify_tls_paths() -> Result<(), ErrorCode> {
     Ok(())
 }
 
+/// Changes when the owner renews the certificate or its key.
+pub(super) fn certificate_digest() -> std::io::Result<String> {
+    let mut files = fs::read(CERT_CHAIN)?;
+    files.push(0);
+    files.extend(fs::read(CERT_KEY)?);
+    Ok(sha256(files))
+}
+
 pub(super) async fn verify_certificate(hostname: &str) -> Result<(), ErrorCode> {
     verify_tls_paths()?;
     let san = openssl(&[
@@ -343,16 +351,47 @@ fn verify_reserved_paths() -> Result<(), ErrorCode> {
         "/etc/systemd/system/paperplanes-node.service",
         "/etc/systemd/system/paperplanes-node.socket",
         "/etc/systemd/system/pilot.service",
+        "/etc/systemd/system/paperplanes-datacenter-disk.service",
+        "/etc/systemd/system/paperplanes-datacenter-guard.service",
+        "/etc/systemd/system/paperplanes-datacenter-proxy.service",
+        "/etc/systemd/system/paperplanes-node.service.d",
+        "/etc/systemd/system/paperplanes-server.service.d",
+        "/etc/systemd/system/var-lib-paperplanes\\x2dsandboxes.mount",
+        "/etc/tmpfiles.d/paperplanes.conf",
+        "/usr/local/sbin/paperplanes-datacenter-guard",
     ] {
         match fs::symlink_metadata(path) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            _ => return Err(ErrorCode::RuntimeConflict),
+            _ => return Err(reserved(path)),
         }
     }
+    foreign_settings(Path::new("/etc/paperplanes"))?;
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        // The second one is missing when the kernel has IPv6 turned off.
+        if !Path::new(table).exists() {
+            continue;
+        }
         let raw = assessment::read(table, 256 * 1024).map_err(|_| ErrorCode::ResultUnavailable)?;
         if serves_reserved_port(&raw).ok_or(ErrorCode::ResultUnavailable)? {
             return Err(ErrorCode::RuntimeConflict);
+        }
+    }
+    Ok(())
+}
+
+fn reserved(path: impl std::fmt::Debug) -> ErrorCode {
+    tracing::warn!(?path, "setup needs this path, but it already exists");
+    ErrorCode::RuntimeConflict
+}
+
+/// A settings file that an earlier removal kept would stop setup after the disk was formatted.
+fn foreign_settings(directory: &Path) -> Result<(), ErrorCode> {
+    for entry in fs::read_dir(directory).map_err(|_| ErrorCode::RuntimeConflict)? {
+        let entry = entry.map_err(|_| ErrorCode::ResultUnavailable)?;
+        if entry.file_name() != "datacenter-tls"
+            && entry.file_name() != "datacenter-install-catalogs"
+        {
+            return Err(reserved(entry.path()));
         }
     }
     Ok(())
@@ -651,6 +690,19 @@ mod tests {
         assert_eq!(serves_reserved_port(&table("01BB", "06")), Some(false));
         assert_eq!(serves_reserved_port(&table("0016", "0A")), Some(false));
         assert_eq!(serves_reserved_port("header\n 0: broken"), None);
+    }
+
+    #[test]
+    fn settings_kept_by_an_earlier_removal_are_found_before_the_disk_step() {
+        let settings = tempfile::tempdir().unwrap();
+        fs::create_dir(settings.path().join("datacenter-tls")).unwrap();
+        fs::create_dir(settings.path().join("datacenter-install-catalogs")).unwrap();
+        assert!(foreign_settings(settings.path()).is_ok());
+        fs::write(settings.path().join("server.env"), "edited").unwrap();
+        assert_eq!(
+            foreign_settings(settings.path()),
+            Err(ErrorCode::RuntimeConflict)
+        );
     }
 
     #[test]

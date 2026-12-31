@@ -8,6 +8,7 @@ use std::{
         fd::{AsRawFd, FromRawFd},
         unix::{fs::MetadataExt, process::CommandExt},
     },
+    path::Path,
     process::{Command, Stdio},
     thread,
     time::{Duration, Instant},
@@ -136,7 +137,11 @@ impl Drop for Traced {
 
 /// The exact formatter whose exclusive open was proven on real hardware.
 pub(super) fn qualified() -> io::Result<File> {
-    let executable = File::open("/usr/sbin/mkfs.xfs")?;
+    qualified_at(Path::new("/usr/sbin/mkfs.xfs"))
+}
+
+pub(super) fn qualified_at(path: &Path) -> io::Result<File> {
+    let executable = File::open(path)?;
     let mut bytes = Vec::new();
     (&executable)
         .take(4 * 1024 * 1024)
