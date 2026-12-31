@@ -495,6 +495,13 @@ pub(in crate::datacenter) fn end_receipt_wait() -> io::Result<Vec<String>> {
     Ok(kept)
 }
 
+/// Whether nothing is left of an install and the Console confirmed that it knows.
+pub(in crate::datacenter) fn finished() -> io::Result<bool> {
+    Ok(current()?.is_some_and(|saved| {
+        saved.phase == Phase::Removed && saved.pilot_removed && saved.receipt_at_ms.is_some()
+    }))
+}
+
 pub(in crate::datacenter) fn can_unpair() -> io::Result<bool> {
     let path = Path::new(JOURNAL);
     let Some(operation) = read_operation(path)? else {

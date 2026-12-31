@@ -315,6 +315,9 @@ def case_the_owner_can_end_the_wait_for_a_receipt():
     remove = ["/usr/local/bin/pilot", "datacenter-remove", "--plan-sha256", receipt["plan_sha256"]]
     disconnect = ["/usr/local/bin/pilot", "disconnect", "--remove"]
     for receipts in (0, 6):
+        # The first round removed this folder.
+        STAGE.mkdir(exist_ok=True)
+        STAGE.chmod(0o700)
         hosted_pilot()
         operation(**done)
         assessment()

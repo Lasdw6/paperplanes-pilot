@@ -1256,8 +1256,8 @@ def case_receipt(lab):
     wait(lambda: server.journal()["pilot_removed"], 100, "the end of the hosted Pilot")
     assert server.out("systemctl is-active pilot", check=False) != "active"
     whats_left(server, "after the receipt")
-    say(server.out("pilot disconnect --remove 2>&1"))
-    whats_left(server, "after pilot disconnect")
+    # Nobody has to disconnect the server first. The next connect command does it.
+    set_up_again(lab, server)
 
 
 def waited(server, minutes):
@@ -1283,6 +1283,10 @@ def case_ended(lab):
     say(told)
     assert "Waiting to tell the Paperplanes Console" in told and "sudo pilot disconnect --remove" in told
     whats_left(server, "while the hosted Pilot waits")
+    connect = f"/root/pilot connect --console {ORIGIN} --console-ca /root/console-ca.pem --code {wire.b64(os.urandom(24))} --yes 2>&1"
+    refused = server.run(connect, check=False)
+    say("connect while it waits:", refused.stdout.decode())
+    assert refused.returncode and server.out("systemctl is-active pilot pilot-assess").split() == ["active"] * 2
     waited(server, 23 * 60)
     time.sleep(60)
     assert not server.journal()["pilot_removed"] and server.out("systemctl is-active pilot") == "active"
@@ -1317,8 +1321,12 @@ def disconnected(lab, install):
     time.sleep(45)
     assert gateway.live is None, "something still connects"
     whats_left(server, "after pilot disconnect")
+    set_up_again(lab, server)
 
-    # The owner clears the empty filesystem and sets the same server up again.
+
+def set_up_again(lab, server):
+    """The owner clears the empty filesystem and sets the same server up again."""
+    gateway = lab.gateway
     lab.name = f"p-{os.urandom(16).hex()}.run.paperplanes.sh"
     server.run("wipefs --all /dev/nvme0n1")
     last = gateway.epoch

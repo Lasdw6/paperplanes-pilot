@@ -29,7 +29,8 @@ mod worker;
 pub(super) use executor::check_before_mount;
 pub(super) use prepare::managed_address_available;
 pub(super) use worker::{
-    SOCKET, available, can_unpair, end_receipt_wait, notice, relay, relay_v2, remove_locally, serve,
+    SOCKET, available, can_unpair, end_receipt_wait, finished, notice, relay, relay_v2,
+    remove_locally, serve,
 };
 
 use super::{confirm_phrase, valid_gateway};
