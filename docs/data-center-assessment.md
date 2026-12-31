@@ -33,7 +33,9 @@ Choose **Disconnect** in the Console and run `sudo pilot disconnect --remove` on
 
 **Removal.** Delete the sandboxes first. Then choose **Remove server** in the Console, or run `sudo pilot datacenter-remove --plan-sha256 <digest>` on the server. The disk is emptied and unmounted. Ubuntu packages, your certificate files and any file you changed stay, and the command lists the changed ones. An edited Pilot service or settings file also stays, but the service is stopped and its keys are deleted. IPv4 forwarding is turned off again unless other software on the server uses it or may use it.
 
-If removal keeps reporting `drain cleanup_unconfirmed`, a virtual machine may still be running that the runtime cannot end. Restart the server. Removal then continues by itself.
+If removal keeps reporting `drain cleanup_unconfirmed`, a virtual machine may still be running that the runtime cannot end. Restart the server. Removal then continues by itself. If a sandbox folder is damaged, the command also shows its path. After the restart, move that folder to another disk or delete it.
+
+If the sandbox disk is broken or gone, removal waits with `disk_mount_failed`. Connect the disk again, or run `sudo pilot datacenter-remove --plan-sha256 <digest> --disk-lost`. This removes everything else, including the records of sandboxes that were on the disk. It never writes to the disk, and it refuses while the disk still works.
 
 Before you install again or disconnect the server, move or delete the files that stayed, including everything in `/etc/pilot`. Setup refuses to start while they are there, before it touches the disk. `sudo journalctl -u pilot-datacenter-install` names them. To use the same disk again, also clear its empty filesystem.
 

@@ -11,7 +11,7 @@ use runtime_client::HttpRuntime;
 use std::fs;
 use tokio::net::TcpListener;
 
-pub(super) const FEATURES: &str = "/hosted/v1/features";
+pub(super) const FEATURES: &str = "/hosted/v1/features?placement=1";
 pub(super) const PLACE: &str = "/hosted/v1/placements";
 const CREATE_STATUS: &str = "/hosted/v1/create-status";
 const GET_SANDBOX: &str = "/hosted/v1/sandboxes/get";
@@ -242,7 +242,18 @@ pub(super) async fn reconcile(hosted: &Hosted, epoch: u64) {
 }
 
 pub(super) async fn execute(hosted: &Hosted, legacy: &HttpRuntime, wire: &Value) -> HostedOutcome {
-    let request = serde_json::from_value::<HostedRequest>(wire.clone()).unwrap();
+    execute_in(hosted, legacy, wire, true).await
+}
+
+/// `placement` is whether the session's Console accepted `hosted.placement.v1`.
+async fn execute_in(
+    hosted: &Hosted,
+    legacy: &HttpRuntime,
+    wire: &Value,
+    placement: bool,
+) -> HostedOutcome {
+    let mut request = serde_json::from_value::<HostedRequest>(wire.clone()).unwrap();
+    request.placement = placement;
     hosted
         .execute(
             &request,
@@ -371,6 +382,60 @@ async fn a_failed_create_with_an_unknown_reason_reaches_the_console_as_failed() 
             Err((ErrorCode::ResultUnavailable, true))
         );
     }
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_placement_stopped_by_another_snapshot_names_it_to_a_placement_console() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let claims = fresh_claims("PlaceClaims", RELEASE_BOOT);
+    let wire = fixture.wire(Operation::Place, "current", &claims);
+    let attempt = fixture_entry("placement", "PlaceResponse")["result"]["attempt"].clone();
+    let status = json!({
+        "type":"hosted.request","op":"runtime.hosted.create_status","id":"snapshot-status",
+        "session_epoch":1,"params":{"attempt":attempt},
+    });
+    let failed = |reason: &str| {
+        json!({
+            "state":"failed","attempt":attempt,"reason":reason,
+            "released_at":"2026-12-31T15:26:39Z",
+        })
+    };
+    let newer = failed("newer_snapshot:0192f0c1-2b3c-7d4e-8f50-a1b2c3d4e5f6");
+    let unreadable = failed("unreadable_snapshot:0192f0c1-2b3c-7d4e-8f50-a1b2c3d4e5f7");
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(
+        listener,
+        vec![
+            ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+            ("POST", PLACE, 200, newer.clone()),
+            ("POST", PLACE, 200, unreadable.clone()),
+            ("POST", CREATE_STATUS, 200, newer.clone()),
+            ("POST", CREATE_STATUS, 200, unreadable.clone()),
+            ("POST", CREATE_STATUS, 200, unreadable.clone()),
+        ],
+    ));
+    let hosted = fixture.open();
+    reconcile(&hosted, 1).await;
+    for expected in [&newer, &unreadable] {
+        assert_eq!(
+            execute(&hosted, &fixture.legacy, &wire).await.as_ref(),
+            Ok(expected)
+        );
+    }
+    for expected in [&newer, &unreadable] {
+        assert_eq!(
+            execute_in(&hosted, &fixture.legacy, &status, true)
+                .await
+                .as_ref(),
+            Ok(expected)
+        );
+    }
+    // A Console without placement does not know these reasons.
+    assert_eq!(
+        execute_in(&hosted, &fixture.legacy, &status, false).await,
+        Ok(failed("creation_failed"))
+    );
     fake.await.unwrap();
 }
 
@@ -581,6 +646,159 @@ async fn a_definite_runtime_refusal_unblocks_reissuing_a_previously_uncertain_or
     );
     assert!(hosted.placement_ready());
     fake.await.unwrap();
+}
+
+/// The answers of a runtime to one order: its own, then what `get` says if Pilot asks.
+type Answers = Vec<(&'static str, &'static str, u16, Value)>;
+
+fn not_found(message: &str) -> Value {
+    json!({"code":"not_found","message":message})
+}
+
+/// Sends one order on a server that also has orders pending for another sandbox and,
+/// for a confirmation, a supersession pending for the same one. Returns the answer and
+/// whether that order is still pending after Pilot starts again.
+async fn settle(operation: Operation, schema: &str, answers: Answers) -> (HostedOutcome, bool) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let mut claims = fresh_claims(schema, RELEASE_BOOT);
+    claims["target"]["host_id"] = json!("dest");
+    let wire = fixture.wire(operation, "current", &claims);
+    let mut replies = vec![("GET", FEATURES, 200, release_features(RELEASE_BOOT))];
+    replies.extend(answers);
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(listener, replies));
+    let hosted = fixture.open();
+    let sandbox = sandbox_id(&claims["target"]).unwrap();
+    let generation = claims["target"]["generation"].as_u64().unwrap();
+    let other = |sandbox, successor: Option<&str>| Pending {
+        sandbox,
+        generation,
+        successor_host: successor.map(str::to_owned),
+        envelope: "earlier".into(),
+        boot_id: None,
+        expires_at: None,
+    };
+    let mut others = vec![
+        other(Uuid::from_u128(77), None),
+        other(Uuid::from_u128(77), Some("next")),
+    ];
+    if operation == Operation::Confirm {
+        others.push(other(sandbox, Some("next")));
+    }
+    let mut journal = hosted.placement_journal().unwrap();
+    journal.pending.extend(others.iter().cloned());
+    journal
+        .save(&hosted.placement_journal_path(), false)
+        .unwrap();
+    hosted
+        .types
+        .probe_features(&hosted.runtime, RPC_TIMEOUT)
+        .await;
+    let outcome = fixture.send(&hosted, operation, &wire).await;
+    drop(hosted);
+    let mut pending = fixture.open().placement_journal().unwrap().pending;
+    for order in &others {
+        assert!(pending.remove(order), "an unrelated order was settled");
+    }
+    fake.await.unwrap();
+    (outcome, !pending.is_empty())
+}
+
+#[tokio::test]
+async fn a_confirmation_with_nothing_left_to_confirm_is_settled() {
+    let conflict =
+        json!({"code":"conflict","message":"hosted operation conflicts with local state"});
+    let mut expired =
+        ready_placement(&fresh_claims("PlaceClaims", RELEASE_BOOT))["sandbox"].clone();
+    expired["target"] = fresh_claims("ConfirmClaims", RELEASE_BOOT)["target"].clone();
+    expired["target"]["host_id"] = json!("dest");
+    expired["state"] = json!("expired");
+    for (case, answers) in [
+        (
+            "never existed",
+            vec![("POST", CONFIRM, 404, not_found("sandbox not found"))],
+        ),
+        (
+            "expired since the reboot",
+            vec![
+                ("POST", CONFIRM, 409, conflict.clone()),
+                ("POST", GET_SANDBOX, 200, expired),
+            ],
+        ),
+        (
+            "deleted since the reboot",
+            vec![
+                ("POST", CONFIRM, 409, conflict),
+                ("POST", GET_SANDBOX, 404, not_found("sandbox not found")),
+            ],
+        ),
+    ] {
+        let (outcome, pending) = settle(Operation::Confirm, "ConfirmClaims", answers).await;
+        assert_eq!(outcome, Err((ErrorCode::NotFound, false)), "{case}");
+        assert!(!pending, "{case}");
+    }
+}
+
+#[tokio::test]
+async fn an_unclear_answer_leaves_the_order_pending() {
+    let conflict =
+        json!({"code":"conflict","message":"hosted operation conflicts with local state"});
+    let mut stopped =
+        ready_placement(&fresh_claims("PlaceClaims", RELEASE_BOOT))["sandbox"].clone();
+    stopped["target"] = fresh_claims("ConfirmClaims", RELEASE_BOOT)["target"].clone();
+    stopped["target"]["host_id"] = json!("dest");
+    stopped["state"] = json!("stopped");
+    let mut another = stopped.clone();
+    another["target"]["generation"] = json!(9);
+    another["state"] = json!("expired");
+    let unavailable = Err((ErrorCode::RuntimeUnavailable, true));
+    let conflicting = Err((ErrorCode::RuntimeConflict, true));
+    let after_conflict = |status, body: Value| {
+        vec![
+            ("POST", CONFIRM, 409, conflict.clone()),
+            ("POST", GET_SANDBOX, status, body),
+        ]
+    };
+    for (case, answers, expected) in [
+        (
+            "bare 404",
+            vec![("POST", CONFIRM, 404, json!({}))],
+            unavailable.clone(),
+        ),
+        (
+            "missing route",
+            vec![("POST", CONFIRM, 404, not_found("route not found"))],
+            unavailable.clone(),
+        ),
+        (
+            "held by another order",
+            after_conflict(200, stopped),
+            conflicting.clone(),
+        ),
+        (
+            "another generation",
+            after_conflict(200, another),
+            conflicting.clone(),
+        ),
+        (
+            "bare 404 for the state",
+            after_conflict(404, json!({})),
+            conflicting.clone(),
+        ),
+        (
+            "no answer for the state",
+            after_conflict(503, json!({})),
+            conflicting,
+        ),
+    ] {
+        let (outcome, pending) = settle(Operation::Confirm, "ConfirmClaims", answers).await;
+        assert_eq!(outcome, expected, "{case}");
+        assert!(pending, "{case}");
+    }
+    let answers = vec![("POST", SUPERSEDE, 404, not_found("sandbox not found"))];
+    let (outcome, pending) = settle(Operation::Supersede, "SupersedeClaims", answers).await;
+    assert_eq!(outcome, unavailable);
+    assert!(pending);
 }
 
 #[tokio::test]

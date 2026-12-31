@@ -50,6 +50,7 @@ exec /usr/sbin/chroot . /usr/bin/python3 -B /repo/crates/pilot/tests/support/dat
 SYSTEMCTL = """#!/bin/bash
 echo "systemctl $*" >>/var/calls
 if [[ "$*" == show*ActiveEnterTimestampMonotonic* ]]; then cat /var/mounted-at; fi
+if [[ "$1" == is-active && -e /var/stopped ]]; then exit 3; fi
 """
 # Every host step prints and exits with what the case asked for.
 HOST = """#!/bin/bash
@@ -179,7 +180,15 @@ def assessment():
     }), 0o600)
 
 
+def disk_works():
+    folder = Path("/var/lib/paperplanes-sandboxes")
+    folder.mkdir(parents=True)
+    stand_in("findmnt", f"#!/bin/bash\necho 'xfs {DISK} /'\n")
+    return folder
+
+
 def case_a_refused_drain_deletes_nothing():
+    disk_works()
     for status, count, code in ((3, 2, "workloads_active"), (3, 0, "cleanup_unconfirmed"),
                                 (1, 0, "cleanup_unconfirmed"), (4, 0, "disk_mount_failed")):
         write("/var/exit-drain", str(status))
@@ -322,6 +331,56 @@ def case_the_owner_is_told_what_to_do():
     operation(phase="removed", step="complete", kept=["/etc/pilot/pilot.toml"])
     shown = subprocess.run(remove, check=True, capture_output=True, text=True).stdout
     assert "  /etc/pilot/pilot.toml\nMove or delete them before you install again" in shown, shown
+
+
+def case_a_lost_disk_is_left_alone():
+    write("/var/exit-drain", "4")
+    write("/var/print-sandboxes", "3")
+    write("/var/stopped", "")
+    remove = ["/usr/local/bin/pilot", "datacenter-remove", "--plan-sha256", "a" * 64]
+    operation()
+    with open("/var/shown", "w") as shown, subprocess.Popen(remove, stdout=shown) as command, worker() as run:
+        try:
+            run.until(lambda _: "--disk-lost" in Path("/var/shown").read_text())
+        finally:
+            command.kill()
+        assert "remove-runtime" not in CALLS.read_text(), CALLS.read_text()
+    # The records of sandboxes on a lost disk are no reason to ask for their deletion.
+    write("/var/exit-drain", "3")
+    operation()
+    with worker() as run:
+        saved = run.until(lambda saved: saved["error_code"])
+    assert saved["error_code"] == "disk_mount_failed", saved
+    # A disk that works keeps the normal checks, whatever the owner says.
+    folder = disk_works()
+    refused = subprocess.run([*remove, "--disk-lost"], capture_output=True, text=True)
+    assert refused.returncode and "The sandbox disk works" in refused.stderr, refused
+    assert "disk_lost" not in journal() and not list(folder.iterdir())
+    write("/var/stand-in/findmnt", "#!/bin/bash\nexit 1\n", 0o755)
+    CALLS.write_text("")
+    with worker():
+        done = subprocess.run([*remove, "--disk-lost"], capture_output=True, text=True, timeout=90)
+    assert done.returncode == 0, done
+    assert "3 sandboxes were on the lost disk" in done.stdout and "everything on the lost disk" in done.stdout, done.stdout
+    steps = [call.split()[1] for call in calls()]
+    assert "clear-disk" not in steps, steps
+    assert steps.index("remove-runtime") < steps.index("hand-back-disk"), steps
+
+
+def case_a_damaged_sandbox_folder_is_named():
+    write("/var/exit-drain", "3")
+    write("/var/print-sandboxes", "0")
+    jails = Path("/var/lib/paperplanes-sandboxes/jails/firecracker")
+    write(jails / "good/vm.json", '{"owner": "internal"}')
+    write(jails / "bad/vm.json", "{")
+    remove = ["/usr/local/bin/pilot", "datacenter-remove", "--plan-sha256", "a" * 64]
+    operation()
+    with open("/var/shown", "w") as shown, subprocess.Popen(remove, stdout=shown) as command, worker() as run:
+        try:
+            run.until(lambda _: f"damaged: {jails}/bad" in Path("/var/shown").read_text())
+        finally:
+            command.kill()
+    assert f"{jails}/good" not in Path("/var/shown").read_text()
 
 
 def case_setup_saves_the_digest_of_its_settings():

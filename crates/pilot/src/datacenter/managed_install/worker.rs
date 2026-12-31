@@ -71,6 +71,9 @@ pub(super) struct Operation {
     pub(super) cutover_done: bool,
     /// Removal started on the server, so no receipt will arrive from the Console.
     local_removal: bool,
+    /// The owner said on the server that the sandbox disk is gone. Older Pilots never see this.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) disk_lost: bool,
     removed_at_ms: Option<u64>,
     receipt_at_ms: Option<u64>,
     /// How long the hosted Pilot could report so far. A receipt starts it again.
@@ -1597,12 +1600,26 @@ impl Operation {
 }
 
 /// Remove an install from the server itself when the Console cannot approve it.
-pub(in crate::datacenter) async fn remove_locally(plan_sha256: &str) -> Result<(), Error> {
+pub(in crate::datacenter) async fn remove_locally(
+    plan_sha256: &str,
+    disk_lost: bool,
+) -> Result<(), Error> {
     let saved = current()?
         .filter(|operation| operation.plan_sha256.as_deref() == Some(plan_sha256))
         .ok_or(Error::Message(
             "No accepted install on this server has that plan digest.",
         ))?;
+    if disk_lost {
+        if !executor::disk_is_lost(&saved).await? {
+            return Err(Error::Message(
+                "The sandbox disk works. Run this command again without --disk-lost.",
+            ));
+        }
+        if let Ok(count @ 1..) = executor::active_sandboxes().await {
+            println!("{count} sandboxes were on the lost disk. Their records are removed too.");
+        }
+        update(|operation| operation.disk_lost = true)?;
+    }
     if !matches!(saved.phase, Phase::Removing | Phase::Removed) {
         let mut refused = Ok(());
         update(|operation| refused = operation.remove(None))?;
@@ -1633,6 +1650,24 @@ pub(in crate::datacenter) async fn remove_locally(plan_sha256: &str) -> Result<(
                     "A virtual machine or sandbox files are left. The next try normally clears them. \
                      If this message stays, restart the server. Removal then continues by itself."
                 );
+                for folder in executor::damaged_sandboxes() {
+                    println!(
+                        "This sandbox folder is damaged: {}\n\
+                         Restart the server, then move the folder to another disk or delete it.",
+                        folder.display()
+                    );
+                }
+            }
+            if operation.step == Step::Drain
+                && !disk_lost
+                && (operation.error_code.as_deref() == Some("disk_mount_failed")
+                    || executor::disk_is_missing(&operation))
+            {
+                println!(
+                    "The sandbox disk cannot be opened. Connect it again and removal continues by \
+                     itself. If the disk is gone for good, stop this command and run it again with \
+                     --disk-lost."
+                );
             }
             shown = Some(state);
         }
@@ -1653,7 +1688,14 @@ pub(in crate::datacenter) async fn remove_locally(plan_sha256: &str) -> Result<(
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    println!("Removed. Packages, your certificate files and the empty filesystem were kept.");
+    println!(
+        "Removed. Packages, your certificate files and {} were kept.",
+        if disk_lost {
+            "everything on the lost disk"
+        } else {
+            "the empty filesystem"
+        }
+    );
     Ok(())
 }
 
