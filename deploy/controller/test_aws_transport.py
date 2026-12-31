@@ -291,7 +291,7 @@ class GuardedTransportTests(unittest.TestCase):
                 token = request_deadline.set(time.monotonic() + 0.05)
                 try:
                     with self.assertRaises(TimeoutError):
-                        guard.begin_tracked({**event, "event_id": "unstarted"}, False)
+                        guard.begin_tracked({**event, "event_id": "unstarted"}, True)
                     guard.finish(event, "test-request-0002", "response")
                     result = self.private / "aws-audit-outbox" / f"{event['event_id']}-result.json"
                     self.assertEqual(read(result)["result"], "response")

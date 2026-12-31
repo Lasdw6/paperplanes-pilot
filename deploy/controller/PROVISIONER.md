@@ -1,6 +1,6 @@
 # AWS provisioner controller v2
 
-The deployment stack installs Pilot v0.1.0-alpha.15, Terraform 1.14.3, the pinned
+The deployment stack installs Pilot v0.1.0-alpha.16, Terraform 1.14.3, the pinned
 runtime module and the fleet approval gate. It creates a customer-owned
 SSE-S3 bucket with versioning, public access blocking, a TLS-only policy and
 native S3 state locking. The controller has no inbound access.
@@ -103,9 +103,10 @@ The `dns_delegation` check compares public DNS with the exact Route 53
 nameservers before the gate prepares or applies a managed endpoint.
 
 Network quota checks read through the guarded AWS transport and use fresh
-inventory. The local socket reserves a second for the reply. With Pilot
-alpha.7, it budgets 11 seconds for capabilities and 15 seconds for candidate
-preflight, including that reserve. To see the start time, duration and outcome of
+inventory. The local socket budgets 13 seconds for capabilities and 15 seconds
+for candidate preflight, including a second for the reply. Every round runs
+every check, and starts only after the work of the round before it has ended. To
+see the start time, duration and outcome of
 each network quota request, look for `network_preflight_call` records in
 `journalctl -u pilot-fleet-diagnostics.service`. These records omit request
 parameters and response contents.
@@ -275,6 +276,12 @@ already have been removed when an outage starts. Restore access to the stack's
 Once audit delivery resumes, use Fleet to reconcile the teardown against live
 inventory. Review and approve a fresh teardown manifest if Fleet requires one.
 
+The controller sends waiting records together over one connection. A read fails
+unless CloudWatch accepts its result record. A change starts only after
+CloudWatch accepts its intent record. If delivery of any record fails, it stays
+in the outbox and the controller sends it again. The controller moves a file it
+cannot read as an audit record to the dead-letter directory.
+
 CloudWatch can reject older events after its ingestion or retention window
 closes. The controller preserves those records in
 `/var/lib/paperplanes-fleet-ops/private/aws-audit-dead-letter/` and continues
@@ -427,7 +434,7 @@ bandwidth policy sizes each sandbox's share for four active sandboxes.
 At higher density, provisioned EBS bandwidth and IOPS still bound
 aggregate performance.
 
-For this setup flow, pin Pilot alpha.15 for both the controller and host.
+For this setup flow, pin Pilot alpha.16 for both the controller and host.
 The host installer checks the ceiling Pilot writes and rejects mismatches.
 Publish the updated controller bundle before the Console chooses limits
 that differ from the published defaults. Existing enrolled servers retain

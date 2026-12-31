@@ -322,7 +322,7 @@ transport.dispatch.assert_called_once()
         candidate["availability_zones"] = [REGION + "a"]
         advisory = [network_quota(resource, label, REGION, None, None, None, config["deployment"])
                     for resource, label, _, _ in NETWORK_QUOTAS]
-        with (patch('fleet_diagnostics.early_cache', {}), patch('fleet_diagnostics.Gate') as gate,
+        with (patch('fleet_diagnostics.Gate') as gate,
               patch('fleet_diagnostics.Host') as host, patch('fleet_diagnostics.state_backend', return_value=None),
               patch('fleet_diagnostics.terraform', return_value=None) as terraform,
               patch('fleet_diagnostics.approval_gate', return_value=None),
@@ -342,7 +342,7 @@ transport.dispatch.assert_called_once()
         self.assertEqual([row["id"] for row in report["readiness"]], expected)
 
     def test_failed_offerings_retry_distinguishes_an_empty_success(self):
-        with (patch('fleet_diagnostics.early_cache', {}), patch('fleet_diagnostics.Gate') as gate,
+        with (patch('fleet_diagnostics.Gate') as gate,
               patch('fleet_diagnostics.Host') as host, patch('fleet_diagnostics.state_backend', return_value=None),
               patch('fleet_diagnostics.terraform', return_value=None), patch('fleet_diagnostics.approval_gate', return_value=None),
               patch('fleet_diagnostics.trust', return_value=None), patch('fleet_diagnostics.regional_quotas', return_value=None)):
