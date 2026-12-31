@@ -279,7 +279,7 @@ def booted(ago):
 
 
 def case_the_wait_for_a_receipt_counts_only_time_with_the_server_on():
-    limit, day = 15 * 60 * 1000, 24 * 60 * 60 * 1000
+    limit = day = 24 * 60 * 60 * 1000
     done = {"phase": "removed", "step": "complete", "local_removal": False}
     hosted_pilot()
     # Long ago by the date, but the server was off or the date jumped ahead.
@@ -302,6 +302,46 @@ def case_the_wait_for_a_receipt_counts_only_time_with_the_server_on():
     with worker() as run:
         run.until(lambda saved: saved["pilot_removed"])
     assert not CONFIG.exists()
+
+
+def case_the_owner_can_end_the_wait_for_a_receipt():
+    receipt = json.loads((FIXTURES / "hosted-cleanup-receipt.json").read_text())
+    done = {
+        "phase": "removed", "step": "complete", "local_removal": False, "removed_at_ms": now(),
+        "operation_id": receipt["operation_id"], "plan_sha256": receipt["plan_sha256"],
+        "removal_sha256": receipt["remove_sha256"], "seq": receipt["seq"],
+    }
+    ask = {"verb": "managed", "action": "receipt", "receipt": receipt}
+    remove = ["/usr/local/bin/pilot", "datacenter-remove", "--plan-sha256", receipt["plan_sha256"]]
+    disconnect = ["/usr/local/bin/pilot", "disconnect", "--remove"]
+    for receipts in (0, 6):
+        # The first round removed this folder.
+        STAGE.mkdir(exist_ok=True)
+        STAGE.chmod(0o700)
+        hosted_pilot()
+        operation(**done)
+        assessment()
+        with worker() as run, ThreadPoolExecutor() as pool:
+            shown = subprocess.run(remove, check=True, capture_output=True, text=True).stdout
+            assert "sudo pilot disconnect --remove" in shown and "24 hours" in shown, shown
+            # Receipts that arrive at the same moment either count or find nothing.
+            answers = [pool.submit(run.ask, ask) for _ in range(receipts)]
+            ended = subprocess.run(disconnect, check=False, capture_output=True, text=True)
+            assert ended.returncode == 0, (ended.stdout, ended.stderr)
+            for answer in answers:
+                assert answer.result() in ({"Ok": {"accepted": True}}, {"Err": "not_found"}), answer.result()
+            time.sleep(4)
+        assert not CONFIG.exists() and not JOURNAL.exists(), list(CONFIG.glob("*"))
+    # Before that, the answer depends on whether waiting helps. No worker runs here.
+    STAGE.mkdir(exist_ok=True)
+    STAGE.chmod(0o700)
+    assessment()
+    for state, answer in (({"phase": "removing", "step": "drain"}, "Wait a minute and try again."),
+                          ({"phase": "removing", "step": "drain", "error_code": "workloads_active"}, "Finish the approved"),
+                          ({"phase": "ready", "removed_at_ms": None}, "Finish the approved")):
+        operation(**done | state)
+        ended = subprocess.run(disconnect, check=False, capture_output=True, text=True)
+        assert ended.returncode and answer in ended.stderr and JOURNAL.exists(), (state, ended)
 
 
 def case_a_receipt_starts_its_own_wait():

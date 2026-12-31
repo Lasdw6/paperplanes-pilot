@@ -319,7 +319,12 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
     let code_sha256 = hex::encode(Sha256::digest(code.as_bytes()));
     let previous = install::load_pending()?;
     let previous_state = previous.as_ref().map(json_bytes).transpose()?;
-    let old = pending_for_code(previous, &code_sha256);
+    // A new code replaces the connection of an install that the Console knows is gone.
+    let replaces = previous
+        .as_ref()
+        .is_some_and(|old| old.installed && old.code_sha256 != code_sha256)
+        && managed_install::finished()?;
+    let old = pending_for_code(previous, &code_sha256).filter(|_| !replaces);
     let (mut pending, _lock) = if let Some(mut pending) = old {
         if resume_pending(&mut pending, &code_sha256, &options, ca.as_deref())? {
             install::save_pending(&pending)?;
@@ -330,7 +335,9 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
         }
         (pending, lock)
     } else {
-        install::check_empty()?;
+        if !replaces {
+            install::check_empty()?;
+        }
         drop(lock);
         if !options.yes
             && fs::OpenOptions::new()
@@ -386,7 +393,9 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
                 "y" | "yes"
             )
         {
-            install::check_managed_empty()?;
+            if !replaces {
+                install::check_managed_empty()?;
+            }
             options.install_pin_sha256.clone()
         } else {
             None
@@ -415,17 +424,20 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
             installed: false,
         };
         let lock = install::lock()?;
-        install::refuse_normal_install()?;
-        install::check_empty()?;
-        if install::load_pending()?
-            .as_ref()
-            .map(json_bytes)
-            .transpose()?
-            != previous_state
-        {
+        let saved = install::load_pending()?;
+        if saved.as_ref().map(json_bytes).transpose()? != previous_state {
             return Err(Error::Message(
                 "Another connect command changed this host. Run the command again.",
             ));
+        }
+        if let Some(old) = saved.filter(|_| replaces) {
+            remove_connection(&old)?;
+            println!("The finished connection of this server was replaced.");
+        }
+        install::refuse_normal_install()?;
+        install::check_empty()?;
+        if replaces && pending.install_pin_sha256.is_some() {
+            install::check_managed_empty()?;
         }
         install::save_pending(&pending)?;
         (pending, lock)
@@ -1056,6 +1068,11 @@ pub(crate) async fn remove_install(plan_sha256: &str, disk_lost: bool) -> Result
     managed_install::remove_locally(plan_sha256, disk_lost).await
 }
 
+/// What the owner should know about a server that Paperplanes installed. Only root can see it.
+pub(crate) fn notice() -> Option<&'static str> {
+    managed_install::notice()
+}
+
 pub(crate) fn disconnect() -> Result<(), Error> {
     install::root()?;
     let _lock = install::lock()?;
@@ -1064,6 +1081,13 @@ pub(crate) fn disconnect() -> Result<(), Error> {
             "No data center Pilot installation was found.",
         ));
     };
+    remove_connection(&pending)?;
+    println!("Read-only Pilot removed.");
+    Ok(())
+}
+
+/// The caller holds the install lock.
+fn remove_connection(pending: &Pending) -> Result<(), Error> {
     if pending.install_started && pending.install_pin_sha256.is_some() {
         install::remove_managed()?;
     }
@@ -1071,7 +1095,6 @@ pub(crate) fn disconnect() -> Result<(), Error> {
         install::remove(pending.binary_sha256.as_deref(), pending.created_wants_dirs)?;
     }
     install::discard_pending()?;
-    println!("Read-only Pilot removed.");
     Ok(())
 }
 

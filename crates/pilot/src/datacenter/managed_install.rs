@@ -28,7 +28,10 @@ mod prepare;
 mod worker;
 pub(super) use executor::check_before_mount;
 pub(super) use prepare::managed_address_available;
-pub(super) use worker::{SOCKET, available, can_unpair, relay, relay_v2, remove_locally, serve};
+pub(super) use worker::{
+    SOCKET, available, can_unpair, cleaning, end_receipt_wait, finished, notice, relay, relay_v2,
+    remove_locally, serve,
+};
 
 use super::{confirm_phrase, valid_gateway};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};

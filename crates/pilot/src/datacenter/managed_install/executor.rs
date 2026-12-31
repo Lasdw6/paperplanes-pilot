@@ -1709,15 +1709,20 @@ pub(super) async fn removal_step(operation: &Operation) -> Result<(Phase, Step),
 
 /// Remove the connection that setup created, once it is no longer needed for reporting.
 pub(super) async fn remove_managed_pilot(operation: &Operation) -> Result<(), Failure> {
-    let failed = "cleanup_unconfirmed";
+    delete_managed_pilot(operation)
+        .and_then(remember_kept)
+        .map_err(fail("cleanup_unconfirmed"))
+}
+
+/// Returns the files that stay. Doing it again after an interruption is safe.
+pub(super) fn delete_managed_pilot(operation: &Operation) -> io::Result<Vec<String>> {
     let owner = operation
         .plan
         .as_ref()
         .and_then(|plan| plan["managed_pilot_id"].as_str())
         .unwrap_or_default();
     let settings = operation.pilot_settings_sha256.as_deref();
-    let kept = install::remove_managed_pilot(owner, settings, &operation.kept);
-    kept.and_then(remember_kept).map_err(fail(failed))
+    install::remove_managed_pilot(owner, settings, &operation.kept)
 }
 
 pub(super) fn log(failure: &Failure, step: &Value) {

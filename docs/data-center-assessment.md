@@ -37,6 +37,10 @@ If removal keeps reporting `drain cleanup_unconfirmed`, a virtual machine may st
 
 If the sandbox disk is broken or gone, removal waits with `disk_mount_failed`. Connect the disk again, or run `sudo pilot datacenter-remove --plan-sha256 <digest> --disk-lost`. This removes everything else, including the records of sandboxes that were on the disk. It never writes to the disk, and it refuses while the disk still works.
 
+After a removal the server stays connected until the Console has saved the result, for up to 24 hours that it is on. No sandbox service is left for that connection to control, and its keys are deleted when the wait ends. `sudo pilot status` says when it is still waiting. To end it earlier, run `sudo pilot disconnect --remove`. The Console may then still show the server as being removed.
+
+To set the same server up again, run the new command from the Console. It replaces the old connection once the Console has saved the removal. Until then, disconnect the server first.
+
 Before you install again or disconnect the server, move or delete the files that stayed, including everything in `/etc/pilot`. Setup refuses to start while they are there, before it touches the disk. `sudo journalctl -u pilot-datacenter-install` names them. To use the same disk again, also clear its empty filesystem.
 
 Do not run the standalone `install.sh` or `paperplanes-uninstall` on this server. Both refuse, because they would break the protection of the disk and the network.

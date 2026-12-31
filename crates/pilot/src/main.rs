@@ -532,6 +532,10 @@ async fn show_status(path: &Path, #[cfg(unix)] socket: &Path) -> Result<(), Erro
             "unreachable or unhealthy"
         }
     );
+    #[cfg(target_os = "linux")]
+    if let Some(notice) = datacenter::notice() {
+        println!("{notice}");
+    }
     println!("Passkey policy {}", config.policy.attestation_policy.name());
     if let Some(rp) = &config.policy.approval_rp_id {
         println!("Passkey RP {rp}");

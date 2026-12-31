@@ -404,6 +404,11 @@ impl Operation {
         self.activation.is_none() || self.local_removal
     }
 
+    /// Everything is removed except the hosted Pilot, which still has to tell the Console.
+    fn waits_for_receipt(&self) -> bool {
+        self.phase == Phase::Removed && !self.pilot_removed
+    }
+
     fn require_plan(&self, digest: &Value) -> Result<(), ErrorCode> {
         if self
             .plan_sha256
@@ -473,6 +478,36 @@ pub(super) fn update(change: impl FnOnce(&mut Operation)) -> io::Result<()> {
         operation.seq += 1;
     }
     save_operation(journal, &operation)
+}
+
+/// The owner disconnects this server while its hosted Pilot still waits for the Console. The
+/// caller holds the install lock, so a receipt either came before this or finds no install.
+/// Returns the files that stay.
+pub(in crate::datacenter) fn end_receipt_wait() -> io::Result<Vec<String>> {
+    let journal = Path::new(JOURNAL);
+    let Some(mut operation) = read_operation(journal)?.filter(Operation::waits_for_receipt) else {
+        return Ok(Vec::new());
+    };
+    let kept = executor::delete_managed_pilot(&operation)?;
+    operation.keep(kept.clone());
+    operation.pilot_removed = true;
+    save_operation(journal, &operation)?;
+    Ok(kept)
+}
+
+/// Whether a removal goes on by itself. One that stopped needs the owner.
+pub(in crate::datacenter) fn cleaning() -> io::Result<bool> {
+    Ok(
+        current()?
+            .is_some_and(|saved| saved.phase == Phase::Removing && saved.error_code.is_none()),
+    )
+}
+
+/// Whether nothing is left of an install and the Console confirmed that it knows.
+pub(in crate::datacenter) fn finished() -> io::Result<bool> {
+    Ok(current()?.is_some_and(|saved| {
+        saved.phase == Phase::Removed && saved.pilot_removed && saved.receipt_at_ms.is_some()
+    }))
 }
 
 pub(in crate::datacenter) fn can_unpair() -> io::Result<bool> {
@@ -698,6 +733,9 @@ async fn advance(check: bool) -> io::Result<bool> {
                         saved.removed_at_ms = Some(unix_ms());
                         saved.waited_at = BootTime::now().ok();
                         saved.pilot_removed = saved.reports_itself();
+                        if saved.waits_for_receipt() {
+                            tracing::info!("{WAITS_FOR_CONSOLE}");
+                        }
                         // Nothing may use these again.
                         saved.keys = None;
                         saved.enrollment = None;
@@ -710,7 +748,7 @@ async fn advance(check: bool) -> io::Result<bool> {
             })?;
             return Ok(next);
         }
-        Phase::Removed if check && !operation.pilot_removed => {
+        Phase::Removed if check && operation.waits_for_receipt() => {
             // The receipt can be lost. The Console revokes this connection either way.
             let receipt = operation.receipt_at_ms.is_some();
             let now = BootTime::now()?;
@@ -770,7 +808,8 @@ impl BootTime {
     }
 }
 
-const RECEIPT_WAIT_MS: u64 = 15 * 60 * 1000;
+/// Long enough for an outage of the network or the Console. The owner can end it earlier.
+const RECEIPT_WAIT_MS: u64 = 24 * 60 * 60 * 1000;
 /// Long enough for the Console to ask again when the signed answer was lost.
 const RECEIPT_REPLY_MS: u64 = 60 * 1000;
 
@@ -1599,6 +1638,17 @@ impl Operation {
     }
 }
 
+/// What the owner should know about this server when they ask for its status.
+pub(in crate::datacenter) fn notice() -> Option<&'static str> {
+    let operation = current().ok()??;
+    operation.waits_for_receipt().then_some(WAITS_FOR_CONSOLE)
+}
+
+const WAITS_FOR_CONSOLE: &str = "\
+Waiting to tell the Paperplanes Console that this server was removed. Until then the server stays \
+connected, for up to 24 hours that it is on.
+To end this now, run: sudo pilot disconnect --remove";
+
 /// Remove an install from the server itself when the Console cannot approve it.
 pub(in crate::datacenter) async fn remove_locally(
     plan_sha256: &str,
@@ -1678,6 +1728,9 @@ pub(in crate::datacenter) async fn remove_locally(
                     println!("  {item}");
                 }
                 println!("Move or delete them before you install again or disconnect this server.");
+            }
+            if operation.waits_for_receipt() {
+                println!("{WAITS_FOR_CONSOLE}");
             }
             break;
         }
