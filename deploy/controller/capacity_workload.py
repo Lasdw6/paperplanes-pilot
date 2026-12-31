@@ -154,6 +154,22 @@ def benchmark(tokens, profile, phase):
             "observations_ms": series}
 
 
+def node_journal():
+    """What the node has logged since its last start."""
+    run = subprocess.check_output(["systemctl", "show", "--property", "InvocationID", "--value", NODE], text=True, timeout=15)
+    return subprocess.check_output(["journalctl", "_SYSTEMD_INVOCATION_ID=" + run.strip(), "-o", "cat", "--no-pager"],
+                                   text=True, timeout=15)
+
+
+def wait_for_template(started):
+    """Wait until the node can start sandboxes from its template. Return the seconds since its start."""
+    while "warm template prepared" not in node_journal():
+        if time.monotonic() - started > 180:
+            raise RuntimeError("the node did not prepare its warm template")
+        time.sleep(0.5)
+    return round(time.monotonic() - started, 1)
+
+
 def verify_disk_settings(expected):
     """Compare the running node and the kernel limit on all sandboxes with the expected settings."""
     pid = subprocess.check_output(["systemctl", "show", "--property", "MainPID", "--value", NODE], text=True).strip()
@@ -176,20 +192,24 @@ def measure_again(limit, tokens, expected):
     """Restart the node with the current settings and repeat the timed creates."""
     subprocess.run(["systemctl", "daemon-reload"], check=True, timeout=30)
     subprocess.run(["systemctl", "restart", NODE], check=True, timeout=120)
+    started = time.monotonic()
     wait_healthy(tokens["operate"])
     kernel = verify_disk_settings(expected)
-    time.sleep(20)  # Let the warm pool fill.
+    prepared = wait_for_template(started)
+    time.sleep(5)  # Let the warm pool fill.
     bursts = []
     for _ in range(3):
         timings = {}
         exercise(limit, tokens, burst=True, timings=timings)
         bursts.append(timings["burst_ms"])
         time.sleep(5)
-    measured = {"kernel": kernel, "burst_ms": median(bursts), "bursts_ms": bursts}
+    measured = {"kernel": kernel, "template_prepared_s": prepared, "burst_ms": median(bursts), "bursts_ms": bursts}
     for field, profile, phase in (("warm_create", "agent", "warm_pool_adopt"),
                                   ("cold_create", "agent-cold", "firecracker_boot")):
         series = benchmark(tokens, profile, phase)
         measured[field] = {key: series[key] for key in ("samples", "median_ms", "p95_ms")}
+    # A burst that found no prepared sandbox, or a broken one, is slower for a reason of its own.
+    measured["cold_fallbacks"] = node_journal().count("warm_cold_fallback")
     return measured
 
 

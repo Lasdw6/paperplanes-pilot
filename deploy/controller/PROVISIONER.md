@@ -658,7 +658,8 @@ Terraform module does for `sandbox_disk_limits`, and stops if the module has
 another rule. The server checks that the running node process and the kernel
 have these limits. After the qualification it repeats the timed creates without
 the limits and then with them again, so the setting can be judged apart from
-the release. `--earlier` compares each size with the results of an earlier
+the release. Both rounds start when the node has prepared its warm template.
+They also report how long that took and how many sandboxes had to start cold. `--earlier` compares each size with the results of an earlier
 release. The first size runs alone. A failure there, or any size that is slower
 than the margins in `capacity_acceptance.py`, stops the sweep from starting
 more servers.
