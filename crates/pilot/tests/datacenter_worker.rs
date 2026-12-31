@@ -1,21 +1,30 @@
 //! Drives the real install worker program through its saved record and its socket.
+//! `PILOT_ACME_TOOLS` is a folder with `pebble`, `pebble-challtestsrv` and `caddy.tar.gz`.
 //! Set `PILOT_REQUIRE_NAMESPACE_TESTS=1` to fail instead of skip where that is not possible.
 #![cfg(target_os = "linux")]
 
 use std::process::Command;
+
+/// Says why a case cannot run here, or fails when every case is required.
+fn skip(reason: &str) {
+    assert!(
+        std::env::var_os("PILOT_REQUIRE_NAMESPACE_TESTS").is_none(),
+        "{reason}"
+    );
+    eprintln!("skipped: {reason}");
+}
 
 fn case(name: &str) {
     let namespaces = Command::new("unshare")
         .args(["-rmnp", "--fork", "true"])
         .output();
     if !namespaces.is_ok_and(|output| output.status.success()) {
-        let reason = "needs unprivileged user namespaces or root";
-        assert!(
-            std::env::var_os("PILOT_REQUIRE_NAMESPACE_TESTS").is_none(),
-            "{reason}"
-        );
-        eprintln!("skipped: {reason}");
-        return;
+        return skip("needs unprivileged user namespaces or root");
+    }
+    // The certificate cases use a real test CA and the real proxy, which are not in this repository.
+    let tools = std::env::var("PILOT_ACME_TOOLS").unwrap_or_default();
+    if tools.is_empty() && name.starts_with("acme_") {
+        return skip("needs PILOT_ACME_TOOLS");
     }
     let output = Command::new("python3")
         .arg("-B")
@@ -26,6 +35,7 @@ fn case(name: &str) {
         .arg(env!("CARGO_BIN_EXE_pilot"))
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))
         .arg(name)
+        .arg(tools)
         .output()
         .unwrap();
     assert!(
@@ -66,6 +76,8 @@ cases! {
     a_nonce_stays_used_when_the_power_fails_during_its_proof
     a_used_port_is_left_alone
     addresses_come_from_the_servers_own_interfaces
+    acme_a_certificate_and_a_confirmed_check_come_before_the_disk
+    acme_a_refused_order_waits_and_tries_again
     an_activation_and_the_regular_check_never_wait_for_each_other
     nobody_waits_for_the_lock_while_an_activation_is_checked
     nobody_waits_for_the_lock_while_a_server_is_prepared

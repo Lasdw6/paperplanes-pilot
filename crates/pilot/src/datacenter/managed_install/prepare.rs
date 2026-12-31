@@ -64,26 +64,23 @@ struct Catalog {
 struct ManagedAddress {
     caddy: Value,
     ca_directory: String,
-    /// The root of a private test CA. The Let's Encrypt directories never have one here.
-    #[serde(default)]
-    ca_root_pem: Option<String>,
+    /// The roots that certificates of this CA lead to.
+    ca_root_pem: String,
 }
 
 const STAGING_CA: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
 
 impl ManagedAddress {
-    /// Staging only for now. Any other directory has to bring its own root, so a public
-    /// one, such as Let's Encrypt production, can never be used by accident.
+    /// Staging only for now. Another directory is a private test CA.
     fn allowed(&self) -> bool {
-        match &self.ca_root_pem {
-            None => self.ca_directory == STAGING_CA,
-            Some(_) => url::Url::parse(&self.ca_directory).is_ok_and(|url| {
-                url.scheme() == "https"
-                    && url
-                        .host_str()
-                        .is_some_and(|host| !host.ends_with("letsencrypt.org"))
-            }),
-        }
+        self.ca_root_pem.contains("BEGIN CERTIFICATE")
+            && url::Url::parse(&self.ca_directory).is_ok_and(|url| {
+                self.ca_directory == STAGING_CA
+                    || (url.scheme() == "https"
+                        && url.host_str().is_some_and(|host| {
+                            !host.trim_end_matches('.').ends_with("letsencrypt.org")
+                        }))
+            })
     }
 }
 
@@ -129,6 +126,9 @@ pub(super) async fn collect(
     let same = |stage| move |code: ErrorCode| stopped(stage, code)(code);
     verify_host(&report).map_err(same("host"))?;
     verify_reserved_paths(Path::new("/")).map_err(same("existing paths and ports"))?;
+    if wire == Wire::V2 && !super::certificate::paths_are_free() {
+        return Err(ErrorCode::RuntimeConflict);
+    }
     if wire == Wire::V1 {
         verify_tls_paths().map_err(same("certificate files"))?;
     }
@@ -149,7 +149,7 @@ pub(super) async fn collect(
     if disks.is_empty() {
         return Err(same("no usable disk")(ErrorCode::RuntimeConflict));
     }
-    let packages = package_plan().await.map_err(same("package plan"))?;
+    let packages = package_plan(wire).await.map_err(same("package plan"))?;
     let (keys, csr, authority, managed_spki) = pending_keys()?;
     let report_id = Uuid::new_v4().to_string();
     let mut probe = [0; 32];
@@ -193,7 +193,7 @@ pub(super) async fn collect(
         prep["caddy"] = address.caddy.clone();
         prep["tls_proof_spki_sha256"] = json!(proof_spki);
         prep["acme_account_spki_sha256"] = json!(account_spki);
-        Some(Managed::new(keys))
+        Some(Managed::new(keys, address.ca_root_pem.clone()))
     } else {
         prep["certificate_files_ready"] = json!(true);
         None
@@ -606,7 +606,7 @@ fn verify_pending_keys(keys: &Keys, plan: &Value) -> Result<(), ErrorCode> {
     Ok(())
 }
 
-pub(super) async fn package_plan() -> Result<Vec<Value>, ErrorCode> {
+pub(super) async fn package_plan(wire: Wire) -> Result<Vec<Value>, ErrorCode> {
     let metadata = fs::symlink_metadata(UBUNTU_SOURCES).map_err(|_| ErrorCode::RuntimeConflict)?;
     if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
         return Err(ErrorCode::RuntimeConflict);
@@ -642,6 +642,10 @@ pub(super) async fn package_plan() -> Result<Vec<Value>, ErrorCode> {
         "xfsprogs",
         "zstd",
     ]);
+    // A Paperplanes address has its own pinned proxy.
+    if wire == Wire::V2 {
+        args.retain(|name| *name != "nginx-light");
+    }
     let (success, output) = assessment::tool("/usr/bin/apt-get", &args)
         .await
         .map_err(|_| ErrorCode::ResultUnavailable)?;
@@ -789,19 +793,27 @@ mod tests {
 
     #[test]
     fn production_certificates_stay_off() {
-        let address = |directory: &str, root: Option<&str>| ManagedAddress {
-            caddy: json!({}),
-            ca_directory: directory.into(),
-            ca_root_pem: root.map(str::to_owned),
+        let allowed = |directory: &str, root: &str| {
+            let address = ManagedAddress {
+                caddy: json!({}),
+                ca_directory: directory.into(),
+                ca_root_pem: root.into(),
+            };
+            address.allowed()
         };
-        let production = "https://acme-v02.api.letsencrypt.org/directory";
-        assert!(address(STAGING_CA, None).allowed());
-        assert!(address("https://ca.example.test/dir", Some("root")).allowed());
-        assert!(!address(STAGING_CA, Some("root")).allowed());
-        assert!(!address(production, None).allowed());
-        assert!(!address(production, Some("root")).allowed());
-        assert!(!address("https://ca.example.test/dir", None).allowed());
-        assert!(!address("http://ca.example.test/dir", Some("root")).allowed());
+        let root = "-----BEGIN CERTIFICATE-----";
+        assert!(allowed(STAGING_CA, root));
+        assert!(allowed("https://ca.example.test/dir", root));
+        for directory in [
+            "https://acme-v02.api.letsencrypt.org/directory",
+            "https://ACME-V02.api.letsencrypt.org/directory",
+            "https://acme-v02.api.letsencrypt.org./directory",
+            "http://ca.example.test/dir",
+            "not a directory",
+        ] {
+            assert!(!allowed(directory, root), "{directory}");
+        }
+        assert!(!allowed(STAGING_CA, ""));
     }
 
     #[test]

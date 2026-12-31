@@ -22,12 +22,13 @@ A server gets a Paperplanes address, and gets and renews its own certificate. Th
 | `address-candidates` | `address-candidates` | `address-candidates-result`. Reads only this server's own interfaces. |
 | `prepare` | Adds `hostname` and `addresses` | `prepare-result`, with `prep` v2 inside |
 | `endpoint-proof` | `endpoint-proof` | `endpoint-proof-result` |
+| `endpoint-published` | `endpoint-published` | `status-result` |
 | `endpoint-confirm` | `endpoint-confirm` | `status-result` |
 | `apply` | v1 shape with an `install-plan` v2 manifest | `status-result` |
 | `status`, `stop`, `resume`, `cancel` | v1 shape | `status-result` |
 | `remove` | v1 shape with a `remove-manifest` v2 | `status-result` |
 
-After activation the same work uses `host.operation.request.v2`. The kinds are `datacenter_status`, `datacenter_remove`, `datacenter_endpoint_proof`, `datacenter_endpoint_confirm`, `datacenter_endpoint_prepare`, `datacenter_endpoint_apply` and `datacenter_endpoint_status`. The last four need the `datacenter_endpoint_v1` capability.
+After activation the same work uses `host.operation.request.v2`. The kinds are `datacenter_status`, `datacenter_remove`, `datacenter_endpoint_proof`, `datacenter_endpoint_confirm`, `datacenter_endpoint_prepare`, `datacenter_endpoint_apply` and `datacenter_endpoint_status`. The five `datacenter_endpoint_*` kinds need the `datacenter_endpoint_v1` capability.
 
 ## Addresses
 
@@ -58,19 +59,39 @@ The signature is Ed25519 by the host authority key, over these lines joined with
 
 ## Install
 
-The plan adds `data`, `caddy` and `endpoint_verifier`. `endpoint_verifier` is the public half of the key that signs `endpoint-confirm`. Only the job that checks addresses from outside may hold its private half. It must not be the trust root, a hosted data signer or a customer delete key, and its `kid` must not be one of theirs, because the gateway can sign with some of those. The server refuses such a plan with `approval_invalid`. `data.ca_directory` must equal the one in the preparation. The server refuses the Let's Encrypt production directory for now, whoever signs it.
+The plan adds `data`, `caddy` and `endpoint_verifier`. `endpoint_verifier` is the public half of the key that signs `endpoint-published` and `endpoint-confirm`. Only the job that checks addresses from outside may hold its private half. It must not be the trust root, a hosted data signer or a customer delete key, and its `kid` must not be one of theirs, because the gateway can sign with some of those. The server refuses such a plan with `approval_invalid`. `data.ca_directory` must equal the one in the preparation. The server refuses the Let's Encrypt production directory for now, whoever signs it.
 
 | Step | What the server does | What the Console does |
 | --- | --- | --- |
 | `accept` | Saves the approval. | |
-| `checking_address` | Registers the ACME account once, with the key from the preparation. From here proofs carry `acme_account_url`. | Asks for an `accepted` proof and probes every address again. Writes the two CAA records in `vectors.json`, checks them on every authority, then writes A and AAAA with TTL 60. |
+| `checking_address` | Registers the ACME account once, with the key from the preparation. From here proofs carry `acme_account_url`. | Asks for an `accepted` proof and probes every address again. Writes the two CAA records in `vectors.json`, checks them on every authority, then writes A and AAAA with TTL 60. Checks all records on every authority again, then sends `endpoint-published`. |
 | `stage_artifacts`, `install_packages` | As in v1. | |
-| `publishing_dns` | Waits until its own resolver returns exactly the approved addresses and the CAA record for this account. | Withdraws the records if the approval ends. |
+| `publishing_dns` | Waits for `endpoint-published`, then until its own resolver returns exactly the approved addresses and the CAA record for this account. | Withdraws the records if the approval ends. |
 | `issuing_certificate` | Closes the proof listener, starts Caddy on 443 and opens one order. Port 80 stays closed. | |
 | `checking_https` | Checks the chain, name, expiry and key from this server, then waits for `endpoint-confirm`. | Asks for an `issued` proof, checks each address from outside, and confirms that proof. |
 | `check_disk`, `format_disk` and later | As in v1. The disk is never touched before the outside check is confirmed. | |
 
 The waiting steps keep `phase=staging` and report `error_code` with `retry_at_ms`. They go on by themselves and do not need `resume`. The limit of 24 hours from `issued_at_ms` to the disk step includes the wait. After that the step stops with `disk_changed`, as in v1.
+
+### Confirming the records
+
+A server can only ask its own resolver, which can be out of date or wrong. So it never orders a certificate before the Console said that every authoritative server for the name returns exactly:
+
+- the approved A and AAAA records, and no other address
+- the two CAA records in `vectors.json`, for the account in the last `accepted` proof
+- no CNAME and no delegation
+
+`endpoint-published` carries that. `authorization` is a compact JWS like the one in `endpoint-confirm`, with the same key, but `typ` `pp-datacenter-dns+jwt` and `endpoint-published-claims` as its payload. The Console may send it as soon as it saw the records, also before the server reaches `publishing_dns`. The server saves it once per approval, and it survives a stop, a restart and a power cut. Then the server also checks its own resolver.
+
+| Case | Answer |
+| --- | --- |
+| Not sent yet | The step waits with `dns_pending` and `retry_at_ms`. No order starts. |
+| Sent again, or a lost answer | The current status. Nothing changes. |
+| Sent before the ACME account exists | `busy` |
+| Other account URL, addresses, hostname, plan, host or Pilot, bad signature, or the `typ` of `endpoint-confirm` | `approval_invalid` |
+| Expired JWS | `approval_expired` |
+
+An address change orders no certificate, and a renewal uses the records that were already checked, so neither needs `endpoint-published`. CAA records for a CA other than Let's Encrypt are not defined yet.
 
 ### Confirming the outside check
 

@@ -3,7 +3,7 @@
 //! The listener exists only for a direct check of TCP 443. It knows one name, serves one
 //! throwaway key, has no application behind it and closes by itself.
 
-use super::{sha256, text};
+use super::{certificate::Certificate, sha256, text};
 use crate::{assessment, datacenter::invalid};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pilot_proto::{ErrorCode, unix_ms};
@@ -42,18 +42,41 @@ const HANDSHAKE: Duration = Duration::from_secs(10);
 const CONNECTIONS: usize = 32;
 const PROOF_MS: u64 = 35_000;
 const REMEMBERED: usize = 32;
+/// How old a proof may be when the Console confirms its outside check.
+const CONFIRM_MS: u64 = 5 * 60 * 1000;
 const PROOF_PATH: &str = "/authorize/datacenter-endpoint";
 
 /// What a Paperplanes address adds to a saved operation. Installs with the owner's own
 /// certificate never have it, so their records keep the bytes they always had.
 #[derive(Default, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+#[serde(default, deny_unknown_fields)]
 pub(super) struct Managed {
     pub(super) keys: Option<Keys>,
     /// Every nonce until it expires. One works once, also after a restart.
     nonces: Vec<(String, u64)>,
     /// Digests of the proofs signed for this preparation. The plan has to name one of them.
     signed: Vec<String>,
+    /// The roots that certificates of the approved CA lead to.
+    pub(super) ca_root_pem: String,
+    pub(super) account_url: Option<String>,
+    /// The Console saw the approved records on every name server of the address.
+    pub(super) published: bool,
+    pub(super) caddy_sha256: Option<String>,
+    /// A step that waits for something outside this server runs again at this time.
+    pub(super) retry_at_ms: Option<u64>,
+    pub(super) certificate: Option<Certificate>,
+    /// Proofs of the real certificate. The Console confirms one of them.
+    issued: Vec<Issued>,
+    pub(super) confirmed: Option<Issued>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Issued {
+    pub(super) proof_sha256: String,
+    pub(super) spki: String,
+    request_id: String,
+    at_ms: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -79,9 +102,10 @@ impl Keys {
 }
 
 impl Managed {
-    pub(super) fn new(keys: Keys) -> Self {
+    pub(super) fn new(keys: Keys, ca_root_pem: String) -> Self {
         Self {
             keys: Some(keys),
+            ca_root_pem,
             ..Self::default()
         }
     }
@@ -108,11 +132,71 @@ impl Managed {
         Ok(())
     }
 
-    pub(super) fn remember(&mut self, body: &str) {
+    /// Remember a signed proof, if a later step has to name it.
+    pub(super) fn record(&mut self, stage: Stage, answer: &Value) -> Result<(), ErrorCode> {
+        let body = text(&answer["body"])?;
+        match stage {
+            Stage::Prepared => self.remember(body),
+            Stage::Accepted => {}
+            Stage::Issued => {
+                let served: Value = serde_json::from_str(body).map_err(|_| ErrorCode::Internal)?;
+                if self.issued.len() >= REMEMBERED {
+                    self.issued.remove(0);
+                }
+                self.issued.push(Issued {
+                    proof_sha256: sha256(body),
+                    spki: text(&served["served_spki_sha256"])?.to_owned(),
+                    request_id: text(&answer["request_id"])?.to_owned(),
+                    at_ms: unix_ms(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn remember(&mut self, body: &str) {
         if self.signed.len() >= REMEMBERED {
             self.signed.remove(0);
         }
         self.signed.push(sha256(body));
+    }
+
+    /// Whether the plan names a check of the address that this server signed.
+    pub(super) fn signed(&self, digest: &Value) -> bool {
+        self.signed.iter().any(|signed| digest == signed)
+    }
+
+    /// Accept one outside check, once. Returns whether anything changed.
+    /// `served` is the key this server serves right now.
+    pub(super) fn confirm(
+        &mut self,
+        claims: &Value,
+        served: Option<&str>,
+        now: u64,
+    ) -> Result<bool, ErrorCode> {
+        let proof = self
+            .issued
+            .iter()
+            .find(|proof| {
+                claims["https_proof_sha256"] == proof.proof_sha256
+                    && claims["proof_request_id"] == proof.request_id
+            })
+            .ok_or(ErrorCode::ApprovalInvalid)?;
+        if let Some(confirmed) = &self.confirmed {
+            return if confirmed.proof_sha256 == proof.proof_sha256 {
+                Ok(false)
+            } else {
+                Err(ErrorCode::ApprovalReplayed)
+            };
+        }
+        if now.saturating_sub(proof.at_ms) > CONFIRM_MS {
+            return Err(ErrorCode::ApprovalExpired);
+        }
+        if served != Some(proof.spki.as_str()) {
+            return Err(ErrorCode::RuntimeConflict);
+        }
+        self.confirmed = Some(proof.clone());
+        Ok(true)
     }
 }
 
@@ -326,7 +410,7 @@ fn listen(ipv4: bool) -> io::Result<TcpListener> {
     socket.listen(64)
 }
 
-fn crypto() -> Arc<CryptoProvider> {
+pub(super) fn crypto() -> Arc<CryptoProvider> {
     Arc::new(provider::default_provider())
 }
 
@@ -436,8 +520,24 @@ impl ServerCertVerifier for AnyCertificate {
     }
 }
 
-/// The key this server really serves for the name, from a handshake with itself.
-async fn served_key(name: &str, at: SocketAddr) -> io::Result<String> {
+/// What this server really serves for a name.
+pub(super) struct Served {
+    pub(super) spki: String,
+    pub(super) not_after_ms: u64,
+    pub(super) chain: Vec<CertificateDer<'static>>,
+}
+
+pub(super) async fn look(name: &str, ipv4: bool) -> io::Result<Served> {
+    let loopback = if ipv4 {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    } else {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    };
+    look_at(name, SocketAddr::new(loopback, PORT)).await
+}
+
+/// A handshake proves that the other side owns the key.
+async fn look_at(name: &str, at: SocketAddr) -> io::Result<Served> {
     let config = ClientConfig::builder_with_provider(crypto())
         .with_safe_default_protocol_versions()
         .map_err(io::Error::other)?
@@ -453,25 +553,43 @@ async fn served_key(name: &str, at: SocketAddr) -> io::Result<String> {
     })
     .await??;
     let (_, session) = stream.get_ref();
-    let leaf = session
+    let chain: Vec<_> = session
         .peer_certificates()
-        .and_then(|chain| chain.first())
-        .ok_or_else(invalid)?;
-    let (_, leaf) = X509Certificate::from_der(leaf).map_err(|_| invalid())?;
-    Ok(sha256(leaf.public_key().raw))
+        .ok_or_else(invalid)?
+        .iter()
+        .map(|certificate| certificate.clone().into_owned())
+        .collect();
+    let first = chain.first().ok_or_else(invalid)?;
+    let (_, leaf) = X509Certificate::from_der(first).map_err(|_| invalid())?;
+    let end = u64::try_from(leaf.validity().not_after.timestamp()).map_err(|_| invalid())?;
+    Ok(Served {
+        spki: sha256(leaf.public_key().raw),
+        not_after_ms: end * 1000,
+        chain,
+    })
+}
+
+#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum Stage {
+    Prepared,
+    Accepted,
+    Issued,
 }
 
 /// Everything a proof says that does not come from the request itself.
 pub(super) struct Subject<'a> {
+    pub(super) stage: Stage,
     pub(super) account_id: &'a Value,
+    pub(super) host_id: &'a Value,
     pub(super) pilot_id: &'a Value,
     pub(super) digest: String,
     pub(super) prep: &'a Value,
     pub(super) authority_der: &'a str,
 }
 
-/// Open the port, look at what it serves, and sign that for one fresh nonce. The caller
-/// remembers the proof.
+/// Look at what port 443 serves, and sign that for one fresh nonce. The port is opened for
+/// this until the proxy with the real certificate has it. The caller remembers the proof.
 pub(super) async fn prove(
     managed: &Managed,
     input: &Value,
@@ -483,29 +601,35 @@ pub(super) async fn prove(
     if input["revision"] != 1 {
         return Err(ErrorCode::NotFound);
     }
+    let certificate = managed.certificate.as_ref().map(|found| found.not_after_ms);
     let hostname = text(&subject.prep["hostname"])?;
     let addresses = addresses(&subject.prep["addresses"])?;
-    let key = &managed.keys.as_ref().ok_or(ErrorCode::Forbidden)?.proof_pem;
     let conflict = |error: io::Error| {
         tracing::warn!(%error, "port 443 cannot be used for the address check");
         ErrorCode::RuntimeConflict
     };
-    open(hostname, key, &addresses).await.map_err(conflict)?;
+    if subject.stage != Stage::Issued {
+        let key = &managed.keys.as_ref().ok_or(ErrorCode::Forbidden)?.proof_pem;
+        open(hostname, key, &addresses).await.map_err(conflict)?;
+    }
+    let mut spki = None;
     for address in &addresses {
-        let loopback = match address {
-            IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        let served = look(hostname, address.is_ipv4()).await.map_err(conflict)?;
+        let expected = if subject.stage == Stage::Issued {
+            Some(served.not_after_ms) == certificate
+                && spki.as_ref().is_none_or(|first| *first == served.spki)
+        } else {
+            subject.prep["tls_proof_spki_sha256"] == served.spki
         };
-        let served = served_key(hostname, SocketAddr::new(loopback, PORT))
-            .await
-            .map_err(conflict)?;
-        if subject.prep["tls_proof_spki_sha256"] != served {
+        if !expected {
             return Err(conflict(io::Error::other("another program answered")));
         }
+        spki = Some(served.spki);
     }
+    let spki = spki.ok_or(ErrorCode::Internal)?;
     let body = json!({
         "account_id": subject.account_id,
-        "host_id": null,
+        "host_id": subject.host_id,
         "pilot_id": subject.pilot_id,
         "operation_id": input["operation_id"],
         "revision": input["revision"],
@@ -515,10 +639,10 @@ pub(super) async fn prove(
         "expires_at_ms": expires,
         "hostname": hostname,
         "addresses": subject.prep["addresses"],
-        "served_spki_sha256": subject.prep["tls_proof_spki_sha256"],
-        "cert_not_after_ms": null,
-        "acme_account_url": null,
-        "phase": "prepared",
+        "served_spki_sha256": spki,
+        "cert_not_after_ms": certificate,
+        "acme_account_url": managed.account_url,
+        "phase": subject.stage,
     });
     super::schema_in(super::Wire::V2, "endpoint-proof-body", &body)?;
     let body = body.to_string();
@@ -645,11 +769,9 @@ mod tests {
         ));
         let until = Arc::new(StdMutex::new(Instant::now() + OPEN_FOR));
         let task = tokio::spawn(serve(vec![listener], tls, until.clone()));
-        assert_eq!(
-            served_key("p-1.example.test", at).await.unwrap(),
-            proof_spki
-        );
-        assert!(served_key("p-2.example.test", at).await.is_err());
+        let served = look_at("p-1.example.test", at).await.unwrap();
+        assert_eq!(served.spki, proof_spki);
+        assert!(look_at("p-2.example.test", at).await.is_err());
         // A silent visitor does not keep it open.
         let _silent = TcpStream::connect(at).await.unwrap();
         *until.lock().unwrap() = Instant::now();
@@ -659,6 +781,43 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(TcpStream::connect(at).await.is_err());
+    }
+
+    #[test]
+    fn one_outside_check_is_accepted_once() {
+        let mut managed = Managed::default();
+        for number in 1..=2 {
+            managed.issued.push(Issued {
+                proof_sha256: format!("proof {number}"),
+                spki: "key".into(),
+                request_id: format!("request {number}"),
+                at_ms: 1000,
+            });
+        }
+        let claims = |proof: u32, request: u32| {
+            json!({"https_proof_sha256": format!("proof {proof}"),
+                "proof_request_id": format!("request {request}")})
+        };
+        let late = 1001 + CONFIRM_MS;
+        for (claims, served, now, code) in [
+            (claims(3, 1), Some("key"), 1000, ErrorCode::ApprovalInvalid),
+            (claims(1, 2), Some("key"), 1000, ErrorCode::ApprovalInvalid),
+            (claims(1, 1), Some("key"), late, ErrorCode::ApprovalExpired),
+            (claims(1, 1), Some("new"), 1000, ErrorCode::RuntimeConflict),
+            (claims(1, 1), None, 1000, ErrorCode::RuntimeConflict),
+        ] {
+            assert_eq!(managed.confirm(&claims, served, now), Err(code));
+            assert!(managed.confirmed.is_none());
+        }
+        assert_eq!(managed.confirm(&claims(2, 2), Some("key"), 1000), Ok(true));
+        let mut restarted: Managed = serde_json::from_value(json!(managed)).unwrap();
+        // The same answer may arrive late and again, and another proof never replaces it.
+        assert_eq!(restarted.confirm(&claims(2, 2), None, late), Ok(false));
+        assert_eq!(
+            restarted.confirm(&claims(1, 1), Some("key"), 1000),
+            Err(ErrorCode::ApprovalReplayed)
+        );
+        assert_eq!(restarted.confirmed.unwrap().proof_sha256, "proof 2");
     }
 
     #[test]
