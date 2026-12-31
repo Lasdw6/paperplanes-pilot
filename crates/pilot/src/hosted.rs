@@ -13,6 +13,7 @@ mod state;
 mod state_authorization;
 mod types;
 
+pub use authority::authority_message;
 pub use enrollment::EnrollmentError;
 use enrollment::{Enrollment, verified_claims};
 use pilot_link::{

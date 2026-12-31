@@ -1,4 +1,8 @@
-use super::{PREP_BYTES, Preparation, REPORT_BYTES, disk, sha256};
+use super::{
+    PREP_BYTES, Preparation, REPORT_BYTES, Wire, disk,
+    endpoint::{self, Managed},
+    sha256,
+};
 use crate::{
     assessment,
     datacenter::{Enrollment, Pending, install, invalid, is_fresh_report, unprivileged_probe},
@@ -50,6 +54,37 @@ struct Catalog {
     runtime_reserve_bytes: String,
     guard_sha256: String,
     proxy_sha256: String,
+    /// Only a catalog with this section can give a server a Paperplanes address.
+    #[serde(default)]
+    managed_address: Option<ManagedAddress>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedAddress {
+    caddy: Value,
+    ca_directory: String,
+    /// The root of a private test CA. The Let's Encrypt directories never have one here.
+    #[serde(default)]
+    ca_root_pem: Option<String>,
+}
+
+const STAGING_CA: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
+
+impl ManagedAddress {
+    /// Staging only for now. Any other directory has to bring its own root, so a public
+    /// one, such as Let's Encrypt production, can never be used by accident.
+    fn allowed(&self) -> bool {
+        match &self.ca_root_pem {
+            None => self.ca_directory == STAGING_CA,
+            Some(_) => url::Url::parse(&self.ca_directory).is_ok_and(|url| {
+                url.scheme() == "https"
+                    && url
+                        .host_str()
+                        .is_some_and(|host| !host.ends_with("letsencrypt.org"))
+            }),
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -60,15 +95,26 @@ pub(super) struct Keys {
 }
 
 pub(super) async fn collect(
+    wire: Wire,
     input: &Value,
     pending: &Pending,
     enrollment: &Enrollment,
     assessment_spki: &[u8],
-) -> Result<(Value, Keys), ErrorCode> {
+) -> Result<(Value, Keys, Option<Managed>), ErrorCode> {
     let digest = input["catalog_sha256"]
         .as_str()
         .ok_or(ErrorCode::InvalidParams)?;
     let catalog = read_catalog(digest)?;
+    let address = match wire {
+        Wire::V1 => None,
+        Wire::V2 => Some(
+            catalog
+                .managed_address
+                .as_ref()
+                .filter(|address| address.allowed())
+                .ok_or(ErrorCode::UnsupportedOp)?,
+        ),
+    };
     let collector = timeout(Duration::from_secs(63), local_report())
         .await
         .map_err(|_| ErrorCode::DeadlineExceeded)?
@@ -83,7 +129,9 @@ pub(super) async fn collect(
     let same = |stage| move |code: ErrorCode| stopped(stage, code)(code);
     verify_host(&report).map_err(same("host"))?;
     verify_reserved_paths(Path::new("/")).map_err(same("existing paths and ports"))?;
-    verify_tls_paths().map_err(same("certificate files"))?;
+    if wire == Wire::V1 {
+        verify_tls_paths().map_err(same("certificate files"))?;
+    }
     let mut disks = disk::eligible(&report, &pending.label_key)
         .await
         .map_err(stopped("disks", ErrorCode::ResultUnavailable))?;
@@ -108,7 +156,7 @@ pub(super) async fn collect(
     SystemRandom::new()
         .fill(&mut probe)
         .map_err(|_| ErrorCode::Internal)?;
-    let prep = json!({
+    let mut prep = json!({
         "schema": "paperplanes.datacenter-install-prep.v1",
         "operation_id": input["operation_id"],
         "account_id": enrollment.account_id,
@@ -127,7 +175,6 @@ pub(super) async fn collect(
         "profiles_off_sha256": catalog.profiles_off_sha256,
         "profiles_bytes": catalog.profiles_bytes,
         "profiles_off_bytes": catalog.profiles_off_bytes,
-        "certificate_files_ready": true,
         "max_sandboxes": hardware_cap,
         "runtime_reserve_bytes": catalog.runtime_reserve_bytes,
         "csr_spki_sha256": managed_spki,
@@ -137,6 +184,20 @@ pub(super) async fn collect(
         "route_scope_sha256": super::executor::route_scope().await.map(|scope| scope.digest()),
         "probe_token": hex::encode(probe),
     });
+    let managed = if let Some(address) = address {
+        let (keys, proof_spki, account_spki) = endpoint::Keys::generate()?;
+        prep["schema"] = json!("paperplanes.datacenter-install-prep.v2");
+        prep["hostname"] = input["hostname"].clone();
+        prep["addresses"] = input["addresses"].clone();
+        prep["ca_directory"] = json!(address.ca_directory);
+        prep["caddy"] = address.caddy.clone();
+        prep["tls_proof_spki_sha256"] = json!(proof_spki);
+        prep["acme_account_spki_sha256"] = json!(account_spki);
+        Some(Managed::new(keys))
+    } else {
+        prep["certificate_files_ready"] = json!(true);
+        None
+    };
     let bytes = serde_json::to_vec(&prep).map_err(|_| ErrorCode::Internal)?;
     if bytes.len() > PREP_BYTES {
         return Err(ErrorCode::ResultUnavailable);
@@ -149,8 +210,8 @@ pub(super) async fn collect(
         "csr_pem": csr,
         "authority_pubkey": authority,
     });
-    Preparation::from_response(&response)?;
-    Ok((response, keys))
+    Preparation::from_response(wire, &response)?;
+    Ok((response, keys, managed))
 }
 
 /// The Console gets a short code. The reason stays in this server's journal.
@@ -247,6 +308,21 @@ fn read_catalog(digest: &str) -> Result<Catalog, ErrorCode> {
     }
     let value = strict_json(raw.as_bytes()).ok_or(ErrorCode::InvalidParams)?;
     serde_json::from_value(value).map_err(|_| ErrorCode::InvalidParams)
+}
+
+/// Whether a release catalog on this server offers a Paperplanes address. None does yet.
+pub(in crate::datacenter) fn managed_address_available() -> bool {
+    let Ok(entries) = fs::read_dir(CATALOGS) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        name.to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .and_then(|digest| read_catalog(digest).ok())
+            .and_then(|catalog| catalog.managed_address)
+            .is_some_and(|address| address.allowed())
+    })
 }
 
 const CERT_CHAIN: &str = "/etc/paperplanes/datacenter-tls/fullchain.pem";
@@ -699,6 +775,23 @@ fn package_record(name: &str, version: &str, data: &[u8]) -> Result<Value, Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn production_certificates_stay_off() {
+        let address = |directory: &str, root: Option<&str>| ManagedAddress {
+            caddy: json!({}),
+            ca_directory: directory.into(),
+            ca_root_pem: root.map(str::to_owned),
+        };
+        let production = "https://acme-v02.api.letsencrypt.org/directory";
+        assert!(address(STAGING_CA, None).allowed());
+        assert!(address("https://ca.example.test/dir", Some("root")).allowed());
+        assert!(!address(STAGING_CA, Some("root")).allowed());
+        assert!(!address(production, None).allowed());
+        assert!(!address(production, Some("root")).allowed());
+        assert!(!address("https://ca.example.test/dir", None).allowed());
+        assert!(!address("http://ca.example.test/dir", Some("root")).allowed());
+    }
 
     #[test]
     fn only_listening_sockets_hold_a_reserved_port() {

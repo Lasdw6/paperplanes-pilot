@@ -1,4 +1,8 @@
-use super::executor;
+use super::{
+    Wire,
+    endpoint::{self, Managed},
+    executor,
+};
 use crate::datacenter::{Error, install, invalid};
 use pilot_proto::{ErrorCode, MAX_MESSAGE_BYTES, unix_ms};
 use serde::{Deserialize, Serialize};
@@ -74,6 +78,9 @@ pub(super) struct Operation {
     #[serde(default)]
     waited_at: Option<BootTime>,
     pilot_removed: bool,
+    /// Present only with a Paperplanes address. Other records keep the bytes they always had.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) managed: Option<Managed>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -135,6 +142,14 @@ impl Step {
 }
 
 impl Operation {
+    pub(super) fn wire(&self) -> Wire {
+        if self.managed.is_some() {
+            Wire::V2
+        } else {
+            Wire::V1
+        }
+    }
+
     fn status(&self) -> Value {
         let mut status = json!({
             "operation_id": self.operation_id,
@@ -218,6 +233,9 @@ impl Operation {
         }
         self.phase = Phase::Cancelled;
         self.step = Step::Complete;
+        if let Some(managed) = &mut self.managed {
+            managed.keys = None;
+        }
         self.seq += 1;
         true
     }
@@ -365,6 +383,17 @@ pub(in crate::datacenter) fn available() -> bool {
     fs::symlink_metadata(SOCKET).is_ok_and(|meta| {
         meta.file_type().is_socket() && meta.uid() == 0 && meta.mode() & 0o777 == 0o660
     })
+}
+
+/// Version 2 requests carry the ID of their envelope, because an address proof signs it.
+pub(in crate::datacenter) async fn relay_v2(
+    request_id: &str,
+    params: &str,
+    deadline_ms: u64,
+) -> Result<Value, ErrorCode> {
+    let request_id = json!(request_id);
+    let raw = format!(r#"{{"verb":"v2","request_id":{request_id},"params":{params}}}"#);
+    relay(&raw, deadline_ms).await
 }
 
 pub(in crate::datacenter) async fn relay(raw: &str, deadline_ms: u64) -> Result<Value, ErrorCode> {
@@ -652,19 +681,31 @@ async fn receive(stream: &mut UnixStream) -> Result<Value, ErrorCode> {
     .await
     .map_err(|_| ErrorCode::DeadlineExceeded)?
     .map_err(|_| ErrorCode::InvalidRequest)?;
-    let managed = pilot::strict_json(&bytes).filter(|input| input["verb"] == "managed");
-    if let Some(input) = managed {
-        return tokio::task::spawn_blocking(move || managed_request(&input))
+    let envelope = pilot::strict_json(&bytes).unwrap_or_default();
+    if envelope["verb"] == "managed" {
+        return tokio::task::spawn_blocking(move || managed_request(&envelope))
             .await
             .map_err(|_| ErrorCode::Internal)?;
     }
-    let input = super::request(&bytes)?;
-    tokio::task::spawn_blocking(move || dispatch(&input, PathBuf::from(JOURNAL)))
+    let (wire, request_id, input) = if envelope["verb"] == "v2" {
+        super::request_v2(&envelope["params"])?;
+        let id = super::text(&envelope["request_id"])?.to_owned();
+        (Wire::V2, id, envelope["params"].clone())
+    } else {
+        (Wire::V1, String::new(), super::request(&bytes)?)
+    };
+    let journal = PathBuf::from(JOURNAL);
+    tokio::task::spawn_blocking(move || dispatch(wire, &request_id, &input, journal))
         .await
         .map_err(|_| ErrorCode::Internal)?
 }
 
-fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
+fn dispatch(
+    wire: Wire,
+    request_id: &str,
+    input: &Value,
+    journal: PathBuf,
+) -> Result<Value, ErrorCode> {
     use super::{Context, Pin, Preparation, sha256, verify_install, verify_remove};
 
     let _lock = install::lock().map_err(|_| ErrorCode::Internal)?;
@@ -687,6 +728,9 @@ fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
         Some(pending.pin_verified_at.ok_or(ErrorCode::Forbidden)?),
     )?;
     let verb = input["verb"].as_str().ok_or(ErrorCode::InvalidParams)?;
+    if verb == "address-candidates" {
+        return tokio::runtime::Handle::current().block_on(endpoint::candidates());
+    }
     let previous = read_operation(&journal).map_err(|_| ErrorCode::Internal)?;
     if verb == "prepare"
         && previous.as_ref().is_none_or(|existing| {
@@ -701,10 +745,12 @@ fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
             return Err(ErrorCode::Busy);
         }
         let spki = assessment_spki()?;
-        let (prep, keys) = tokio::runtime::Handle::current().block_on(async {
+        let (prep, keys, managed) = tokio::runtime::Handle::current().block_on(async {
+            // An earlier address check may still hold the port that this looks at.
+            endpoint::close().await;
             timeout(
                 Duration::from_secs(85),
-                super::prepare::collect(input, &pending, enrollment, &spki),
+                super::prepare::collect(wire, input, &pending, enrollment, &spki),
             )
             .await
             .map_err(|_| ErrorCode::DeadlineExceeded)?
@@ -719,36 +765,52 @@ fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
             step: Step::Prepare,
             prep,
             keys: Some(keys),
+            managed,
             ..Operation::default()
         };
         save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
         return Ok(operation.prep);
     }
     if verb == "cancel"
-        && let Some((unsaved, save)) =
+        && let Some((mut unsaved, save)) =
             cancel_unsaved(super::text(&input["operation_id"])?, previous.as_ref())
     {
+        unsaved.managed = (wire == Wire::V2).then(Managed::default);
         if save {
             save_operation(&journal, &unsaved).map_err(|_| ErrorCode::Internal)?;
         }
         return Ok(unsaved.status());
     }
     let mut operation = previous.ok_or(ErrorCode::NotFound)?;
-    if input["operation_id"] != operation.operation_id {
+    if input["operation_id"] != operation.operation_id || operation.wire() != wire {
         return Err(ErrorCode::NotFound);
     }
     let update = match verb {
         "prepare" if operation.phase == Phase::Prepared => {
-            let prep = Preparation::from_response(&operation.prep)?;
-            if input["catalog_sha256"] != prep.value["catalog_sha256"]
-                || input["data_mode"] != prep.value["data_mode"]
+            let prep = Preparation::from_response(wire, &operation.prep)?;
+            // The hostname and addresses are absent on both sides in version 1.
+            if ["catalog_sha256", "data_mode", "hostname", "addresses"]
+                .into_iter()
+                .any(|field| input[field] != prep.value[field])
             {
                 return Err(ErrorCode::RuntimeConflict);
             }
             return Ok(operation.prep);
         }
         "status" => false,
-        "cancel" => operation.cancel(),
+        "endpoint-proof" => {
+            let answer = prove_address(&mut operation, input, request_id);
+            // A refused request can still have used its nonce up.
+            save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
+            return answer;
+        }
+        "cancel" => {
+            let cancelled = operation.cancel();
+            if cancelled {
+                tokio::runtime::Handle::current().block_on(endpoint::close());
+            }
+            cancelled
+        }
         "stop" => operation.stop(&input["plan_sha256"])?,
         "resume" => operation.resume(&input["plan_sha256"])?,
         "apply" => {
@@ -763,7 +825,7 @@ fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
             if operation.phase != Phase::Prepared {
                 return Err(ErrorCode::Forbidden);
             }
-            let prep = Preparation::from_response(&operation.prep)?;
+            let prep = Preparation::from_response(wire, &operation.prep)?;
             let spki = assessment_spki()?;
             let context = Context {
                 pin: &pin,
@@ -826,6 +888,41 @@ fn dispatch(input: &Value, journal: PathBuf) -> Result<Value, ErrorCode> {
         save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
     }
     Ok(operation.status())
+}
+
+/// Sign what port 443 of this server serves for the prepared address.
+fn prove_address(
+    operation: &mut Operation,
+    input: &Value,
+    request_id: &str,
+) -> Result<Value, ErrorCode> {
+    if uuid::Uuid::parse_str(request_id)
+        .ok()
+        .is_none_or(|id| id.get_version_num() != 4 || id.to_string() != request_id)
+    {
+        return Err(ErrorCode::InvalidParams);
+    }
+    if operation.phase != Phase::Prepared {
+        return Err(ErrorCode::Forbidden);
+    }
+    let prep = super::Preparation::from_response(Wire::V2, &operation.prep)?;
+    let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
+    let keys = operation.keys.as_ref().ok_or(ErrorCode::NotFound)?;
+    let subject = endpoint::Subject {
+        account_id: &prep.value["account_id"],
+        pilot_id: &prep.value["assessment_id"],
+        digest: super::sha256(&prep.raw),
+        prep: &prep.value,
+        authority_der: &keys.authority_der,
+    };
+    tokio::runtime::Handle::current().block_on(async {
+        timeout(
+            Duration::from_secs(25),
+            endpoint::prove(managed, input, request_id, &subject),
+        )
+        .await
+        .map_err(|_| ErrorCode::DeadlineExceeded)?
+    })
 }
 
 /// Preparation can fail before anything is saved, and the owner can still cancel it.
@@ -1065,6 +1162,20 @@ mod tests {
             plan_sha256: (phase != Phase::Prepared).then(|| "plan".into()),
             ..Operation::default()
         }
+    }
+
+    #[test]
+    fn records_with_the_owners_certificate_keep_their_bytes() {
+        let mut state = finished();
+        let saved = serde_json::to_string(&state).unwrap();
+        assert!(!saved.contains("\"managed\":"));
+        assert_eq!(state.wire(), Wire::V1);
+        let read: Operation = serde_json::from_str(&saved).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), saved);
+        state.managed = Some(Managed::default());
+        let saved = serde_json::to_string(&state).unwrap();
+        let read: Operation = serde_json::from_str(&saved).unwrap();
+        assert_eq!(read.wire(), Wire::V2);
     }
 
     #[test]

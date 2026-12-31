@@ -52,4 +52,7 @@ cases! {
     requests_after_a_removal
     a_mount_missed_at_boot_is_tried_again
     a_renewed_certificate_is_loaded
+    an_address_is_proven_on_port_443_only
+    a_used_port_is_left_alone
+    addresses_come_from_the_servers_own_interfaces
 }

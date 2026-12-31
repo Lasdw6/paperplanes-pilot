@@ -10,10 +10,12 @@ import os
 import shutil
 import signal
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 DISK = "0f2b8c1e-1111-4222-8333-444455556666"
@@ -25,6 +27,7 @@ SYSTEMD = Path("/etc/systemd/system")
 POLICY = Path("/usr/sbin/policy-rc.d")
 SOCKET = "/run/pilot-datacenter-install.sock"
 FIXTURES = Path("/repo/contracts/datacenter-install-v1/fixtures")
+V2 = Path("/repo/contracts/datacenter-install-v2")
 # The real /usr is read-only here, with empty folders over the places the worker writes to.
 ENTER = """
 set -eu
@@ -431,6 +434,149 @@ def case_a_renewed_certificate_is_loaded():
     with worker() as run:
         run.until(failed)
     assert loaded.read_text() == digest.hexdigest() and reload not in calls("systemctl")
+
+
+def openssl(*args, data=None):
+    return subprocess.run(["openssl", *args], input=data, check=True, capture_output=True).stdout
+
+
+def public_key(pem):
+    return openssl("pkey", *([] if b"PRIVATE" in pem else ["-pubin"]), "-pubout", "-outform", "DER", data=pem)
+
+
+def b64(data):
+    return base64.urlsafe_b64encode(data).decode().rstrip("=")
+
+
+def unb64(text):
+    return base64.urlsafe_b64decode(text + "=" * (-len(text) % 4))
+
+
+def prepared_address():
+    """A saved preparation from the shared fixtures, with keys that belong to it."""
+    assessment()
+    Path("/usr/sbin/ip").symlink_to("/usr/bin/ip")
+    subprocess.run(["ip", "link", "set", "lo", "up"], check=True)
+    response = json.loads((V2 / "fixtures/prepare-result.json").read_text())
+    proof, account = (openssl("genpkey", "-algorithm", "EC", "-pkeyopt", "ec_paramgen_curve:P-256") for _ in "12")
+    prep = json.loads(unb64(response["prep_bytes"]))
+    prep["tls_proof_spki_sha256"] = hashlib.sha256(public_key(proof)).hexdigest()
+    prep["acme_account_spki_sha256"] = hashlib.sha256(public_key(account)).hexdigest()
+    raw = json.dumps(prep, separators=(",", ":")).encode()
+    seed = bytes.fromhex(json.loads((V2 / "vectors.json").read_text())["authority_test_seed"])
+    authority = bytes.fromhex("302e020100300506032b657004220420") + seed
+    operation(
+        operation_id=prep["operation_id"], phase="prepared", step="prepare", plan=None, plan_sha256=None,
+        prep=response | {"prep_bytes": b64(raw)}, activation=None, cutover_done=False, local_removal=False,
+        keys={"management_pem": "key", "authority_der": b64(authority)},
+        managed={"keys": {"proof_pem": proof.decode(), "account_pem": account.decode()}, "nonces": [], "signed": []},
+    )
+    write("/tmp/authority.pem", openssl("pkey", "-inform", "DER", "-pubout", data=authority).decode())
+    return prep, hashlib.sha256(raw).hexdigest()
+
+
+def v2(request, request_id=None):
+    return {"verb": "v2", "request_id": request_id or str(uuid.uuid4()), "params": request}
+
+
+def proof_request(prep, **changes):
+    return {"verb": "endpoint-proof", "operation_id": prep["operation_id"], "revision": 1,
+            "nonce": os.urandom(32).hex(), "expires_at_ms": now() + 30_000} | changes
+
+
+def served(name, family=socket.AF_INET):
+    """The digest of the key that port 443 serves for a name."""
+    context = ssl.create_default_context()
+    context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+    with socket.socket(family) as stream:
+        stream.settimeout(5)
+        stream.connect(("127.0.0.1" if family == socket.AF_INET else "::1", 443))
+        with context.wrap_socket(stream, server_hostname=name) as tls:
+            pem = ssl.DER_cert_to_PEM_cert(tls.getpeercert(True)).encode()
+    return hashlib.sha256(public_key(openssl("x509", "-pubkey", "-noout", data=pem))).hexdigest()
+
+
+def listening():
+    rows = [row.split() for name in ("tcp", "tcp6") for row in Path("/proc/net", name).read_text().splitlines()[1:]]
+    return sorted(int(row[1].rpartition(":")[2], 16) for row in rows if row[3] == "0A")
+
+
+def case_an_address_is_proven_on_port_443_only():
+    prep, digest = prepared_address()
+    name, key = prep["hostname"], prep["tls_proof_spki_sha256"]
+    request, request_id = proof_request(prep), str(uuid.uuid4())
+    with worker() as run:
+        assert run.ask({"verb": "status", "operation_id": prep["operation_id"]}) == {"Err": "not_found"}
+        assert run.ask(v2(request, "not-an-id")) == {"Err": "invalid_params"}
+        assert run.ask(v2(proof_request(prep, revision=2))) == {"Err": "not_found"}
+        assert listening() == [], listening()
+        answer = run.ask(v2(request, request_id))["Ok"]
+        body = json.loads(answer["body"])
+        assert answer["request_id"] == request_id and body == {
+            "account_id": prep["account_id"], "host_id": None, "pilot_id": prep["assessment_id"],
+            "operation_id": prep["operation_id"], "revision": 1, "plan_sha256": digest, "session_nonce": None,
+            "nonce": request["nonce"], "expires_at_ms": request["expires_at_ms"], "hostname": name,
+            "addresses": prep["addresses"], "served_spki_sha256": key, "cert_not_after_ms": None,
+            "acme_account_url": None, "phase": "prepared"}, answer
+        lines = ["paperplanes.host-authority.v1", "POST", "/authorize/datacenter-endpoint",
+                 hashlib.sha256(answer["body"].encode()).hexdigest(), request_id, str(answer["issued_at"])]
+        write("/tmp/message", "\n".join(lines))
+        Path("/tmp/signature").write_bytes(unb64(answer["signature"]))
+        openssl("pkeyutl", "-verify", "-pubin", "-inkey", "/tmp/authority.pem", "-rawin", "-in", "/tmp/message",
+                "-sigfile", "/tmp/signature")
+        assert listening() == [443, 443], listening()
+        assert served(name) == key and served(name, socket.AF_INET6) == key
+        for other in ("p-other.example.test", None):
+            try:
+                served(other)
+            except ssl.SSLError:
+                continue
+            raise AssertionError(f"served {other}")
+        assert run.ask(v2(request)) == {"Err": "approval_replayed"}
+        saved = journal()["managed"]
+        assert saved["signed"] == [hashlib.sha256(answer["body"].encode()).hexdigest()], saved
+    # The port closes with the worker, and a used nonce stays used.
+    with worker() as run:
+        assert run.ask(v2(request)) == {"Err": "approval_replayed"}
+        assert run.ask(v2(proof_request(prep, expires_at_ms=now() - 1))) == {"Err": "approval_expired"}
+        assert listening() == [], listening()
+        assert "Ok" in run.ask(v2(proof_request(prep))) and listening() == [443, 443]
+        cancelled = run.ask(v2({"verb": "cancel", "operation_id": prep["operation_id"]}))
+        assert cancelled["Ok"]["phase"] == "cancelled" and listening() == [], cancelled
+        assert run.ask(v2(proof_request(prep))) == {"Err": "forbidden"}
+    assert journal()["managed"]["keys"] is None and not calls(), CALLS.read_text()
+
+
+def case_a_used_port_is_left_alone():
+    prep, _ = prepared_address()
+    with socket.socket() as other, worker() as run:
+        other.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        other.bind(("127.0.0.1", 443))
+        other.listen()
+        assert run.ask(v2(proof_request(prep))) == {"Err": "runtime_conflict"}
+        assert listening() == [443], listening()
+        assert journal()["phase"] == "prepared" and journal()["managed"]["signed"] == []
+
+
+def case_addresses_come_from_the_servers_own_interfaces():
+    prepared_address()
+
+    def ip(*args):
+        subprocess.run(["ip", *args], check=True)
+
+    with worker() as run:
+        nothing = {"address": None, "reason": "none"}
+        assert run.ask(v2({"verb": "address-candidates"})) == {"Ok": {"ipv4": nothing, "ipv6": nothing}}
+        ip("link", "add", "wan", "type", "veth", "peer", "name", "far")
+        ip("address", "add", "9.9.9.9/24", "dev", "wan")
+        ip("-6", "address", "add", "2620:fe::fe/64", "dev", "wan", "nodad")
+        for name in ("wan", "far"):
+            ip("link", "set", name, "up")
+        ip("route", "add", "default", "via", "9.9.9.1")
+        ip("-6", "route", "add", "default", "via", "2620:fe::1")
+        assert run.ask(v2({"verb": "address-candidates"})) == {"Ok": {
+            "ipv4": {"address": "9.9.9.9", "reason": "found"}, "ipv6": {"address": "2620:fe::fe", "reason": "found"}}}
+        assert listening() == [], listening()
 
 
 def inside(name):

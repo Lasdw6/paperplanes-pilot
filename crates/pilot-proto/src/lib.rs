@@ -83,6 +83,8 @@ pub enum Op {
     HostAssess,
     #[serde(rename = "pilot.host.install")]
     HostInstall,
+    #[serde(rename = "pilot.host.install.v2")]
+    HostInstallManaged,
     #[serde(rename = "fleet.capabilities.v1")]
     FleetCapabilities,
     #[serde(rename = "fleet.preflight.v1")]
@@ -90,7 +92,7 @@ pub enum Op {
 }
 
 impl Op {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::Health,
         Self::SandboxesList,
         Self::SandboxesGet,
@@ -105,6 +107,7 @@ impl Op {
         Self::PilotInfo,
         Self::HostAssess,
         Self::HostInstall,
+        Self::HostInstallManaged,
         Self::FleetCapabilities,
         Self::FleetPreflight,
     ];
@@ -125,6 +128,7 @@ impl Op {
             Self::PilotInfo => "pilot.info",
             Self::HostAssess => "pilot.host.assess",
             Self::HostInstall => "pilot.host.install",
+            Self::HostInstallManaged => "pilot.host.install.v2",
             Self::FleetCapabilities => "fleet.capabilities.v1",
             Self::FleetPreflight => "fleet.preflight.v1",
         }
@@ -336,7 +340,7 @@ impl Params {
                 }
                 Ok(Self::FleetCandidate(candidate))
             }
-            Op::HostInstall => Err(ErrorCode::UnsupportedOp),
+            Op::HostInstall | Op::HostInstallManaged => Err(ErrorCode::UnsupportedOp),
             _ => Ok(Self::Empty(decode(value)?)),
         }
     }

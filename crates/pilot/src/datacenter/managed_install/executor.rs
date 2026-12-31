@@ -636,8 +636,8 @@ async fn finish_packages(packages: &[Value]) -> Result<(), Failure> {
 }
 
 fn report(operation: &Operation) -> Result<Value, Failure> {
-    let prep =
-        Preparation::from_response(&operation.prep).map_err(refused("local_recovery_required"))?;
+    let prep = Preparation::from_response(operation.wire(), &operation.prep)
+        .map_err(refused("local_recovery_required"))?;
     super::report_json(&prep.report)
         .ok_or_else(|| denied("local_recovery_required", "saved report"))
 }
@@ -746,7 +746,8 @@ async fn install_runtime(
             enabled
         }
     };
-    let prep = Preparation::from_response(&operation.prep).map_err(refused(bad))?;
+    let prep =
+        Preparation::from_response(operation.wire(), &operation.prep).map_err(refused(bad))?;
     let (name, digest) = if internet {
         ("profiles_bytes", "profiles_sha256")
     } else {
@@ -984,8 +985,8 @@ async fn configure_https(operation: &Operation, plan: &Value) -> Result<(), Fail
         .await
         .map_err(refused("tls_invalid"))?;
     host(&["start"]).await.map_err(fail("https_unreachable"))?;
-    let prep =
-        Preparation::from_response(&operation.prep).map_err(refused("local_recovery_required"))?;
+    let prep = Preparation::from_response(operation.wire(), &operation.prep)
+        .map_err(refused("local_recovery_required"))?;
     let token = field(&prep.value, "probe_token")?;
     let expected = probe_digest(token, operation.plan_sha256.as_deref().unwrap_or_default());
     let resolve = format!("{hostname}:443:127.0.0.1");
