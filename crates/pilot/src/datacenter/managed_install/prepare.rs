@@ -351,19 +351,25 @@ fn verify_reserved_paths() -> Result<(), ErrorCode> {
     }
     for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
         let raw = assessment::read(table, 256 * 1024).map_err(|_| ErrorCode::ResultUnavailable)?;
-        for line in raw.lines().skip(1) {
-            let port = line
-                .split_ascii_whitespace()
-                .nth(1)
-                .and_then(|local| local.rsplit_once(':'))
-                .and_then(|(_, port)| u16::from_str_radix(port, 16).ok())
-                .ok_or(ErrorCode::ResultUnavailable)?;
-            if matches!(port, 443 | 8080 | 8081 | 8082) {
-                return Err(ErrorCode::RuntimeConflict);
-            }
+        if serves_reserved_port(&raw).ok_or(ErrorCode::ResultUnavailable)? {
+            return Err(ErrorCode::RuntimeConflict);
         }
     }
     Ok(())
+}
+
+/// Reads /proc/net/tcp. Closing connections on these ports outlive a removal by a minute.
+fn serves_reserved_port(table: &str) -> Option<bool> {
+    const LISTEN: &str = "0A";
+    for line in table.lines().skip(1) {
+        let mut fields = line.split_ascii_whitespace().skip(1);
+        let (_, port) = fields.next()?.rsplit_once(':')?;
+        let port = u16::from_str_radix(port, 16).ok()?;
+        if fields.nth(1)? == LISTEN && matches!(port, 443 | 8080 | 8081 | 8082) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 fn verify_host(report: &Value) -> Result<(), ErrorCode> {
@@ -633,6 +639,19 @@ fn package_record(name: &str, version: &str, data: &[u8]) -> Result<Value, Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_listening_sockets_hold_a_reserved_port() {
+        let table = |port: &str, state: &str| {
+            format!(
+                "  sl  local_address rem_address   st\n   0: 0100007F:{port} 0100007F:C350 {state} 0\n"
+            )
+        };
+        assert_eq!(serves_reserved_port(&table("01BB", "0A")), Some(true));
+        assert_eq!(serves_reserved_port(&table("01BB", "06")), Some(false));
+        assert_eq!(serves_reserved_port(&table("0016", "0A")), Some(false));
+        assert_eq!(serves_reserved_port("header\n 0: broken"), None);
+    }
 
     #[test]
     fn package_sources_must_use_only_the_stock_ubuntu_archive_key() {
