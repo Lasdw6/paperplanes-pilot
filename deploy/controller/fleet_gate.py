@@ -1501,9 +1501,16 @@ class Gate:
                 deployment = self.config["deployment"]
                 if (deployment.get("endpoint", {}).get("mode") == "public" and not deployment.get("existing_network")
                         and "iam:CreateServiceLinkedRole" in guarded["apply"]):
-                    self.aws_transport(env).ensure_elb_service_role()
-                    if manifest["expires_at_ms"] <= time.time() * 1000:
-                        raise ValueError("approval expired during load balancer preparation")
+                    from aws_transport import ElbApprovalExpired
+
+                    # Keep the prepared snapshot active for Pilot's independent heartbeat.
+                    # A restart can replay this step while there is no Terraform dispatch fence.
+                    try:
+                        self.aws_transport(env).ensure_elb_service_role(manifest["expires_at_ms"])
+                    except ElbApprovalExpired:
+                        write(cancelled, digest(exact))
+                        self.emit(frame, "recovery_required")
+                        return True
             if action == "apply" and self.config.get("aws_guard"):
                 (self.private / "aws-guard-denial.json").unlink(missing_ok=True)
             if action == "teardown" and not original:

@@ -497,8 +497,11 @@ class GateTests(unittest.TestCase):
                                                        call('revoke', {'instance_id': replacement}, timeout=10)])
 
     def test_apply_prepares_elb_role_only_for_an_approved_public_endpoint(self):
-        for mode, existing_network, approved in (("public", False, True), ("private", False, True),
-                                                  ("public", True, True), ("public", False, False)):
+        from aws_transport import ElbApprovalExpired
+
+        for mode, existing_network, approved, expired in (("public", False, True, False), ("private", False, True, False),
+                                                          ("public", True, True, False), ("public", False, False, False),
+                                                          ("public", False, True, True)):
             with self.subTest(mode=mode, existing_network=existing_network, approved=approved), tempfile.TemporaryDirectory() as scratch:
                 gate = Gate.__new__(Gate)
                 gate.private = Path(scratch)
@@ -521,17 +524,26 @@ class GateTests(unittest.TestCase):
                 gate.aws_transport = Mock(return_value=calls.transport)
                 gate.runtime = calls.runtime
 
-                def prepare_role():
+                def prepare_role(expiration):
+                    self.assertEqual(expiration, manifest["expires_at_ms"])
                     gate.verify_execute_approvals.assert_called_once()
+                    gate.emit.assert_not_called()
                     self.assertFalse((operation / "dispatch.json").exists())
+                    if expired:
+                        raise ElbApprovalExpired()
 
                 calls.transport.ensure_elb_service_role.side_effect = prepare_role
                 self.assertEqual(gate.execute_plan(frame, operation), approved)
                 expected = [call.runtime({**env, "PPR_TF_LOCK_OWNER": operation.name}, "apply-approved",
                                          operation / "plan.tfplan", "--sha256", manifest["plan_sha256"])]
+                if expired:
+                    self.assertEqual(read(operation / "execute-cancelled.json"), digest(exact))
+                    self.assertFalse((operation / "dispatch.json").exists())
+                    gate.emit.assert_called_once_with(frame, "recovery_required")
+                    expected = []
                 if mode == "public" and not existing_network and approved:
                     gate.aws_transport.assert_called_once_with(env)
-                    expected.insert(0, call.transport.ensure_elb_service_role())
+                    expected.insert(0, call.transport.ensure_elb_service_role(manifest["expires_at_ms"]))
                 else:
                     gate.aws_transport.assert_not_called()
                 self.assertEqual(calls.method_calls, expected if approved else [])

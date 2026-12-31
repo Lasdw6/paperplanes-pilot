@@ -50,9 +50,8 @@ AUTHORIZATION_CODES = {
 READ_ACTION = re.compile(r"(?:Describe|Get|List|Head)[A-Z]")
 ELB_SERVICE = "elasticloadbalancing.amazonaws.com"
 ELB_ROLE = "AWSServiceRoleForElasticLoadBalancing"
-ELB_ROLE_AGE = 180
-ELB_ROLE_SETTLE = 10
-ELB_CREATE_RETRY = 90
+ELB_ROLE_SETTLE_SECONDS = 60
+ELB_ROLE_REQUEST_SECONDS = 8
 # Only the controller's scoped permission probe uses EC2 DryRun.
 EC2_DRY_RUN_ACTIONS = {"CreateVpc"}
 SPOT_MARKET_OPTIONS = {
@@ -60,6 +59,11 @@ SPOT_MARKET_OPTIONS = {
     "InstanceMarketOptions.SpotOptions.InstanceInterruptionBehavior": "terminate",
     "InstanceMarketOptions.SpotOptions.SpotInstanceType": "one-time",
 }
+
+
+class ElbApprovalExpired(GuardDenied):
+    def __init__(self):
+        super().__init__("approval", "Review and approve a new plan before preparing the load balancer.")
 
 
 def isolated_command(command, scope=None):
@@ -390,69 +394,86 @@ class GuardedTransport:
             raise GuardDenied("role", "AWS could not verify the scoped customer session.")
         return {key: caller.findtext("{*}" + key, "") for key in ("Account", "Arn")}
 
-    def ensure_elb_service_role(self):
-        """Create the one account-wide role with the already approved apply credentials."""
-        pending = self.guard.private / "elb-service-role-pending.json"
-        created = self.guard.private / "elb-service-role-created.json"
-        now = time.time()
-        previous = read(pending) if pending.exists() else None
-        if previous is None or not 0 <= now - previous < ELB_CREATE_RETRY:
-            previous = None
-            write(pending, now)
-        status, document = self.query("iam", "CreateServiceLinkedRole", "2010-05-08", AWSServiceName=ELB_SERVICE)
-        code = document.findtext(".//{*}Code")
-        taken = f"Service role name {ELB_ROLE} has been taken in this account"
-        message = (document.findtext(".//{*}Message") or "").rstrip(".")
-        existing = status == 400 and code == "InvalidInput" and message in {taken, taken + ", please try a different suffix"}
-        if status == 200:
-            write(created, time.time())
-        elif not existing:
-            if 400 <= status < 500:
-                pending.unlink(missing_ok=True)
-            if code in AUTHORIZATION_CODES:
-                # An account policy can deny role creation while allowing ELB to use an existing role.
-                # Let CreateLoadBalancer give the final answer in that case.
-                return
-            raise GuardDenied("aws_unavailable", "AWS could not prepare the Elastic Load Balancing service-linked role.")
-        confirmed = read(created) if created.exists() else None
-        if previous is not None and (confirmed is None or confirmed < previous) and existing:
-            # A crash may have lost the creation reply. Allow propagation here, without
-            # treating an already-existing role as evidence for retrying ELB denials.
-            ready_after = previous + ELB_CREATE_RETRY
+    def ensure_elb_service_role(self, expires_at_ms):
+        """Use the approved apply role, and finish IAM propagation before Terraform."""
+        marker = self.guard.private / "elb-service-role-wait.json"
+        waiting = read(marker) if marker.exists() else None
+
+        def require_approval(seconds=0):
+            if expires_at_ms <= (time.time() + seconds) * 1000:
+                raise ElbApprovalExpired()
+
+        if waiting is not None and waiting["ready_after"] is not None:
+            ready_after = waiting["ready_after"]
         else:
-            ready_after = confirmed + ELB_ROLE_SETTLE if confirmed is not None else 0
-        delay = ready_after - time.time()
-        if 0 < delay <= ELB_CREATE_RETRY:
+            possibly_created = waiting is not None
+            parameters = {"Action": "CreateServiceLinkedRole", "Version": "2010-05-08", "AWSServiceName": ELB_SERVICE}
+            headers = {"content-type": "application/x-www-form-urlencoded"}
+            body = urlencode(parameters).encode()
+            taken = f"Service role name {ELB_ROLE} has been taken in this account"
+            for attempt in range(2):
+                require_approval(ELB_ROLE_SETTLE_SECONDS)
+                dispatched = False
+
+                def before_dispatch(_event):
+                    nonlocal dispatched
+                    require_approval(ELB_ROLE_SETTLE_SECONDS)
+                    if waiting is None and not possibly_created:
+                        write(marker, {"ready_after": None})
+                        try:
+                            require_approval(ELB_ROLE_SETTLE_SECONDS)
+                        except ElbApprovalExpired:
+                            marker.unlink()
+                            raise
+                    dispatched = True
+
+                deadline = time.monotonic() + ELB_ROLE_REQUEST_SECONDS
+                if request_deadline.get() is not None:
+                    deadline = min(deadline, request_deadline.get())
+                token = request_deadline.set(deadline)
+                try:
+                    self.authorize("iam", "CreateServiceLinkedRole", parameters, headers, body)
+                    credentials = self.role_credentials()
+                    status, reply_headers, reply = self.forward("iam", "CreateServiceLinkedRole", credentials, "POST", "/",
+                                                               headers, body, before_dispatch=before_dispatch)
+                except (OSError, HTTPException):
+                    possibly_created |= dispatched
+                else:
+                    if status == 200:
+                        possibly_created = True
+                        break
+                    code = aws_error_code("iam", reply_headers, reply)
+                    uncertain = status >= 500 or code in {"ServiceFailure", "RequestTimeout", "RequestTimeoutException"}
+                    throttled = status == 429 or code.startswith("Throttl") or code in {"TooManyRequestsException", "RequestLimitExceeded"}
+                    possibly_created |= uncertain
+                    if not possibly_created:
+                        marker.unlink(missing_ok=True)
+                    if code in AUTHORIZATION_CODES or (status == 403 and not code):
+                        # IAM can refuse the create even when ELB can use an existing role.
+                        break
+                    if status == 400 and code == "InvalidInput":
+                        message = (ElementTree.fromstring(reply).findtext(".//{*}Message") or "").rstrip(".")
+                        if message in {taken, taken + ", please try a different suffix"}:
+                            break
+                    if not uncertain and not throttled:
+                        raise GuardDenied("aws_unavailable", "AWS could not prepare the Elastic Load Balancing service-linked role.")
+                finally:
+                    request_deadline.reset(token)
+                if attempt == 0:
+                    time.sleep(1)
+            if not possibly_created:
+                require_approval()
+                return
+            ready_after = time.time() + ELB_ROLE_SETTLE_SECONDS
+            write(marker, {"ready_after": ready_after})
+
+        # A lost reply or an interrupted wait uses the same persisted propagation deadline.
+        delay = max(0, min(ELB_ROLE_SETTLE_SECONDS, ready_after - time.time()))
+        require_approval(delay)
+        if delay:
             time.sleep(delay)
-        pending.unlink(missing_ok=True)
-
-    def retry_elb_create(self, response, resend):
-        def denied(answer):
-            return 400 <= answer[0] < 500 and aws_error_code("elasticloadbalancing", answer[1], answer[2]) == "AccessDenied"
-
-        created = self.guard.private / "elb-service-role-created.json"
-        if not denied(response) or not created.exists():
-            return response
-        age = time.time() - read(created)
-        if not 0 <= age < ELB_ROLE_AGE:
-            return response
-
-        # ELBv2 CreateLoadBalancer is idempotent with the exact same settings.
-        # Retry only a definitive denial. A lost reply or other error leaves this loop.
-        deadline = time.monotonic() + min(ELB_CREATE_RETRY, ELB_ROLE_AGE - age)
-        if request_deadline.get() is not None:
-            deadline = min(deadline, request_deadline.get())
-        token = request_deadline.set(deadline)
-        try:
-            delay = 2
-            while denied(response) and time.monotonic() + delay < deadline:
-                time.sleep(delay)
-                self.consume_mutation()
-                response = resend()
-                delay = min(delay * 2, 10)
-        finally:
-            request_deadline.reset(token)
-        return response
+        require_approval()
+        marker.unlink()
 
     def role_credentials(self, tags=None):
         tag_set = tuple(sorted((tags or {}).items()))
@@ -1025,16 +1046,9 @@ class GuardedTransport:
         try:
             tags = self.dns_tags() if self.config.get("early_stack") and service in {"route53", "acm"} else None
             credentials = self.role_credentials(tags) if tags else self.role_credentials()
-
-            def send():
-                return self.forward(service, operation, credentials, method, target, headers, body, ids,
+            response = self.forward(service, operation, credentials, method, target, headers, body, ids,
                                     include_returned, mutation=not READ_ACTION.match(operation) and not dry_run,
                                     before_dispatch=before_dispatch)
-
-            response = send()
-            if (self.phase == "apply" and (service, operation) == ("elasticloadbalancing", "CreateLoadBalancer")
-                    and parameters.get("Version") == "2015-12-01" and parameters.get("Name")):
-                response = self.retry_elb_create(response, send)
         except GuardDenied as error:
             self.deny(service, operation, error, ids)
             raise
