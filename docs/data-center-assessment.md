@@ -29,6 +29,10 @@ Choose **Disconnect** in the Console and run `sudo pilot disconnect --remove` on
 
 **Internet access.** With internet access on, sandboxes cannot reach this server's private, local or metadata addresses, or any network the server reaches without its default gateway. They can reach your own public addresses that go through the default gateway. Turn internet access off, or block those addresses on your network, if that matters.
 
+Setup needs a server without a firewall of its own. If you turn on ufw afterwards, it blocks sandbox internet access and new connections to this server. Allow both with `sudo ufw allow 443/tcp` and `sudo ufw route allow in on ppv+`. The second rule does not open private, local or metadata addresses, or other sandboxes. Pilot never changes your firewall.
+
+Software that adds a network to this server after setup, such as Docker, also turns sandbox internet access off, because the new network was not part of your approval. To get it back, remove that software and its network, and restart the server if needed. `sudo pilot status` shows the reason.
+
 **Stopped installs.** An approval can start formatting for 24 hours. After that, remove the install and approve a new plan.
 
 **Removal.** Delete the sandboxes first. Then choose **Remove server** in the Console, or run `sudo pilot datacenter-remove --plan-sha256 <digest>` on the server. The disk is emptied and unmounted. Ubuntu packages, your certificate files and any file you changed stay, and the command lists the changed ones. An edited Pilot service or settings file also stays, but the service is stopped and its keys are deleted. IPv4 forwarding is turned off again unless other software on the server uses it or may use it.
