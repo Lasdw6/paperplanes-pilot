@@ -850,10 +850,10 @@
               "const": true
             }
           },
-          "additionalProperties": false
+          "additionalProperties": true
         }
       },
-      "additionalProperties": false
+      "additionalProperties": true
     },
     "RestoreDiskSizeMismatchOutcome": {
       "description": "Stable create failure returned by an explicit revision-changing restore. The source backup is unchanged and the restore has allocated no VM, disk or lease.",

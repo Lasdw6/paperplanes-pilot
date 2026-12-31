@@ -6,6 +6,7 @@ pub(super) const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 pub(super) struct Features {
     pub placement_boot: Option<uuid::Uuid>,
     pub power: bool,
+    pub probe_failed: bool,
 }
 
 impl Features {
@@ -28,6 +29,7 @@ impl Features {
         Self {
             placement_boot,
             power: supports("sandbox_sleep_wake"),
+            probe_failed: false,
         }
     }
 }
@@ -43,11 +45,17 @@ pub(super) async fn probe(runtime: &HostedHttp, timeout: Duration) -> Option<Val
         )
         .await
     {
-        Ok(features) => Some(features),
+        Ok(features)
+            if features["capabilities"]
+                .as_array()
+                .is_some_and(|items| items.iter().all(Value::is_string)) =>
+        {
+            Some(features)
+        }
         Err(HostedHttpError::Status(StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED)) => {
             Some(Value::Null)
         }
-        Err(_) => None,
+        _ => None,
     }
 }
 
@@ -66,7 +74,8 @@ mod tests {
             discovered,
             Features {
                 placement_boot: Some(boot),
-                power: true
+                power: true,
+                probe_failed: false,
             }
         );
         for reply in [

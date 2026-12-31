@@ -491,6 +491,30 @@
         "restore_source_revision": true
       }
     },
+    "runtime_alpha_27": {
+      "capabilities": [
+        "backup_self_test",
+        "sandbox_sleep_wake",
+        "sandbox_types",
+        "hosted.placement.v1"
+      ],
+      "boot_id": "a4159fc7-4d03-480b-ad76-946fad3770ca",
+      "sandbox_types": {
+        "restore_source_revision": true
+      }
+    },
+    "runtime_main": {
+      "capabilities": [
+        "backup_self_test",
+        "sandbox_sleep_wake",
+        "sandbox_types",
+        "hosted.placement.v1"
+      ],
+      "boot_id": "a4159fc7-4d03-480b-ad76-946fad3770ca",
+      "sandbox_types": {
+        "restore_source_revision": true
+      }
+    },
     "without_revision_restore": {
       "capabilities": [
         "backup_self_test",

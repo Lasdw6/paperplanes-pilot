@@ -28,12 +28,20 @@ impl Types {
             .unwrap_or_default()
     }
 
-    async fn probe_features(&self, runtime: &HostedHttp, timeout: Duration) -> Option<bool> {
-        let reply = features::probe(runtime, timeout).await?;
+    pub(super) async fn probe_features(
+        &self,
+        runtime: &HostedHttp,
+        timeout: Duration,
+    ) -> Option<bool> {
+        let reply = features::probe(runtime, timeout).await;
         if let Ok(mut features) = self.features.lock() {
-            *features = Features::from_runtime(&reply);
+            if let Some(reply) = &reply {
+                *features = Features::from_runtime(reply);
+            } else {
+                features.probe_failed = true;
+            }
         }
-        Some(runtime_supports_types(&reply))
+        reply.as_ref().map(runtime_supports_types)
     }
 
     fn cache(&self, catalog: Option<Value>) {
@@ -362,10 +370,10 @@ fn refusal(error: HostedHttpError) -> (ErrorCode, bool) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    pub(super) fn fixtures() -> Value {
+    pub(in crate::hosted) fn fixtures() -> Value {
         serde_json::from_str(include_str!(
             "../../../../contracts/pilot-protocol/v1/hosted-types.fixtures.json"
         ))
@@ -382,6 +390,22 @@ mod tests {
         assert!(!runtime_supports_types(
             &fixture["features"]["before_types"]
         ));
+    }
+
+    #[test]
+    fn released_and_current_runtime_feature_replies_keep_sandbox_types() {
+        let fixture = fixtures();
+        for version in ["runtime_alpha_27", "runtime_main"] {
+            let mut reply = fixture["features"][version].clone();
+            assert!(reply["boot_id"].is_string());
+            assert!(runtime_supports_types(&reply));
+            assert!(Features::from_runtime(&reply).placement_boot.is_some());
+            reply["some_future_field"] = json!(["anything"]);
+            reply["sandbox_types"]["some_future_option"] = json!(true);
+            assert!(runtime_supports_types(&reply));
+            reply["sandbox_types"]["restore_source_revision"] = json!(false);
+            assert!(!runtime_supports_types(&reply));
+        }
     }
 
     #[test]
@@ -451,7 +475,7 @@ mod tests {
         .await;
     }
 
-    async fn fake_runtime_requests(
+    pub(in crate::hosted) async fn fake_runtime_requests(
         listener: tokio::net::TcpListener,
         replies: Vec<(&'static str, &'static str, u16, Value)>,
     ) {

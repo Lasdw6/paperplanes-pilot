@@ -24,6 +24,7 @@ pub struct HealthReport {
 pub const CREATE_CREDIT: u32 = 1;
 pub const USAGE_EVENT_CREDIT: u32 = 32;
 
+#[derive(Default)]
 pub struct HostedHello<'a> {
     pub host_id: &'a str,
     pub runtime_revision: &'a str,

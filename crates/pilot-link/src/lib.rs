@@ -1587,17 +1587,21 @@ mod tests {
 
     #[test]
     fn reconciliation_checks_the_session_bound_watermark_and_local_progress() {
-        let mut session = super::HostedSession {
-            host_id: "host".into(),
-            epoch: 3,
-            capabilities: vec![],
-            inventory_sequence: 1,
-            reconciliation_nonce: "test-session".into(),
-            reconciled: false,
-            signed_watermark: false,
-            busy: [false; 6],
-            advertised_types: false,
+        let handler_hello = super::HostedHello {
+            host_id: "host",
+            runtime_revision: "revision",
+            capabilities: vec![super::hosted::AUTHORITY_CAPABILITY],
+            ..Default::default()
         };
+        let negotiation = serde_json::from_value(serde_json::json!({
+            "type": "hello_ack", "version": "v1", "session_epoch": 3, "capabilities": [],
+            "create_credit": 1, "usage_event_credit": 32,
+        }))
+        .unwrap();
+        let mut session =
+            super::HostedSession::negotiated(&handler_hello, negotiation, "test-session".into())
+                .unwrap();
+        session.inventory_sequence = 1;
         let mut ack: super::hosted::ReconcileAck = serde_json::from_value(serde_json::json!({
             "type": "host.reconcile.ack", "host_id": "host", "session_epoch": 3,
             "inventory_sequence": 1, "revocation_sequence": 1, "revocation_watermark": "proof-of-two",
