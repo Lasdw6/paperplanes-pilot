@@ -186,6 +186,24 @@ class GuardedTransportTests(unittest.TestCase):
         self.upstream.assert_called_once()
         sleep.assert_not_called()
 
+    def test_definitive_elb_role_errors_are_audited_and_leave_the_answer_to_terraform(self):
+        for status, code, message in ((400, "InvalidInput", "A role with this name is present already."),
+                                      (409, "LimitExceeded", "This response carries customer-specific details.")):
+            with self.subTest(code=code):
+                transport = self.elb_transport()
+                self.upstream.reset_mock()
+                self.upstream.return_value = status, {}, (
+                    f"<ErrorResponse><Error><Code>{code}</Code><Message>{message}</Message></Error></ErrorResponse>".encode())
+                with patch("aws_transport.time.time", return_value=1000), patch("aws_transport.time.sleep") as sleep:
+                    transport.ensure_elb_service_role(1100000)
+                sleep.assert_not_called()
+                self.upstream.assert_called_once()
+                self.assertFalse((self.private / "elb-service-role-wait.json").exists())
+                events = [event for batch in transport.guard.deliver.call_args_list for event in batch.args[0]]
+                result = next(event for event in events if event["phase"] == "result")
+                self.assertEqual(result["error_code"], code)
+                self.assertNotIn(message, json.dumps(events))
+
     def test_broker_returns_the_first_elb_denial_even_after_recent_role_creation(self):
         transport = self.elb_transport()
         write(self.private / "elb-service-role-created.json", 1000)

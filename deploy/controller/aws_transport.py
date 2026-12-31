@@ -49,7 +49,7 @@ AUTHORIZATION_CODES = {
 }
 READ_ACTION = re.compile(r"(?:Describe|Get|List|Head)[A-Z]")
 ELB_SERVICE = "elasticloadbalancing.amazonaws.com"
-ELB_ROLE = "AWSServiceRoleForElasticLoadBalancing"
+
 ELB_ROLE_SETTLE_SECONDS = 60
 ELB_ROLE_REQUEST_SECONDS = 8
 # Only the controller's scoped permission probe uses EC2 DryRun.
@@ -410,7 +410,7 @@ class GuardedTransport:
             parameters = {"Action": "CreateServiceLinkedRole", "Version": "2010-05-08", "AWSServiceName": ELB_SERVICE}
             headers = {"content-type": "application/x-www-form-urlencoded"}
             body = urlencode(parameters).encode()
-            taken = f"Service role name {ELB_ROLE} has been taken in this account"
+
             for attempt in range(2):
                 require_approval(ELB_ROLE_SETTLE_SECONDS)
                 dispatched = False
@@ -436,6 +436,13 @@ class GuardedTransport:
                     credentials = self.role_credentials()
                     status, reply_headers, reply = self.forward("iam", "CreateServiceLinkedRole", credentials, "POST", "/",
                                                                headers, body, before_dispatch=before_dispatch)
+                except ElbApprovalExpired:
+                    raise
+                except GuardDenied as error:
+                    # Leave Terraform to run its own guarded requests if this optional probe was refused.
+                    print(json.dumps({"operation_id": self.guard.caller, "command": "prepare-elb-role", "code": error.code}), flush=True)
+                    possibly_created |= dispatched
+                    break
                 except (OSError, HTTPException):
                     possibly_created |= dispatched
                 else:
@@ -448,15 +455,10 @@ class GuardedTransport:
                     possibly_created |= uncertain
                     if not possibly_created:
                         marker.unlink(missing_ok=True)
-                    if code in AUTHORIZATION_CODES or (status == 403 and not code):
-                        # IAM can refuse the create even when ELB can use an existing role.
-                        break
-                    if status == 400 and code == "InvalidInput":
-                        message = (ElementTree.fromstring(reply).findtext(".//{*}Message") or "").rstrip(".")
-                        if message in {taken, taken + ", please try a different suffix"}:
-                            break
                     if not uncertain and not throttled:
-                        raise GuardDenied("aws_unavailable", "AWS could not prepare the Elastic Load Balancing service-linked role.")
+                        # The audited result records the AWS code. A definitive refusal
+                        # (including an already-existing role) leaves the answer to ELB.
+                        break
                 finally:
                     request_deadline.reset(token)
                 if attempt == 0:
