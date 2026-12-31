@@ -941,11 +941,13 @@ impl Handler for AssessHandler {
             Op::HostAssess => self.assess(request.deadline_ms, received_at).await,
             Op::HostInstall => managed_install::relay(request.params.get(), request.deadline_ms)
                 .await
-                .map(|result| Outcome::Ok { result }),
+                .map(|result| Outcome::Ok { result })
+                .map_err(|refusal| refusal.code),
             Op::HostInstallManaged => {
                 managed_install::relay_v2(&request.id, request.params.get(), request.deadline_ms)
                     .await
                     .map(|result| Outcome::Ok { result })
+                    .or_else(managed_install::Refusal::outcome)
             }
             _ => unreachable!("operation was checked against the allowlist"),
         };

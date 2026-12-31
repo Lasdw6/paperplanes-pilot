@@ -161,6 +161,8 @@ pub(super) fn make_xfs(pinned: &File, uuid: Uuid) -> io::Result<()> {
         .env_clear()
         .env("LC_ALL", "C")
         .arg("-K")
+        .arg("-L")
+        .arg(super::disk::LABEL)
         .arg("-m")
         .arg(format!("reflink=1,uuid={uuid}"))
         .arg(format!("/proc/self/fd/{descriptor}"))

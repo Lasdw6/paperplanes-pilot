@@ -2,6 +2,7 @@ use super::{
     PREP_BYTES, Preparation, REPORT_BYTES, Wire, disk,
     endpoint::{self, Managed},
     sha256,
+    worker::Refusal,
 };
 use crate::{
     assessment,
@@ -97,7 +98,7 @@ pub(super) async fn collect(
     pending: &Pending,
     enrollment: &Enrollment,
     assessment_spki: &[u8],
-) -> Result<(Value, Keys, Option<Managed>), ErrorCode> {
+) -> Result<(Value, Keys, Option<Managed>), Refusal> {
     let digest = input["catalog_sha256"]
         .as_str()
         .ok_or(ErrorCode::InvalidParams)?;
@@ -120,21 +121,25 @@ pub(super) async fn collect(
         .await
         .map_err(stopped("network check", ErrorCode::ResultUnavailable))?;
     if raw.get().len() > REPORT_BYTES {
-        return Err(ErrorCode::ResultUnavailable);
+        return Err(ErrorCode::ResultUnavailable.into());
     }
     let report = super::report_json(raw.get().as_bytes()).ok_or(ErrorCode::ResultUnavailable)?;
     let same = |stage| move |code: ErrorCode| stopped(stage, code)(code);
-    verify_host(&report).map_err(same("host"))?;
+    if let Err(code) = verify_host(&report) {
+        // Without an empty disk this check already fails. The disks may tell the owner more.
+        if only_disks_refused(&report) {
+            disk::explain(&report, &pending.label_key).await?;
+        }
+        return Err(same("host")(code).into());
+    }
     verify_reserved_paths(Path::new("/")).map_err(same("existing paths and ports"))?;
     if wire == Wire::V2 && !super::certificate::paths_are_free() {
-        return Err(ErrorCode::RuntimeConflict);
+        return Err(ErrorCode::RuntimeConflict.into());
     }
     if wire == Wire::V1 {
         verify_tls_paths().map_err(same("certificate files"))?;
     }
-    let mut disks = disk::eligible(&report, &pending.label_key)
-        .await
-        .map_err(stopped("disks", ErrorCode::ResultUnavailable))?;
+    let mut disks = disk::eligible(&report, &pending.label_key).await?;
     let hardware_cap = report["capacity"]["agent"]["fits"]
         .as_u64()
         .filter(|count| *count > 0)
@@ -147,7 +152,7 @@ pub(super) async fn collect(
         .map_err(|_| ErrorCode::InvalidParams)?;
     disk_limits(&mut disks, hardware_cap, reserve)?;
     if disks.is_empty() {
-        return Err(same("no usable disk")(ErrorCode::RuntimeConflict));
+        return Err(same("no usable disk")(ErrorCode::RuntimeConflict).into());
     }
     let packages = package_plan(wire).await.map_err(same("package plan"))?;
     let (keys, csr, authority, managed_spki) = pending_keys()?;
@@ -200,7 +205,7 @@ pub(super) async fn collect(
     };
     let bytes = serde_json::to_vec(&prep).map_err(|_| ErrorCode::Internal)?;
     if bytes.len() > PREP_BYTES {
-        return Err(ErrorCode::ResultUnavailable);
+        return Err(ErrorCode::ResultUnavailable.into());
     }
     let response = json!({
         "phase": "prepared",
@@ -533,6 +538,27 @@ fn verify_host(report: &Value) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+/// Whether the check of this server found nothing wrong except that it has no usable disk.
+fn only_disks_refused(report: &Value) -> bool {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let refused: Vec<_> = list(&report["checks"])
+        .iter()
+        .filter(|check| check["result"] == "block" || check["result"] == "unknown")
+        .map(|check| check["id"].clone())
+        .collect();
+    // Without a disk the capacity is unknown as well.
+    refused.contains(&json!("sandbox_disk"))
+        && refused
+            .iter()
+            .all(|id| id == "sandbox_disk" || id == "hardware_capacity")
+        && list(&report["errors"])
+            .iter()
+            .all(|error| error["area"] == "disk")
+        && report["existing"].as_array().is_some_and(Vec::is_empty)
+        && report["network"]["firewall"] == "none"
+        && report["network"]["ip_forward"] == false
+}
+
 fn pending_keys() -> Result<(Keys, String, String, String), ErrorCode> {
     let key = KeyPair::generate_for(&PKCS_ED25519).map_err(|_| ErrorCode::Internal)?;
     let csr = CertificateParams::new(Vec::<String>::new())
@@ -790,6 +816,33 @@ fn package_record(name: &str, version: &str, data: &[u8]) -> Result<Value, Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_disks_are_explained_only_when_nothing_else_is_wrong() {
+        let check = |id: &str, result: &str| json!({"id": id, "result": result});
+        let report = json!({
+            "checks": [check("dns", "pass"), check("sandbox_disk", "block"),
+                check("hardware_capacity", "unknown"), check("disk_speed", "warn")],
+            "errors": [], "existing": [],
+            "network": {"firewall": "none", "ip_forward": false},
+        });
+        assert!(only_disks_refused(&report));
+        for (path, value) in [
+            ("/checks/0/result", json!("block")),
+            ("/checks/1/result", json!("pass")),
+            ("/errors", json!([{"area": "network"}])),
+            ("/existing", json!([{"kind": "docker"}])),
+            ("/network/firewall", json!("nftables")),
+            ("/network/ip_forward", json!(true)),
+        ] {
+            let mut other = report.clone();
+            *other.pointer_mut(path).unwrap() = value;
+            assert!(!only_disks_refused(&other), "{path}");
+        }
+        let mut unread = report;
+        unread["errors"] = json!([{"area": "disk"}]);
+        assert!(only_disks_refused(&unread));
+    }
 
     #[test]
     fn production_certificates_stay_off() {

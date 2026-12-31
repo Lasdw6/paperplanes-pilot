@@ -1440,6 +1440,34 @@ def isolation(lab, internet):
     assert check(look("after a power cut"))
 
 
+def case_used_disk(lab):
+    """The owner sets a server up again and forgot that its disk still holds the old filesystem."""
+    install = installed(lab, kind=Install)
+    server, uuid = install.server, install.plan["disk"]["filesystem_uuid"]
+    install.activate()
+    wait(lambda: server.journal()["cutover_done"], 60, "the cutover")
+    # The owner does everything on the server itself.
+    say(server.out(f"pilot datacenter-remove --plan-sha256 {install.plan_sha} 2>&1 && pilot disconnect --remove 2>&1", limit=300))
+    say("the disk now:", server.out("blkid -p -o export /dev/nvme0n1").split())
+    lab.name = f"p-{os.urandom(16).hex()}.run.paperplanes.sh"
+    again = Install(server)
+    again.connect()
+    ask = lambda: server.whole(again.v2("prepare", catalog_sha256=again.catalog_sha, data_mode="managed_public",
+                                        hostname=lab.name, addresses=[Server.ADDRESS]))
+    answer = ask()
+    say("prepare with a used disk:", answer)
+    assert answer == {"result": {"Err": "runtime_conflict"}, "reason": "disk_used_before", "filesystem_uuid": uuid}, answer
+    # Somebody else's filesystem gets no such reason.
+    server.run("xfs_admin -L other /dev/nvme0n1; udevadm settle")
+    time.sleep(62)
+    answer = ask()
+    assert answer == {"result": {"Err": "runtime_conflict"}}, answer
+    server.run("wipefs --all /dev/nvme0n1; udevadm settle")
+    time.sleep(62)
+    again.prepare()
+    say("the wiped disk is offered")
+
+
 def case_ufw(lab):
     """The owner's ufw with the one rule that sandboxes need opens nothing else."""
     isolation(lab, True)
