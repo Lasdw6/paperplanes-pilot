@@ -169,6 +169,18 @@ with a bounded sequence and time interval and retain that interval as incomplete
 Never infer a successful delete or billable duration from an absent event. Data
 access is independent of telemetry and quota messaging.
 
+## Runtime feature discovery
+
+Pilot checks `GET /hosted/v1/features` before connecting and during inventory
+refresh. A missing route leaves the existing hello unchanged. If the offers
+change, Pilot reconnects and negotiates them again.
+
+The placement and power offers are off by default. For protocol integration,
+set `PILOT_HOSTED_PLACEMENT=1` to offer `hosted.placement.v1` when the runtime
+reports it with a boot ID. Set `PILOT_HOSTED_POWER=1` to offer `hosted.power.v1`
+when the runtime reports `sandbox_sleep_wake`. These switches start with
+negotiation support. Hosted operation forwarding is added separately.
+
 ## Sandbox types
 
 Pilot advertises hosted.types.v1 when the local runtime advertises sandbox_types

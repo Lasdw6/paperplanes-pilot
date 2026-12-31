@@ -42,8 +42,8 @@ mod renewal;
 pub use hosted::{
     BACKUP_CAPABILITY, CAPACITY_CAPABILITY, HEALTH_CAPABILITY, HealthReport,
     HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
-    OPERATIONS_CAPABILITY, SIGNED_RELEASES_CAPABILITY, SIGNER_FENCE_CAPABILITY,
-    SIGNER_REPORT_CAPABILITY, TYPES_CAPABILITY,
+    OPERATIONS_CAPABILITY, PLACEMENT_CAPABILITY, POWER_CAPABILITY, SIGNED_RELEASES_CAPABILITY,
+    SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY, TYPES_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -998,7 +998,7 @@ struct HostedSession {
     reconciled: bool,
     signed_watermark: bool,
     busy: [bool; 6],
-    advertised_types: bool,
+    advertised_capabilities: Vec<&'static str>,
 }
 
 impl HostedSession {
@@ -1019,7 +1019,7 @@ impl HostedSession {
             reconciled: false,
             signed_watermark: false,
             busy: [false; 6],
-            advertised_types: hello.capabilities.contains(&TYPES_CAPABILITY),
+            advertised_capabilities: hello.capabilities.clone(),
         })
     }
 
@@ -1460,9 +1460,9 @@ async fn session<'a>(
                 report = None;
                 let mut snapshot = message?;
                 let session = hosted.as_mut().expect("hosted report");
-                let has_types = handler.hosted_hello()
-                    .is_some_and(|hello| hello.capabilities.contains(&TYPES_CAPABILITY));
-                if has_types != session.advertised_types {
+                if handler.hosted_hello().is_some_and(|hello| {
+                    hello.capabilities != session.advertised_capabilities
+                }) {
                     return Err(ConnectionError::HostedCapabilitiesChanged);
                 }
                 if session.has_capability(SIGNER_REPORT_CAPABILITY)
@@ -1621,7 +1621,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_report_that_discovers_types_reconnects_to_offer_the_new_capability() {
+    async fn a_report_that_discovers_runtime_features_reconnects_to_offer_them() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::net::TcpListener;
         use tokio_tungstenite::tungstenite::protocol::Role;
@@ -1651,15 +1651,17 @@ mod tests {
                     hosted::AUTHORITY_CAPABILITY,
                     "hosted.inventory.v1",
                     TYPES_CAPABILITY,
+                    PLACEMENT_CAPABILITY,
+                    POWER_CAPABILITY,
                 ];
                 Some(HostedHello {
                     host_id: "host",
                     runtime_revision: "revision",
                     revocation_sequence: 0,
                     capabilities: if self.0.load(Ordering::Acquire) {
-                        CAPS
+                        CAPS.to_vec()
                     } else {
-                        &CAPS[..2]
+                        CAPS[..2].to_vec()
                     },
                 })
             }
@@ -1728,13 +1730,11 @@ mod tests {
             result,
             Err(ConnectionError::HostedCapabilitiesChanged)
         ));
-        assert!(
-            handler
-                .hosted_hello()
-                .unwrap()
-                .capabilities
-                .contains(&TYPES_CAPABILITY)
-        );
+        assert!(handler.hosted_hello().unwrap().capabilities.ends_with(&[
+            TYPES_CAPABILITY,
+            PLACEMENT_CAPABILITY,
+            POWER_CAPABILITY
+        ]));
     }
 
     #[tokio::test]
@@ -1784,7 +1784,7 @@ mod tests {
             host_id: "host",
             runtime_revision: "revision",
             revocation_sequence: 0,
-            capabilities: &[
+            capabilities: vec![
                 hosted::AUTHORITY_CAPABILITY,
                 "hosted.inventory.v1",
                 CAPACITY_CAPABILITY,

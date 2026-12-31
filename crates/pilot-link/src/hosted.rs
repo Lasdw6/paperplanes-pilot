@@ -5,6 +5,8 @@ use serde_json::{Value, json, value::RawValue};
 pub(crate) const SUBPROTOCOL: &str = "paperplanes.pilot.v1";
 pub(crate) const AUTHORITY_CAPABILITY: &str = "hosted.authority_proof.v1";
 pub const BACKUP_CAPABILITY: &str = "hosted.backup.v1";
+pub const PLACEMENT_CAPABILITY: &str = "hosted.placement.v1";
+pub const POWER_CAPABILITY: &str = "hosted.power.v1";
 pub const TYPES_CAPABILITY: &str = "hosted.types.v1";
 pub const CAPACITY_CAPABILITY: &str = "hosted.capacity.v1";
 pub const HEALTH_CAPABILITY: &str = "hosted.health.v1";
@@ -26,7 +28,7 @@ pub struct HostedHello<'a> {
     pub host_id: &'a str,
     pub runtime_revision: &'a str,
     pub revocation_sequence: u64,
-    pub capabilities: &'a [&'static str],
+    pub capabilities: Vec<&'static str>,
 }
 
 #[derive(Deserialize)]
