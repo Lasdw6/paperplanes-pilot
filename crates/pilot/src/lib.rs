@@ -465,6 +465,12 @@ impl<R: Runtime> Handler for Pilot<R> {
 
     async fn prepare_hosted_session(&self) {
         if let Some(hosted) = &self.hosted {
+            hosted.refresh_types_for_new_session().await;
+        }
+    }
+
+    async fn refresh_hosted_features(&self) {
+        if let Some(hosted) = &self.hosted {
             hosted.refresh_types().await;
         }
     }
@@ -619,7 +625,7 @@ impl<R: Runtime> Handler for Pilot<R> {
             report["telemetry"] = hosted::health::report(health, runtime_health.is_ok(), active);
             if health.recovery
                 && let Some(recovery) = runtime_health.ok().and_then(|health| health.recovery)
-                && hosted::valid_recovery(&recovery)
+                && let Some(recovery) = hosted::recovery::report(&recovery)
             {
                 report["telemetry"]["recovery"] = recovery;
             }

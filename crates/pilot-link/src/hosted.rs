@@ -8,6 +8,7 @@ pub const BACKUP_CAPABILITY: &str = "hosted.backup.v1";
 pub const PLACEMENT_CAPABILITY: &str = "hosted.placement.v1";
 pub const POWER_CAPABILITY: &str = "hosted.power.v1";
 pub const TYPES_CAPABILITY: &str = "hosted.types.v1";
+pub const TYPE_SLEEP_CAPABILITY: &str = "hosted.types.sleep.v1";
 pub const CAPACITY_CAPABILITY: &str = "hosted.capacity.v1";
 pub const HEALTH_CAPABILITY: &str = "hosted.health.v1";
 pub const OPERATIONS_CAPABILITY: &str = "hosted.operations.v2";
@@ -56,6 +57,14 @@ impl HelloAck {
             && self.create_credit > 0
             && (1..=USAGE_EVENT_CREDIT).contains(&self.usage_event_credit)
             && self.capabilities.len() <= hello.capabilities.len()
+            && (!self
+                .capabilities
+                .iter()
+                .any(|feature| feature == TYPE_SLEEP_CAPABILITY)
+                || self
+                    .capabilities
+                    .iter()
+                    .any(|feature| feature == TYPES_CAPABILITY))
             && self
                 .capabilities
                 .iter()
