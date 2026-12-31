@@ -48,6 +48,10 @@ AUTHORIZATION_CODES = {
     "UnauthorizedOperationException",
 }
 READ_ACTION = re.compile(r"(?:Describe|Get|List|Head)[A-Z]")
+ELB_SERVICE = "elasticloadbalancing.amazonaws.com"
+
+ELB_ROLE_SETTLE_SECONDS = 60
+ELB_ROLE_REQUEST_SECONDS = 8
 # Only the controller's scoped permission probe uses EC2 DryRun.
 EC2_DRY_RUN_ACTIONS = {"CreateVpc"}
 SPOT_MARKET_OPTIONS = {
@@ -55,6 +59,11 @@ SPOT_MARKET_OPTIONS = {
     "InstanceMarketOptions.SpotOptions.InstanceInterruptionBehavior": "terminate",
     "InstanceMarketOptions.SpotOptions.SpotInstanceType": "one-time",
 }
+
+
+class ElbApprovalExpired(GuardDenied):
+    def __init__(self):
+        super().__init__("approval", "Review and approve a new plan before preparing the load balancer.")
 
 
 def isolated_command(command, scope=None):
@@ -396,6 +405,89 @@ class GuardedTransport:
         if status != 200 or caller is None:
             raise GuardDenied("role", "AWS could not verify the scoped customer session.")
         return {key: caller.findtext("{*}" + key, "") for key in ("Account", "Arn")}
+
+    def ensure_elb_service_role(self, expires_at_ms):
+        """Use the approved apply role, and finish IAM propagation before Terraform."""
+        marker = self.guard.private / "elb-service-role-wait.json"
+        waiting = read(marker) if marker.exists() else None
+
+        def require_approval(seconds=0):
+            if expires_at_ms <= (time.time() + seconds) * 1000:
+                raise ElbApprovalExpired()
+
+        if waiting is not None and waiting["ready_after"] is not None:
+            ready_after = waiting["ready_after"]
+        else:
+            possibly_created = waiting is not None
+            parameters = {"Action": "CreateServiceLinkedRole", "Version": "2010-05-08", "AWSServiceName": ELB_SERVICE}
+            headers = {"content-type": "application/x-www-form-urlencoded"}
+            body = urlencode(parameters).encode()
+
+            for attempt in range(2):
+                require_approval(ELB_ROLE_SETTLE_SECONDS)
+                dispatched = False
+
+                def before_dispatch(_event):
+                    nonlocal dispatched
+                    require_approval(ELB_ROLE_SETTLE_SECONDS)
+                    if waiting is None and not possibly_created:
+                        write(marker, {"ready_after": None})
+                        try:
+                            require_approval(ELB_ROLE_SETTLE_SECONDS)
+                        except ElbApprovalExpired:
+                            marker.unlink()
+                            raise
+                    dispatched = True
+
+                deadline = time.monotonic() + ELB_ROLE_REQUEST_SECONDS
+                if request_deadline.get() is not None:
+                    deadline = min(deadline, request_deadline.get())
+                token = request_deadline.set(deadline)
+                try:
+                    self.authorize("iam", "CreateServiceLinkedRole", parameters, headers, body)
+                    credentials = self.role_credentials()
+                    status, reply_headers, reply = self.forward("iam", "CreateServiceLinkedRole", credentials, "POST", "/",
+                                                               headers, body, before_dispatch=before_dispatch)
+                except ElbApprovalExpired:
+                    raise
+                except GuardDenied as error:
+                    # Leave Terraform to run its own guarded requests if this optional probe was refused.
+                    print(json.dumps({"operation_id": self.guard.caller, "command": "prepare-elb-role", "code": error.code}), flush=True)
+                    possibly_created |= dispatched
+                    break
+                except (OSError, HTTPException):
+                    possibly_created |= dispatched
+                else:
+                    if status == 200:
+                        possibly_created = True
+                        break
+                    code = aws_error_code("iam", reply_headers, reply)
+                    uncertain = status >= 500 or code in {"ServiceFailure", "RequestTimeout", "RequestTimeoutException"}
+                    throttled = status == 429 or code.startswith("Throttl") or code in {"TooManyRequestsException", "RequestLimitExceeded"}
+                    possibly_created |= uncertain
+                    if not possibly_created:
+                        marker.unlink(missing_ok=True)
+                    if not uncertain and not throttled:
+                        # The audited result records the AWS code. A definitive refusal
+                        # (including an already-existing role) leaves the answer to ELB.
+                        break
+                finally:
+                    request_deadline.reset(token)
+                if attempt == 0:
+                    time.sleep(1)
+            if not possibly_created:
+                require_approval()
+                return
+            ready_after = time.time() + ELB_ROLE_SETTLE_SECONDS
+            write(marker, {"ready_after": ready_after})
+
+        # A lost reply or an interrupted wait uses the same persisted propagation deadline.
+        delay = max(0, min(ELB_ROLE_SETTLE_SECONDS, ready_after - time.time()))
+        require_approval(delay)
+        if delay:
+            time.sleep(delay)
+        require_approval()
+        marker.unlink()
 
     def role_credentials(self, tags=None):
         tag_set = tuple(sorted((tags or {}).items()))
