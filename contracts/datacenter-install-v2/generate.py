@@ -178,6 +178,14 @@ def schemas():
         "acme_account_url": nullable({"type": "string", "minLength": 12, "maxLength": 512, "pattern": "^https://[!-~]+$"}),
         "phase": {"enum": ["prepared", "accepted", "issued", "active"]}})
 
+    out["endpoint-published"] = closed({
+        "verb": {"const": "endpoint-published"}, "operation_id": UUID, "authorization": JWS})
+    out["endpoint-published-claims"] = closed({
+        "account_id": ID, "host_id": ID, "managed_pilot_id": ID, "operation_id": UUID, "endpoint_revision": INTEGER,
+        "endpoint_sha256": SHA, "hostname": MANAGED_NAME, "addresses": MANAGED_ADDRESSES,
+        "acme_account_url": {"type": "string", "minLength": 12, "maxLength": 512, "pattern": "^https://[!-~]+$"},
+        "iat": INTEGER, "exp": INTEGER})
+
     out["endpoint-confirm"] = closed({
         "verb": {"const": "endpoint-confirm"}, "operation_id": UUID, "authorization": JWS})
     out["endpoint-confirm-claims"] = closed({
@@ -248,7 +256,7 @@ def schemas():
         out[name] = read(f"{name}.schema.json")
     out["request"] = {"$schema": "https://json-schema.org/draft/2020-12/schema", "oneOf": [
         {"$ref": f"{name}.schema.json"} for name in
-        ("address-candidates", "prepare", "endpoint-proof", "endpoint-confirm", "apply", "status", "stop", "resume", "cancel", "remove")]}
+        ("address-candidates", "prepare", "endpoint-proof", "endpoint-published", "endpoint-confirm", "apply", "status", "stop", "resume", "cancel", "remove")]}
     return out
 
 
@@ -331,6 +339,14 @@ def fixtures():
                                      "step": "publishing_dns", "error_code": "dns_pending", "retry_at_ms": NOW + 60_000,
                                      "counts": {"installed_packages": len(plan["packages"]), "active_sandboxes": 0},
                                      "endpoint_revision": 1, "endpoint_sha256": digest})
+
+    published = {"account_id": plan["account_id"], "host_id": plan["host_id"], "managed_pilot_id": plan["managed_pilot_id"],
+                 "operation_id": operation, "endpoint_revision": 1, "endpoint_sha256": digest, "hostname": HOSTNAME,
+                 "addresses": ADDRESSES, "acme_account_url": ACCOUNT_URL, "iat": NOW // 1000, "exp": NOW // 1000 + 30}
+    out["endpoint-published-claims"] = compact(published)
+    publish = lambda claims, kind="pp-datacenter-dns+jwt", kid=verifier["kid"], key=CHECKER: compact({
+        "verb": "endpoint-published", "operation_id": operation, "authorization": jws(kind, kid, key, claims)})
+    out["endpoint-published"] = publish(published)
 
     issued_request = "9e6b1f0d-3c2a-4d75-8b1e-5a4f7c9d2e18"
     proof("issued", issued_request, host_id=plan["host_id"], plan_sha256=digest,
@@ -446,6 +462,15 @@ def fixtures():
                 ("hosted_signer_with_verifier_kid", confirm(confirmed, key=SIGNER)),
                 ("other_kid", confirm(confirmed, kid="fixture-other")),
                 ("other_signer", confirm(confirmed, key=signer_key("other"))))],
+        "negative_publications": [
+            {"name": name, "request": json.loads(request)} for name, request in (
+                ("other_account_url", publish({**published, "acme_account_url": ACCOUNT_URL + "0"})),
+                ("other_addresses", publish({**published, "addresses": NEXT_ADDRESSES})),
+                ("other_hostname", publish({**published, "hostname": NEXT_HOSTNAME})),
+                ("other_endpoint", publish({**published, "endpoint_sha256": sha("another plan")})),
+                ("too_long", publish({**published, "exp": published["iat"] + 31})),
+                ("outside_check_type", publish(published, kind="pp-datacenter-endpoint+jwt")),
+                ("hosted_signer", publish(published, kid="fixture-signer", key=SIGNER)))],
         "refused_addresses": [
             [], ["10.0.0.1"], ["100.64.0.1"], ["127.0.0.1"], ["169.254.1.1"], ["172.16.0.1"], ["192.0.0.9"], ["192.0.2.1"],
             ["192.88.99.1"], ["192.168.0.1"], ["198.18.0.1"], ["198.51.100.7"], ["203.0.113.7"], ["224.0.0.1"], ["240.0.0.1"],

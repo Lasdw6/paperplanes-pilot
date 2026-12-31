@@ -585,6 +585,8 @@ async fn drive() {
 
 /// Everything a finished step wrote reaches the disk before the journal says that it is finished.
 /// A power cut would otherwise leave a saved step with empty files, and nothing repeats that step.
+/// A failed or interrupted step needs no flush. It runs again from its start, and replaces or
+/// refuses what the earlier attempt left.
 async fn flush(finished: bool) -> io::Result<()> {
     if finished {
         tokio::task::spawn_blocking(rustix::fs::sync).await?;
@@ -615,7 +617,6 @@ async fn advance(check: bool) -> io::Result<bool> {
             }
             let pending = install::load_pending()?.ok_or_else(invalid)?;
             let result = executor::step(&operation, &pending).await;
-            flush(result.is_ok()).await?;
             if let Err(failure) = &result {
                 executor::log(failure, &json!(operation.step));
             }
@@ -624,6 +625,7 @@ async fn advance(check: bool) -> io::Result<bool> {
                 Ok((_, step)) => *step != Step::CheckingHttps || operation.step != *step,
                 Err(_) => false,
             };
+            flush(next).await?;
             update(|saved| {
                 saved.footprint_sha256 = executor::footprint(saved)
                     .ok()
@@ -945,11 +947,11 @@ fn dispatch(
         }
         "status" => false,
         "endpoint-proof" => {
-            let answer = prove_address(&mut operation, input, request_id);
-            // A refused request can still have used its nonce up.
+            let answer = prove_address(&mut operation, input, request_id, &journal)?;
             save_operation(&journal, &operation).map_err(|_| ErrorCode::Internal)?;
-            return answer;
+            return Ok(answer);
         }
+        "endpoint-published" => confirm_records(&mut operation, input)?,
         "endpoint-confirm" => confirm_address(&mut operation, input)?,
         "cancel" => {
             let cancelled = operation.cancel();
@@ -1052,9 +1054,13 @@ fn prove_address(
     operation: &mut Operation,
     input: &Value,
     request_id: &str,
+    journal: &Path,
 ) -> Result<Value, ErrorCode> {
     fresh_id(request_id)?;
     let stage = operation.proof_stage()?;
+    let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
+    managed.begin(input, unix_ms())?;
+    save_operation(journal, operation).map_err(|_| ErrorCode::Internal)?;
     let prep = super::Preparation::from_response(Wire::V2, &operation.prep)?;
     let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
     let keys = operation.keys.as_ref().ok_or(ErrorCode::NotFound)?;
@@ -1112,9 +1118,13 @@ fn prove_running_address(
     input: &Value,
     request_id: &str,
     session_nonce: &Value,
+    journal: &Path,
 ) -> Result<Value, ErrorCode> {
     fresh_id(request_id)?;
     super::text(session_nonce)?;
+    let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
+    managed.begin(input, unix_ms())?;
+    save_operation(journal, operation).map_err(|_| ErrorCode::Internal)?;
     let current = operation.endpoint().ok_or(ErrorCode::NotFound)?;
     let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
     let (stage, digest, revision, data, of_change) =
@@ -1180,10 +1190,10 @@ fn address_request(
     match kind {
         "proof" => {
             let id = super::text(&input["request_id"])?;
-            let answer = prove_running_address(operation, params, id, &input["session_nonce"]);
-            // A refused request can still have used its nonce up.
+            let session = &input["session_nonce"];
+            let answer = prove_running_address(operation, params, id, session, journal)?;
             save(operation)?;
-            answer
+            Ok(answer)
         }
         "confirm" => {
             if confirm_address(operation, params)? {
@@ -1221,6 +1231,49 @@ fn address_request(
     }
 }
 
+/// The Console saw the approved records on every name server of the address. This server alone
+/// only knows what its own resolver answers.
+fn confirm_records(operation: &mut Operation, input: &Value) -> Result<bool, ErrorCode> {
+    let plan = operation.plan.as_ref().ok_or(ErrorCode::Forbidden)?;
+    let claims = pilot::Hosted::endpoint_claims(
+        "pp-datacenter-dns+jwt",
+        &plan["endpoint_verifier"],
+        super::text(&input["authorization"])?,
+        unix_ms(),
+    )?;
+    super::schema_in(Wire::V2, "endpoint-published-claims", &claims)?;
+    if ["account_id", "host_id", "managed_pilot_id", "operation_id"]
+        .into_iter()
+        .any(|field| claims[field] != plan[field])
+        || ["hostname", "addresses"]
+            .into_iter()
+            .any(|field| claims[field] != plan["data"][field])
+        || claims["endpoint_revision"] != 1
+        || claims["endpoint_sha256"] != json!(operation.plan_sha256)
+    {
+        return Err(ErrorCode::ApprovalInvalid);
+    }
+    let managed = operation.managed.as_ref().ok_or(ErrorCode::NotFound)?;
+    if managed.published {
+        return Ok(false);
+    }
+    // Before that there is no account that the records could name.
+    if operation.proof_stage()? != Stage::Accepted {
+        return Err(ErrorCode::Forbidden);
+    }
+    if claims["acme_account_url"] != json!(managed.account_url) {
+        return Err(ErrorCode::ApprovalInvalid);
+    }
+    if operation.step == Step::PublishingDns {
+        operation.error_code = None;
+        operation.wait_until(None);
+    }
+    let managed = operation.managed.as_mut().ok_or(ErrorCode::NotFound)?;
+    managed.published = true;
+    operation.seq += 1;
+    Ok(true)
+}
+
 /// The Console checked the address from outside. The key that signs this was approved by the
 /// owner, because the next step touches the disk.
 fn confirm_address(operation: &mut Operation, input: &Value) -> Result<bool, ErrorCode> {
@@ -1248,6 +1301,7 @@ fn confirm_address(operation: &mut Operation, input: &Value) -> Result<bool, Err
         None => return Err(ErrorCode::NotFound),
     };
     let claims = pilot::Hosted::endpoint_claims(
+        "pp-datacenter-endpoint+jwt",
         &verifier,
         super::text(&input["authorization"])?,
         unix_ms(),

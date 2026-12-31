@@ -4,6 +4,7 @@ Usage: datacenter_worker.py PILOT_BINARY REPOSITORY CASE [ACME_TOOLS]
 """
 
 import base64
+import contextlib
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -40,6 +42,7 @@ mount --rbind /dev dev; mount -t proc proc proc; mount --bind "$3" repo
 echo root:x:0:0::/root:/bin/bash >etc/passwd; echo root:x:0: >etc/group
 mkdir -p usr/local/bin; cp "$2" usr/local/bin/pilot
 if [ -n "${5:-}" ]; then mkdir tools; mount --bind "$5" tools; fi
+if [ -e /usr/sbin/mkfs.xfs ]; then cp /usr/sbin/mkfs.xfs usr/sbin/; fi
 exec /usr/sbin/chroot . /usr/bin/python3 -B /repo/crates/pilot/tests/support/datacenter_worker.py --inside "$4"
 """
 SYSTEMCTL = """#!/bin/bash
@@ -121,7 +124,7 @@ class worker:
 
     def until(self, reached):
         """Wait for a saved state. The worker looks at its journal every three seconds."""
-        deadline = time.time() + 90
+        deadline = time.time() + 300
         while time.time() < deadline:
             saved = journal()
             if reached(saved):
@@ -378,6 +381,48 @@ def case_a_wrong_formatter_stops_before_any_package():
     assert not calls("apt-get") and not calls("dpkg") and not POLICY.exists(), CALLS.read_text()
 
 
+def case_a_power_cut_after_the_packages_repeats_their_setup():
+    assessment()
+    if not Path("/usr/sbin/mkfs.xfs").exists():
+        assert "PILOT_REQUIRE_NAMESPACE_TESTS" not in os.environ, "needs xfsprogs"
+        print("skipped: needs xfsprogs")
+        return
+    # Installing the package writes /var/made, like a setup script that never flushes its files.
+    stand_in("apt-get", """#!/bin/bash
+echo "apt-get $*" >>/var/calls
+if [[ " $* " == *" download "* ]]; then printf archive >tool_1_all.deb; exit; fi
+if [[ ! -e /var/installed || " $* " == *" --reinstall "* ]]; then echo made >/var/made; touch /var/installed; fi
+""")
+    stand_in("dpkg", "#!/bin/bash\n")
+    # The worker looks at the package once more after the install. The power fails right there.
+    stand_in("dpkg-query", """#!/bin/bash
+[[ -e /var/installed ]] || exit 1
+if [[ -e /var/hold ]]; then touch /var/holding; sleep 1000; fi
+printf 'installed 1'
+""")
+    made, archive = Path("/var/made"), STAGE / "packages/tool.deb"
+    digest = hashlib.sha256(b"archive").hexdigest()
+    packages = [{"name": "tool", "version": "1", "sha256": digest}]
+    operation(phase="staging", step="install_packages", plan=journal_plan(packages=packages), format_handoff_recorded=False)
+    write("/var/hold", "")
+    with worker():
+        deadline = time.time() + 300
+        while not Path("/var/holding").exists():
+            assert time.time() < deadline, (journal(), CALLS.read_text())
+            time.sleep(0.05)
+        assert made.read_text() == "made\n"
+    saved = journal()
+    assert (saved["step"], saved["error_code"]) == ("install_packages", None), saved
+    # Both files were never flushed, so they come back empty.
+    for torn in (made, archive):
+        torn.write_text("")
+    Path("/var/hold").unlink()
+    with worker() as run:
+        saved = run.until(lambda saved: saved["step"] != "install_packages" or failed(saved))
+    assert saved["step"] == "check_disk", (saved, CALLS.read_text())
+    assert made.read_text() == "made\n" and archive.read_text() == "archive", CALLS.read_text()
+
+
 def case_requests_after_a_removal():
     assessment()
     request = json.loads((FIXTURES / "prepare.json").read_text())
@@ -548,6 +593,28 @@ def case_an_address_is_proven_on_port_443_only():
     assert journal()["managed"]["keys"] is None and not calls(), CALLS.read_text()
 
 
+def case_a_nonce_stays_used_when_the_power_fails_during_its_proof():
+    prep, _ = prepared_address()
+    for _ in range(25):
+        request, before = proof_request(prep), journal()["managed"]["signed"]
+        with worker() as run:
+            def ask():
+                with contextlib.suppress(OSError, ValueError):
+                    run.ask(v2(request))
+            asking = threading.Thread(target=ask)
+            asking.start()
+            deadline = time.time() + 60
+            while request["nonce"] not in [nonce for nonce, _ in journal()["managed"]["nonces"]]:
+                assert time.time() < deadline, "the nonce was never saved"
+        asking.join()
+        early = journal()["managed"]["signed"] == before
+        with worker() as run:
+            assert run.ask(v2(request)) == {"Err": "approval_replayed"}
+        if early:
+            return
+    raise AssertionError("the nonce was never saved before the proof was made")
+
+
 def case_a_used_port_is_left_alone():
     prep, _ = prepared_address()
     with socket.socket() as other, worker() as run:
@@ -673,8 +740,8 @@ def caa_records(url):
     return (f'0 issue "letsencrypt.org; accounturi={url}; validationmethods=tls-alpn-01"', '0 issuewild ";"')
 
 
-def confirmation(plan, proof, signer="endpoint verifier", **changes):
-    """The Console's signed word that the address works from outside."""
+def console_word(plan, verb, kind, signer, claims):
+    """What the Console signs about an address."""
     scalar = hashlib.sha256(f"paperplanes fixture {signer}".encode()).digest()
     # A P-256 private key without its public half, which openssl works out itself.
     key = bytes.fromhex("3041020100301306072a8648ce3d020106082a8648ce3d030107042730250201010420") + scalar
@@ -682,16 +749,27 @@ def confirmation(plan, proof, signer="endpoint verifier", **changes):
     seconds = int(time.time())
     claims = {"account_id": plan["account_id"], "host_id": plan["host_id"], "managed_pilot_id": plan["managed_pilot_id"],
               "operation_id": plan["operation_id"], "endpoint_revision": 1, "endpoint_sha256": "d" * 64,
-              "https_proof_sha256": hashlib.sha256(proof["body"].encode()).hexdigest(),
-              "proof_request_id": proof["request_id"], "iat": seconds, "exp": seconds + 30} | changes
-    head = {"alg": "ES256", "kid": "fixture-endpoint-verifier", "typ": "pp-datacenter-endpoint+jwt"}
+              "iat": seconds, "exp": seconds + 30} | claims
+    head = {"alg": "ES256", "kid": "fixture-endpoint-verifier", "typ": kind}
     text = ".".join(b64(json.dumps(part).encode()) for part in (head, claims))
     der = openssl("dgst", "-sha256", "-sign", "/tmp/signer.pem", data=text.encode())
     size = der[3]
     numbers = der[4:4 + size], der[6 + size:]
     signature = b"".join(number[-32:].rjust(32, b"\0") for number in numbers)
-    return {"verb": "endpoint-confirm", "operation_id": plan["operation_id"],
-            "authorization": f"{text}.{b64(signature)}"}
+    return {"verb": verb, "operation_id": plan["operation_id"], "authorization": f"{text}.{b64(signature)}"}
+
+
+def confirmation(plan, proof, signer="endpoint verifier", **changes):
+    """The address works from outside."""
+    return console_word(plan, "endpoint-confirm", "pp-datacenter-endpoint+jwt", signer, {
+        "https_proof_sha256": hashlib.sha256(proof["body"].encode()).hexdigest(),
+        "proof_request_id": proof["request_id"]} | changes)
+
+
+def publication(plan, url, signer="endpoint verifier", kind="pp-datacenter-dns+jwt", **changes):
+    """Every name server returns exactly the approved records."""
+    return console_word(plan, "endpoint-published", kind, signer, {
+        "hostname": plan["data"]["hostname"], "addresses": plan["data"]["addresses"], "acme_account_url": url} | changes)
 
 
 def case_acme_a_certificate_and_a_confirmed_check_come_before_the_disk():
@@ -714,7 +792,31 @@ def case_acme_a_certificate_and_a_confirmed_check_come_before_the_disk():
     again("checking_address")
     with worker() as run:
         assert run.until(failed)["managed"]["account_url"] == url
+    # Its own resolver already shows the right records. Without the Console's word no order starts.
+    visible("CAA", name, *caa_records(url))
+    write("/var/dns-A", "9.9.9.9\n")
+    write("/var/dns-AAAA", "2620:fe::fe\n")
+    for step in ("publishing_dns", "issuing_certificate"):
+        again(step)
+        with worker() as run:
+            saved = run.until(failed)
+            assert (saved["step"], saved["error_code"], saved["phase"]) == (step, "dns_pending", "staging"), saved
+            assert run.ask(status)["Ok"]["retry_at_ms"] > now() and listening().count(443) == 0
     again("publishing_dns")
+    for kind in ("A", "AAAA", "CAA"):
+        Path(f"/var/dns-{kind}").unlink()
+    with worker() as run:
+        for changes in ({"acme_account_url": url + "0"}, {"addresses": ["9.9.9.9"]}, {"host_id": "x"},
+                        {"hostname": "p-" + "f" * 32 + ".run.paperplanes.sh"}, {"endpoint_sha256": "e" * 64},
+                        {"endpoint_revision": 2}, {"signer": "hosted signer"}, {"kind": "pp-datacenter-endpoint+jwt"}):
+            assert run.ask(v2(publication(plan, url, **changes))) == {"Err": "approval_invalid"}, changes
+        assert run.ask(v2(publication(plan, url, iat=1, exp=31))) == {"Err": "approval_expired"}
+        assert not journal()["managed"]["published"]
+        assert "Ok" in run.ask(v2(publication(plan, url))) and journal()["managed"]["published"]
+        seq = journal()["seq"]
+        run.ask(v2(publication(plan, url)))
+        assert journal()["seq"] == seq or failed(journal()), journal()
+    # The word survives a power cut. The server still wants to see the records itself.
     with worker() as run:
         assert run.until(failed)["error_code"] == "dns_pending"
         assert run.ask(status)["Ok"]["retry_at_ms"] > now() and journal()["phase"] == "staging"
@@ -765,6 +867,8 @@ def case_acme_a_refused_order_waits_and_tries_again():
     prep, plan = accepted_address("checking_address")
     with worker() as run:
         url = run.until(failed)["managed"]["account_url"]
+        # Setup is still downloading here. The Console does not have to wait for that.
+        assert "Ok" in run.ask(v2(publication(plan, url)))
     # The records are right here, but the CA reaches another address.
     visible("CAA", prep["hostname"], *caa_records(url))
     visible("A", prep["hostname"], "192.0.2.1")

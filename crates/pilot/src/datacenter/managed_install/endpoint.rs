@@ -61,6 +61,8 @@ pub(super) struct Managed {
     /// The roots that certificates of the approved CA lead to.
     pub(super) ca_root_pem: String,
     pub(super) account_url: Option<String>,
+    /// The Console saw the approved records on every name server of the address.
+    pub(super) published: bool,
     pub(super) caddy_sha256: Option<String>,
     /// A step that waits for something outside this server runs again at this time.
     pub(super) retry_at_ms: Option<u64>,
@@ -126,7 +128,13 @@ impl Managed {
         }
     }
 
-    /// Use a nonce up. It is saved before the signed answer leaves this server.
+    /// Use the nonce of a proof request up. The caller saves that before it does anything else,
+    /// so a power cut cannot make the same nonce work again.
+    pub(super) fn begin(&mut self, input: &Value, now: u64) -> Result<(), ErrorCode> {
+        let expires = super::number(&input["expires_at_ms"])?;
+        self.spend(text(&input["nonce"])?, expires, now)
+    }
+
     fn spend(&mut self, nonce: &str, expires: u64, now: u64) -> Result<(), ErrorCode> {
         if expires <= now || expires > now.saturating_add(PROOF_MS) {
             return Err(ErrorCode::ApprovalExpired);
@@ -620,7 +628,6 @@ pub(super) async fn prove(
         return Err(ErrorCode::NotFound);
     }
     let certificate = managed.certificate.as_ref().map(|found| found.not_after_ms);
-    managed.spend(nonce, expires, unix_ms())?;
     let hostname = text(&subject.data["hostname"])?;
     let addresses = addresses(&subject.data["addresses"])?;
     let conflict = |error: io::Error| {

@@ -501,6 +501,15 @@ class Install:
     def status(self):
         return self.server.ok(self.v2("status"))
 
+    def seen_in_dns(self, account):
+        """The Console's DNS worker saw the records on every name server."""
+        seconds = int(time.time())
+        claims = {"account_id": ACCOUNT, "host_id": HOST, "managed_pilot_id": MANAGED, "operation_id": self.operation, "endpoint_revision": 1,
+                  "endpoint_sha256": self.plan_sha, "hostname": self.lab.name, "addresses": [Server.ADDRESS],
+                  "acme_account_url": account, "iat": seconds, "exp": seconds + 30}
+        self.server.ok(self.v2("endpoint-published",
+                               authorization=jws("pp-datacenter-dns+jwt", claims, "fixture-endpoint-verifier", wire.CHECKER)))
+
     def confirm(self):
         proof, body = self.prove("issued")
         self.outside(trusted=True)
@@ -542,6 +551,7 @@ class Install:
             if account and not published:
                 self.prove("accepted")
                 self.lab.publish(Server.ADDRESS, account=account)
+                self.seen_in_dns(account)
                 published = True
             if saved["step"] == "checking_https" and saved["managed"]["certificate"] and not saved["managed"]["proofs"]["confirmed"] and not saved["error_code"]:
                 assert not saved["format_handoff_recorded"], saved

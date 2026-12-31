@@ -259,6 +259,18 @@ fn caa(account_url: &str) -> [String; 2] {
     ]
 }
 
+/// No order starts on the word of this server's own resolver alone.
+pub(super) fn seen_everywhere(operation: &Operation) -> Result<(), Failure> {
+    if managed(operation)?.published {
+        return Ok(());
+    }
+    Err(waits(
+        "dns_pending",
+        "the Console has not seen the records on every name server",
+        DNS_RETRY_MS,
+    ))
+}
+
 /// Wait until this server's own resolver sees exactly the approved records.
 pub(super) async fn published(operation: &Operation, data: &Value) -> Result<(), Failure> {
     let hostname = field(data, "hostname")?;
@@ -528,6 +540,7 @@ async fn systemctl(args: &[&str]) -> Result<(), Failure> {
 
 /// Order the certificate. Nothing runs on this server yet, so the proxy may be restarted.
 pub(super) async fn issue(operation: &Operation) -> Result<(), Failure> {
+    seen_everywhere(operation)?;
     let data = &executor::plan(operation)?["data"];
     // The address check and the proxy need the same port. No new check starts in this step.
     endpoint::close().await;
