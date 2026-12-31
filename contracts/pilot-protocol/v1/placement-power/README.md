@@ -114,7 +114,7 @@ server before it moves or restores a sandbox away from it.
 
 Pilot offers `hosted.placement.confirmation.v1` together with
 `hosted.placement.v1`. When Console accepts both, each inventory report can
-carry one more field next to `placement_boot_id`:
+carry one more field next to `placement_boot_id`, with or without `power`:
 
 ```json
 "placement_confirmation": {

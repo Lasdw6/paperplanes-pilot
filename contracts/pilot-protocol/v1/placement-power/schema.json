@@ -391,6 +391,9 @@
           "type": "string",
           "format": "uuid"
         },
+        "placement_confirmation": {
+          "$ref": "#/$defs/PlacementConfirmation"
+        },
         "power": {
           "$ref": "#/$defs/PowerCapacity"
         },

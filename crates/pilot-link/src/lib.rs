@@ -1882,6 +1882,231 @@ mod tests {
         assert!(session(&both[1..]).is_err());
     }
 
+    #[tokio::test]
+    async fn every_report_the_session_builds_fits_the_written_contract() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        const PILOT: &str = "https://schemas.paperplanes.sh/pilot/v1.json";
+        const EXTENSIONS: &str =
+            "https://schemas.paperplanes.sh/pilot/v1/hosted-placement-power.schema.json";
+        let mut pilot_schema: Value = serde_json::from_str(include_str!(
+            "../../../contracts/pilot-protocol/v1/schema.json"
+        ))
+        .unwrap();
+        pilot_schema.as_object_mut().unwrap().remove("oneOf");
+        pilot_schema["$defs"]
+            .as_object_mut()
+            .unwrap()
+            .remove("LegacyRequest");
+        let read = |text| serde_json::from_str::<Value>(text).unwrap();
+        let registry = jsonschema::Registry::new()
+            .draft(jsonschema::Draft::Draft202012)
+            .add(PILOT, pilot_schema)
+            .unwrap()
+            .add(
+                EXTENSIONS,
+                read(include_str!(
+                    "../../../contracts/pilot-protocol/v1/placement-power/schema.json"
+                )),
+            )
+            .unwrap()
+            .add(
+                "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json",
+                read(include_str!(
+                    "../../../contracts/pilot-protocol/v1/placement-power/runtime-placement.schema.json"
+                )),
+            )
+            .unwrap()
+            .add(
+                "https://schemas.paperplanes.sh/runtime/hosted-v1.json",
+                read(include_str!(
+                    "../../../contracts/vendor/runtime-hosted-v1.schema.json"
+                )),
+            )
+            .unwrap()
+            .prepare()
+            .unwrap();
+
+        // The shared example of a report with sleep counts and a confirmation.
+        let example = read(include_str!(
+            "../../../contracts/pilot-protocol/v1/placement-power/fixtures/power.json"
+        ))["valid"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["value"].get("placement_confirmation").is_some())
+            .unwrap()["value"]
+            .clone();
+        let boot: Uuid = serde_json::from_value(example["placement_boot_id"].clone()).unwrap();
+
+        struct Reporter(Value);
+
+        #[async_trait]
+        impl Handler for Reporter {
+            async fn handle(
+                &self,
+                _: Received,
+                _: &Cancellation,
+            ) -> Result<Response, HandlerError> {
+                panic!("unexpected request")
+            }
+
+            fn busy(&self, _: Received) -> Response {
+                panic!("unexpected request")
+            }
+
+            fn ingress(&self, _: IngressCounts, _: bool) -> Result<(), HandlerError> {
+                Ok(())
+            }
+
+            fn hosted_signer_set(&self) -> Option<String> {
+                Some("signed.signer.set".into())
+            }
+
+            fn hosted_placement_confirmation(&self) -> Option<Value> {
+                Some(self.0["placement_confirmation"].clone())
+            }
+
+            async fn hosted_report(
+                &self,
+                epoch: u64,
+                sequence: u64,
+                _: Option<HealthReport>,
+                _: bool,
+                power: bool,
+            ) -> Result<Value, HandlerError> {
+                let mut report = self.0.clone();
+                let fields = report.as_object_mut().unwrap();
+                fields.remove("placement_boot_id");
+                fields.remove("placement_confirmation");
+                if !power {
+                    fields.remove("power");
+                }
+                report["session_epoch"] = json!(epoch);
+                report["sequence"] = json!(sequence);
+                Ok(report)
+            }
+        }
+
+        let handler = Reporter(example.clone());
+        for (placement, power, schema) in [
+            (false, false, format!("{PILOT}#/$defs/InventorySnapshot")),
+            (
+                true,
+                false,
+                format!("{EXTENSIONS}#/$defs/PlacementInventory"),
+            ),
+            (false, true, format!("{EXTENSIONS}#/$defs/PowerInventory")),
+            (
+                true,
+                true,
+                format!("{EXTENSIONS}#/$defs/PlacementPowerInventory"),
+            ),
+        ] {
+            let mut accepted = vec![
+                hosted::AUTHORITY_CAPABILITY,
+                "hosted.inventory.v1",
+                CAPACITY_CAPABILITY,
+                SIGNER_REPORT_CAPABILITY,
+            ];
+            if placement {
+                accepted.extend([PLACEMENT_CAPABILITY, PLACEMENT_CONFIRMATION_CAPABILITY]);
+            }
+            if power {
+                accepted.push(POWER_CAPABILITY);
+            }
+            let hello = HostedHello {
+                host_id: "host-1",
+                placement_boot_id: Some(boot),
+                capabilities: accepted.clone(),
+                ..Default::default()
+            };
+            let ack = serde_json::from_value(json!({
+                "type":"hello_ack","version":"v1","session_epoch":example["session_epoch"],
+                "capabilities":accepted,"create_credit":1,"usage_event_credit":32,
+            }))
+            .unwrap();
+            let hosted = HostedSession::negotiated(&hello, ack, "nonce".into()).unwrap();
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (pilot, (console, _)) = tokio::try_join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept()
+            )
+            .unwrap();
+            let mut pilot =
+                WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(pilot), Role::Client, None)
+                    .await;
+            let mut console = WebSocketStream::from_raw_socket(console, Role::Server, None).await;
+            let (_shutdown, mut shutdown) = watch::channel(false);
+            let (_disconnect, disconnected) = watch::channel(());
+            let cancellation = Cancellation {
+                disconnected,
+                shutdown: shutdown.clone(),
+            };
+            let mut pending = PendingRequests::default();
+            let mut ingress = Ingress::default();
+            let mut heartbeat = FleetHeartbeat::default();
+            let (status, _) = watch::channel(LinkStatus::default());
+            let (_renew, mut requests) = mpsc::channel(1);
+            let mut forced = None;
+            let (_, mut report) = timeout(Duration::from_secs(30), async {
+                tokio::join!(
+                    session(
+                        &mut pilot,
+                        &handler,
+                        &mut pending,
+                        &mut shutdown,
+                        &cancellation,
+                        &mut ingress,
+                        &mut heartbeat,
+                        &status,
+                        Some(hosted),
+                        false,
+                        None,
+                        SessionRenewal {
+                            session: None,
+                            requests: &mut requests,
+                            forced: &mut forced
+                        },
+                    ),
+                    async {
+                        loop {
+                            let text = console.next().await.unwrap().unwrap().into_text().unwrap();
+                            let frame: Value = serde_json::from_str(&text).unwrap();
+                            if frame["type"] == "host.inventory.report" {
+                                console.close(None).await.unwrap();
+                                break frame;
+                            }
+                        }
+                    },
+                )
+            })
+            .await
+            .unwrap();
+
+            let validator = jsonschema::draft202012::options()
+                .offline()
+                .with_registry(&registry)
+                .should_validate_formats(true)
+                .build(&json!({"$ref": schema}))
+                .unwrap();
+            let errors: Vec<_> = validator
+                .iter_errors(&report)
+                .map(|error| error.to_string())
+                .collect();
+            assert!(errors.is_empty(), "{schema}: {errors:?}");
+            assert_eq!(report.get("placement_confirmation").is_some(), placement);
+            assert_eq!(report.get("power").is_some(), power);
+            let fields = report.as_object_mut().unwrap();
+            assert!(fields.remove("active_signer_set").is_some());
+            if placement && power {
+                assert_eq!(report, example);
+            }
+        }
+    }
+
     #[test]
     fn type_sleep_is_negotiated_only_when_both_peers_support_it() {
         let core = [
