@@ -1,0 +1,617 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$defs": {
+    "Identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "Target": {
+      "type": "object",
+      "properties": {
+        "account_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "host_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "sandbox_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "account_id",
+        "host_id",
+        "sandbox_id",
+        "generation"
+      ],
+      "additionalProperties": false
+    },
+    "Request": {
+      "type": "object",
+      "properties": {
+        "signed_order": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$"
+        },
+        "budget": {
+          "type": "object",
+          "properties": {
+            "remaining_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 4294967295
+            },
+            "deadline_ms": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "remaining_ms",
+            "deadline_ms"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "signed_order",
+        "budget"
+      ],
+      "additionalProperties": false
+    },
+    "PlaceClaims": {
+      "type": "object",
+      "properties": {
+        "iss": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aud": {
+          "const": "paperplanes-runtime-placement"
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "order": {
+          "$ref": "#/$defs/Place"
+        }
+      },
+      "required": [
+        "iss",
+        "aud",
+        "iat",
+        "exp",
+        "target",
+        "boot_id",
+        "order"
+      ],
+      "additionalProperties": false
+    },
+    "ConfirmClaims": {
+      "type": "object",
+      "properties": {
+        "iss": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aud": {
+          "const": "paperplanes-runtime-placement"
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "order": {
+          "$ref": "#/$defs/Confirm"
+        }
+      },
+      "required": [
+        "iss",
+        "aud",
+        "iat",
+        "exp",
+        "target",
+        "boot_id",
+        "order"
+      ],
+      "additionalProperties": false
+    },
+    "SupersedeClaims": {
+      "type": "object",
+      "properties": {
+        "iss": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aud": {
+          "const": "paperplanes-runtime-placement"
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "order": {
+          "$ref": "#/$defs/Supersede"
+        }
+      },
+      "required": [
+        "iss",
+        "aud",
+        "iat",
+        "exp",
+        "target",
+        "boot_id",
+        "order"
+      ],
+      "additionalProperties": false
+    },
+    "Place": {
+      "type": "object",
+      "properties": {
+        "operation_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "profile_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "profile_revision": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "predecessor": {
+          "$ref": "#/$defs/Target"
+        },
+        "source": {
+          "$ref": "#/$defs/Source"
+        },
+        "fence": {
+          "$ref": "#/$defs/Fence"
+        },
+        "revision_floor": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "lease_expires_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "lease_maximum_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        "binding": {
+          "anyOf": [
+            {
+              "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/BindingRequest"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "fallback": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SnapshotFallback"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "operation_id",
+        "profile_id",
+        "profile_revision",
+        "predecessor",
+        "source",
+        "fence",
+        "revision_floor",
+        "lease_expires_at",
+        "lease_maximum_at",
+        "metadata"
+      ],
+      "additionalProperties": false
+    },
+    "Source": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "retained_disk"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "snapshot"
+            },
+            "snapshot_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "generation": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "kind",
+            "snapshot_id",
+            "generation"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Fence": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "local_retained_disk"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "instance_stopped"
+            },
+            "evidence_id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "required": [
+            "kind",
+            "evidence_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "instance_terminated"
+            },
+            "evidence_id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "required": [
+            "kind",
+            "evidence_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "runtime_released"
+            },
+            "evidence_id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "required": [
+            "kind",
+            "evidence_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "owner_destroyed"
+            },
+            "evidence_id": {
+              "$ref": "#/$defs/Identifier"
+            }
+          },
+          "required": [
+            "kind",
+            "evidence_id"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Confirm": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "Supersede": {
+      "type": "object",
+      "properties": {
+        "successor": {
+          "$ref": "#/$defs/Target"
+        }
+      },
+      "required": [
+        "successor"
+      ],
+      "additionalProperties": false
+    },
+    "Acknowledged": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        }
+      },
+      "required": [
+        "target",
+        "boot_id"
+      ],
+      "additionalProperties": false
+    },
+    "SnapshotFallback": {
+      "type": "object",
+      "properties": {
+        "latest_confirmed_snapshot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "superseded": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "items": {
+            "$ref": "#/$defs/SupersededSource"
+          }
+        },
+        "snapshot_release": {
+          "$ref": "#/$defs/SnapshotRelease"
+        }
+      },
+      "required": [
+        "latest_confirmed_snapshot_id",
+        "snapshot_release",
+        "superseded"
+      ],
+      "additionalProperties": false
+    },
+    "SupersededSource": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "started_from": {
+          "$ref": "#/$defs/PlacementOrigin"
+        },
+        "fence": {
+          "$ref": "#/$defs/ReleaseFence"
+        }
+      },
+      "required": [
+        "target",
+        "started_from",
+        "fence"
+      ],
+      "additionalProperties": false
+    },
+    "SnapshotRelease": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "fence": {
+          "$ref": "#/$defs/ReleaseFence"
+        }
+      },
+      "required": [
+        "target",
+        "fence"
+      ],
+      "additionalProperties": false
+    },
+    "PlacementOrigin": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "snapshot"
+            },
+            "snapshot_id": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "required": [
+            "kind",
+            "snapshot_id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "retained_disk"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "ReleaseFence": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/Fence"
+        },
+        {
+          "properties": {
+            "kind": {
+              "enum": [
+                "instance_stopped",
+                "instance_terminated",
+                "runtime_released",
+                "owner_destroyed"
+              ]
+            }
+          }
+        }
+      ]
+    },
+    "Superseded": {
+      "type": "object",
+      "properties": {
+        "target": {
+          "$ref": "#/$defs/Target"
+        },
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "final_snapshot": {
+          "$ref": "#/$defs/FinalSnapshot"
+        }
+      },
+      "required": [
+        "target",
+        "boot_id",
+        "final_snapshot"
+      ],
+      "additionalProperties": false
+    },
+    "FinalSnapshot": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "known"
+            },
+            "snapshot_id": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "generation": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "state",
+            "snapshot_id",
+            "generation"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "none"
+            }
+          },
+          "required": [
+            "state"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "state": {
+              "const": "unknown"
+            },
+            "reason": {
+              "type": "string",
+              "pattern": "^(upload_pending|deadline|storage_unavailable|backups_disabled|unreadable_snapshot:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
+            }
+          },
+          "required": [
+            "state",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    }
+  },
+  "$id": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json"
+}
