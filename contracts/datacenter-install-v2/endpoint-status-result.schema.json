@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "operation_id": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "manifest_sha256": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "phase": {
+      "enum": [
+        "prepared",
+        "accepted",
+        "applying",
+        "active",
+        "restoring",
+        "restored",
+        "operator_recovery",
+        "cancelled"
+      ]
+    },
+    "error_code": {
+      "enum": [
+        "address_unreachable",
+        "address_wrong_host",
+        "dns_pending",
+        "dns_conflict",
+        "acme_rate_limited",
+        "tls_invalid",
+        "https_unreachable",
+        "workloads_active",
+        "local_recovery_required"
+      ]
+    },
+    "retry_at_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    }
+  },
+  "required": [
+    "operation_id",
+    "seq",
+    "revision",
+    "manifest_sha256",
+    "phase"
+  ],
+  "additionalProperties": false
+}
