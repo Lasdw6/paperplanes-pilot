@@ -2337,32 +2337,37 @@ class ProvisionerTests(unittest.TestCase):
 
     def test_unused_network_read_cannot_satisfy_required_inventory(self):
         fixture = CleanupAws()
-        fixture.unreadable.add("describe-instances")
         interfaces_read = Event()
 
         def aws(*args, **kwargs):
-            action = args[3]
-            if action == "describe-network-interfaces":
+            if args[3] == "describe-network-interfaces":
+                if args[-1].startswith("Name=vpc-id,"):
+                    self.assertTrue(interfaces_read.wait(3))
+                    raise fixture.missing("AccessDenied", "DescribeNetworkInterfaces")
                 if args[-1].startswith("Name=tag:"):
                     raise fixture.missing("AccessDenied", "DescribeNetworkInterfaces")
-                interfaces_read.set()
             return fixture(*args, **kwargs)
 
         with patch("delete_provisioner.aws", side_effect=aws), inventory_reads("fixture", fixture.region) as (call, defer):
-            # Wait for the prefetched interfaces response before returning the
-            # failed instances response to the network check.
-            def read(service, action, *args):
-                if action == "describe-instances" and args[-1].startswith("Name=vpc-id,"):
-                    self.assertTrue(interfaces_read.wait(3))
-                return call(service, action, *args)
+            def schedule(operation, *args):
+                if args[1:4] != ("describe-network-interfaces", "NetworkInterfaces", "subnet-id"):
+                    return defer(operation, *args)
 
+                def finish_subnet_scan():
+                    result = operation(*args)
+                    interfaces_read.set()
+                    return result
+
+                return defer(finish_subnet_scan)
+
+            # Fail the VPC interface scan once its successful sibling has
+            # finished. The subnet response is never consumed by the check.
             with self.assertRaises(ValueError) as error:
-                assert_inventory_empty(read, fixture.name, fixture.hostname, fixture.cidr,
+                assert_inventory_empty(call, fixture.name, fixture.hostname, fixture.cidr,
                                        {key: list(row) for key, row in fixture.resources.items()},
-                                       set(), None, stack_arn=fixture.arn, before_stack_removal=True, defer=defer)
+                                       set(), None, stack_arn=fixture.arn, before_stack_removal=True, defer=schedule)
         self.assertTrue(interfaces_read.is_set())
-        self.assertIn("Required live AWS reads did not complete: ec2:describe-instances, ec2:describe-network-interfaces",
-                      str(error.exception))
+        self.assertIn("Required live AWS reads did not complete: ec2:describe-network-interfaces", str(error.exception))
 
     @unittest.skipUnless(os.name == "posix", "requires POSIX subprocess signals")
     def test_inventory_aws_cli_controls_throttle_retries(self):
