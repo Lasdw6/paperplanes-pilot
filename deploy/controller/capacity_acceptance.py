@@ -121,8 +121,8 @@ def disk_limits(capacity):
 
 def userdata(args, capacity):
     limits = disk_limits(capacity) if args.sandbox_disk_limits else {}
-    script = ("#!/bin/bash\nset -euo pipefail\numask 077\n"
-            f"shutdown -P +{INSTANCE_LIMIT_MINUTES}\n" +
+    # The timer comes first, so the server also ends itself when a later step fails.
+    script = (f"#!/bin/bash\nshutdown -P +{INSTANCE_LIMIT_MINUTES}\nset -euo pipefail\numask 077\n"
             f"export RUNTIME_TAG={shlex.quote(args.runtime_tag)} RUNTIME_COMMIT={args.runtime_commit} "
             f"TERRAFORM_MODULE_COMMIT={args.terraform_module_commit} "
             f"RUNTIME_CHECKSUMS={args.runtime_checksums_sha256} SLOTS={capacity['max_sandboxes']} "
@@ -244,6 +244,15 @@ def empty_inventory(aws, run):
         if found:
             raise RuntimeError(f"{run} still has {len(found)} {key}")
     return {key: 0 for _, key, _ in operations}
+
+
+def spot_in_use(aws):
+    """List Spot servers and requests of any test in this region."""
+    reservations = aws("ec2", "describe-instances", "--filters", "Name=instance-lifecycle,Values=spot",
+                       "Name=instance-state-name,Values=pending,running,shutting-down,stopping,stopped")["Reservations"]
+    requests = aws("ec2", "describe-spot-instance-requests", "--filters", "Name=state,Values=open,active")["SpotInstanceRequests"]
+    return sorted({f"{row['InstanceId']} {row['InstanceType']}" for group in reservations for row in group["Instances"]}
+                  | {request["SpotInstanceRequestId"] for request in requests})
 
 
 def attest_sweep_cleanup(aws):
@@ -526,6 +535,8 @@ def main():
     with locked(Path.home() / ".t3/ppr-capacity-run.lock"):
         if args.sweep:
             args.evidence.mkdir()
+        if args.sweep and (used := spot_in_use(aws)):
+            parser.error("another test is using Spot capacity in this region: " + ", ".join(used))
         parallel = args.parallel
         if parallel > 1:
             vpcs = len(aws("ec2", "describe-vpcs")["Vpcs"])

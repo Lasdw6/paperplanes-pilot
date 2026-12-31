@@ -1223,7 +1223,9 @@ class ProvisionerTests(unittest.TestCase):
             args.sandbox_disk_limits = enabled
             packed = userdata(args, CATALOG["c8i.2xlarge"])
             self.assertLess(len(packed), 16 * 1024)
-            self.assertIn(expected, gzip.decompress(packed).decode())
+            script = gzip.decompress(packed).decode()
+            self.assertTrue(script.startswith("#!/bin/bash\nshutdown -P +18\n"))
+            self.assertIn(expected, script)
 
     def test_capacity_aws_calls_leave_the_shared_lock_free_between_calls(self):
         from contextlib import contextmanager
@@ -1283,6 +1285,15 @@ class ProvisionerTests(unittest.TestCase):
                 passed = run_candidate(args, Mock(return_value=offers), report, {}, Decimal(1), Mock(), Mock(), stop)
                 self.assertEqual((passed, stop.is_set()), (not slower, bool(slower)))
                 self.assertEqual(json.loads(report.read_text())["slower"], slower)
+
+    def test_capacity_sweep_sees_spot_servers_of_other_tests(self):
+        from capacity_acceptance import spot_in_use
+
+        servers = [{"Instances": [{"InstanceId": "i-1", "InstanceType": "m8i.large"}]}]
+        for reservations, requests, expected in (([], [], []), (servers, [], ["i-1 m8i.large"]),
+                                                 ([], [{"SpotInstanceRequestId": "sir-1"}], ["sir-1"])):
+            aws = Mock(side_effect=[{"Reservations": reservations}, {"SpotInstanceRequests": requests}])
+            self.assertEqual(spot_in_use(aws), expected)
 
     def test_capacity_comparison_must_arrive_complete(self):
         from capacity_acceptance import workload_result
