@@ -347,7 +347,7 @@ impl Hosted {
                 remaining,
             )
             .await;
-        let result = match reply {
+        let mut result = match reply {
             Ok(result) => result,
             Err(error) => {
                 if matches!(
@@ -368,6 +368,9 @@ impl Hosted {
                 return Err(mutation_failure(error));
             }
         };
+        if operation == Operation::Place {
+            super::create_failure::generalize(&mut result);
+        }
         let mut response = wire.clone();
         response["type"] = json!("hosted.response");
         response.as_object_mut().unwrap().remove("params");

@@ -311,4 +311,7 @@ a host, apply `sudo pilot configure-backup --disable` and restart the node.
 A replacement host needs compatible runtime assets and the original
 account's backup storage settings. Pilot negotiates `hosted.backup.v1` to
 provide snapshot inventory and restore over its outbound link and include
-the runtime's recovery object in host telemetry.
+the runtime's recovery object in host telemetry. Pilot leaves out
+recovery fields and values that the Console contract does not list, and logs
+their names once. If a known field has a wrong value, or the state of a whole
+section is unknown, Pilot sends no recovery object.
