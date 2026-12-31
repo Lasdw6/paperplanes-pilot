@@ -1,0 +1,415 @@
+{
+  "valid": [
+    {
+      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/PlaceClaims",
+      "value": {
+        "iss": "https://keys.example",
+        "aud": "paperplanes-runtime-placement",
+        "iat": 1798473600,
+        "exp": 1798473900,
+        "boot_id": "00000000-0000-4000-8000-000000000003",
+        "target": {
+          "account_id": "account",
+          "host_id": "dest",
+          "sandbox_id": "00000000-0000-4000-8000-000000000001",
+          "generation": 2
+        },
+        "order": {
+          "operation_id": "place-2",
+          "profile_id": "agent",
+          "profile_revision": "rev-1",
+          "source": {
+            "kind": "snapshot",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1
+          },
+          "predecessor": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "fence": {
+            "kind": "instance_terminated",
+            "evidence_id": "evidence-1"
+          },
+          "revision_floor": 4,
+          "lease_expires_at": "2026-12-28T16:00:00Z",
+          "lease_maximum_at": "2026-12-28T16:05:00Z",
+          "metadata": {}
+        }
+      }
+    },
+    {
+      "schema": "PlaceRequest",
+      "value": {
+        "type": "hosted.request",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "params": {
+          "signed_order": "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3Qta2V5IiwidHlwIjoicHAtcGxhY2VtZW50LXBsYWNlK2p3dCJ9.eyJpc3MiOiJodHRwczovL2tleXMuZXhhbXBsZSIsImF1ZCI6InBhcGVycGxhbmVzLXJ1bnRpbWUtcGxhY2VtZW50IiwiaWF0IjoxNzk4NDczNjAwLCJleHAiOjE3OTg0NzM5MDAsImJvb3RfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDMiLCJ0YXJnZXQiOnsiYWNjb3VudF9pZCI6ImFjY291bnQiLCJob3N0X2lkIjoiZGVzdCIsInNhbmRib3hfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJnZW5lcmF0aW9uIjoyfSwib3JkZXIiOnsib3BlcmF0aW9uX2lkIjoicGxhY2UtMiIsInByb2ZpbGVfaWQiOiJhZ2VudCIsInByb2ZpbGVfcmV2aXNpb24iOiJyZXYtMSIsInNvdXJjZSI6eyJraW5kIjoic25hcHNob3QiLCJzbmFwc2hvdF9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMiIsImdlbmVyYXRpb24iOjF9LCJwcmVkZWNlc3NvciI6eyJhY2NvdW50X2lkIjoiYWNjb3VudCIsImhvc3RfaWQiOiJzb3VyY2UiLCJzYW5kYm94X2lkIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAxIiwiZ2VuZXJhdGlvbiI6MX0sImZlbmNlIjp7ImtpbmQiOiJpbnN0YW5jZV90ZXJtaW5hdGVkIiwiZXZpZGVuY2VfaWQiOiJldmlkZW5jZS0xIn0sInJldmlzaW9uX2Zsb29yIjo0LCJsZWFzZV9leHBpcmVzX2F0IjoiMjAyNi0xMi0yOFQxNjowMDowMFoiLCJsZWFzZV9tYXhpbXVtX2F0IjoiMjAyNi0xMi0yOFQxNjowNTowMFoiLCJtZXRhZGF0YSI6e319fQ.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "budget": {
+            "remaining_ms": 5000,
+            "deadline_ms": 1798473605000
+          }
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "pending",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          }
+        }
+      }
+    },
+    {
+      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/ConfirmClaims",
+      "value": {
+        "iss": "https://keys.example",
+        "aud": "paperplanes-runtime-placement",
+        "iat": 1798473600,
+        "exp": 1798473900,
+        "boot_id": "00000000-0000-4000-8000-000000000003",
+        "target": {
+          "account_id": "account",
+          "host_id": "dest",
+          "sandbox_id": "00000000-0000-4000-8000-000000000001",
+          "generation": 2
+        },
+        "order": {}
+      }
+    },
+    {
+      "schema": "ConfirmRequest",
+      "value": {
+        "type": "hosted.request",
+        "session_epoch": 1,
+        "id": "confirm-1",
+        "op": "runtime.hosted.confirm",
+        "params": {
+          "signed_order": "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3Qta2V5IiwidHlwIjoicHAtcGxhY2VtZW50LWNvbmZpcm0rand0In0.eyJpc3MiOiJodHRwczovL2tleXMuZXhhbXBsZSIsImF1ZCI6InBhcGVycGxhbmVzLXJ1bnRpbWUtcGxhY2VtZW50IiwiaWF0IjoxNzk4NDczNjAwLCJleHAiOjE3OTg0NzM5MDAsImJvb3RfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDMiLCJ0YXJnZXQiOnsiYWNjb3VudF9pZCI6ImFjY291bnQiLCJob3N0X2lkIjoiZGVzdCIsInNhbmRib3hfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJnZW5lcmF0aW9uIjoyfSwib3JkZXIiOnt9fQ.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "budget": {
+            "remaining_ms": 5000,
+            "deadline_ms": 1798473605000
+          }
+        }
+      }
+    },
+    {
+      "schema": "ConfirmResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "confirm-1",
+        "op": "runtime.hosted.confirm",
+        "status": "ok",
+        "result": {
+          "target": {
+            "account_id": "account",
+            "host_id": "dest",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 2
+          },
+          "boot_id": "00000000-0000-4000-8000-000000000003"
+        }
+      }
+    },
+    {
+      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/SupersedeClaims",
+      "value": {
+        "iss": "https://keys.example",
+        "aud": "paperplanes-runtime-placement",
+        "iat": 1798473600,
+        "exp": 1798473900,
+        "boot_id": "00000000-0000-4000-8000-000000000003",
+        "target": {
+          "account_id": "account",
+          "host_id": "source",
+          "sandbox_id": "00000000-0000-4000-8000-000000000001",
+          "generation": 1
+        },
+        "order": {
+          "successor": {
+            "account_id": "account",
+            "host_id": "dest",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 2
+          }
+        }
+      }
+    },
+    {
+      "schema": "SupersedeRequest",
+      "value": {
+        "type": "hosted.request",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "params": {
+          "signed_order": "eyJhbGciOiJFUzI1NiIsImtpZCI6InRlc3Qta2V5IiwidHlwIjoicHAtcGxhY2VtZW50LXN1cGVyc2VkZStqd3QifQ.eyJpc3MiOiJodHRwczovL2tleXMuZXhhbXBsZSIsImF1ZCI6InBhcGVycGxhbmVzLXJ1bnRpbWUtcGxhY2VtZW50IiwiaWF0IjoxNzk4NDczNjAwLCJleHAiOjE3OTg0NzM5MDAsImJvb3RfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDMiLCJ0YXJnZXQiOnsiYWNjb3VudF9pZCI6ImFjY291bnQiLCJob3N0X2lkIjoic291cmNlIiwic2FuZGJveF9pZCI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMSIsImdlbmVyYXRpb24iOjF9LCJvcmRlciI6eyJzdWNjZXNzb3IiOnsiYWNjb3VudF9pZCI6ImFjY291bnQiLCJob3N0X2lkIjoiZGVzdCIsInNhbmRib3hfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJnZW5lcmF0aW9uIjoyfX19.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+          "budget": {
+            "remaining_ms": 5000,
+            "deadline_ms": 1798473605000
+          }
+        }
+      }
+    },
+    {
+      "schema": "SupersedeResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "ok",
+        "result": {
+          "target": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "boot_id": "00000000-0000-4000-8000-000000000003",
+          "final_snapshot": {
+            "state": "known",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1
+          }
+        }
+      }
+    },
+    {
+      "schema": "PlacementInventory",
+      "value": {
+        "type": "host.inventory.report",
+        "host_id": "host-1",
+        "session_epoch": 3,
+        "kind": "snapshot",
+        "sequence": 1,
+        "observed_at": "2026-12-03T17:59:50Z",
+        "incarnation": "boot-1",
+        "placement": {
+          "region": "us-east-2",
+          "zone": "us-east-2a",
+          "labels": {
+            "network": "ci"
+          }
+        },
+        "endpoint": {
+          "data_origin": "https://h1.sandboxes.example.net",
+          "ready": true,
+          "certificate_expires_at": "2027-01-03T00:00:00Z"
+        },
+        "profiles": [
+          {
+            "profile_id": "agent",
+            "profile_revision": "rev-1",
+            "lease_policy": {
+              "default_seconds": 1800,
+              "maximum_seconds": 14400
+            },
+            "resources": {
+              "slots": 1,
+              "cpu_millis": 1000,
+              "memory_bytes": 536870912,
+              "disk_bytes": 1073741824
+            },
+            "warm_slots": 1,
+            "binding_tier": "hosted",
+            "data_operations": [
+              "exec",
+              "files:read"
+            ]
+          }
+        ],
+        "health": "ready",
+        "draining": false,
+        "clock_skew_ms": -22,
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 6000,
+          "memory_bytes": 3221225472,
+          "disk_bytes": 10737418240
+        },
+        "active_reservations": 0,
+        "placement_boot_id": "00000000-0000-4000-8000-000000000003"
+      }
+    },
+    {
+      "schema": "PlacementReady",
+      "value": {
+        "type": "host.reconcile.ack",
+        "host_id": "host-1",
+        "session_epoch": 3,
+        "inventory_sequence": 1,
+        "revocation_sequence": 1,
+        "revocation_watermark": "fixture.watermark.signature",
+        "placement_boot_id": "00000000-0000-4000-8000-000000000003",
+        "placement_orders": [
+          "confirm-1"
+        ]
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "schema": "PlacementReady",
+      "value": {
+        "type": "host.reconcile.ack",
+        "host_id": "host-1",
+        "session_epoch": 3,
+        "inventory_sequence": 1,
+        "revocation_sequence": 1,
+        "revocation_watermark": "fixture.watermark.signature",
+        "placement_boot_id": "00000000-0000-4000-8000-000000000003"
+      }
+    },
+    {
+      "schema": "PlacementReady",
+      "value": {
+        "type": "host.reconcile.ack",
+        "host_id": "host-1",
+        "session_epoch": 3,
+        "inventory_sequence": 1,
+        "revocation_sequence": 1,
+        "revocation_watermark": "fixture.watermark.signature",
+        "placement_boot_id": "00000000-0000-4000-8000-000000000003",
+        "placement_orders": [
+          "duplicate",
+          "duplicate"
+        ]
+      }
+    },
+    {
+      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/PlaceClaims",
+      "value": {
+        "iss": "https://keys.example",
+        "aud": "paperplanes-runtime-placement",
+        "iat": 1798473600,
+        "exp": 1798473900,
+        "boot_id": "00000000-0000-4000-8000-000000000003",
+        "target": {
+          "account_id": "account",
+          "host_id": "dest",
+          "sandbox_id": "00000000-0000-4000-8000-000000000001",
+          "generation": 0
+        },
+        "order": {
+          "operation_id": "place-2",
+          "profile_id": "agent",
+          "profile_revision": "rev-1",
+          "source": {
+            "kind": "snapshot",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1
+          },
+          "predecessor": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "fence": {
+            "kind": "instance_terminated",
+            "evidence_id": "evidence-1"
+          },
+          "revision_floor": 4,
+          "lease_expires_at": "2026-12-28T16:00:00Z",
+          "lease_maximum_at": "2026-12-28T16:05:00Z",
+          "metadata": {}
+        }
+      }
+    },
+    {
+      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/PlaceClaims",
+      "value": {
+        "iss": "https://keys.example",
+        "aud": "paperplanes-runtime-placement",
+        "iat": 1798473600,
+        "exp": 1798473900,
+        "boot_id": "00000000-0000-4000-8000-000000000003",
+        "target": {
+          "account_id": "account",
+          "host_id": "dest",
+          "sandbox_id": "00000000-0000-4000-8000-000000000001",
+          "generation": 2
+        },
+        "order": {
+          "operation_id": "place-2",
+          "profile_id": "agent",
+          "profile_revision": "rev-1",
+          "source": {
+            "kind": "snapshot",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1
+          },
+          "predecessor": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "fence": {
+            "kind": "unreachable"
+          },
+          "revision_floor": 4,
+          "lease_expires_at": "2026-12-28T16:00:00Z",
+          "lease_maximum_at": "2026-12-28T16:05:00Z",
+          "metadata": {}
+        }
+      }
+    },
+    {
+      "schema": "ConfirmRequest",
+      "value": {
+        "type": "hosted.request",
+        "session_epoch": 1,
+        "id": "confirm-1",
+        "op": "runtime.hosted.confirm",
+        "params": {
+          "signed_order": "invalid",
+          "budget": {
+            "remaining_ms": 5000,
+            "deadline_ms": 1798473605000
+          }
+        }
+      }
+    },
+    {
+      "schema": "SupersedeResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "ok",
+        "result": {
+          "target": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "boot_id": "00000000-0000-4000-8000-000000000003",
+          "final_snapshot": {
+            "state": "known",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002"
+          }
+        }
+      }
+    }
+  ]
+}

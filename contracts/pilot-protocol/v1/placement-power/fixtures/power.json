@@ -1,0 +1,527 @@
+{
+  "valid": [
+    {
+      "schema": "RuntimePowerCapacity",
+      "value": {
+        "capacity": {
+          "slots": 7,
+          "cpu_millis": 8000,
+          "memory_bytes": 16000000000,
+          "disk_bytes": 120000000000
+        },
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 4000,
+          "memory_bytes": 8000000000,
+          "disk_bytes": 60000000000
+        },
+        "power": {
+          "active": 2,
+          "asleep": 1,
+          "wake_reserve": 1
+        }
+      }
+    },
+    {
+      "schema": "PowerInventory",
+      "value": {
+        "type": "host.inventory.report",
+        "host_id": "host-1",
+        "session_epoch": 3,
+        "kind": "snapshot",
+        "sequence": 1,
+        "observed_at": "2026-12-03T17:59:50Z",
+        "incarnation": "boot-1",
+        "placement": {
+          "region": "us-east-2",
+          "zone": "us-east-2a",
+          "labels": {
+            "network": "ci"
+          }
+        },
+        "endpoint": {
+          "data_origin": "https://h1.sandboxes.example.net",
+          "ready": true,
+          "certificate_expires_at": "2027-01-03T00:00:00Z"
+        },
+        "profiles": [
+          {
+            "profile_id": "agent",
+            "profile_revision": "rev-1",
+            "lease_policy": {
+              "default_seconds": 1800,
+              "maximum_seconds": 14400
+            },
+            "resources": {
+              "slots": 1,
+              "cpu_millis": 1000,
+              "memory_bytes": 536870912,
+              "disk_bytes": 1073741824
+            },
+            "warm_slots": 1,
+            "binding_tier": "hosted",
+            "data_operations": [
+              "exec",
+              "files:read"
+            ]
+          }
+        ],
+        "health": "ready",
+        "draining": false,
+        "clock_skew_ms": -22,
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 4000,
+          "memory_bytes": 8000000000,
+          "disk_bytes": 60000000000
+        },
+        "active_reservations": 0,
+        "capacity": {
+          "slots": 7,
+          "cpu_millis": 8000,
+          "memory_bytes": 16000000000,
+          "disk_bytes": 120000000000
+        },
+        "power": {
+          "active": 2,
+          "asleep": 1,
+          "wake_reserve": 1
+        }
+      }
+    },
+    {
+      "schema": "PlacementPowerInventory",
+      "value": {
+        "type": "host.inventory.report",
+        "host_id": "host-1",
+        "session_epoch": 3,
+        "kind": "snapshot",
+        "sequence": 1,
+        "observed_at": "2026-12-03T17:59:50Z",
+        "incarnation": "boot-1",
+        "placement": {
+          "region": "us-east-2",
+          "zone": "us-east-2a",
+          "labels": {
+            "network": "ci"
+          }
+        },
+        "endpoint": {
+          "data_origin": "https://h1.sandboxes.example.net",
+          "ready": true,
+          "certificate_expires_at": "2027-01-03T00:00:00Z"
+        },
+        "profiles": [
+          {
+            "profile_id": "agent",
+            "profile_revision": "rev-1",
+            "lease_policy": {
+              "default_seconds": 1800,
+              "maximum_seconds": 14400
+            },
+            "resources": {
+              "slots": 1,
+              "cpu_millis": 1000,
+              "memory_bytes": 536870912,
+              "disk_bytes": 1073741824
+            },
+            "warm_slots": 1,
+            "binding_tier": "hosted",
+            "data_operations": [
+              "exec",
+              "files:read"
+            ]
+          }
+        ],
+        "health": "ready",
+        "draining": false,
+        "clock_skew_ms": -22,
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 4000,
+          "memory_bytes": 8000000000,
+          "disk_bytes": 60000000000
+        },
+        "active_reservations": 0,
+        "capacity": {
+          "slots": 7,
+          "cpu_millis": 8000,
+          "memory_bytes": 16000000000,
+          "disk_bytes": 120000000000
+        },
+        "power": {
+          "active": 2,
+          "asleep": 1,
+          "wake_reserve": 1
+        },
+        "placement_boot_id": "00000000-0000-4000-8000-000000000003"
+      }
+    },
+    {
+      "schema": "PowerListRequest",
+      "value": {
+        "type": "hosted.request",
+        "session_epoch": 1,
+        "id": "list-1",
+        "op": "runtime.hosted.list",
+        "params": {
+          "account_id": "account",
+          "host_id": "dest",
+          "limit": 100,
+          "include_power": true
+        }
+      }
+    },
+    {
+      "schema": "PowerListResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "list-1",
+        "op": "runtime.hosted.list",
+        "status": "ok",
+        "result": {
+          "items": [
+            {
+              "target": {
+                "account_id": "account",
+                "host_id": "dest",
+                "sandbox_id": "00000000-0000-4000-8000-000000000001",
+                "generation": 2
+              },
+              "profile_id": "agent",
+              "profile_revision": "rev-1",
+              "revision": 5,
+              "state": "running",
+              "metadata": {},
+              "data_origin": "https://dest.example",
+              "observed_at": "2026-12-28T15:00:00Z",
+              "lease": {
+                "ready_at": "2026-12-28T14:00:00Z",
+                "expires_at": "2026-12-28T16:00:00Z",
+                "maximum_expires_at": "2026-12-28T16:05:00Z"
+              },
+              "generation": 2,
+              "boot": 1,
+              "power": "asleep",
+              "snapshot_bytes": 1048576,
+              "pause_ms": 200,
+              "parked_at_ms": 1798473600000,
+              "waiting_for_boot_confirmation": false
+            },
+            {
+              "target": {
+                "account_id": "account",
+                "host_id": "dest",
+                "sandbox_id": "00000000-0000-4000-8000-000000000001",
+                "generation": 2
+              },
+              "profile_id": "agent",
+              "profile_revision": "rev-1",
+              "revision": 5,
+              "state": "stopped",
+              "metadata": {},
+              "data_origin": "https://dest.example",
+              "observed_at": "2026-12-28T15:00:00Z",
+              "lease": {
+                "ready_at": "2026-12-28T14:00:00Z",
+                "expires_at": "2026-12-28T16:00:00Z",
+                "maximum_expires_at": "2026-12-28T16:05:00Z"
+              },
+              "disk_released": true
+            }
+          ],
+          "next_cursor": null
+        }
+      }
+    },
+    {
+      "schema": "SleepPolicyRequest",
+      "value": {
+        "type": "hosted.request",
+        "session_epoch": 1,
+        "id": "sleep_policy-1",
+        "op": "runtime.hosted.sleep_policy",
+        "params": {
+          "account_id": "account",
+          "host_id": "dest",
+          "profile_id": "agent",
+          "policy": {
+            "enabled": true,
+            "idle_seconds": 600,
+            "allow_background": false,
+            "allow_connections": false,
+            "max_sleep_seconds": 3600
+          }
+        }
+      }
+    },
+    {
+      "schema": "SleepPolicyResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep_policy-1",
+        "op": "runtime.hosted.sleep_policy",
+        "status": "ok",
+        "result": {
+          "enabled": true,
+          "idle_seconds": 600,
+          "allow_background": false,
+          "allow_connections": false,
+          "max_sleep_seconds": 3600
+        }
+      }
+    },
+    {
+      "schema": "SleepRequest",
+      "value": {
+        "type": "hosted.request",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "params": {
+          "target": {
+            "account_id": "account",
+            "host_id": "dest",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 2
+          }
+        }
+      }
+    },
+    {
+      "schema": "SleepResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "ok",
+        "result": {
+          "generation": 2,
+          "boot": 1,
+          "power": "asleep",
+          "snapshot_bytes": 1048576,
+          "pause_ms": 200,
+          "parked_at_ms": 1798473600000,
+          "waiting_for_boot_confirmation": false
+        }
+      }
+    },
+    {
+      "schema": "WakeRequest",
+      "value": {
+        "type": "hosted.request",
+        "session_epoch": 1,
+        "id": "wake-1",
+        "op": "runtime.hosted.wake",
+        "params": {
+          "target": {
+            "account_id": "account",
+            "host_id": "dest",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 2
+          },
+          "allow_memory_loss": false
+        }
+      }
+    },
+    {
+      "schema": "WakeResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "wake-1",
+        "op": "runtime.hosted.wake",
+        "status": "ok",
+        "result": {
+          "sandbox": {
+            "id": "00000000-0000-4000-8000-000000000001",
+            "profile_id": "agent",
+            "template_id": "template",
+            "node_id": "node",
+            "state": "running",
+            "labels": {},
+            "created_at_ms": 1798473500000
+          },
+          "memory_restored": true,
+          "boot": 1
+        }
+      }
+    }
+  ],
+  "invalid": [
+    {
+      "schema": "RuntimePowerCapacity",
+      "value": {
+        "capacity": {
+          "slots": 7,
+          "cpu_millis": 8000,
+          "memory_bytes": 16000000000,
+          "disk_bytes": 120000000000
+        },
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 4000,
+          "memory_bytes": 8000000000,
+          "disk_bytes": 60000000000
+        },
+        "power": {
+          "active": 2,
+          "asleep": 1,
+          "wake_reserve": -1
+        }
+      }
+    },
+    {
+      "schema": "PowerListRequest",
+      "value": {
+        "type": "hosted.request",
+        "session_epoch": 1,
+        "id": "list-1",
+        "op": "runtime.hosted.list",
+        "params": {
+          "account_id": "account",
+          "host_id": "dest",
+          "limit": 100,
+          "include_power": false
+        }
+      }
+    },
+    {
+      "schema": "PowerListResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "list-1",
+        "op": "runtime.hosted.list",
+        "status": "ok",
+        "result": {
+          "items": [
+            {
+              "target": {
+                "account_id": "account",
+                "host_id": "dest",
+                "sandbox_id": "00000000-0000-4000-8000-000000000001",
+                "generation": 2
+              },
+              "profile_id": "agent",
+              "profile_revision": "rev-1",
+              "revision": 5,
+              "state": "running",
+              "metadata": {},
+              "data_origin": "https://dest.example",
+              "observed_at": "2026-12-28T15:00:00Z",
+              "lease": {
+                "ready_at": "2026-12-28T14:00:00Z",
+                "expires_at": "2026-12-28T16:00:00Z",
+                "maximum_expires_at": "2026-12-28T16:05:00Z"
+              },
+              "power": "asleep"
+            }
+          ],
+          "next_cursor": null
+        }
+      }
+    },
+    {
+      "schema": "SleepPolicyRequest",
+      "value": {
+        "type": "hosted.request",
+        "session_epoch": 1,
+        "id": "sleep_policy-1",
+        "op": "runtime.hosted.sleep_policy",
+        "params": {
+          "account_id": "account",
+          "host_id": "dest",
+          "profile_id": "agent",
+          "policy": {
+            "enabled": true,
+            "idle_seconds": 600,
+            "allow_background": false,
+            "allow_connections": false,
+            "max_sleep_seconds": 3600,
+            "keep_memory": true
+          }
+        }
+      }
+    },
+    {
+      "schema": "SleepPolicyRequest",
+      "value": {
+        "type": "hosted.request",
+        "session_epoch": 1,
+        "id": "sleep_policy-1",
+        "op": "runtime.hosted.sleep_policy",
+        "params": {
+          "account_id": "account",
+          "host_id": "dest",
+          "profile_id": "agent",
+          "policy": {
+            "enabled": true,
+            "idle_seconds": 0,
+            "allow_background": false,
+            "allow_connections": false,
+            "max_sleep_seconds": 3600
+          }
+        }
+      }
+    },
+    {
+      "schema": "SleepPolicyRequest",
+      "value": {
+        "type": "hosted.request",
+        "session_epoch": 1,
+        "id": "sleep_policy-incomplete",
+        "op": "runtime.hosted.sleep_policy",
+        "params": {
+          "account_id": "account",
+          "host_id": "dest",
+          "profile_id": "agent",
+          "policy": {
+            "idle_seconds": 600,
+            "max_sleep_seconds": 3600
+          }
+        }
+      }
+    },
+    {
+      "schema": "SleepResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "ok",
+        "result": {
+          "generation": 2,
+          "boot": 1,
+          "power": "sleeping",
+          "snapshot_bytes": 1048576,
+          "pause_ms": 200,
+          "parked_at_ms": 1798473600000,
+          "waiting_for_boot_confirmation": false
+        }
+      }
+    },
+    {
+      "schema": "WakeRequest",
+      "value": {
+        "type": "hosted.request",
+        "session_epoch": 1,
+        "id": "wake-1",
+        "op": "runtime.hosted.wake",
+        "params": {
+          "target": {
+            "account_id": "account",
+            "host_id": "dest",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 2
+          },
+          "allow_memory_loss": "false"
+        }
+      }
+    }
+  ]
+}
