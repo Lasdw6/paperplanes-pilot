@@ -596,7 +596,7 @@ def case_an_address_is_proven_on_port_443_only():
 def case_a_nonce_stays_used_when_the_power_fails_during_its_proof():
     prep, _ = prepared_address()
     for _ in range(25):
-        request, before = proof_request(prep), journal()["managed"]["signed"]
+        request, before = proof_request(prep), journal()["managed"]["proofs"]["signed"]
         with worker() as run:
             def ask():
                 with contextlib.suppress(OSError, ValueError):
@@ -607,7 +607,7 @@ def case_a_nonce_stays_used_when_the_power_fails_during_its_proof():
             while request["nonce"] not in [nonce for nonce, _ in journal()["managed"]["nonces"]]:
                 assert time.time() < deadline, "the nonce was never saved"
         asking.join()
-        early = journal()["managed"]["signed"] == before
+        early = journal()["managed"]["proofs"]["signed"] == before
         with worker() as run:
             assert run.ask(v2(request)) == {"Err": "approval_replayed"}
         if early:
