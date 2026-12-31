@@ -27,7 +27,7 @@ A server gets a Paperplanes address, and gets and renews its own certificate. Th
 | `status`, `stop`, `resume`, `cancel` | v1 shape | `status-result` |
 | `remove` | v1 shape with a `remove-manifest` v2 | `status-result` |
 
-After activation the same work uses `host.operation.request.v2`. The kinds are `datacenter_status`, `datacenter_remove`, `datacenter_endpoint_proof`, `datacenter_endpoint_confirm`, `datacenter_endpoint_prepare`, `datacenter_endpoint_apply` and `datacenter_endpoint_status`. The last four need the `datacenter_endpoint_v1` capability.
+After activation the same work uses `host.operation.request.v2`. The kinds are `datacenter_status`, `datacenter_remove`, `datacenter_endpoint_proof`, `datacenter_endpoint_confirm`, `datacenter_endpoint_prepare`, `datacenter_endpoint_apply` and `datacenter_endpoint_status`. The five `datacenter_endpoint_*` kinds need the `datacenter_endpoint_v1` capability.
 
 ## Addresses
 
