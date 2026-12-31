@@ -281,6 +281,17 @@ impl Operation {
         self.internet_off_reason = reason.map(str::to_owned);
     }
 
+    /// Why sandboxes have no internet access although the owner chose it.
+    fn internet_hint(&self, ufw_blocks: impl FnOnce() -> bool) -> Option<&'static str> {
+        if self.phase != Phase::Ready || self.internet_profile != Some(true) {
+            return None;
+        }
+        if self.internet_off_reason.as_deref() == Some("route_scope_changed") {
+            return Some(ROUTES_CHANGED);
+        }
+        ufw_blocks().then_some(UFW_BLOCKS)
+    }
+
     /// A step can run again after an interruption, so an item may be named twice.
     pub(super) fn keep(&mut self, items: Vec<String>) {
         self.kept.extend(items);
@@ -550,6 +561,62 @@ pub(in crate::datacenter) fn finished() -> io::Result<bool> {
     Ok(current()?.is_some_and(|saved| {
         saved.phase == Phase::Removed && saved.pilot_removed && saved.receipt_at_ms.is_some()
     }))
+}
+
+const ROUTES_CHANGED: &str = "\
+Sandboxes have no internet access because this server's network changed after setup, for example \
+because Docker was installed. Access returns when the change is undone.";
+const UFW_BLOCKS: &str = "\
+The ufw firewall on this server blocks internet access for sandboxes. To allow it, run: \
+sudo ufw route allow in on ppv+";
+
+/// Setup refuses a server with a firewall, so this finds one that was turned on later. Pilot
+/// never changes it. Only root can read these files.
+fn ufw_blocks() -> bool {
+    let read = |path| fs::read_to_string(path).unwrap_or_default();
+    ufw_drops_sandboxes(
+        &read("/etc/ufw/ufw.conf"),
+        &read("/etc/default/ufw"),
+        &read("/etc/ufw/user.rules"),
+    )
+}
+
+fn ufw_drops_sandboxes(config: &str, defaults: &str, rules: &str) -> bool {
+    let is = |text: &str, name: &str, value: &str| {
+        text.lines()
+            .filter_map(|line| line.trim().strip_prefix(name)?.strip_prefix('='))
+            .next_back()
+            .is_some_and(|found| {
+                found
+                    .trim_matches(['"', '\'', ' '])
+                    .eq_ignore_ascii_case(value)
+            })
+    };
+    // ufw saves a rule as: action protocol port destination port source interfaces
+    let allowed = rules
+        .lines()
+        .filter_map(|line| line.strip_prefix("### tuple ### route:allow"))
+        .any(|rule| {
+            let words: Vec<_> = rule.split_ascii_whitespace().collect();
+            words.iter().filter(|word| **word == "0.0.0.0/0").count() == 2
+                && words
+                    .iter()
+                    .find_map(|word| word.strip_prefix("in_"))
+                    .is_none_or(|interface| interface.starts_with("ppv"))
+        });
+    is(config, "ENABLED", "yes") && !is(defaults, "DEFAULT_FORWARD_POLICY", "ACCEPT") && !allowed
+}
+
+/// Log a new reason once, not every few seconds.
+fn log_internet_hint() {
+    static LAST: std::sync::Mutex<Option<&str>> = std::sync::Mutex::new(None);
+    let hint = current().ok().flatten().and_then(|saved| saved.internet_hint(ufw_blocks));
+    if let Ok(mut last) = LAST.lock()
+        && std::mem::replace(&mut *last, hint) != hint
+        && let Some(hint) = hint
+    {
+        tracing::warn!("{hint}");
+    }
 }
 
 pub(in crate::datacenter) fn can_unpair() -> io::Result<bool> {
@@ -913,7 +980,9 @@ async fn watch(operation: &Operation) -> io::Result<()> {
             }
             Err(failure) => saved.error_code = Some(failure.code.into()),
         }
-    })
+    })?;
+    log_internet_hint();
+    Ok(())
 }
 
 async fn receive(stream: &mut UnixStream) -> Result<Value, Refusal> {
@@ -1695,7 +1764,10 @@ impl Operation {
 /// What the owner should know about this server when they ask for its status.
 pub(in crate::datacenter) fn notice() -> Option<&'static str> {
     let operation = current().ok()??;
-    operation.waits_for_receipt().then_some(WAITS_FOR_CONSOLE)
+    if operation.waits_for_receipt() {
+        return Some(WAITS_FOR_CONSOLE);
+    }
+    operation.internet_hint(ufw_blocks)
 }
 
 const WAITS_FOR_CONSOLE: &str = "\
@@ -1832,6 +1904,61 @@ mod tests {
             plan_sha256: (phase != Phase::Prepared).then(|| "plan".into()),
             ..Operation::default()
         }
+    }
+
+    #[test]
+    fn a_firewall_that_blocks_sandboxes_is_explained_and_nothing_else_is() {
+        let on = "# comment\nENABLED=yes\nLOGLEVEL=low\n";
+        let drop = "IPV6=yes\nDEFAULT_FORWARD_POLICY=\"DROP\"\n";
+        let rule = |tuple: &str| format!("*filter\n\n### tuple ### {tuple}\n-A x -j ACCEPT\n");
+        let any = "any any 0.0.0.0/0 any 0.0.0.0/0";
+        assert!(ufw_drops_sandboxes(on, drop, ""));
+        assert!(ufw_drops_sandboxes(
+            on,
+            "",
+            &rule("allow tcp 22 0.0.0.0/0 any 0.0.0.0/0 in")
+        ));
+        assert!(ufw_drops_sandboxes(
+            on,
+            drop,
+            &rule(&format!("route:allow {any} in_docker0"))
+        ));
+        assert!(ufw_drops_sandboxes(
+            on,
+            drop,
+            &rule(&format!("route:deny {any} in_ppv+"))
+        ));
+        assert!(!ufw_drops_sandboxes(
+            on,
+            drop,
+            &rule(&format!("route:allow {any} in_ppv+"))
+        ));
+        assert!(!ufw_drops_sandboxes(
+            on,
+            drop,
+            &rule(&format!(
+                "route:allow_log {any} in_ppv+!out_eth0 comment=61"
+            ))
+        ));
+        assert!(!ufw_drops_sandboxes(
+            on,
+            "DEFAULT_FORWARD_POLICY=\"ACCEPT\"",
+            ""
+        ));
+        assert!(!ufw_drops_sandboxes("ENABLED=no\n", drop, ""));
+        assert!(!ufw_drops_sandboxes("", "", ""));
+
+        let mut operation = Operation {
+            phase: Phase::Ready,
+            ..Operation::default()
+        };
+        operation.set_internet(true, None);
+        assert_eq!(operation.internet_hint(|| false), None);
+        assert_eq!(operation.internet_hint(|| true), Some(UFW_BLOCKS));
+        operation.observe_internet(false, Some("route_scope_changed"));
+        assert_eq!(operation.internet_hint(|| true), Some(ROUTES_CHANGED));
+        operation.set_internet(false, Some("owner_selected_off"));
+        assert_eq!(operation.internet_hint(|| true), None);
     }
 
     #[test]
