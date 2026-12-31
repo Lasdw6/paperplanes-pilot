@@ -30,6 +30,8 @@ impl Resources {
 pub(crate) struct Report {
     pub capacity: Resources,
     pub headroom: Resources,
+    #[serde(skip)]
+    pub power: Option<Value>,
 }
 
 impl Report {
@@ -57,18 +59,37 @@ impl Report {
     }
 }
 
-pub(super) async fn read(runtime: &HostedHttp, profile: Resources) -> Option<Report> {
+fn parse_extended(mut response: Value, profile: Resources) -> Option<Report> {
+    if !super::valid("RuntimePowerCapacity", &response) {
+        return None;
+    }
+    let power = response.as_object_mut()?.remove("power")?;
+    let mut report = Report::parse(response, profile)?;
+    report.power = Some(power);
+    Some(report)
+}
+
+pub(super) async fn read(runtime: &HostedHttp, profile: Resources, power: bool) -> Option<Report> {
+    let path = if power {
+        "/hosted/v1/capacity?power=1"
+    } else {
+        "/hosted/v1/capacity"
+    };
     let response = runtime
         .send(
             Method::GET,
-            "/hosted/v1/capacity",
+            path,
             HostedCredential::Lifecycle,
             &Value::Null,
             Duration::from_secs(2),
         )
         .await
         .ok()?;
-    Report::parse(response, profile)
+    if power {
+        parse_extended(response, profile)
+    } else {
+        Report::parse(response, profile)
+    }
 }
 
 #[cfg(test)]
@@ -123,7 +144,7 @@ mod tests {
             stream.write_all(response.as_bytes()).await.unwrap();
             stream.shutdown().await.unwrap();
         });
-        let result = read(&runtime, PROFILE).await;
+        let result = read(&runtime, PROFILE, false).await;
         server.await.unwrap();
         result
     }
@@ -144,6 +165,18 @@ mod tests {
         let report = read_response("200 OK", full_server()).await.unwrap();
         assert_eq!(report.capacity.slots, 7);
         assert_eq!(report.headroom.values(), [0; 4]);
+    }
+
+    #[test]
+    fn power_capacity_requires_the_explicit_extended_response() {
+        let mut response = full_server();
+        response["power"] = json!({"active": 2, "asleep": 1, "wake_reserve": 1});
+        assert!(Report::parse(response.clone(), PROFILE).is_none());
+        let report = parse_extended(response.clone(), PROFILE).unwrap();
+        assert_eq!(report.power, Some(response["power"].clone()));
+        response["power"]["unrecognized"] = json!(1);
+        assert!(parse_extended(response, PROFILE).is_none());
+        assert!(parse_extended(full_server(), PROFILE).is_none());
     }
 
     #[test]

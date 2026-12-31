@@ -584,6 +584,7 @@ impl<R: Runtime> Handler for Pilot<R> {
         sequence: u64,
         health: Option<pilot_link::HealthReport>,
         capacity: bool,
+        power: bool,
     ) -> Result<Value, HandlerError> {
         let hosted = self.hosted.as_ref().ok_or(HandlerError)?;
         let (_, active, runtime_health, capacity, _) = tokio::join!(
@@ -591,8 +592,8 @@ impl<R: Runtime> Handler for Pilot<R> {
             self.runtime.list_sandboxes(),
             self.runtime.health(),
             async {
-                if capacity {
-                    hosted.capacity().await
+                if capacity || power {
+                    hosted.capacity(power).await
                 } else {
                     None
                 }

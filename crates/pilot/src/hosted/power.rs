@@ -1,0 +1,252 @@
+use super::*;
+
+pub(super) const OP_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Clone, Copy)]
+pub(super) enum Operation {
+    SleepPolicy,
+    Sleep,
+    Wake,
+}
+
+impl Operation {
+    pub(super) fn from_op(op: HostedOp) -> Option<Self> {
+        match op {
+            HostedOp::SleepPolicy => Some(Self::SleepPolicy),
+            HostedOp::Sleep => Some(Self::Sleep),
+            HostedOp::Wake => Some(Self::Wake),
+            _ => None,
+        }
+    }
+
+    fn contract(self) -> (&'static str, &'static str, Method, &'static str) {
+        match self {
+            Self::SleepPolicy => (
+                "SleepPolicyRequest",
+                "SleepPolicyResponse",
+                Method::PUT,
+                "/hosted/v1/sleep-policy",
+            ),
+            Self::Sleep => (
+                "SleepRequest",
+                "SleepResponse",
+                Method::POST,
+                "/hosted/v1/sandboxes/sleep",
+            ),
+            Self::Wake => (
+                "WakeRequest",
+                "WakeResponse",
+                Method::POST,
+                "/hosted/v1/sandboxes/wake",
+            ),
+        }
+    }
+
+    fn matches_result(self, params: &Value, result: &Value) -> bool {
+        match self {
+            Self::SleepPolicy => {
+                let policy = &params["policy"];
+                [
+                    "enabled",
+                    "idle_seconds",
+                    "allow_background",
+                    "allow_connections",
+                    "max_sleep_seconds",
+                ]
+                .into_iter()
+                .all(|key| result[key] == policy[key])
+            }
+            Self::Sleep => result["generation"] == params["target"]["generation"],
+            Self::Wake => {
+                let id = |value: &Value| uuid::Uuid::parse_str(value.as_str()?).ok();
+                id(&result["sandbox"]["id"]).is_some()
+                    && id(&result["sandbox"]["id"]) == id(&params["target"]["sandbox_id"])
+            }
+        }
+    }
+}
+
+impl Hosted {
+    pub(super) fn power_enabled(&self) -> bool {
+        self.power_enabled && self.types.features().power
+    }
+
+    pub(super) async fn execute_power(
+        &self,
+        operation: Operation,
+        wire: &Value,
+        budget: Budget,
+        cancelled: impl FnOnce() -> bool,
+        legacy: &impl Runtime,
+        audit_dispatch: impl FnOnce(Option<String>) -> Result<(), ErrorCode>,
+    ) -> HostedOutcome {
+        if !self.power_enabled() {
+            return Err((ErrorCode::UnsupportedOp, false));
+        }
+        let (request_schema, response_schema, method, path) = operation.contract();
+        if !valid(request_schema, wire) {
+            return Err((ErrorCode::InvalidParams, false));
+        }
+        let body = &wire["params"];
+        let identity = if matches!(operation, Operation::SleepPolicy) {
+            body
+        } else {
+            &body["target"]
+        };
+        if !self.bound(identity) {
+            return Err((ErrorCode::Forbidden, false));
+        }
+        budget.remaining()?;
+        audit_dispatch(None).map_err(|code| (code, false))?;
+        if cancelled() {
+            return Err((ErrorCode::Cancelled, false));
+        }
+        let result = self
+            .runtime
+            .send(
+                method,
+                path,
+                HostedCredential::Lifecycle,
+                body,
+                budget.remaining()?,
+            )
+            .await
+            .map_err(mutation_failure)?;
+        let response = json!({
+            "type": "hosted.response", "op": wire["op"], "id": wire["id"],
+            "session_epoch": wire["session_epoch"], "status": "ok", "result": result,
+        });
+        if !valid(response_schema, &response)
+            || !operation.matches_result(body, &result)
+            || serde_json::to_vec(&result).is_ok_and(|bytes| {
+                self.runtime.contains_credential(&bytes) || legacy.contains_credential(&bytes)
+            })
+        {
+            return Err((ErrorCode::ResultUnavailable, true));
+        }
+        if matches!(operation, Operation::Wake) {
+            // The runtime wake receipt is a standalone sandbox shape with no generation.
+            self.check_live_target(&body["target"], &budget).await?;
+        }
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_results_match_the_requested_sandbox_or_policy() {
+        let policy = json!({"policy": {
+            "enabled": false, "idle_seconds": 60, "allow_background": false,
+            "allow_connections": false, "max_sleep_seconds": 300,
+        }});
+        let mut result = json!({
+            "enabled": false, "allow_background": false, "allow_connections": false,
+            "idle_seconds": 60, "max_sleep_seconds": 300,
+        });
+        assert!(Operation::SleepPolicy.matches_result(&policy, &result));
+        result["allow_connections"] = json!(true);
+        assert!(!Operation::SleepPolicy.matches_result(&policy, &result));
+
+        let target = json!({"target": {
+            "sandbox_id":"00000000-0000-4000-8000-000000000001", "generation":2,
+        }});
+        assert!(Operation::Sleep.matches_result(&target, &json!({"generation":2})));
+        assert!(!Operation::Sleep.matches_result(&target, &json!({"generation":1})));
+        assert!(Operation::Wake.matches_result(
+            &target,
+            &json!({
+                "sandbox":{"id":"00000000-0000-4000-8000-000000000001"}
+            })
+        ));
+        assert!(!Operation::Wake.matches_result(
+            &target,
+            &json!({
+                "sandbox":{"id":"00000000-0000-4000-8000-000000000002"}
+            })
+        ));
+    }
+    #[tokio::test]
+    async fn wake_checks_live_generation_and_incomplete_policy_never_dispatches() {
+        use super::super::placement::relay_tests::{Relay, fixture_entry, release_features};
+        use super::super::types::tests::fake_runtime_requests;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let relay = Relay::new(&listener).await;
+        let mut hosted = relay.open();
+        hosted.power_enabled = true;
+        let wake = fixture_entry("power", "WakeRequest");
+        let waking = fixture_entry("power", "WakeResponse")["result"].clone();
+        let sandbox = json!({
+            "target": wake["params"]["target"], "profile_id":"agent","profile_revision":"rev-1",
+            "revision": 8, "state":"running", "metadata":{}, "data_origin":"https://dest.example",
+            "observed_at":"2026-12-28T15:00:00Z",
+            "lease":{"ready_at":"2026-12-28T14:00:00Z", "expires_at":"2026-12-28T16:00:00Z",
+                "maximum_expires_at":"2026-12-28T16:05:00Z"}
+        });
+        let mut other_generation = sandbox.clone();
+        other_generation["target"]["generation"] = json!(1);
+        let fake = tokio::spawn(fake_runtime_requests(
+            listener,
+            vec![
+                (
+                    "GET",
+                    "/hosted/v1/features",
+                    200,
+                    release_features("00000000-0000-4000-8000-000000000003"),
+                ),
+                ("POST", "/hosted/v1/sandboxes/wake", 200, waking.clone()),
+                ("POST", "/hosted/v1/sandboxes/get", 200, other_generation),
+                ("POST", "/hosted/v1/sandboxes/wake", 200, waking.clone()),
+                ("POST", "/hosted/v1/sandboxes/get", 200, sandbox),
+            ],
+        ));
+        hosted
+            .types
+            .probe_features(&hosted.runtime, RPC_TIMEOUT)
+            .await;
+        async fn send(
+            hosted: &Hosted,
+            legacy: &impl Runtime,
+            operation: Operation,
+            wire: &Value,
+        ) -> HostedOutcome {
+            hosted
+                .execute_power(
+                    operation,
+                    wire,
+                    Budget::new(&Value::Null, unix_ms(), Instant::now(), RPC_TIMEOUT),
+                    || false,
+                    legacy,
+                    |_| Ok(()),
+                )
+                .await
+        }
+
+        let policy = fixture_entry("power", "SleepPolicyRequest");
+        for flag in ["enabled", "allow_background", "allow_connections"] {
+            let mut incomplete = policy.clone();
+            incomplete["params"]["policy"]
+                .as_object_mut()
+                .unwrap()
+                .remove(flag);
+            assert_eq!(
+                send(&hosted, &relay.legacy, Operation::SleepPolicy, &incomplete).await,
+                Err((ErrorCode::InvalidParams, false))
+            );
+        }
+        assert_eq!(
+            send(&hosted, &relay.legacy, Operation::Wake, &wake).await,
+            Err((ErrorCode::ResultUnavailable, true))
+        );
+        assert_eq!(
+            send(&hosted, &relay.legacy, Operation::Wake, &wake).await,
+            Ok(waking)
+        );
+        fake.await.unwrap();
+    }
+}

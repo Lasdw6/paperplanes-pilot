@@ -210,7 +210,7 @@ async fn live_pilot_reconciles_an_upgrade_and_rollback_with_real_runtime_binarie
             .capabilities
             .contains(&pilot_link::TYPES_CAPABILITY)
     };
-    let report = |epoch, sequence| pilot.hosted_report(epoch, sequence, None, false);
+    let report = |epoch, sequence| pilot.hosted_report(epoch, sequence, None, false, false);
     assert!(!advertises_types());
     let baseline = report(1, 1).await.unwrap();
     assert_eq!(baseline["health"], "ready", "{baseline}");
