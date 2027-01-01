@@ -2,8 +2,8 @@
 
 Use an x86-64 Ubuntu 24.04 host with systemd and outbound access to the
 console gateway. Follow the
-[runtime v0.1.0-alpha.27 install guide](https://github.com/Lasdw6/Paperplanes/blob/6a9262d92193b7de583c7af2048e9d2f5ea5b752/docs/install.md)
-to install runtime commit `7eafa71e286301052a61428aa84fc208cb606dfb`.
+[runtime v0.1.0-alpha.28 install guide](https://github.com/Lasdw6/Paperplanes/blob/48ab1138d822c92ad6d66949e4bebb3736b5eb7b/docs/install.md)
+to install runtime commit `7cb48b9e9996546c79d41b5acb25846b0a937b5f`.
 Issue distinct `operate` and `admin` tokens. Keep the runtime on loopback
 when both services share a host.
 
@@ -13,8 +13,8 @@ If this host will serve the hosted sandbox API, prepare the independently verifi
 
 ## 1. Verify and install the Pilot binary
 
-Download [Pilot v0.1.0-alpha.16](https://github.com/Lasdw6/paperplanes-pilot/releases/tag/v0.1.0-alpha.16)
-from commit `02bff10f98c5ba17b0c00255b8c69dfa21fb1409`. These releases have
+Download [Pilot v0.1.0-alpha.18](https://github.com/Lasdw6/paperplanes-pilot/releases/tag/v0.1.0-alpha.18)
+from commit `642059f7f62d6a893d64bc6961f65e74947befbf`. These releases have
 published checksums but no GitHub build attestation.
 
 In a new private directory, run this Bash block to compare the published checksum
@@ -24,9 +24,9 @@ with the pin below and verify the archive before installing it.
 (
 set -euo pipefail
 umask 077
-version='v0.1.0-alpha.16'
+version='v0.1.0-alpha.18'
 archive=pilot-linux-x86_64.tar.gz
-archive_sha256='533913d965822fef8b7deeb721eb88817610bf8666481cb79b4e3afec3cbce18'
+archive_sha256='51e11418fb3060d3ed7826b94d1b62c2de4ff3184302c8ef6fb1a81aeef8bd39'
 release="https://github.com/Lasdw6/paperplanes-pilot/releases/download/$version"
 curl --fail --silent --show-error --location --proto '=https' "$release/$archive" -o "$archive"
 curl --fail --silent --show-error --location --proto '=https' "$release/SHA256SUMS" -o SHA256SUMS
