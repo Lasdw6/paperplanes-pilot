@@ -47,8 +47,11 @@ class SlotTransport(GuardedTransport):
             "content-type": "application/x-amz-json-1.1", "x-amz-target": "AWSPriceListService.GetProducts"}, body)
         if status != 200:
             raise OSError("AWS did not return a price")
+        answer = json.loads(reply)
+        if answer.get("NextToken"):
+            raise ValueError("AWS returned more prices than expected")
         prices = [Decimal(dimension["pricePerUnit"]["USD"])
-                  for product in map(json.loads, json.loads(reply)["PriceList"])
+                  for product in map(json.loads, answer["PriceList"])
                   for term in product["terms"]["OnDemand"].values()
                   for dimension in term["priceDimensions"].values()]
         if not prices or max(prices) <= 0:
@@ -145,8 +148,11 @@ class Slot:
             if re.match(r"Invalid|Missing|Malformed|Unknown", code) and getattr(error, "status", 500) < 500:
                 raise LaunchRefused("refused_by_aws") from error
             raise
-        server, = map(self.server, document.findall("instancesSet/item"))
-        return server
+        servers = [self.server(item) for item in document.findall("instancesSet/item")]
+        if len(servers) != 1 or not servers[0]["id"]:
+            # A server may be running. The next step looks for it, and nothing here says that it failed.
+            raise OSError("AWS accepted the launch but did not say which server started")
+        return servers[0]
 
     def terminate(self, instance_id):
         try:

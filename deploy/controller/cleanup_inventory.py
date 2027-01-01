@@ -13,7 +13,9 @@ import tempfile
 INVENTORY_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
 CONTROLLER_STACK_TAG = "PaperplanesControllerStack"
-CONTROL_DEFAULTS = {"launch": {"active": None, "approvals": {}}, "certificate": {"arn": None}}
+CONTROL_DEFAULTS = {"launch": {"active": None, "approvals": {}}, "certificate": {"arn": None},
+                    # The address of the extra server has its own certificate.
+                    "extra-certificate": {"arn": None}}
 STACK_READY = {"CREATE_COMPLETE", "UPDATE_COMPLETE", "UPDATE_ROLLBACK_COMPLETE", "IMPORT_COMPLETE"}
 RETAINED_STACK_RESOURCES = {
     "ControllerAuditLog": "AWS::Logs::LogGroup", "ControllerAuditStream": "AWS::Logs::LogStream",
@@ -341,10 +343,11 @@ def acm_certificates_for_hostname(call, hostname):
                  "keyTypes=RSA_1024,RSA_2048,RSA_3072,RSA_4096,EC_prime256v1,EC_secp384r1,EC_secp521r1")
     found = set()
     hostname = hostname.lower().rstrip(".")
+    hostnames = {hostname, "extra." + hostname}
     for row in inventory_rows(reply, "CertificateSummaryList"):
         arn = row["CertificateArn"]
         names = [row["DomainName"], *row.get("SubjectAlternativeNameSummaries", [])]
-        if hostname in {name.lower().rstrip(".") for name in names}:
+        if hostnames & {name.lower().rstrip(".") for name in names}:
             found.add(arn)
         elif row.get("HasAdditionalSubjectAlternativeNames") or "SubjectAlternativeNameSummaries" not in row:
             detail = lookup(call, "acm", "describe-certificate", "DescribeCertificate", "ResourceNotFoundException",
@@ -352,7 +355,7 @@ def acm_certificates_for_hostname(call, hostname):
             if detail is not None:
                 certificate = detail["Certificate"]
                 names = [certificate["DomainName"], *certificate["SubjectAlternativeNames"]]
-                if hostname in {name.lower().rstrip(".") for name in names}:
+                if hostnames & {name.lower().rstrip(".") for name in names}:
                     found.add(arn)
     return found
 
@@ -372,13 +375,14 @@ def named_runtime_iam(call, name):
 def byo_records(call, hostname, zone):
     result = lookup(call, "route53", "list-resource-record-sets", "ListResourceRecordSets", "NoSuchHostedZone",
                     "--hosted-zone-id", zone)
+    hostnames = {hostname, "extra." + hostname}
     found = set()
     if result is not None:
         for row in inventory_rows(result, "ResourceRecordSets"):
             fqdn, kind = row["Name"].lower().rstrip("."), row["Type"]
             label, _, parent = fqdn.partition(".")
-            if ((fqdn == hostname and kind in {"A", "AAAA"}) or
-                    (parent == hostname and kind == "CNAME" and re.fullmatch(r"_[a-f0-9]{32}", label))):
+            if ((fqdn in hostnames and kind in {"A", "AAAA"}) or
+                    (parent in hostnames and kind == "CNAME" and re.fullmatch(r"_[a-f0-9]{32}", label))):
                 found.add(f"Route 53 {zone} {kind} {fqdn}")
     return found
 
@@ -599,7 +603,7 @@ def inspect_backend(call, bucket, account, name, page, identities, *, read_sessi
         if (record == "launch" and document["active"] is not None and not document["active"].get("instance_id")
                 and document["active"] != reviewed_launch):
             errors.append("The controller has an unresolved EC2 launch reservation.")
-        if record == "certificate" and "requesting" in document:
+        if record.endswith("certificate") and "requesting" in document:
             errors.append("The controller has an unresolved ACM certificate request.")
     if errors:
         raise ValueError(" ".join(sorted(set(errors))))

@@ -18,7 +18,7 @@ from zipfile import ZipFile
 
 from aws_guard import supported_instance
 from bootstrap import request
-from cleanup_inventory import CONTROLLER_STACK_TAG
+from cleanup_inventory import CONTROL_DEFAULTS, CONTROLLER_STACK_TAG
 from guided_backup import BUCKET_NAME, CLEANUP_RUNTIME_COMMIT, CREATE_BUCKET, PREFIX, RETENTION_DAYS
 from provisioner_artifact import ARCHIVE, ReleaseRedirects, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
@@ -65,6 +65,9 @@ FILES = (
     "early_stack.py", "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
     "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
+    "automatic_capacity.py", "automatic_capacity_plan.py", "automatic_capacity_worker.py", "automatic_capacity_aws.py",
+    "automatic_capacity_enroll.py", "automatic_capacity_setup.py", "automatic_capacity_service.py", "elastic_receipt.py",
+    "pilot-automatic-capacity.service",
     "backup_cleanup.py", "backup_cleanup_review.py", "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer",
     "pilot-backup-cleanup-review.service", "pilot-backup-cleanup-review.timer",
 )
@@ -388,6 +391,8 @@ def role_policies(runtime_policies, pins):
         "endpoint": ({"mode": "private", "hostname": HOST, "certificate_mode": "customer-tls"} if private else
                      {"mode": "public", "hostname": HOST, "certificate_mode": "acm-dns", "public_zone_id": ZONE}),
         "state": {"bucket": BUCKET, "key": f"installations/{NAME}/terraform.tfstate", "region": REGION, "use_lockfile": True},
+        # The apply role also prepares the slot: a second address, certificate and network interface.
+        **({"extra_server": {"types": {}}} if pins.get("extra_server") is True else {}),
     }
 
     def substitute(value):
@@ -531,7 +536,7 @@ def role_policies(runtime_policies, pins):
         allow(["cloudformation:DescribeStacks", "cloudformation:ListStackResources"], STACK),
         allow("s3:ListBucketVersions", f"arn:aws:s3:::{BUCKET}", {"StringEquals": {"s3:prefix": state_prefix}}),
         allow("s3:GetObjectVersion", [state_arn, *(f"arn:aws:s3:::{BUCKET}/{state_prefix}controller-{ledger}.json"
-                                                 for ledger in (("launch", "certificate", "zone") if early else ("launch", "certificate")))]),
+                                                 for ledger in (*CONTROL_DEFAULTS, *(("zone",) if early else ())))]),
         allow("acm:ListCertificates", "*", regional_reads),
         allow("acm:DescribeCertificate", f"arn:aws:acm:{REGION}:{ACCOUNT}:certificate/*", regional_reads),
     ]
@@ -1084,7 +1089,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         resources[role] = resource("IAM::Role", ManagedPolicyArns=managed, AssumeRolePolicyDocument=policy([trust]))
     # Attach after role creation to avoid a cycle in the trust dependency graph.
     records = [{"Fn::Sub": [f"${{StateBucket.Arn}}/installations/${{Installation}}/controller-{name}.json",
-                           {"Installation": installation}]} for name in (("launch", "certificate", "zone") if early else ("launch", "certificate"))]
+                           {"Installation": installation}]} for name in (*CONTROL_DEFAULTS, *(("zone",) if early else ()))]
     assume = [allow("sts:AssumeRole", role_arns)]
     if tagged_role_arns:
         assume.append(allow("sts:TagSession", tagged_role_arns, {"ForAllValues:StringEquals": {"aws:TagKeys": list(DNS_TAGS)}}))

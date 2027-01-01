@@ -13,9 +13,10 @@ import subprocess
 import sys
 import tarfile
 import time
+import uuid
 
 from bootstrap import CONF, atomic_write, digest, run
-from fleet_gate import SANDBOX_INTERNET_MAX_SLOTS
+from fleet_gate import EXTRA_JOURNAL, SANDBOX_INTERNET_MAX_SLOTS
 from provisioner_artifact import ARCHIVE, pin_from, verify
 from provisioner_enrollment import milestone
 from provisioner_terraform import STATE, install_module, install_terraform, prepare_provider
@@ -55,11 +56,15 @@ def install_controller_files(bundle):
     for name in ("aws_guard.py", "aws_transport.py", "bootstrap.py", "cleanup_inventory.py", "interrupted_launch.py", "early_stack.py",
                  "fleet_gate.py", "fleet_diagnostics.py",
                  "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py",
-                 "ssm_transport.py", "managed_dns.py", "guided_backup.py", "backup_cleanup.py", "backup_cleanup_review.py"):
+                 "ssm_transport.py", "managed_dns.py", "guided_backup.py", "backup_cleanup.py", "backup_cleanup_review.py",
+                 "automatic_capacity.py", "automatic_capacity_plan.py", "automatic_capacity_worker.py",
+                 "automatic_capacity_aws.py", "automatic_capacity_enroll.py", "automatic_capacity_setup.py",
+                 "automatic_capacity_service.py", "elastic_receipt.py"):
         atomic_write(LIB / name, (bundle / name).read_bytes(), 0o755 if name == "fleet_host.py" else 0o644)
     for name in ("pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot-controller-imds.service",
                  "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer",
-                 "pilot-backup-cleanup-review.service", "pilot-backup-cleanup-review.timer"):
+                 "pilot-backup-cleanup-review.service", "pilot-backup-cleanup-review.timer",
+                 "pilot-automatic-capacity.service"):
         atomic_write(UNITS / name, (bundle / name).read_bytes(), 0o644)
     if (bundle / "early-stack-prices.json").is_file():
         atomic_write(LIB / "early-stack-prices.json", (bundle / "early-stack-prices.json").read_bytes(), 0o644)
@@ -168,6 +173,9 @@ def configure_installation(config, bundle, pins, aws_home):
         for field in ("instance_type", "virtualization", "max_sandboxes", "availability_zones", "purchase",
                       "sandbox_volume_gib", "sandbox_volume_iops", "sandbox_volume_throughput"):
             deployment.pop(field, None)
+    extra = early and config.get("extra_role")
+    if extra:
+        deployment["extra_server"] = {"types": extra_types(types)}
     backup = None
     if config.get("sandbox_backups") == "on":
         if pins.get("sandbox_backups") is not True:
@@ -187,6 +195,7 @@ def configure_installation(config, bundle, pins, aws_home):
         **({"early_stack": {"hostname": config["hostname"], "managed_zone_id": config["zone_id"], "types": types,
                            "spot_ceiling": pins.get("regional_spot_ceiling", {}).get(region, {})}} if early else {}),
         **({"backup_cleanup": cleanup} if cleanup else {}),
+        **({"extra_server": {"role_arn": extra}} if extra else {}),
         **({"release_signing_keys": pins["release_signing_keys"]} if "release_signing_keys" in pins else {}),
         "account_id": config["console_account"], "pilot_id": config["attempt"], "stack_arn": config["stack_arn"],
         "host_id": name, "profile_ref": pins["profile_ref"], "starter_profile": pins["starter_profile"],
@@ -223,9 +232,33 @@ def configure_installation(config, bundle, pins, aws_home):
     write_json(CONF / "fleet-host.json", host_config)
     if cleanup:
         atomic_write(CONF / "backup-cleanup-enabled", b"")
+    if extra:
+        prepare_extra_server(config, passkeys)
     manifest = aws_home / "installation.json"
     write_json(manifest, {"deployment": deployment})
     return document, host_config, manifest
+
+
+def extra_types(types):
+    """Every offered nested type that can be bought On-Demand can also be the extra server."""
+    fields = ("max_sandboxes", "sandbox_volume_gib", "sandbox_volume_iops", "sandbox_volume_throughput")
+    return {kind: {field: row[field] for field in fields} for kind, row in types.items()
+            if row["virtualization"] == "nested" and "on-demand" in row["purchase_options"]}
+
+
+def prepare_extra_server(config, passkeys):
+    """Create the approval journal once. It stays off until the owner approves a server type and a budget."""
+    from automatic_capacity import Ledger
+
+    settings, journal = CONF / "automatic-capacity.json", STATE / "private" / EXTRA_JOURNAL
+    if settings.exists():
+        return
+    scope = {"account_id": config["console_account"], "aws_account_id": config["aws_account"],
+             "setup_id": config["attempt"], "manager_id": config["attempt"], "epoch": str(uuid.uuid4())}
+    # The settings come last. Without them a journal is only the rest of an interrupted setup.
+    journal.unlink(missing_ok=True)
+    Ledger(journal, scope).initialize()
+    write_json(settings, {"passkeys": str(passkeys), "scope": scope})
 
 
 def initialize_installation(config, document, host_config, manifest):
@@ -323,6 +356,8 @@ def main():
         atomic_write(CONF / "fleet-enabled", b"", 0o644)
     run("systemctl", "daemon-reload")
     run("systemctl", "enable", "--now", "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service", "pilot.service")
+    if (CONF / "automatic-capacity.json").is_file():
+        run("systemctl", "enable", "--now", "pilot-automatic-capacity.service")
     milestone("controller_services_started")
     if (CONF / "backup-cleanup-enabled").is_file():
         run("systemctl", "enable", "--now", "pilot-backup-cleanup.timer", "pilot-backup-cleanup-review.timer")

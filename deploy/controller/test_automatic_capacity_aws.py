@@ -46,7 +46,7 @@ class SlotTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
-        self.calls, self.replies, self.price = [], {}, "0.3748400000"
+        self.calls, self.replies, self.price, self.more = [], {}, "0.3748400000", {}
         self.slot = open_slot(GATE, Path(folder.name))
         transport = self.slot.transport
         transport.upstream, transport.credential_source = self.aws, lambda: {"AccessKeyId": "manager"}
@@ -57,7 +57,7 @@ class SlotTests(unittest.TestCase):
             self.calls.append(("pricing", json.loads(body)))
             products = [json.dumps({"terms": {"OnDemand": {"a": {"priceDimensions": {"b": {
                 "pricePerUnit": {"USD": self.price}}}}}}})] if self.price else []
-            return 200, {}, json.dumps({"PriceList": products}).encode()
+            return 200, {}, json.dumps({"PriceList": products, **self.more}).encode()
         fields = dict(parse_qsl(body.decode()))
         operation = fields.pop("Action")
         self.calls.append((operation, fields, credentials["AccessKeyId"]))
@@ -100,6 +100,10 @@ class SlotTests(unittest.TestCase):
             self.price = price
             with self.assertRaisesRegex(LaunchRefused, reason):
                 self.slot.launch(REQUEST)
+        # A second page could hold a higher price.
+        self.price, self.more = "0.3748400000", {"NextToken": "more"}
+        with self.assertRaisesRegex(LaunchRefused, "price_unknown"):
+            self.slot.launch(REQUEST)
         self.assertEqual(self.sent("RunInstances"), [])
 
     def test_only_a_clear_refusal_settles_a_launch(self):
@@ -109,7 +113,8 @@ class SlotTests(unittest.TestCase):
                 self.slot.launch(REQUEST)
         for reply in (refused("InternalError", 500), refused("Unavailable", 503), refused("RequestLimitExceeded", 503),
                       refused("IdempotentParameterMismatch"), refused("InvalidSomething", 500), refused("SomethingNew"),
-                      TimeoutError("lost"), (200, "cut off")):
+                      TimeoutError("lost"), (200, "cut off"),
+                      "<RunInstancesResponse/>", "<RunInstancesResponse><instancesSet><item/></instancesSet></RunInstancesResponse>"):
             self.replies["RunInstances"] = reply
             with self.subTest(reply=reply), self.assertRaises((OSError, GuardDenied)):
                 self.slot.launch(REQUEST)

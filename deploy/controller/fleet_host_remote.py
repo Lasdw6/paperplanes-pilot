@@ -394,6 +394,16 @@ def enrollment_attestation(binding):
     }
 
 
+def receipt_key():
+    """The public half of the key that signs this runtime's receipts. The private half stays here."""
+    config = json.loads(HOSTED_CONFIG.read_text())
+    point = subprocess.check_output(['openssl', 'pkey', '-inform', 'DER', '-in',
+                                     str(HOSTED_CONFIG.with_name(config['session_key_file'])),
+                                     '-pubout', '-outform', 'DER'], stderr=subprocess.DEVNULL)[-64:]
+    x, y = (base64.urlsafe_b64encode(half).decode().rstrip('=') for half in (point[:32], point[32:]))
+    return {'issuer': config['session_issuer'], 'key': {'kid': config['session_kid'], 'x': x, 'y': y}}
+
+
 def activation_sign(document):
     message = document['message'].encode()
     key_path = ROOT / 'authority.der'
@@ -719,6 +729,9 @@ def main():
                 {'fence_token': document['fence_token'], 'lease_ms': FENCE_LEASE_MS})
     elif action == 'teardown-fence-begin':
         print(json.dumps(begin_teardown_fence(document)))
+        return
+    elif action == 'receipt-key':
+        print(json.dumps(receipt_key()))
         return
     elif action == 'activation-sign':
         print(json.dumps(activation_sign(document)))

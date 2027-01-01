@@ -10,23 +10,28 @@ import threading
 
 from automatic_capacity import Declined, Ledger
 from automatic_capacity_plan import DEFAULT_LIFETIME, MAX_VALUE, canonical, fields, number, offers
-from fleet_gate import read, strict_object
+from automatic_capacity_setup import Setup
+from fleet_gate import EXTRA_CONFIG, EXTRA_JOURNAL, STATE, read, strict_object
 
-CONFIG = Path("/etc/pilot/automatic-capacity.json")
-JOURNAL = Path("/var/lib/paperplanes-fleet-ops/private/automatic-capacity.sqlite3")
+CONFIG = EXTRA_CONFIG
+JOURNAL = STATE / "private" / EXTRA_JOURNAL
 SOCKET = Path("/var/lib/paperplanes-fleet-ops/automatic-capacity.sock")
 MAX_REQUEST = 48 * 1024
 STEP_SECONDS = 10
 
 
-def dispatch(config, ledger, command, *, launching=False):
+def dispatch(config, ledger, command, *, installed=None):
+    """`installed` is None until the setup has a checked main server. Nothing can be approved or start before that."""
     action = command.get("action")
     if action == "status":
         fields(command, "action")
-        return {**ledger.status(), "offers": offers(config["installed"]), "default_lifetime_seconds": DEFAULT_LIFETIME}
+        return {**ledger.status(installed=installed), "offers": offers(installed) if installed else [],
+                "default_lifetime_seconds": DEFAULT_LIFETIME}
     if action == "prepare":
         fields(command, "action instance_type lifetime_seconds monthly_micros")
-        return ledger.prepare(config["installed"], command)
+        if installed is None:
+            raise Declined("not_available")
+        return ledger.prepare(installed, command)
     if action == "approve":
         fields(command, "action exact assertion")
         fields(command["assertion"], "credential_id authenticator_data client_data_json signature")
@@ -39,9 +44,9 @@ def dispatch(config, ledger, command, *, launching=False):
         return ledger.disable(command["revision"], epoch=command["epoch"])
     if action == "demand":
         fields(command, "action demand_id epoch")
-        if not launching:
+        if installed is None:
             raise Declined("not_available")
-        return ledger.demand(command["demand_id"], epoch=command["epoch"])
+        return ledger.demand(command["demand_id"], epoch=command["epoch"], installed=installed)
     if action in ("opening", "challenge"):
         fields(command, "action server epoch")
         return getattr(ledger, action)(command["server"], epoch=command["epoch"])
@@ -61,7 +66,7 @@ class Handler(socketserver.StreamRequestHandler):
             command = json.loads(exact, object_pairs_hook=strict_object)
             if not isinstance(command, dict):
                 raise ValueError("invalid automatic capacity request")
-            result = dispatch(self.server.config, self.server.ledger, command, launching=self.server.launching)
+            result = dispatch(self.server.config, self.server.ledger, command, installed=self.server.setup.installed())
         except Declined as reason:
             result = {"declined": reason.reason}
         except (KeyError, ValueError, TypeError, RecursionError, subprocess.CalledProcessError):
@@ -71,20 +76,17 @@ class Handler(socketserver.StreamRequestHandler):
         self.wfile.write(canonical(result).encode())
 
 
-def look_after(worker, stopped):
+def look_after(setup, stopped):
     """One failed step changes nothing that the next step cannot pick up from the record."""
     while not stopped.wait(STEP_SECONDS):
         try:
-            worker.step()
+            worker = setup.worker()
+            if worker:
+                worker.step()
         except Exception as error:
             # AWS messages can hold account details, so only the kind of failure goes to the log.
             print(canonical({"event": "automatic_capacity_step_failed", "kind": type(error).__name__}),
                   file=sys.stderr, flush=True)
-
-
-def adapters(config):
-    """The parts that reach AWS and enroll servers come separately. Without them nothing can start."""
-    return None
 
 
 def main():
@@ -104,11 +106,10 @@ def main():
         ledger.status()
         SOCKET.unlink(missing_ok=True)
         with socketserver.UnixStreamServer(str(SOCKET), Handler) as server:
-            worker = adapters(config)
-            server.config, server.ledger, server.launching = config, ledger, worker is not None
+            setup = Setup(ledger)
+            server.config, server.ledger, server.setup = config, ledger, setup
             stopped = threading.Event()
-            if worker:
-                threading.Thread(target=look_after, args=(worker, stopped), daemon=True).start()
+            threading.Thread(target=look_after, args=(setup, stopped), daemon=True).start()
             os.chown(SOCKET, 0, SOCKET.parent.stat().st_gid)
             os.chmod(SOCKET, 0o660)
             try:

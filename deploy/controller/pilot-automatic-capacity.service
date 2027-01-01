@@ -1,6 +1,7 @@
 [Unit]
-Description=Paperplanes automatic capacity approval journal
+Description=Paperplanes automatic extra server
 ConditionPathExists=/etc/pilot/automatic-capacity.json
+Wants=network-online.target
 After=network-online.target
 
 [Service]
@@ -12,9 +13,9 @@ UMask=0077
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ProtectHome=yes
+ProtectHome=read-only
 ReadWritePaths=/var/lib/paperplanes-fleet-ops
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target

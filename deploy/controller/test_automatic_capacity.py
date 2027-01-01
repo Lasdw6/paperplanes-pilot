@@ -865,8 +865,9 @@ class ServiceTests(Base):
         from automatic_capacity_service import Handler
         address = str(Path(self.temp.name) / "s")
         self.server = socketserver.UnixStreamServer(address, Handler)
-        self.server.config = {"installed": INSTALLED, "passkeys": "/root/passkeys"}
-        self.server.ledger, self.server.launching = self.ledger, True
+        self.installed = INSTALLED
+        self.server.config, self.server.ledger = {"passkeys": "/root/passkeys"}, self.ledger
+        self.server.setup = Mock(installed=lambda: self.installed)
         threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
         self.addCleanup(self.server.server_close)
         self.addCleanup(self.server.shutdown)
@@ -899,12 +900,23 @@ class ServiceTests(Base):
         self.assertEqual(self.ask(action="demand", demand_id=str(uuid4()), epoch=str(uuid4())), rejected)
         self.assertEqual(self.ask(action="disable", revision=1, epoch=epoch)["state"], "off")
 
-    def test_nothing_starts_without_the_parts_that_reach_aws(self):
+    def test_nothing_starts_before_the_setup_is_ready_or_after_it_changed(self):
         self.approve()
-        self.server.launching = False
-        answer = self.ask(action="demand", demand_id=str(uuid4()), epoch=self.scope["epoch"])
-        self.assertEqual(answer, {"declined": "not_available"})
+        demand = {"action": "demand", "demand_id": str(uuid4()), "epoch": self.scope["epoch"]}
+        self.assertEqual(self.ask(action="status")["state"], "on")
+        self.installed = INSTALLED | {"main_instance_id": "i-0000000000000beef"}
+        self.assertEqual(self.ask(**demand), {"declined": "setup_changed"})
+        self.assertEqual(self.ask(action="status")["state"], "setup_changed")
+        self.installed = None
+        self.assertEqual(self.ask(**demand), {"declined": "not_available"})
+        self.assertEqual(self.ask(action="prepare", instance_type="c8i.2xlarge", lifetime_seconds=DAY,
+                                  monthly_micros=50_000_000), {"declined": "not_available"})
+        self.assertEqual(self.ask(action="status")["offers"], [])
         self.assertIsNone(self.ledger.status()["server"])
+        # New prices alone change nothing. The launch itself compares AWS's price with the approved one.
+        self.installed = INSTALLED | {"price_version": "example-v2", "offers": [
+            offer | {"compute_micros_per_hour": 1} for offer in INSTALLED["offers"]]}
+        self.assertEqual(self.ask(**demand)["server"]["phase"], "reserved")
 
 
 if __name__ == "__main__":

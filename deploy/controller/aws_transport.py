@@ -815,9 +815,13 @@ class GuardedTransport:
             return None
         return {"PprRuntimeHostname": endpoint["hostname"], "PprRuntimeZone": endpoint["public_zone_id"]}
 
+    def hostnames(self):
+        """The main server's address and, if the plan has a slot for one, the extra server's."""
+        hostname = self.deployment["endpoint"]["hostname"]
+        return [hostname, *(["extra." + hostname] if self.deployment.get("extra_server") else [])]
+
     def authorize_early_dns(self, operation, path, body):
         endpoint = self.deployment["endpoint"]
-        hostname = endpoint["hostname"]
         zone = endpoint.get("public_zone_id")
         prefix = "/2013-04-01"
         if operation in {"GetChange", "ListHostedZones"}:
@@ -837,8 +841,8 @@ class GuardedTransport:
             for change in changes:
                 name = (change.findtext("{*}ResourceRecordSet/{*}Name") or "").rstrip(".")
                 kind = change.findtext("{*}ResourceRecordSet/{*}Type")
-                valid = (kind == "A" and name == hostname or kind == "CNAME"
-                         and re.fullmatch(r"_[a-f0-9]+\." + re.escape(hostname), name))
+                valid = any(kind == "A" and name == hostname or kind == "CNAME"
+                            and re.fullmatch(r"_[a-f0-9]+\." + re.escape(hostname), name) for hostname in self.hostnames())
                 if not valid or change.findtext("{*}Action") not in allowed:
                     raise GuardDenied("resource", "The DNS record is outside the approved runtime hostname.")
         if not READ_ACTION.match(operation):
@@ -886,7 +890,6 @@ class GuardedTransport:
 
     def authorize_certificate(self, operation, parameters):
         endpoint = self.deployment["endpoint"]
-        hostname = endpoint["hostname"]
         phase = "teardown" if operation == "DeleteCertificate" else "apply"
         if endpoint["mode"] != "public" or self.phase != phase or operation == "RemoveTagsFromCertificate":
             raise GuardDenied("operation", "The controller cannot perform this ACM operation.")
@@ -903,53 +906,58 @@ class GuardedTransport:
                 raise GuardDenied("required_tags", "ACM requires the installation tags.")
         if operation == "RequestCertificate":
             options = parameters.get("Options", {})
-            if (parameters.get("DomainName") != hostname or parameters.get("SubjectAlternativeNames", []) not in ([], [hostname])
+            hostname = parameters.get("DomainName")
+            if (hostname not in self.hostnames() or parameters.get("SubjectAlternativeNames", []) not in ([], [hostname])
                     or parameters.get("ValidationMethod") != "DNS" or parameters.get("CertificateAuthorityArn")
                     or not isinstance(options, dict) or options.get("Export", "DISABLED") != "DISABLED"):
                 raise GuardDenied("resource", "The ACM request must match the reviewed runtime hostname.")
             self.consume_mutation()
             pending = None
+            ledger = "certificate" if hostname == endpoint["hostname"] else "extra-certificate"
 
             def reserve_certificate(event):
                 nonlocal pending
-                record, etag = self.read_control("certificate")
+                record, etag = self.read_control(ledger)
                 if record != {"arn": None}:
                     raise GuardDenied("resource", "The installation already has a requested or issued ACM certificate.")
                 pending = {"arn": None, "requesting": event["event_id"]}
                 try:
-                    self.write_control("certificate", pending, etag)
+                    self.write_control(ledger, pending, etag)
                 except (GuardDenied, OSError, HTTPException):
                     # The reservation write can have committed even though its response was lost.
                     with contextlib.suppress(GuardDenied, OSError, HTTPException):
-                        current, current_etag = self.read_control("certificate")
+                        current, current_etag = self.read_control(ledger)
                         if current == pending:
-                            self.write_control("certificate", {"arn": None}, current_etag)
+                            self.write_control(ledger, {"arn": None}, current_etag)
                     raise
 
             def record_certificate(status, response):
-                record, etag = self.read_control("certificate")
+                record, etag = self.read_control(ledger)
                 if record != pending:
                     raise GuardDenied("resource", "The installation's certificate request changed.")
                 if status == 200:
                     arn = json.loads(response).get("CertificateArn")
                     if not self.is_certificate_arn(arn):
                         raise GuardDenied("resource", "AWS returned an invalid installation certificate ARN.")
-                    self.write_control("certificate", {"arn": arn}, etag)
+                    self.write_control(ledger, {"arn": arn}, etag)
                 elif 400 <= status < 500 and status not in {408, 409, 429}:
-                    self.write_control("certificate", {"arn": None}, etag)
+                    self.write_control(ledger, {"arn": None}, etag)
 
             return reserve_certificate, record_certificate
         arn = parameters.get("CertificateArn")
         if not self.is_certificate_arn(arn):
             raise GuardDenied("resource", "The ACM operation requires an installation certificate ARN.")
-        record, etag = self.read_control("certificate")
-        if record.get("arn") != arn:
+        for ledger in ("certificate", "extra-certificate"):
+            record, etag = self.read_control(ledger)
+            if record.get("arn") == arn:
+                break
+        else:
             raise GuardDenied("resource", "The controller did not issue this ACM certificate for the installation.")
         self.consume_mutation()
         if operation == "DeleteCertificate":
             def clear_certificate(status, _response):
                 if status == 200:
-                    self.write_control("certificate", {"arn": None}, etag)
+                    self.write_control(ledger, {"arn": None}, etag)
 
             return None, clear_certificate
         return None
@@ -1003,7 +1011,9 @@ class GuardedTransport:
             **{f"Filter.2.Value.{index}": state for index, state in enumerate(
                 ("pending", "running", "stopping", "stopped", "shutting-down"), 1)},
         })
-        existing = inventory.findall("{*}reservationSet/{*}item/{*}instancesSet/{*}item")
+        # The extra server has its own limit of one, and only its own role can start it.
+        existing = [item for item in inventory.findall("{*}reservationSet/{*}item/{*}instancesSet/{*}item")
+                    if not any(tag.text == "PaperplanesElasticSlot" for tag in item.findall("{*}tagSet/{*}item/{*}key"))]
         if (status != 200 or inventory.findtext("{*}nextToken")
                 or len(existing) + approval["host_count"] > self.guard.limits["max_hosts"]):
             raise GuardDenied("host_count", "The live tagged AWS inventory would exceed the approved host limit.")

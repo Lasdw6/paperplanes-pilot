@@ -775,6 +775,17 @@ class GuardedTransportTests(unittest.TestCase):
         self.assertEqual(filters["Action"], ["DescribeInstances"])
         self.assertEqual(filters["Filter.1.Value.1"], ["test"])
 
+    def test_the_extra_server_does_not_use_up_the_main_servers_place(self):
+        params, transport = self.launch_request(), self.transport
+        transport.read_control = Mock(side_effect=GuardDenied("host_count", "past the inventory"))
+        tag = "<tagSet><item><key>PaperplanesElasticSlot</key><value>test</value></item></tagSet>"
+        for tags, message in ((tag, "past the inventory"), ("", "live tagged AWS inventory")):
+            self.upstream.return_value = (200, {}, (
+                "<DescribeInstancesResponse><reservationSet><item><instancesSet><item>" + tags
+                + "</item></instancesSet></item></reservationSet></DescribeInstancesResponse>").encode())
+            with self.subTest(tags=tags), self.assertRaisesRegex(GuardDenied, message):
+                transport.dispatch("ec2", "POST", "/", {}, urlencode(params).encode())
+
     def launch_request(self):
         transport = self.transport
         transport.config["aws_transport"]["apply"].append("ec2:RunInstances")
@@ -1226,6 +1237,38 @@ class GuardedTransportTests(unittest.TestCase):
         self.upstream.assert_called_once()
         self.assertEqual(acm("DeleteCertificate", {"CertificateArn": certificate})[0], 200)
         self.assertEqual(record, {"arn": None})
+
+    def test_the_extra_server_has_its_own_certificate_and_dns_records_only_with_a_slot(self):
+        transport = self.transport
+        transport.deployment["endpoint"] = {"mode": "public", "hostname": "runtime.example.com", "public_zone_id": "ZFIXTURE1"}
+        transport.config["aws_transport"]["apply"].append("acm:RequestCertificate")
+        transport.config["aws_transport"]["teardown"] = ["acm:DeleteCertificate"]
+        records = {"certificate": {"arn": None}, "extra-certificate": {"arn": None}}
+        transport.read_control = Mock(side_effect=lambda name: (dict(records[name]), '"etag"'))
+        transport.write_control = Mock(side_effect=lambda name, value, _etag: records.update({name: value}))
+        arn = "arn:aws:acm:us-east-2:123456789012:certificate/01234567-89ab-4cde-8fab-0123456789a"
+
+        def acm(operation, body):
+            return transport.dispatch("acm", "POST", "/", {"x-amz-target": "CertificateManager." + operation},
+                                      json.dumps(body).encode())[0]
+
+        def request(hostname, number):
+            self.upstream.return_value = 200, {}, json.dumps({"CertificateArn": arn + number}).encode()
+            return acm("RequestCertificate", {"DomainName": hostname, "ValidationMethod": "DNS",
+                                              "Tags": [{"Key": "PaperplanesDeployment", "Value": "test"}]})
+
+        with self.assertRaisesRegex(GuardDenied, "reviewed runtime hostname"):
+            request("extra.runtime.example.com", "2")
+        transport.deployment["extra_server"] = {"types": {"c8i.2xlarge": {}}}
+        self.assertEqual((request("runtime.example.com", "1"), request("extra.runtime.example.com", "2")), (200, 200))
+        self.assertEqual(records, {"certificate": {"arn": arn + "1"}, "extra-certificate": {"arn": arn + "2"}})
+        for hostname in ("extra.runtime.example.com", "other.runtime.example.com"):
+            with self.assertRaises(GuardDenied):
+                request(hostname, "3")
+        self.assertEqual(transport.hostnames(), ["runtime.example.com", "extra.runtime.example.com"])
+        transport.phase = "teardown"
+        self.assertEqual(acm("DeleteCertificate", {"CertificateArn": arn + "2"}), 200)
+        self.assertEqual(records, {"certificate": {"arn": arn + "1"}, "extra-certificate": {"arn": None}})
 
     def test_fixed_ssm_document_rejects_free_form_commands_and_unissued_invocations(self):
         transport = self.transport

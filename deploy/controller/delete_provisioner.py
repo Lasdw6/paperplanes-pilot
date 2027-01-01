@@ -252,7 +252,7 @@ def assert_terraform_empty(name, current):
     for key, record in records.items():
         if record == "launch" and current[key]["active"] is not None:
             raise ValueError("A launch is still reserved. Complete fleet teardown or approve abandoned-fleet cleanup.")
-        if record == "certificate" and current[key] != {"arn": None}:
+        if record.endswith("certificate") and current[key] != {"arn": None}:
             raise ValueError("An ACM certificate or pending request remains. Reconcile it in ACM and complete fleet teardown "
                              "or approve abandoned-fleet cleanup.")
 

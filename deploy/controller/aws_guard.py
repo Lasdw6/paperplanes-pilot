@@ -479,7 +479,9 @@ class AwsGuard:
             inventory = self.ec2(env, "describe-instances", ["--filters",
                 "Name=tag:PaperplanesDeployment,Values=" + self.deployment["name"],
                 "Name=instance-state-name,Values=pending,running,stopping,stopped,shutting-down"])
-            existing = sum(len(row["Instances"]) for row in inventory["Reservations"])
+            # The extra server has its own limit of one, and only its own role can start it.
+            existing = sum(not any(tag["Key"] == "PaperplanesElasticSlot" for tag in instance.get("Tags", []))
+                           for row in inventory["Reservations"] for instance in row["Instances"])
             creating = sum(row["type"] == "aws_instance" and row["change"]["actions"] == ["create"]
                            for row in plan["resource_changes"])
             if inventory.get("NextToken") or existing + creating > self.limits["max_hosts"]:

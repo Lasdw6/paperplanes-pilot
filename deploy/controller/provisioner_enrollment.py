@@ -9,6 +9,7 @@ from bootstrap import CONF, IMDS, InstanceCredentialsPending, enroll, install_id
 
 
 OPERATIONS = ("pilot.info", "fleet.capabilities.v1", "fleet.preflight.v1")
+EXTRA_SERVER = "automatic.capacity.v1"
 
 
 def milestone(name, **fields):
@@ -41,7 +42,7 @@ def enroll_controller(config):
     milestone("enrollment_started")
     # Retry only the exchange. The local key and CSR remain the same and
     # every exchange signs a new proof. Bootstrap gates service startup.
-    install_identity(config, release_installer=lambda _origin: None, operations=OPERATIONS,
+    install_identity(config, release_installer=lambda _origin: None, operations=(*OPERATIONS, *([EXTRA_SERVER] if config.get("extra_role") else [])),
                      enroller=enroll_with_retry)
     milestone("enrollment_finished")
 

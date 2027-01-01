@@ -2,7 +2,15 @@
 
 One switch and one server type for peaks. When the main server is almost full, the manager starts one extra On-Demand server. When that server is empty again, the manager ends it.
 
-This part holds the approval, the budget, the record of the server and the steps from start to end. It is off by default. The part that enrolls the new server comes separately. Until it is installed, a demand gets `not_available` and nothing starts.
+It is off by default. The setup stack has the parts for it only when the release pins have `"extra_server": true`. Even then nothing starts before the owner approves a server type and a budget.
+
+## Setup
+
+- The approved Terraform plan of the setup also prepares a place for the extra server: one network interface, a launch template for each server type, and the address `extra.` in front of the main address with its own certificate. None of these run a server.
+- When the main server was checked, the gate saves this place in `extra-server.json`. From then on `status` offers the server types. Before that, `status` offers none and a demand gets `not_available`.
+- The prices come from `early-stack-prices.json` of the installed release: the server per hour, and its two disks. A type without a price there is not offered.
+- If the main server, the network or a launch template changes later, `status` shows `setup_changed` and nothing starts until the owner approves again. New prices alone do not cause this.
+- An extra server needs a public address of at most 58 characters. A setup without one works as before and offers no extra server.
 
 ## What the owner approves
 
@@ -67,6 +75,21 @@ Before a start the manager reads today's On-Demand price of the server type. A s
 
 Any other answer, or none, leaves open whether a server started. The manager then looks for it as described under [Steps](#steps).
 
+## Enrollment
+
+The extra server gets its certificate, activation and signing data the same way as the main server. Differences:
+
+- It has its own ID, the setup's name with `-x` and 8 characters of the attempt. An ID is never used again.
+- The approved extra-server plan stands in for the Terraform operation: the Console gets the attempt as `operation_id` and the plan's SHA-256 as `manifest_sha256`.
+- It takes the main server's reviewed trust document, with its own ID, address and sandbox count.
+- At the end the manager reads the public key that this server signs its receipts with, and saves it with the attempt.
+
+An enrollment that stops halfway continues after a restart. After 20 minutes without success the server ends.
+
+## Removing the setup
+
+A removal is refused while the switch is on or an extra server is still there. Turn the switch off, wait until the server has ended and prepare the removal again. An approved removal turns the switch off once more itself, so nothing can start in between.
+
 ## Ending a server
 
 1. The Console closes the server and retires it with the runtime's own signed orders.
@@ -91,6 +114,6 @@ The root service answers the `automatic.capacity.v1` controller operation on a l
 | `opening`, `challenge` | `server`, `epoch` |
 | `retire` | `server`, `receipt`, `epoch` |
 
-`demand` can be repeated with the same `demand_id` and never starts a second server. A normal reason not to start comes back as `declined`: `off`, `approval_expired`, `budget_reached`, `slot_in_use`, `waiting_after_failure` or `not_available`.
+`demand` can be repeated with the same `demand_id` and never starts a second server. A normal reason not to start comes back as `declined`: `off`, `approval_expired`, `setup_changed`, `budget_reached`, `slot_in_use`, `waiting_after_failure` or `not_available`.
 
-The journal is one SQLite file on the manager's encrypted disk. Create it once with `--initialize`. A manager that cannot find its journal stops, and never makes a new one. If the clock jumps back more than 5 minutes, the switch goes off and needs a new approval.
+The journal is one SQLite file on the manager's encrypted disk. The setup creates it once. A manager that cannot find its journal stops, and never makes a new one. If the clock jumps back more than 5 minutes, the switch goes off and needs a new approval.

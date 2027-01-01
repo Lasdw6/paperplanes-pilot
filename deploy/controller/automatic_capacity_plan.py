@@ -158,6 +158,16 @@ def modeled_cost(plan, start, end):
     return amounts
 
 
+def still_offered(plan, installed):
+    """The slot, the main server and the type are still the ones that the owner approved. Prices may differ."""
+    kind = plan["server"]["instance_type"]
+    offer = next((offer for offer in installed["offers"] if offer["instance_type"] == kind), None)
+    template = ("template_id", "template_version", "template_sha256")
+    return (offer is not None and offer["sandboxes"] == plan["server"]["sandboxes"]
+            and plan["slot"] == {**installed["slot"], **{key: offer[key] for key in template}}
+            and all(plan[key] == installed[key] for key in ("runtime_version", "guest_sha256", "main_instance_id")))
+
+
 def processor(instance_type):
     """The part of the name that says which processor it has, such as 8i for c8i, m8i and r8i."""
     return re.sub(r"^[a-z]+", "", instance_type.split(".")[0])

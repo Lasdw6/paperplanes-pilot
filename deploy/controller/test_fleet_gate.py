@@ -1503,6 +1503,7 @@ class GateTests(unittest.TestCase):
             operation = Path(scratch) / str(uuid.uuid4())
             operation.mkdir()
             gate = Gate.__new__(Gate)
+            gate.config = {}
             gate.environment, gate.emit, gate.hook = Mock(), Mock(), Mock()
             gate.verify_execute_approvals = Mock(return_value=True)
             gate.state_version = Mock(return_value=('lineage', 1))

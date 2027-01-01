@@ -118,6 +118,7 @@ class CleanupAws:
     state_key = f"installations/{name}/terraform.tfstate"
     launch_key = f"installations/{name}/controller-launch.json"
     cert_key = f"installations/{name}/controller-certificate.json"
+    extra_cert_key = f"installations/{name}/controller-extra-certificate.json"
 
     def __init__(self, mode="byo"):
         self.hostname = f"p-{'d' * 32}.run.paperplanes.sh" if mode == "managed" else "runtime.example"
@@ -138,7 +139,7 @@ class CleanupAws:
             self.parameters["PublicZoneId"] = "ZFIXTURE"
         self.status = "CREATE_COMPLETE"
         self.snapshots = {self.state_key: {"1": ""}, self.launch_key: {"1": {"active": None}},
-                          self.cert_key: {"1": {"arn": None}}}
+                          self.cert_key: {"1": {"arn": None}}, self.extra_cert_key: {"1": {"arn": None}}}
         self.marker = False
         self.old_markers = set()
         self.network = {}
@@ -2107,7 +2108,7 @@ class ProvisionerTests(unittest.TestCase):
             self.assertIn("OOMScoreAdjust=-500", (units / "pilot-fleet-gate.service").read_text().splitlines())
 
             subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
-                            "import fleet_diagnostics, aws_transport, ssm_transport", str(library)],
+                            "import fleet_diagnostics, aws_transport, ssm_transport, automatic_capacity_service", str(library)],
                            cwd=root, check=True, timeout=10)
 
     def test_enables_cleanup_timer_only_when_the_verified_binary_is_enabled(self):
@@ -2390,7 +2391,8 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("s3:prefix", history_list["Condition"]["StringEquals"])
         history_read, = permits("Teardown", "s3:GetObjectVersion")
         resources = json.dumps(history_read["Resource"])
-        for key in ("terraform.tfstate", "controller-launch.json", "controller-certificate.json"):
+        for key in ("terraform.tfstate", "controller-launch.json", "controller-certificate.json",
+                    "controller-extra-certificate.json"):
             self.assertIn(key, resources)
         self.assertNotIn(".tflock", resources)
         for role in ("Plan", "Apply", "Bootstrap", "Host"):
@@ -3298,7 +3300,7 @@ except KeyboardInterrupt:
             def check_before_stop():
                 saved = json.loads(journal.read_bytes())
                 self.assertFalse(saved["backend_purge_started"])
-                self.assertEqual(len(saved["purge_versions"]["Versions"]), 3503)
+                self.assertEqual(len(saved["purge_versions"]["Versions"]), 3504)
                 self.assertGreater(journal.stat().st_size, LIMIT)
 
             fixture.after["stop-instances"] = check_before_stop
@@ -3892,7 +3894,8 @@ except KeyboardInterrupt:
 
     def test_only_the_exact_lock_marker_is_allowed_and_only_with_marker_free_state(self):
         for extra_key in ("terraform.tfstate", "terraform.tfstate.tflock.bak", "other.tflock",
-                          "nested/terraform.tfstate.tflock", "controller-launch.json", "controller-certificate.json"):
+                          "nested/terraform.tfstate.tflock", "controller-launch.json", "controller-certificate.json",
+                          "controller-extra-certificate.json"):
             with self.subTest(key=extra_key), tempfile.TemporaryDirectory() as scratch:
                 fixture = CleanupAws()
                 fixture.old_markers.add(fixture.state_key + ".tflock")

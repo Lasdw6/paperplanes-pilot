@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from automatic_capacity_plan import (
     APPROVAL_SECONDS, FORMAT, HOUR, MIN_LIFETIME, SHUTDOWN_SECONDS, billing_month, canonical, digest, hourly_rate,
-    longest_lease, modeled_cost, parse, uuid_text,
+    longest_lease, modeled_cost, parse, still_offered, uuid_text,
 )
 from elastic_receipt import verify_empty
 
@@ -209,10 +209,10 @@ class Ledger:
         if epoch is not None and epoch != self.scope["epoch"]:
             raise CapacityError("automatic capacity manager changed")
 
-    def status(self, db=None, now=None):
+    def status(self, db=None, now=None, *, installed=None):
         if db is None:
             with self.transaction() as (connection, current):
-                return self.status(connection, current)
+                return self.status(connection, current, installed=installed)
         month = billing_month(now)
         saved = self.approved(db)
         plan = parse(saved["exact"]) if saved else None
@@ -226,6 +226,8 @@ class Ledger:
         state = "off"
         if self.enabled(db) and plan:
             state = "expired" if now >= plan["expires_at"] else "on"
+            if state == "on" and installed is not None and not still_offered(plan, installed):
+                state = "setup_changed"
         return {"state": state, "epoch": self.scope["epoch"], "month": month,
                 "revision": plan["revision"] if plan else None,
                 "expires_at": plan["expires_at"] if plan else None,
@@ -262,6 +264,12 @@ class Ledger:
     def attempt_plan(db, attempt):
         return parse(db.execute("SELECT exact FROM plans WHERE revision=?", (attempt["revision"],)).fetchone()[0])
 
+    def exact(self, revision):
+        """The approved bytes, for the enrollment of a server that started under them."""
+        with self.transaction() as (db, _):
+            return db.execute("SELECT exact FROM plans WHERE revision=? AND approved_at IS NOT NULL",
+                              (revision,)).fetchone()[0]
+
     @staticmethod
     def committed(db, month):
         return db.execute("SELECT COALESCE(SUM(micros),0) FROM spend WHERE month=?", (month,)).fetchone()[0]
@@ -292,7 +300,7 @@ class Ledger:
             failures, last = failures + 1, last if last is not None else row["ended"]
         return last + min(FIRST_PAUSE * 2 ** (failures - 1), LONGEST_PAUSE) if failures else None
 
-    def demand(self, demand_id, *, epoch=None):
+    def demand(self, demand_id, *, epoch=None, installed=None):
         """Reserve one server and its whole cost. The launch happens afterwards, from the saved request."""
         uuid_text(demand_id)
         self.same_manager(epoch)
@@ -306,6 +314,8 @@ class Ledger:
             plan = parse(saved["exact"])
             if now >= plan["expires_at"]:
                 raise Declined("approval_expired")
+            if installed is not None and not still_offered(plan, installed):
+                raise Declined("setup_changed")
             if self.unknown(db):
                 raise Declined("slot_in_use")
             pause = self.pause_ends(db, plan)
