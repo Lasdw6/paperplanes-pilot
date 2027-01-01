@@ -410,6 +410,7 @@ class Server:
     ADDRESS = "9.9.9.9"
     LOCAL = "10.0.2.15"
     sata = False
+    shared = False
     without = ""
 
     def __init__(self, lab):
@@ -436,8 +437,9 @@ class Server:
         lab = self.lab
         console = f"guestfwd=tcp:10.0.2.100:443-cmd:nc -N 127.0.0.1 {lab.port + 2}"
         device = ("ide-hd,bus=ide.2,serial=customer-data,wwn=0x5000c50000000001,rotation_rate=1,drive=data" if self.sata
-                  else "nvme,serial=customer-data,drive=data")
-        disk = ["-drive", f"file={self.data_disk},if=none,id=data,format=raw,discard=unmap,cache=unsafe", "-device", device] if data else []
+                  else "nvme-ns,bus=c0,drive=data,nsid=1,shared=on" if self.shared else "nvme,serial=customer-data,drive=data")
+        disk = ["-drive", f"file={self.data_disk},if=none,id=data,format=raw,discard=unmap,cache=unsafe", *(["-device", "nvme-subsys,id=s0,nqn=s0", "-device", "nvme,id=c0,serial=customer-data,subsys=s0"] if self.shared else []),
+                "-device", device] if data else []
         (self.root / "qmp").unlink(missing_ok=True)
         self.process = lab.spawn(
             "vm", "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "4", "-m", "8192", "-nographic",
@@ -876,6 +878,12 @@ def case_install(lab):
 def case_sata(lab):
     """The same install on a SATA solid state disk."""
     Server.sata = True
+    case_install(lab)
+
+
+def case_shared(lab):
+    """The same install on a data center NVMe drive that can have a second controller, and has one."""
+    Server.shared = True
     case_install(lab)
 
 

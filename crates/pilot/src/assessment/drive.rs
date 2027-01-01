@@ -108,8 +108,38 @@ impl Block {
 /// Whether nothing is built on this drive, and the drive is not built on something else.
 pub(crate) fn stands_alone(sysfs: &Path) -> io::Result<bool> {
     Ok(sysfs.starts_with("/sys/devices")
-        && !sysfs.starts_with("/sys/devices/virtual")
+        && (!sysfs.starts_with("/sys/devices/virtual") || has_one_controller(sysfs)?)
         && unused_hardware(sysfs)?)
+}
+
+/// Linux shows an NVMe drive that can have several controllers as a virtual disk above them.
+/// With one PCIe controller it is an ordinary drive. With more there are several ways to it, and
+/// something else could use the other one.
+fn has_one_controller(sysfs: &Path) -> io::Result<bool> {
+    let Some(subsystem) = sysfs.parent().filter(|path| {
+        path.parent()
+            .is_some_and(|parent| parent.ends_with("nvme-subsystem"))
+    }) else {
+        return Ok(false);
+    };
+    let mut controllers = Vec::new();
+    for entry in fs::read_dir(subsystem)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("nvme"))
+            .is_some_and(|number| {
+                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        {
+            controllers.push(entry.path());
+        }
+    }
+    let [controller] = controllers.as_slice() else {
+        return Ok(false);
+    };
+    Ok(fs::read_to_string(controller.join("transport"))?.trim() == "pcie")
 }
 
 fn unused_hardware(sysfs: &Path) -> io::Result<bool> {
@@ -273,6 +303,33 @@ mod tests {
         for elsewhere in ["/sys/devices/virtual/block/dm-0", "/tmp/sda"] {
             assert!(!stands_alone(Path::new(elsewhere)).unwrap());
         }
+    }
+
+    #[test]
+    fn an_nvme_drive_needs_exactly_one_pcie_controller() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let subsystem = root.join("nvme-subsystem/nvme-subsys0");
+        let disk = subsystem.join("nvme0n1");
+        fs::create_dir_all(&disk).unwrap();
+        let attach = |name: &str, transport: &str| {
+            let controller = root.join("pci0000:00").join(name);
+            fs::create_dir_all(&controller).unwrap();
+            fs::write(controller.join("transport"), format!("{transport}\n")).unwrap();
+            std::os::unix::fs::symlink(&controller, subsystem.join(name)).unwrap();
+            controller
+        };
+        assert!(!has_one_controller(&disk).unwrap());
+        let first = attach("nvme0", "pcie");
+        assert!(has_one_controller(&disk).unwrap());
+        attach("nvme12", "pcie");
+        assert!(!has_one_controller(&disk).unwrap());
+        fs::remove_file(subsystem.join("nvme12")).unwrap();
+        fs::write(first.join("transport"), "tcp\n").unwrap();
+        assert!(!has_one_controller(&disk).unwrap());
+        fs::remove_file(first.join("transport")).unwrap();
+        assert!(has_one_controller(&disk).is_err());
+        assert!(!has_one_controller(&root.join("block/dm-0")).unwrap());
     }
 
     #[test]

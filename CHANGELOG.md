@@ -6,6 +6,8 @@
   check called an empty partition, a hard disk, a USB drive or network storage suitable,
   and setup then had no drive to offer. The check now says that a whole, empty NVMe drive
   or SSD is needed. `partition` is gone from `fit` in the report.
+- Accept data center NVMe drives that can have several controllers, as long as only one is
+  connected. Setup refused them before.
 - Tell the Console whether sleep is on at a server. It can then offer sleep only there.
   Sandboxes that are still asleep stay visible and can be woken everywhere.
 - Report why an idle sandbox cannot sleep, when the runtime says so.
