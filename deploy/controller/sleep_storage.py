@@ -1,5 +1,6 @@
 """Sleeping sandboxes in the S3 bucket: what has to be true before servers keep them there."""
 import json
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -11,6 +12,9 @@ from guided_backup import cleanup_environment, namespace
 # The cleaner has to know this layout of sleeping sandboxes. An older one could delete disk blocks that they need.
 LAYOUT = 2
 DENIED = ("AccessDenied", "Forbidden", "(403)")
+# For a missing object, S3 answers 403 instead of 404 if the role may not list the bucket. AWS doesn't say what it does for a
+# role that may list only one folder. Then only the named right tells this apart from a refused read.
+HIDES_MISSING = r"not authorized to perform:? s3:ListBucket\b"
 
 
 def s3(settings, env, operation, *args, run=subprocess.run):
@@ -20,10 +24,11 @@ def s3(settings, env, operation, *args, run=subprocess.run):
                  env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
     if answer.returncode == 0:
         return json.loads(answer.stdout or "{}")
+    if operation == "get-object" and ("NoSuchKey" in answer.stderr or "InvalidRange" in answer.stderr
+                                      or re.search(HIDES_MISSING, answer.stderr)):
+        return {}  # The read itself was allowed, but there is nothing to read.
     if any(code in answer.stderr for code in DENIED):
         return None
-    if "NoSuchKey" in answer.stderr:
-        return {}
     raise OSError("S3 did not answer the check of sleeping sandbox storage")
 
 
@@ -31,7 +36,8 @@ def saved_sandboxes(settings, env, *, run=subprocess.run):
     """How many sandboxes have sleeping state in the bucket. None if the role may not list it."""
     answer = s3(settings, env, "list-objects-v2", "--prefix", namespace(settings["account"]) + "sleep/",
                 "--delimiter", "/", "--output", "json", run=run)
-    return None if answer is None else len(answer.get("CommonPrefixes") or ())
+    # Nobody writes files next to the folders. If there are some, something is in the bucket that we don't know.
+    return None if answer is None else len(answer.get("CommonPrefixes") or ()) + len(answer.get("Contents") or ())
 
 
 def unused(settings, *, run=subprocess.run):
@@ -54,11 +60,14 @@ def storage_state(setting, sandboxes, server_copies):
 
 
 def missing_rights(settings, env, *, run=subprocess.run):
-    """Asks S3 itself. Reading and deleting use a name that no server writes, so nothing is changed."""
-    missing = [] if saved_sandboxes(settings, env, run=run) is not None else ["list"]
-    key = f"{namespace(settings['account'])}sleep/rights-check-{uuid4()}"
+    """Asks S3 itself. It reads one byte of a real file if there is one. Deleting uses a name that no server writes."""
+    folder = namespace(settings["account"]) + "sleep/"
+    files = s3(settings, env, "list-objects-v2", "--prefix", folder, "--max-keys", "1", "--no-paginate", "--output", "json", run=run)
+    missing = [] if files is not None else ["list"]
+    key = f"{folder}rights-check-{uuid4()}"
+    existing = ((files or {}).get("Contents") or [{}])[0].get("Key", key)
     with tempfile.TemporaryDirectory() as tmp:
-        if s3(settings, env, "get-object", "--key", key, str(Path(tmp) / "object"), run=run) is None:
+        if s3(settings, env, "get-object", "--key", existing, "--range", "bytes=0-0", str(Path(tmp) / "object"), run=run) is None:
             missing.append("read")
     if s3(settings, env, "delete-object", "--key", key, run=run) is None:
         missing.append("delete")
@@ -92,4 +101,4 @@ def require_cleanup(settings, binary, *, run=subprocess.run):
     if versioning:
         raise GuardDenied("sleep_storage", "Turn off versions on the S3 bucket or choose another one. Cleanup can't free its space.")
     if missing:
-        raise GuardDenied("sleep_storage", "The cleanup role may not " + ", ".join(missing) + " sleeping sandboxes in the S3 bucket.")
+        raise GuardDenied("sleep_storage", "S3 did not let the cleanup role " + ", ".join(missing) + " sleeping sandboxes in the bucket.")

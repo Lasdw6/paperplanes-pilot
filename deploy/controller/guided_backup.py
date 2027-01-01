@@ -36,8 +36,13 @@ def cleanup_environment(settings, home):
     }
 
 
+def backups_on(settings):
+    """The storage alone doesn't say this. It is also there for sleeping sandboxes."""
+    return bool(settings) and settings.get("backups") is not False
+
+
 def review_backup(settings):
-    if settings and settings.get("backups") is not False:
+    if backups_on(settings):
         return {"bucket": settings["bucket"], "retention_days": RETENTION_DAYS,
                 **({"cleanup_manager": True} if settings.get("cleanup_manager") else {})}
     return None

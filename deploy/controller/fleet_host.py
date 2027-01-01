@@ -27,6 +27,7 @@ from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Requ
 
 from fleet_gate import CONFIG, PILOT, STATE, HostOperationsSetupError, SandboxInternetCheckError, SandboxInternetOffNotPersistedError, SandboxInternetOffNotSavedError, digest, read, run, write
 from aws_guard import AwsGuard, GuardDenied, remaining_request_time
+from guided_backup import backups_on
 from managed_dns import check_delegation, zone_report
 from fleet_host_remote import check_endpoint
 
@@ -579,7 +580,7 @@ class Host:
         if not progress.get('smoke'):
             self.mark_verify_step(operation_dir, 'smoke')
         verification = {}
-        if self.gate.get('sandbox_backup'):
+        if backups_on(self.gate.get('sandbox_backup')):
             verification = self.check_backup(instance_id, key)
         if not verify_only:
             verification.update(handoff_seconds=round(time.monotonic() - started, 3), first_sandbox_seconds=result['seconds'])
@@ -598,7 +599,7 @@ class Host:
         handoff = read(Path(path))
         instance = handoff['host']['instance_id']
         enrollment = self.matching_enrollment(instance)
-        if (not self.gate.get('sandbox_backup') or not enrollment or enrollment['operation_id'] != handoff['operation_id']
+        if (not backups_on(self.gate.get('sandbox_backup')) or not enrollment or enrollment['operation_id'] != handoff['operation_id']
                 or enrollment['manifest_sha256'] != handoff['manifest_sha256'] or handoff['pilot_host_id'] != self.gate['host_id']):
             raise ValueError('backup verification does not match the enrolled server')
         return self.check_backup(instance, enrollment['host_key'])

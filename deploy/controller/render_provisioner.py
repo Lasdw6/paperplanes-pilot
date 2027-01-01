@@ -673,14 +673,18 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup
         enabled = None
         parameters["SandboxSleepStorage"] = {
             "Type": "String", "Default": sleep_storage, "AllowedValues": list(SLEEP_STORAGE),
-            "Description": "Keep sleeping sandboxes in S3, with their memory. After off, no new ones go there. "
-                           "Those that are there can still wake."}
+            "Description": "Keep sleeping sandboxes in S3, with their memory. Choose this when you create the stack. A later "
+                           "change doesn't reach a running server and stops the daily cleanup of the bucket."}
         outputs["SandboxSleepStorage"] = {"Value": ref("SandboxSleepStorage")}
         config["sandbox_sleep_storage"] = "${SandboxSleepStorage}"
     parameters.update(
         SandboxBackups={"Type": "String", "Default": "off", "AllowedValues": ["on", "off"]},
         ExistingSandboxBackupBucket={"Type": "String", "Default": CREATE_BUCKET, "AllowedPattern": BUCKET_NAME},
     )
+    if sleep_storage is not None:
+        parameters["ExistingSandboxBackupBucket"]["Description"] = (
+            "Don't change this once the stack has a server. Sandboxes and backups in the old bucket can't be reached until "
+            "you enter its name here.")
     new_bucket = {"Fn::Equals": [ref("ExistingSandboxBackupBucket"), CREATE_BUCKET]}
     if enabled:
         conditions[enabled] = {"Fn::Equals": [ref("SandboxBackups"), "on"]}
@@ -1161,6 +1165,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         del substitutions["RuntimeVirtualization"]
     if pins.get("extra_server") is True:
         config["extra_role"] = "${ExtraRole.Arn}"
+    if "sandbox_sleep_storage" in pins and pins["sandbox_sleep_storage"] not in SLEEP_STORAGE:
+        raise ValueError("sandbox_sleep_storage needs a default of on or off")
     if pins.get("sandbox_backups") is True:
         attach_backups(result, config, substitutions, cleanup_enabled="backup_cleanup_binary_sha256" in pins,
                        cleanup_runtime_tag=pins["deployment"].get("runtime", {}).get("tag"),

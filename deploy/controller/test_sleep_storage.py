@@ -4,6 +4,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import uuid
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -12,7 +13,8 @@ from aws_guard import GuardDenied
 from backup_cleanup import EMPTY, cleanup_result, run_cleanup, server_makes_copies, sleep_report, totals
 from backup_cleanup_review import summarize
 from delete_provisioner import keeps_sandbox_storage
-from fleet_gate import Gate, deployment_for, write
+from fleet_gate import Gate, deployment_for, digest, encoded, read, write
+from fleet_host import Host
 from guided_backup import backup_settings, review_backup, review_sleep_storage
 from render_provisioner import require_sleep_cleaner, template
 from sleep_storage import cleaner_layout, missing_rights, require_cleanup, saved_sandboxes, unused
@@ -112,7 +114,7 @@ class SleepStorageTemplateTests(unittest.TestCase):
 
     def test_a_release_without_it_offers_nothing_new(self):
         document = json.dumps(template(policy_fixture, STORAGE, *ARTIFACT))
-        for word in ("SandboxSleepStorage", "sandbox_sleep_storage", "sleep/"):
+        for word in ("SandboxSleepStorage", "sandbox_sleep_storage", "sleep/", "Don't change this"):
             self.assertNotIn(word, document)
 
     def test_it_is_not_offered_without_cleanup(self):
@@ -121,6 +123,8 @@ class SleepStorageTemplateTests(unittest.TestCase):
                 template(policy_fixture, pins | {"sandbox_sleep_storage": "off"}, *ARTIFACT)
         with self.assertRaisesRegex(ValueError, "default of on or off"):
             stack("emptying")
+        with self.assertRaisesRegex(ValueError, "default of on or off"):
+            stack(None)
 
     def test_removal_keeps_the_bucket(self):
         for backups, sleep in CHOICES:
@@ -151,9 +155,6 @@ class SleepStorageSettingsTests(unittest.TestCase):
                 deployment_for({"sandbox_backups": False, "sandbox_sleep_storage": reviewed}, {"sandbox_backup": settings})
         with self.assertRaisesRegex(ValueError, "sleeping sandboxes differs"):
             deployment_for({"sandbox_sleep_storage": {"bucket": "sandbox-fixture", "copies": True}}, {})
-        # A server that was made while the setting was on can still be removed.
-        with self.assertRaises(KeyError):
-            deployment_for({"sandbox_sleep_storage": {"bucket": "sandbox-fixture", "copies": True}}, {}, removing=True)
 
     @unittest.skipUnless(shutil.which("terraform"), "needs Terraform")
     def test_terraform_writes_the_server_settings(self):
@@ -174,8 +175,13 @@ class SleepStorageSettingsTests(unittest.TestCase):
                                      base + ("" if backups == "on" else quiet) + (copies if sleep == "on" else ""))
 
 
-def s3_role(missing=(), *, versions="", sandboxes=0, layout="2\n"):
-    """S3 and the cleaner as the manager's check sees them."""
+ABSENT = "An error occurred (NoSuchKey) when calling the GetObject operation: The specified key does not exist."
+NOT_LISTED = ("An error occurred (AccessDenied) when calling the GetObject operation: User: arn:aws:sts::123456789012:assumed-role/x/y "
+              "is not authorized to perform: {} on resource: \"arn:aws:s3:::sandbox-fixture\" because no identity-based policy allows it")
+
+
+def s3_role(missing=(), *, versions="", sandboxes=0, layout="2\n", absent=ABSENT):
+    """S3 and the cleaner as the manager's check sees them. `absent` is the answer for a file that doesn't exist."""
     def run(args, **_options):
         if args[1:] == ["version", "--sleep-storage"]:
             return SimpleNamespace(returncode=0 if layout else 2, stdout=layout, stderr="")
@@ -183,8 +189,10 @@ def s3_role(missing=(), *, versions="", sandboxes=0, layout="2\n"):
         calls.append(args)
         if right in missing:
             return SimpleNamespace(returncode=254, stdout="", stderr="An error occurred (AccessDenied) when calling the operation: no")
-        if right == "read":
-            return SimpleNamespace(returncode=254, stdout="", stderr="An error occurred (NoSuchKey) when calling the GetObject operation: no")
+        if right == "read" and "rights-check" in args[args.index("--key") + 1]:
+            return SimpleNamespace(returncode=254, stdout="", stderr=absent)
+        if right == "list" and "--max-keys" in args:
+            return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps({"Contents": [{"Key": "sleep-file"}]} if sandboxes else {}))
         if right == "list":
             return SimpleNamespace(returncode=0, stderr="", stdout=json.dumps(
                 {"CommonPrefixes": [{"Prefix": str(index)} for index in range(sandboxes)]} if sandboxes else {}))
@@ -205,11 +213,35 @@ class SleepStorageCleanupTests(unittest.TestCase):
                 self.assertRegex(keys[0], r"^paperplanes/hosted/test-account/v1/sleep/rights-check-[0-9a-f-]{36}$")
                 self.assertTrue(all("123456789012" in args for args in role.calls))
 
+    def test_a_refusal_counts_only_if_it_is_about_reading(self):
+        # S3 may answer 403 for a file that doesn't exist, because the role can list only one folder.
+        listing, reading = (NOT_LISTED.format(action) for action in ("s3:ListBucket", "s3:GetObject"))
+        plain = "An error occurred (AccessDenied) when calling the GetObject operation: Access Denied"
+        for absent, sandboxes, missing in ((ABSENT, 0, []), (listing, 0, []), (reading, 0, ["read"]), (plain, 0, ["read"]),
+                                           # With a real file there is nothing to interpret.
+                                           (plain, 1, []), (reading, 1, [])):
+            with self.subTest(absent=absent, sandboxes=sandboxes):
+                role = s3_role(absent=absent, sandboxes=sandboxes)
+                self.assertEqual(missing_rights(SETTINGS, {}, run=role), missing)
+                read_args = next(args for args in role.calls if args[2] == "get-object")
+                self.assertEqual(read_args[read_args.index("--key") + 1] == "sleep-file", bool(sandboxes))
+                self.assertEqual(read_args[read_args.index("--range") + 1], "bytes=0-0")
+                deleted = next(args for args in role.calls if args[2] == "delete-object")
+                self.assertIn("rights-check", deleted[deleted.index("--key") + 1])
+        self.assertEqual(missing_rights(SETTINGS, {}, run=s3_role(("read",), sandboxes=1)), ["read"])
+        # The same words in a refused listing stay a refusal.
+        refused = Mock(return_value=SimpleNamespace(returncode=254, stdout="", stderr=listing))
+        self.assertIsNone(saved_sandboxes(SETTINGS, {}, run=refused))
+
+    def test_files_outside_a_sandbox_folder_are_not_nothing(self):
+        answer = Mock(return_value=SimpleNamespace(returncode=0, stdout='{"Contents": [{"Key": "sleep/file"}]}', stderr=""))
+        self.assertEqual(saved_sandboxes(SETTINGS, {}, run=answer), 1)
+
     def test_a_server_gets_the_switch_only_after_the_cleaner_works(self):
         require_cleanup(SETTINGS, "cleaner", run=s3_role())
         for role, message in (
             (s3_role(layout="1\n"), "too old"), (s3_role(layout=""), "too old"), (s3_role(layout="two\n"), "too old"),
-            (s3_role(("delete",)), "may not delete"), (s3_role(("list", "read")), "may not list, read"),
+            (s3_role(("delete",)), "role delete sleeping"), (s3_role(("list", "read")), "role list, read sleeping"),
             (s3_role(("versions",)), "settings of the S3 bucket"), (s3_role(versions='{"Status": "Suspended"}'), "Turn off versions"),
         ):
             with self.subTest(message=message), self.assertRaisesRegex(GuardDenied, message) as refused:
@@ -354,6 +386,152 @@ class SleepStorageCleanupTests(unittest.TestCase):
             summary([backup, *asleep], {"snapshots": 1, "bytes": 26})
         with self.assertRaises(ValueError):
             summary([{**asleep[0], "key": prefix + "sleep/record.json"}], {"sleep_objects": 1, "bytes": 7})
+
+
+LOCAL = {"account_id": "123456789012", "region": "us-east-2", "instance_type": "c8i.4xlarge", "purchase": "on-demand", "host_count": 1,
+         "availability_zones": ["us-east-2a"], "virtualization": "nested", "vpc_cidr": "10.50.0.0/16", "max_sandboxes": 4,
+         "build_digest": "sha256:" + "a" * 64, "endpoint": {"mode": "private"}}
+
+
+def reviewed(storage):
+    """The revision that the owner approved while the manager had this storage."""
+    sleep = review_sleep_storage(storage)
+    return {"aws": {"aws_account_id": LOCAL["account_id"], "stack_arn": "stack"}, "blockers": [], "awsChecksConfirmed": True,
+            "host": {"region": LOCAL["region"], "instance": LOCAL["instance_type"], "market": "on-demand", "type": "nested",
+                     "count": 1, "zones": LOCAL["availability_zones"]},
+            "network": {"mode": "new-vpc", "egress": "nat", "vpcCidr": LOCAL["vpc_cidr"]},
+            "endpoint": {"mode": "private", "clientReachable": True}, "estimates": {"selected": {"high": 100}},
+            "mappings": [{"imageDigest": LOCAL["build_digest"], "profile": "agent@1", "peak": 1}],
+            "sandbox_backups": review_backup(storage) or False, **({"sandbox_sleep_storage": sleep} if sleep else {})}
+
+
+def manager_storage(backups, sleep, bucket="sandbox-fixture"):
+    return {**backup_settings(bucket, "test-account", "us-east-2", backups=backups == "on", sleep=sleep), "cleanup_manager": True}
+
+
+class Reached(Exception):
+    """The plan got past the checks and wrote the server's settings."""
+
+
+class SleepStoragePlanTests(unittest.TestCase):
+    """These run the gate and the host check themselves. Only AWS, Terraform and the server are replaced."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.base = Path(scratch.name)
+        (self.base / "inbox").mkdir()
+
+    def gate(self, storage):
+        config = {"account_id": "test-account", "pilot_id": "pilot", "module_commit": "a" * 40, "host_id": "host", "stack_arn": "stack",
+                  "profile_ref": "agent@1", "deployment": LOCAL, **({"sandbox_backup": storage} if storage else {}),
+                  "backup_cleanup": SETTINGS | {"sleep": (storage or {}).get("sleep", "off")}}
+        gate = Gate(config, self.base, verify_paths=False)
+        for name in ("pin_module", "hook", "clear_terraform_lock"):
+            setattr(gate, name, Mock())
+        gate.environment, gate.runtime = Mock(return_value={}), Mock(return_value="{}")
+        gate.init_backend = Mock(side_effect=Reached)
+        return gate
+
+    def plan(self, gate, action, revision, role=None):
+        """The storage in the server's settings, or None if it gets none."""
+        operation = gate.private / str(uuid.uuid4())
+        operation.mkdir(parents=True)
+        text = encoded(revision)
+        frame = {"operation_id": operation.name, "revision_sha256": digest(text), "account_id": "test-account", "pilot_id": "pilot",
+                 "command": {"kind": "prepare", "action": action, "revision": 1, "revision_json": text}}
+        self.operation, self.frame = operation, frame
+        with patch("sleep_storage.subprocess.run", role or Mock(side_effect=AssertionError("S3 was asked"))), \
+                patch("sleep_storage.require_cleanup", lambda *args: require_cleanup(*args, run=role)), \
+                patch("sleep_storage.unused", lambda settings: unused(settings, run=role)):
+            with self.assertRaises(Reached):
+                gate.prepare_plan(frame, operation)
+        return read(operation / "deployment.tfvars.json").get("guided_backup")
+
+    def test_the_cleaner_is_checked_before_the_server_gets_its_settings(self):
+        storage = manager_storage("off", "on")
+        gate, role = self.gate(storage), s3_role()
+        self.assertEqual(self.plan(gate, "apply", reviewed(storage), role), storage)
+        self.assertIn("delete-object", [args[2] for args in role.calls])
+        for role in (s3_role(layout="1\n"), s3_role(("delete",)), s3_role(("read",))):
+            gate = self.gate(storage)
+            with self.assertRaises(GuardDenied) as refused:
+                self.plan(gate, "apply", reviewed(storage), role)
+            self.assertEqual(refused.exception.code, "sleep_storage")
+            self.assertFalse((self.operation / "deployment.tfvars.json").exists())
+            gate.init_backend.assert_not_called()
+
+    def test_a_launch_has_to_name_the_settings_that_the_manager_has(self):
+        for before, now in (("on", "off"), ("off", "on")):
+            for field in ("backups", "sleep"):
+                old, new = (manager_storage(**{"backups": "off", "sleep": "off", field: value}) for value in (before, now))
+                with self.subTest(field=field, now=now), self.assertRaises(GuardDenied) as refused:
+                    self.plan(self.gate(new), "apply", reviewed(old), s3_role())
+                self.assertEqual(refused.exception.code, "approval")
+
+    def test_a_server_can_be_removed_after_any_setting_has_changed(self):
+        for (old, new) in itertools.permutations([*CHOICES, ("on", "on", "another-bucket")], 2):
+            with self.subTest(old=old, new=new):
+                storage = manager_storage(*new)
+                self.assertEqual(self.plan(self.gate(storage), "teardown", reviewed(manager_storage(*old))), storage)
+        # Here the manager has no right to remove the server's S3 endpoint, so it stops before it deletes anything.
+        gate = self.gate(None)
+        with self.assertRaisesRegex(ValueError, "reviewed backup storage differs"):
+            self.plan(gate, "teardown", reviewed(manager_storage("on", "off")))
+
+    def verify(self, gate, storage, asked):
+        """Runs the real host check on a server that has this storage. Returns what the manager reports."""
+        host = Host.__new__(Host)
+        host.gate, host.deployment, host.cache = gate.config, LOCAL, self.base / "cache.json"
+        host.account, host.region, host.name = "test-account", LOCAL["region"], "installation"
+        host.instance = Mock(return_value={"InstanceType": LOCAL["instance_type"], "Placement": {"AvailabilityZone": "us-east-2a"}})
+        host.trust = Mock(return_value=(json.dumps({"data_origin": "https://host", "placement": {"zone": "us-east-2a"}}), None))
+        host.console_request, host.probe = Mock(), Mock(return_value={"seconds": 1})
+        # The runtime offers this check also without storage, and then it fails.
+        backed_up = bool(storage) and storage.get("backups") is not False
+
+        def remote(instance, action, key, *args, **options):
+            asked.append(action)
+            return {"backup_check": "passed"} if backed_up else {"backup_check": "failed", "backup_reason": "not_configured"}
+
+        host.remote = remote
+        write(self.operation / "verify-progress.json", dict.fromkeys(("deployment", "enrollment", "install", "activation", "smoke"), True))
+        write(self.operation / "bootstrap.json", {"csr": "csr", "host_key": "key"})
+        write(self.operation / "enrollment-response.json", {})
+        handoff = self.operation / "handoff.json"
+        approval = encoded({"action": "apply", "operation_id": self.operation.name, "revision_sha256": self.frame["revision_sha256"]})
+        write(self.operation / "prepared.json", approval)
+        write(self.operation / "dispatch.json", digest(approval))
+        write(handoff, {"host": {"instance_id": "i-0123456789abcdef0"}, "account_id": "test-account", "region": LOCAL["region"],
+                        "installation": "installation", "pilot_host_id": "host", "operation_id": self.operation.name,
+                        "manifest_sha256": digest(approval), "endpoint": {"mode": "private", "data_origin": "https://host"},
+                        "enrollment": {"build_digest": LOCAL["build_digest"]}})
+        host.matching_enrollment = Mock(return_value={"operation_id": self.operation.name, "manifest_sha256": digest(approval), "host_key": "key"})
+        gate.hook = Mock(side_effect=lambda action, path: host.recheck_backup(path) if action == "backup-recheck" else host.enroll(path))
+        gate.verify_host(self.frame, handoff, "enroll-and-verify")
+        return dict(gate.current)
+
+    def test_only_backups_are_reported_as_a_backup_check(self):
+        for backups, sleep in CHOICES:
+            for left in (0, 2):
+                with self.subTest(backups=backups, sleep=sleep, left=left):
+                    storage = manager_storage(backups, sleep)
+                    gate = self.gate(storage)
+                    given = self.plan(gate, "apply", reviewed(storage), s3_role(sandboxes=left))
+                    self.assertEqual(given, None if (backups, sleep, left) == ("off", "off", 0) else storage)
+                    asked = []
+                    result = self.verify(gate, given, asked)
+                    self.assertEqual(result["phase"], "verified")
+                    self.assertEqual(result.get("backup_check"), "passed" if backups == "on" else None)
+                    self.assertNotIn("backup_reason", result)
+                    self.assertEqual(asked, ["backup-probe"] if backups == "on" else [])
+
+                    check = str(uuid.uuid4())
+                    self.assertTrue(gate.step({**self.frame, "command": {
+                        "kind": "reconcile", "durable_result": True, "backup_recheck": True, "check_id": check}}))
+                    self.assertEqual(read(gate.results / f"{check}.json")["backup_check"], "passed" if backups == "on" else "not_checked")
+                    self.assertEqual(asked, ["backup-probe"] * 2 if backups == "on" else [])
+                    self.assertEqual(gate.hook.call_count, 2 if backups == "on" else 1)
 
 
 if __name__ == "__main__":

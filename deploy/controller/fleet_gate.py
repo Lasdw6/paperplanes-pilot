@@ -242,12 +242,15 @@ def deployment_for(revision, config, *, removing=False):
     from guided_backup import review_backup, review_sleep_storage
     from early_stack import CAPACITY, plan_candidate, select
 
-    backup = review_backup(config.get("sandbox_backup"))
-    if (revision.get("sandbox_backups") != backup
+    storage = config.get("sandbox_backup")
+    # A server can be removed also after its storage settings have changed. Without any storage, the manager may not remove
+    # the server's S3 endpoint, so it refuses before it deletes anything.
+    settings_apply = not (removing and storage)
+    backup = review_backup(storage)
+    if (settings_apply and revision.get("sandbox_backups") != backup
             and (backup is not None or revision.get("sandbox_backups") is not False)):
         raise ValueError("reviewed backup storage differs from the locally pinned deployment")
-    # A server can be removed also after the setting has changed.
-    if not removing and (revision.get("sandbox_sleep_storage") or None) != review_sleep_storage(config.get("sandbox_backup")):
+    if settings_apply and (revision.get("sandbox_sleep_storage") or None) != review_sleep_storage(storage):
         raise ValueError("reviewed storage for sleeping sandboxes differs from the locally pinned deployment")
     host, endpoint, network = (revision[key] for key in ("host", "endpoint", "network"))
     local = config["deployment"]
@@ -2191,6 +2194,8 @@ class Gate:
             write(checkpoint, {key: value for key, value in progress.items() if key != "check_id"})
 
     def reconcile_backup(self, frame, operation):
+        from guided_backup import backups_on
+
         check = str(uuid.UUID(frame["command"]["check_id"]))
         pending = self.results / f"{check}.json"
         if pending.exists() or (operation / f"ack-{check}").exists():
@@ -2224,7 +2229,7 @@ class Gate:
                 or prior["phase"] != "verified"):
             raise ValueError("backup check does not match the verified apply")
         status, reason = "not_checked", None
-        if self.config.get("sandbox_backup") and (same_apply and current["phase"] == "verified" or after_internet):
+        if backups_on(self.config.get("sandbox_backup")) and (same_apply and current["phase"] == "verified" or after_internet):
             try:
                 handoff = operation / "handoff.json"
                 if read(handoff).get("manifest_sha256") == approval:

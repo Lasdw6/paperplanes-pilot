@@ -20,9 +20,17 @@ The runtime’s S3 gateway endpoint has no separate endpoint policy. The runtime
 
 The release pin `sandbox_sleep_storage` offers the stack setting `SandboxSleepStorage`. Its value, `off` or `on`, is the default of that setting. Without the pin, the template has no such setting. A package can only offer it if the pinned runtime's cleanup program knows sleeping sandboxes, and the build checks that.
 
-The setting only decides whether servers may make new copies. CloudFormation can't know whether it was ever `on`. So every stack that offers the setting has the bucket, the rights and the cleanup role, also with `off`. An empty bucket costs nothing. Changing the setting never adds or removes any of them, and sandboxes in S3 can still wake after `off`.
+The setting decides whether a new server makes copies. CloudFormation can't know whether it was ever `on`. So every stack that offers the setting has the bucket, the rights and the cleanup role, also with `off`. An empty bucket costs nothing. Changing the setting never adds or removes any of them, and sandboxes in S3 can still wake after `off`.
 
-With `off`, the manager works out the rest:
+**Choose the setting when you create the stack. Don't change it in CloudFormation once the stack has a server.** The change [replaces the manager](../deploy/controller/PROVISIONER.md#aws-guardrails-and-audit), and its records go with it:
+
+- A running server keeps the settings that it was made with. After `off` it goes on copying sleeping sandboxes to S3.
+- The new manager doesn't know the server. It runs no cleanup and sends no report, so copies that nobody needs stay in the bucket and cost money. It doesn't report `off` either.
+- Nothing is deleted by mistake, and the new manager refuses to launch over the old server.
+
+Turning it off for a running server needs an approved change through the same manager, which doesn't exist yet.
+
+With `off`, a manager that has its records works out the rest:
 
 | What the manager finds | State | A new server |
 | --- | --- | --- |
@@ -32,13 +40,14 @@ With `off`, the manager works out the rest:
 | Nothing is in S3, but the server was made with the setting on | `emptying`, `server_makes_copies` | Gets no storage, unless backups are on |
 | Nothing is in S3, and the server can't make copies | `off` | Gets no storage, unless backups are on |
 
-Don't publish a later package without the pin: an update to it would take the rights away. Don't change `ExistingSandboxBackupBucket` while sandboxes are in S3 either, because servers and cleanup only reach the bucket that it names.
+Don't publish a later package without the pin: an update to it would take the rights away. Don't change `ExistingSandboxBackupBucket` while sandboxes are in S3 either: servers and cleanup only reach the bucket that it names. Entering the old name again brings them back. The new manager can't notice the change, but the Console can, because it saved the name.
 
 - **Saved memory can contain passwords and keys.** It stays in the customer's bucket. Anyone who can read that bucket can read it.
 - Servers can list, read and write, never delete. The cleanup role can list, read and delete `sleep/`.
 - The cleanup role has these rights also with backups only. The runtime never removes its mark that a bucket had sleeping sandboxes. If the role lost the rights after that, all cleanup would stop, backups included.
-- The daily cleanup runs while the manager has a working server. Without a server, files stay in the bucket until there is one again.
-- Before a plan gives a server the switch, the manager checks its cleanup program and asks S3 for each right. It reads and deletes a name that doesn't exist, so nothing in the bucket changes. If something is missing, the plan is refused and says what.
+- The daily cleanup runs while the manager has a working server. Without a server, files stay in the bucket until there is one again. After the last server is removed, memory of sandboxes that were deleted shortly before can still be there.
+- All servers of an account write to the same folder, as for backups. A server that somebody else took over could change the files of the others.
+- Before a plan gives a server the switch, the manager checks its cleanup program and asks S3 for each right. It reads one byte of a file in `sleep/`, or a name that doesn't exist if there is none, and deletes a name that doesn't exist. So nothing in the bucket changes. If a right is missing, the plan is refused and says which. This has not run against real S3 yet. AWS doesn't document whether a role that may list only one folder gets 404 or 403 for a missing object, so the first test on AWS has to check an empty bucket.
 
 The daily report has a `sleep` part if the package offers the setting:
 
@@ -50,5 +59,3 @@ The daily report has a `sleep` part if the package offers the setting:
 | `reason: sleep_rights_missing` and `missing_rights` | Cleanup stopped because the role lacks `list`, `read` or `delete` |
 
 A cleanup that waits for the owner's approval counts sleeping files apart from backups, in `summary.sleeping`.
-
-A running server keeps the settings that it was made with. The manager refuses a plan that would replace it. Until the runtime can take the switch while it runs, a change only reaches a new server.
