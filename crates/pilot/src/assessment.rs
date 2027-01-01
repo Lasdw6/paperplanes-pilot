@@ -1,4 +1,5 @@
 mod aliases;
+pub(crate) mod drive;
 mod errors;
 mod hardware_labels;
 mod host;
@@ -642,7 +643,6 @@ pub(crate) fn print(report: &Value) {
         );
         let fit = match disk["fit"].as_str() {
             Some("whole_disk") => "candidate disk",
-            Some("partition") => "has a candidate partition",
             _ => "no candidate space",
         };
         println!(

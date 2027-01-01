@@ -49,7 +49,7 @@
       "area": "disk",
       "required": true,
       "fixable": true,
-      "fix": "Provide a blank direct disk or physical partition for XFS with reflink. Keep existing data, RAID, LVM and encrypted devices in place."
+      "fix": "Provide one whole, empty NVMe drive or SSD for sandboxes, separate from the system disk. A free partition is not enough. Hard disks, USB drives, network storage, and drives in a RAID, LVM or encrypted volume can't be used. Setup erases everything on the drive, so leave it unused until setup is done."
     },
     {
       "id": "transit_range",
@@ -183,7 +183,6 @@
       "inventory_truncated": "Pilot reached its collection limit before reading every disk or partition.",
       "permission_denied": "The operating system denied access to a local source.",
       "read_failed": "Pilot could not read a local source.",
-      "signature_probe_failed": "Pilot could not read the filesystem signatures on a candidate device.",
       "source_missing": "Pilot could not find a local source it expected.",
       "timed_out": "Pilot stopped waiting for a local read to finish."
     },
