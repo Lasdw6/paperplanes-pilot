@@ -642,10 +642,12 @@ backups on and off. For each one it runs the package's own prepare step with the
 pinned Terraform and AWS provider, then the guard's check of the saved plan. It
 uses no credentials and creates nothing, so it doesn't show that AWS accepts a
 plan. It needs Linux, Python 3.12 and a download of Terraform and its providers.
-`--prices` is a file with the highest monthly price the Console shows for each
-size: `{"us-east-2 c8i.4xlarge": {"off": 624, "on": 694.12}}`, with backups off
-and on. The manager refuses a plan that costs more. The check fails for any
-refused plan and lists sizes with less than 1% left to that price.
+`--prices` is a file with the Console's monthly limit for each size:
+`{"us-east-2 c8i.4xlarge": {"off": 630.24, "on": 701.06}}`, with backups off and
+on. The limit is the Console's price plus 1%, and at least one dollar more. The
+manager refuses a plan above it. The check fails for any refused plan and lists
+sizes with less than 1% left, which means the package is dearer than the Console
+says.
 Use `--only us-east-2 --only backups-on` for a part of the list.
 
 Upload the exact bundle to the HTTPS URL. Run the same command again with

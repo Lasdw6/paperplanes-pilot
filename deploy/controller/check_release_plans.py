@@ -7,8 +7,9 @@ Real: the package's own code and Terraform module, the pinned Terraform and AWS 
 manifest and the guard's check of the saved plan. Not real: every answer from AWS (roles, state, quotas, inventory).
 Nothing is created, and no credentials are used. It does not show that AWS accepts the plan.
 
-`--prices` holds the highest monthly price the Console shows for each size: {"us-east-2 c8i.4xlarge": {"off": 624, "on": 694.12}},
-with sandbox backups off and on. Without it, only the plans and the guard are checked.
+`--prices` holds the Console's monthly limit for each size, which is its price plus 1% and at least one dollar more:
+{"us-east-2 c8i.4xlarge": {"off": 630.24, "on": 701.06}}, with sandbox backups off and on. The manager refuses a plan above the limit.
+Less than 1% left means that this package is dearer than the Console says. Without the file, only the plans and the guard are checked.
 """
 import argparse
 from concurrent.futures import ProcessPoolExecutor
