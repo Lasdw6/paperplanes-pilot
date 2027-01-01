@@ -576,6 +576,13 @@ server never can. Before the Console offers a template with backups, it must kno
 this runtime commit as one with a cleanup manager. Otherwise the manager refuses
 the plan, because the reviewed backup storage differs from its own.
 
+`sandbox_sleep_storage` is not in the overlay yet. Add it, with `off` or `on` as
+the default, once the pinned runtime keeps sleeping sandboxes in S3, has passed
+its own round on AWS, and the Console knows the setting. A Console that doesn't
+send the setting gets its default, and the manager then refuses the plan because
+the reviewed plan doesn't name it. See
+[sleeping sandboxes in the same bucket](../../docs/guided-backup-cleanup.md#sleeping-sandboxes-in-the-same-bucket).
+
 `CLEANUP_RUNTIME_COMMIT` in `guided_backup.py` must name the same runtime
 commit. Compare the runtime's `backup-gc` code before you change it.
 

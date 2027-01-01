@@ -143,6 +143,24 @@ has a capacity sample for power. Fields are `active`, `asleep` and
 `wake_reserve`. The usual capacity and headroom fields still describe
 the runtime's available resources, and lifecycle keeps its existing states.
 
+With `hosted.power.storage.v1`, the server can keep sleeping sandboxes in S3.
+`power` then has `in_storage` if at least one is there. They are part of
+`asleep`, so `asleep` minus `in_storage` are on the server. Pilot sends this
+capability also while the setting is off, because sandboxes can still be in S3.
+
+The backup health in `telemetry.recovery.backup.coordination` can say why a
+server keeps its sleeping sandboxes:
+
+- `unlisted_deletes: true`: no sandbox can leave this server, because an older
+  cleanup deleted files here without listing them first. Only a new backup folder
+  changes that.
+- `unfinished_cleanups`: how many cleanups ended without an answer from S3. Only
+  sandboxes that need an affected file stay on the server.
+
+Both are missing if there is nothing to say. Before you run a Pilot that sends
+these fields, update the Console to a version that knows them. An older Console
+closes the connection when it gets a field that it doesn't know.
+
 Use `include_power: true` on `runtime.hosted.list` for the runtime's flat
 per-sandbox power fields. The request can still use `include_disk_released`.
 A runtime can omit the extension for sandboxes without a power state.

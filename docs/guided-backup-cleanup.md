@@ -15,3 +15,33 @@ Cleanup pauses on a bucket with S3 Versioning enabled or suspended. S3 retains o
 The build reads the pinned runtime release’s SHA256SUMS, checks the checksum of the Linux Paperplanes binary, then includes that binary in the manager bundle. The manager checks the binary again during bootstrap. Update the pin in both repositories when the reviewed runtime commit is published.
 
 The runtime’s S3 gateway endpoint has no separate endpoint policy. The runtime’s IAM policy and permissions boundary limit it to the account’s backup namespace and grant list, read, and write access. The maintenance role handles deletion.
+
+## Sleeping sandboxes in the same bucket
+
+The release pin `sandbox_sleep_storage` offers the stack setting `SandboxSleepStorage`. Its value, `off` or `on`, is the default of that setting. Without the pin, the template has no such setting. A package can only offer it if the pinned runtime's cleanup program knows sleeping sandboxes, and the build checks that.
+
+| `SandboxSleepStorage` | New copies | Sandboxes in S3 | Bucket, rights and daily cleanup |
+| --- | --- | --- | --- |
+| `on` | Yes | Can wake | Exist |
+| `emptying` | No | Can wake | Exist |
+| `off`, backups on | No | Can wake | Exist |
+| `off`, backups off | No | **Can't wake** | The bucket stays, but servers and cleanup lose their rights |
+
+To turn it off without backups, choose `emptying` first. Change to `off` when the daily report says that no sandbox is left.
+
+- **Saved memory can contain passwords and keys.** It stays in the customer's bucket. Anyone who can read that bucket can read it.
+- Servers can list, read and write, never delete. The cleanup role can list, read and delete `sleep/`.
+- The cleanup role has these rights also with backups only. The runtime never removes its mark that a bucket had sleeping sandboxes. If the role lost the rights after that, all cleanup would stop, backups included.
+- Before a plan gives a server the switch, the manager checks its cleanup program and asks S3 for each right. It reads and deletes a name that doesn't exist, so nothing in the bucket changes. If something is missing, the plan is refused and says what.
+
+The daily report has a `sleep` part if the setting isn't `off`, or for as long as something is left in `sleep/`:
+
+| Field | Meaning |
+| --- | --- |
+| `sleep.copies` | Whether servers still make new copies |
+| `sleep.sandboxes` | How many sandboxes have files there. This is why the bucket exists. Missing if the role can't list them |
+| `reason: sleep_rights_missing` and `missing_rights` | Cleanup stopped because the role lacks `list`, `read` or `delete` |
+
+A cleanup that waits for the owner's approval counts sleeping files apart from backups, in `summary.sleeping`.
+
+Changing the setting changes the server's start-up data, and the server module replaces a server when that changes. So don't change it in the stack of a running server until the runtime can take the switch while it runs.

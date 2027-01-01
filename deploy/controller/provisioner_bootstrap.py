@@ -56,7 +56,7 @@ def install_controller_files(bundle):
     for name in ("aws_guard.py", "aws_transport.py", "bootstrap.py", "cleanup_inventory.py", "interrupted_launch.py", "early_stack.py",
                  "fleet_gate.py", "fleet_diagnostics.py",
                  "fleet_host.py", "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py",
-                 "ssm_transport.py", "managed_dns.py", "guided_backup.py", "backup_cleanup.py", "backup_cleanup_review.py",
+                 "ssm_transport.py", "managed_dns.py", "guided_backup.py", "sleep_storage.py", "backup_cleanup.py", "backup_cleanup_review.py",
                  "automatic_capacity.py", "automatic_capacity_plan.py", "automatic_capacity_worker.py",
                  "automatic_capacity_aws.py", "automatic_capacity_enroll.py", "automatic_capacity_setup.py",
                  "automatic_capacity_service.py", "elastic_receipt.py"):
@@ -177,11 +177,15 @@ def configure_installation(config, bundle, pins, aws_home):
     if extra:
         deployment["extra_server"] = {"types": extra_types(types)}
     backup = None
-    if config.get("sandbox_backups") == "on":
+    sleep = config.get("sandbox_sleep_storage", "off")
+    if config.get("sandbox_backups") == "on" or sleep != "off":
         if pins.get("sandbox_backups") is not True:
             raise ValueError("the pinned bundle does not support sandbox backups")
+        if sleep != "off" and ("sandbox_sleep_storage" not in pins or not config.get("backup_cleanup_role")):
+            raise ValueError("the pinned bundle does not support sleeping sandboxes in S3")
         from guided_backup import backup_settings
-        backup = backup_settings(config["sandbox_backup_bucket"], config["console_account"], region)
+        backup = backup_settings(config["sandbox_backup_bucket"], config["console_account"], region,
+                                 backups=config.get("sandbox_backups") == "on", sleep=sleep)
     cleanup = None
     if backup and config.get("backup_cleanup_role"):
         data = (bundle / "paperplanes-backup-cleanup").read_bytes()
@@ -189,7 +193,7 @@ def configure_installation(config, bundle, pins, aws_home):
             raise ValueError("the bundled cleanup binary differs from its release pin")
         atomic_write(LIB / "paperplanes-backup-cleanup", data, 0o700)
         cleanup = {**backup, "role": config["backup_cleanup_role"], "manager": config["attempt"],
-                   "aws_account": config["aws_account"]}
+                   "aws_account": config["aws_account"], **({"sleep": sleep} if "sandbox_sleep_storage" in pins else {})}
         backup["cleanup_manager"] = True
     document = {
         **({"early_stack": {"hostname": config["hostname"], "managed_zone_id": config["zone_id"], "types": types,

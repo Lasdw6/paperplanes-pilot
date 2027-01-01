@@ -15,6 +15,8 @@ pub(super) struct Features {
     pub sleep_enabled: bool,
     /// The runtime says why a sandbox cannot sleep.
     pub cannot_sleep: bool,
+    /// The server can keep sleeping sandboxes in S3 and says how many are there.
+    pub sleep_storage: bool,
     pub probe_failed: bool,
     pub confirmation: Option<Confirmation>,
 }
@@ -80,6 +82,7 @@ impl Features {
             type_sleep: supports("sandbox_type_sleep"),
             sleep_enabled: supports("sandbox_sleep_enabled"),
             cannot_sleep: supports("sandbox_cannot_sleep"),
+            sleep_storage: supports("sandbox_sleep_storage"),
             probe_failed: false,
             confirmation: placement_boot.and_then(|boot| Confirmation::from_runtime(reply, boot)),
         }
@@ -131,6 +134,7 @@ mod tests {
                 type_sleep: true,
                 sleep_enabled: false,
                 cannot_sleep: false,
+                sleep_storage: false,
                 probe_failed: false,
                 confirmation: Some(Confirmation {
                     waits: false,

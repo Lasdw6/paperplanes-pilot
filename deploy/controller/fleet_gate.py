@@ -239,13 +239,15 @@ def validate_request(path, config, frame):
 
 
 def deployment_for(revision, config):
-    from guided_backup import review_backup
+    from guided_backup import review_backup, review_sleep_storage
     from early_stack import CAPACITY, plan_candidate, select
 
     backup = review_backup(config.get("sandbox_backup"))
     if (revision.get("sandbox_backups") != backup
             and (backup is not None or revision.get("sandbox_backups") is not False)):
         raise ValueError("reviewed backup storage differs from the locally pinned deployment")
+    if (revision.get("sandbox_sleep_storage") or None) != review_sleep_storage(config.get("sandbox_backup")):
+        raise ValueError("reviewed storage for sleeping sandboxes differs from the locally pinned deployment")
     host, endpoint, network = (revision[key] for key in ("host", "endpoint", "network"))
     local = config["deployment"]
     if config.get("early_stack"):
@@ -565,6 +567,14 @@ class Gate:
         if not authorized:
             raise ValueError("IAM did not authorize the deployment-tagged EC2 dry run")
         return "Scoped runner roles and EC2 VPC creation authorization verified"
+
+    def check_sleep_storage(self):
+        """The cleaner works before a server gets the switch that copies sleeping sandboxes to S3."""
+        if (self.config.get("sandbox_backup") or {}).get("sleep") == "on":
+            from backup_cleanup import BINARY
+            from sleep_storage import require_cleanup
+
+            require_cleanup(self.config["backup_cleanup"], BINARY)
 
     def run_terraform_command(self, env, *args, **options):
         scope = f"ppr-aws-{uuid.uuid4().hex}.scope" if env.get("PPR_TF_LOCK_OWNER") else None
@@ -1362,6 +1372,7 @@ class Gate:
             if action == "apply":
                 if self.config.get("bundled_module"):
                     self.check_iam()
+                self.check_sleep_storage()
                 self.hook("preflight", raw)
             compiled = json.loads(self.runtime(env, "compile-manifest", raw))
             if backup := self.config.get("sandbox_backup"):

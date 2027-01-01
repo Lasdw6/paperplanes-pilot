@@ -367,6 +367,18 @@ mod tests {
     }
 
     #[test]
+    fn says_why_a_server_keeps_its_sleeping_sandboxes() {
+        for (field, value) in [
+            ("unfinished_cleanups", json!(2)),
+            ("unlisted_deletes", json!(true)),
+        ] {
+            let mut report = known();
+            report["backup"]["coordination"][field] = value;
+            assert_eq!(fit_report(&report), (Some(report), vec![]));
+        }
+    }
+
+    #[test]
     fn a_wrong_known_field_still_rejects_the_report() {
         for (path, wrong) in [
             ("/degraded", json!("true")),
@@ -382,6 +394,8 @@ mod tests {
             ("/backup/settings", json!(null)),
             ("/backup/settings/retention_days", json!(0)),
             ("/backup/coordination/gc_unconfirmed_write", json!("true")),
+            ("/backup/coordination/unfinished_cleanups", json!(-1)),
+            ("/backup/coordination/unlisted_deletes", json!(1)),
             (
                 "/backup/coordination/oldest_registration/holder",
                 json!("not-a-uuid"),

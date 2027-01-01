@@ -19,7 +19,7 @@ from zipfile import ZipFile
 from aws_guard import supported_instance
 from bootstrap import request
 from cleanup_inventory import CONTROL_DEFAULTS, CONTROLLER_STACK_TAG
-from guided_backup import BUCKET_NAME, CLEANUP_RUNTIME_COMMIT, CREATE_BUCKET, PREFIX, RETENTION_DAYS
+from guided_backup import BUCKET_NAME, CLEANUP_RUNTIME_COMMIT, CREATE_BUCKET, PREFIX, RETENTION_DAYS, SLEEP_STORAGE
 from provisioner_artifact import ARCHIVE, ReleaseRedirects, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
 
@@ -68,7 +68,7 @@ FILES = (
     "automatic_capacity.py", "automatic_capacity_plan.py", "automatic_capacity_worker.py", "automatic_capacity_aws.py",
     "automatic_capacity_enroll.py", "automatic_capacity_setup.py", "automatic_capacity_service.py", "elastic_receipt.py",
     "pilot-automatic-capacity.service",
-    "backup_cleanup.py", "backup_cleanup_review.py", "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer",
+    "sleep_storage.py", "backup_cleanup.py", "backup_cleanup_review.py", "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer",
     "pilot-backup-cleanup-review.service", "pilot-backup-cleanup-review.timer",
 )
 
@@ -654,15 +654,29 @@ def transport_operations(policies, backups=False):
     }
 
 
-def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup_runtime_tag=None):
+def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup_runtime_tag=None, sleep_storage=None):
+    """One bucket for backups and sleeping sandboxes. `sleep_storage` is the default of its setting, None if it is not offered."""
     parameters, conditions, resources, outputs = (result[name] for name in ("Parameters", "Conditions", "Resources", "Outputs"))
+    enabled = "BackupsEnabled"
+    if sleep_storage is not None:
+        if not cleanup_enabled or sleep_storage not in ("on", "off"):
+            raise ValueError("sleeping sandboxes in S3 need the daily cleanup and a default of on or off")
+        enabled = "SandboxStorageEnabled"
+        parameters["SandboxSleepStorage"] = {
+            "Type": "String", "Default": sleep_storage, "AllowedValues": list(SLEEP_STORAGE),
+            "Description": "Keep sleeping sandboxes in S3, with their memory. To turn this off later, choose emptying: "
+                           "sandboxes in S3 can still wake, and the bucket is cleaned up. After off they can't."}
+        conditions[enabled] = {"Fn::Or": [{"Condition": "BackupsEnabled"},
+                                          {"Fn::Not": [{"Fn::Equals": [ref("SandboxSleepStorage"), "off"]}]}]}
+        outputs["SandboxSleepStorage"] = {"Value": ref("SandboxSleepStorage")}
+        config["sandbox_sleep_storage"] = "${SandboxSleepStorage}"
     parameters.update(
         SandboxBackups={"Type": "String", "Default": "off", "AllowedValues": ["on", "off"]},
         ExistingSandboxBackupBucket={"Type": "String", "Default": CREATE_BUCKET, "AllowedPattern": BUCKET_NAME},
     )
     conditions.update(
         BackupsEnabled={"Fn::Equals": [ref("SandboxBackups"), "on"]},
-        CreateSandboxBackupBucket={"Fn::And": [{"Condition": "BackupsEnabled"},
+        CreateSandboxBackupBucket={"Fn::And": [{"Condition": enabled},
                                                {"Fn::Equals": [ref("ExistingSandboxBackupBucket"), CREATE_BUCKET]}]},
     )
     bucket = {"Fn::If": ["CreateSandboxBackupBucket", ref("SandboxBackupBucket"), ref("ExistingSandboxBackupBucket")]}
@@ -681,17 +695,17 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup
     bucket_arn = {"Fn::Sub": ["arn:${AWS::Partition}:s3:::${BackupBucket}", {"BackupBucket": bucket}]}
     object_arn = {"Fn::Sub": ["arn:${AWS::Partition}:s3:::${BackupBucket}/" + namespace, {"BackupBucket": bucket}]}
     status_policy = resources["StatusRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
-    status_policy.append({"Fn::If": ["BackupsEnabled", allow("s3:GetBucketLocation", bucket_arn), ref("AWS::NoValue")]})
+    status_policy.append({"Fn::If": [enabled, allow("s3:GetBucketLocation", bucket_arn), ref("AWS::NoValue")]})
     boundary = resources["RuntimeBoundary"]["Properties"]["PolicyDocument"]["Statement"]
     account = {"StringEquals": {"s3:ResourceAccount": ref("AWS::AccountId")}}
     for statement in (allow("s3:ListBucket", bucket_arn, account | {"StringLike": {"s3:prefix": sub(namespace)}}),
                       allow(["s3:GetObject", "s3:PutObject"], object_arn, account)):
-        boundary.append({"Fn::If": ["BackupsEnabled", statement, ref("AWS::NoValue")]})
+        boundary.append({"Fn::If": [enabled, statement, ref("AWS::NoValue")]})
     for phase, statements in backup_endpoint_policies(installation_name()).items():
         logical = phase + "BackupEndpointPolicy"
-        resources[logical] = dict(resource("IAM::ManagedPolicy", PolicyDocument=policy(statements)), Condition="BackupsEnabled")
+        resources[logical] = dict(resource("IAM::ManagedPolicy", PolicyDocument=policy(statements)), Condition=enabled)
         resources[phase + "Role"]["Properties"]["ManagedPolicyArns"].append(
-            {"Fn::If": ["BackupsEnabled", ref(logical), ref("AWS::NoValue")]})
+            {"Fn::If": [enabled, ref(logical), ref("AWS::NoValue")]})
     if cleanup_enabled:
         scope = object_arn["Fn::Sub"][0][:-1]
         journal_key = "maintenance/cleanup-chunks-v1.json"
@@ -701,7 +715,9 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup
             return [{"Fn::Sub": [scope + key, {"BackupBucket": bucket}]} for key in keys]
 
         self_test_keys = [f"self-test/?*/{name}" for name in ("manifest.json", "chunk", "lease")]
-        delete_keys = ("manifests/*", "chunks/*", *self_test_keys, journal_key)
+        # A bucket that ever had sleeping sandboxes needs these rights for good. Without them all cleanup stops.
+        sleep_keys = ["sleep/*"] if sleep_storage is not None else []
+        delete_keys = ("manifests/*", "chunks/*", *sleep_keys, *self_test_keys, journal_key)
         read_keys = dict.fromkeys((*delete_keys, *control_keys))
         resources["BackupCleanupRole"] = dict(resource(
             "IAM::Role", AssumeRolePolicyDocument=policy([allow_trust(getatt("ControllerRole", "Arn"))]),
@@ -714,20 +730,20 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup
                 # An ARN wildcard also matches slashes. Keep self-tests one level below the host directory.
                 allow(["s3:GetObject", "s3:DeleteObject"], cleanup_objects("self-test/*/*/*"), account) | {"Effect": "Deny"},
                 allow("s3:GetObjectVersion", cleanup_objects("chunks/*"), account) | {"Effect": "Deny"},
-            ])}]), Condition="BackupsEnabled")
+            ])}]), Condition=enabled)
         resources["ControllerAssume"]["Properties"]["PolicyDocument"]["Statement"].append(
-            {"Fn::If": ["BackupsEnabled", allow("sts:AssumeRole", getatt("BackupCleanupRole", "Arn")), ref("AWS::NoValue")]})
+            {"Fn::If": [enabled, allow("sts:AssumeRole", getatt("BackupCleanupRole", "Arn")), ref("AWS::NoValue")]})
         config["backup_cleanup_role"] = "${BackupCleanupRoleArn}"
-        substitutions["BackupCleanupRoleArn"] = {"Fn::If": ["BackupsEnabled", getatt("BackupCleanupRole", "Arn"), ""]}
-        outputs["SandboxBackupCleanupRuntime"] = {"Value": CLEANUP_RUNTIME_COMMIT, "Condition": "BackupsEnabled"}
+        substitutions["BackupCleanupRoleArn"] = {"Fn::If": [enabled, getatt("BackupCleanupRole", "Arn"), ""]}
+        outputs["SandboxBackupCleanupRuntime"] = {"Value": CLEANUP_RUNTIME_COMMIT, "Condition": enabled}
         if cleanup_runtime_tag is not None:
-            outputs["SandboxBackupCleanupRuntimeTag"] = {"Value": cleanup_runtime_tag, "Condition": "BackupsEnabled"}
+            outputs["SandboxBackupCleanupRuntimeTag"] = {"Value": cleanup_runtime_tag, "Condition": enabled}
     outputs["SandboxBackups"] = {"Value": ref("SandboxBackups")}
-    outputs["SandboxBackupBucket"] = {"Value": bucket, "Condition": "BackupsEnabled"}
-    outputs["SandboxBackupRetentionDays"] = {"Value": str(RETENTION_DAYS), "Condition": "BackupsEnabled"}
+    outputs["SandboxBackupBucket"] = {"Value": bucket, "Condition": enabled}
+    outputs["SandboxBackupRetentionDays"] = {"Value": str(RETENTION_DAYS), "Condition": enabled}
     config["sandbox_backups"] = "${SandboxBackups}"
     config["sandbox_backup_bucket"] = "${GuidedBackupBucket}"
-    substitutions["GuidedBackupBucket"] = {"Fn::If": ["BackupsEnabled", bucket, ""]}
+    substitutions["GuidedBackupBucket"] = {"Fn::If": [enabled, bucket, ""]}
 
 
 def offered_instance_types(pins):
@@ -1140,7 +1156,10 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         config["extra_role"] = "${ExtraRole.Arn}"
     if pins.get("sandbox_backups") is True:
         attach_backups(result, config, substitutions, cleanup_enabled="backup_cleanup_binary_sha256" in pins,
-                       cleanup_runtime_tag=pins["deployment"].get("runtime", {}).get("tag"))
+                       cleanup_runtime_tag=pins["deployment"].get("runtime", {}).get("tag"),
+                       sleep_storage=pins.get("sandbox_sleep_storage"))
+    elif "sandbox_sleep_storage" in pins:
+        raise ValueError("sleeping sandboxes in S3 use the backup bucket, so the release needs sandbox_backups")
     script = LOADER.replace("@CONFIG@", json.dumps(config)).replace("@URL@", bundle_url)
     script = script.replace("@SHA@", bundle_sha).replace("@SIZE@", str(bundle_size))
     launch = resources["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
@@ -1269,6 +1288,18 @@ def download_cleanup_binary(pins):
     return data, digest
 
 
+def require_sleep_cleaner(data):
+    """A package offers sleeping sandboxes in S3 only together with a cleaner that knows them."""
+    from sleep_storage import LAYOUT, cleaner_layout
+
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "paperplanes"
+        binary.write_bytes(data)
+        binary.chmod(0o700)
+        if cleaner_layout(binary) < LAYOUT:
+            raise ValueError("the pinned runtime can't clean up sleeping sandboxes in S3, so sandbox_sleep_storage can't be offered")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtime-tree", type=Path, required=True)
@@ -1378,6 +1409,8 @@ def main():
         if tag_commit != runtime["commit"]:
             parser.error("the cleanup release tag must resolve to the reviewed runtime commit")
         cleanup_binary, pins["backup_cleanup_binary_sha256"] = download_cleanup_binary(pins)
+        if "sandbox_sleep_storage" in pins:
+            require_sleep_cleaner(cleanup_binary)
     elif "backup_cleanup_binary_sha256" in pins:
         parser.error("the cleanup binary checksum must come from the verified runtime release")
     pins["aws_transport"] = transport_operations(policies, backups)

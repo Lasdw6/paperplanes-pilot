@@ -370,11 +370,19 @@ def failed_stack_outputs(call, stack_arn, attempt_id, name, parameters, tracked)
             "RuntimeHostname": parameters["RuntimeHostname"], "RuntimeVpcCidr": parameters["RuntimeVpcCidr"],
             "RuntimeSelectionMode": definitions.get("RuntimeSelectionMode", {}).get("Value"),
             "ManagedRuntimeZoneId": tracked.get("ManagedRuntimeZone", (None, None))[1],
-            "SandboxBackups": parameters.get("SandboxBackups"),
+            "SandboxBackups": parameters.get("SandboxBackups"), "SandboxSleepStorage": parameters.get("SandboxSleepStorage"),
             "SandboxBackupBucket": tracked.get("SandboxBackupBucket", (None, None))[1],
         }
     except INVENTORY_ERRORS as error:
         raise ValueError("Manual review required. The failed stack's v2 template or cleanup identifiers could not be verified.") from error
+
+
+def keeps_sandbox_storage(outputs, parameters=None):
+    """Backups and sleeping sandboxes share one bucket, which stays when the stack goes."""
+    def chosen(name):
+        return outputs.get(name) or (parameters or {}).get(name)
+
+    return chosen("SandboxBackups") == "on" or chosen("SandboxSleepStorage") in {"on", "emptying"}
 
 
 def journal_digest(document):
@@ -474,7 +482,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     if stack["StackId"] != stack_arn:
         check_inventory(set(), "CloudFormation could not verify the v2 stack.")
     retained_types = {key: kind for key, kind in RETAINED_STACK_RESOURCES.items() if key.startswith("ControllerAudit")}
-    if (outputs.get("SandboxBackups") or parameters.get("SandboxBackups")) == "on" and (
+    if keeps_sandbox_storage(outputs, parameters) and (
             tracked.get("SandboxBackupBucket", (None,))[0] == "AWS::S3::Bucket"):
         retained_types.update(SandboxBackupBucket="AWS::S3::Bucket", SandboxBackupBucketPolicy="AWS::S3::BucketPolicy")
     boundary_retry = False
@@ -507,7 +515,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
             "StateBucket": bucket, "ControllerInstanceId": controller,
             "RuntimeHostname": parameters.get("RuntimeHostname"), "RuntimeVpcCidr": parameters.get("RuntimeVpcCidr"),
             "RuntimeSelectionMode": "plan" if plan_selected else None, "ManagedRuntimeZoneId": zone,
-            "SandboxBackups": parameters.get("SandboxBackups"),
+            "SandboxBackups": parameters.get("SandboxBackups"), "SandboxSleepStorage": parameters.get("SandboxSleepStorage"),
             "SandboxBackupBucket": tracked.get("SandboxBackupBucket", (None, None))[1],
         }
     if outputs.get("ControllerBootstrapRevision") != "pilot-controller-v2":
@@ -785,7 +793,7 @@ def cleanup(profile, stack_arn, output, console_origin=None, access_key=None, *,
     resources = stack_resources(call, stack_arn)
     allowed_retained = {key: kind for key, kind in RETAINED_STACK_RESOURCES.items() if key.startswith("ControllerAudit")}
     backup_bucket = outputs.get("SandboxBackupBucket")
-    if backup_bucket and outputs.get("SandboxBackups") == "on" and tracked.get("SandboxBackupBucket") == ["AWS::S3::Bucket", backup_bucket]:
+    if backup_bucket and keeps_sandbox_storage(outputs) and tracked.get("SandboxBackupBucket") == ["AWS::S3::Bucket", backup_bucket]:
         allowed_retained.update(SandboxBackupBucket="AWS::S3::Bucket", SandboxBackupBucketPolicy="AWS::S3::BucketPolicy")
     retained = [row for row in resources if row["ResourceStatus"] == "DELETE_SKIPPED"
                 and allowed_retained.get(row["LogicalResourceId"]) == row["ResourceType"]]

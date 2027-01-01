@@ -2199,6 +2199,13 @@
               "$ref": "#/$defs/RuntimeV0_BackupRegistration"
             }
           ]
+        },
+        "unfinished_cleanups": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "unlisted_deletes": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false

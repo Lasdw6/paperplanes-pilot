@@ -1,0 +1,76 @@
+"""Sleeping sandboxes in the S3 bucket: what has to be true before servers keep them there."""
+import json
+import subprocess
+import tempfile
+from pathlib import Path
+from uuid import uuid4
+
+from aws_guard import GuardDenied
+from guided_backup import cleanup_environment, namespace
+
+# The cleaner has to know this layout of sleeping sandboxes. An older one could delete disk blocks that they need.
+LAYOUT = 2
+DENIED = ("AccessDenied", "Forbidden", "(403)")
+
+
+def s3(settings, env, operation, *args, run=subprocess.run):
+    """Returns S3's answer, or None if the role may not do this. Any other failure is raised."""
+    answer = run(["aws", "s3api", operation, "--bucket", settings["bucket"],
+                  "--expected-bucket-owner", settings["aws_account"], *args],
+                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+    if answer.returncode == 0:
+        return json.loads(answer.stdout or "{}")
+    if any(code in answer.stderr for code in DENIED):
+        return None
+    if "NoSuchKey" in answer.stderr:
+        return {}
+    raise OSError("S3 did not answer the check of sleeping sandbox storage")
+
+
+def saved_sandboxes(settings, env, *, run=subprocess.run):
+    """How many sandboxes have sleeping state in the bucket. None if the role may not list it."""
+    answer = s3(settings, env, "list-objects-v2", "--prefix", namespace(settings["account"]) + "sleep/",
+                "--delimiter", "/", "--output", "json", run=run)
+    return None if answer is None else len(answer.get("CommonPrefixes") or ())
+
+
+def missing_rights(settings, env, *, run=subprocess.run):
+    """Asks S3 itself. Reading and deleting use a name that no server writes, so nothing is changed."""
+    missing = [] if saved_sandboxes(settings, env, run=run) is not None else ["list"]
+    key = f"{namespace(settings['account'])}sleep/rights-check-{uuid4()}"
+    with tempfile.TemporaryDirectory() as tmp:
+        if s3(settings, env, "get-object", "--key", key, str(Path(tmp) / "object"), run=run) is None:
+            missing.append("read")
+    if s3(settings, env, "delete-object", "--key", key, run=run) is None:
+        missing.append("delete")
+    return missing
+
+
+def cleaner_layout(binary, *, run=subprocess.run):
+    """The newest layout that this cleaner knows, or 0 for one that knows none."""
+    answer = run([str(binary), "version", "--sleep-storage"], env={"PATH": "/usr/bin:/bin"},
+                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, timeout=10)
+    text = answer.stdout.strip()
+    return int(text) if answer.returncode == 0 and text.isascii() and text.isdigit() else 0
+
+
+def require_cleanup(settings, binary, *, run=subprocess.run):
+    """Before a server may copy its first sleeping sandbox: the right cleaner is here and can do its work."""
+    try:
+        if cleaner_layout(binary, run=run) < LAYOUT:
+            raise GuardDenied("sleep_storage", "The cleanup program on the manager is too old for sleeping sandboxes in S3.")
+        with tempfile.TemporaryDirectory() as tmp:
+            env = cleanup_environment(settings, Path(tmp))
+            # An object that is deleted in a bucket with versions stays there, so cleanup does not run on one.
+            versioning = s3(settings, env, "get-bucket-versioning", "--output", "json", run=run)
+            missing = missing_rights(settings, env, run=run) if versioning == {} else []
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        if isinstance(error, GuardDenied):
+            raise
+        raise GuardDenied("sleep_storage", "The manager could not check the cleanup of sleeping sandboxes in S3. Try again.") from error
+    if versioning is None:
+        raise GuardDenied("sleep_storage", "The cleanup role may not read the settings of the S3 bucket.")
+    if versioning:
+        raise GuardDenied("sleep_storage", "Turn off versions on the S3 bucket or choose another one. Cleanup can't free its space.")
+    if missing:
+        raise GuardDenied("sleep_storage", "The cleanup role may not " + ", ".join(missing) + " sleeping sandboxes in the S3 bucket.")

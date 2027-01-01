@@ -303,6 +303,9 @@ impl Hosted {
             if features.cannot_sleep {
                 capabilities.push(pilot_link::CANNOT_SLEEP_CAPABILITY);
             }
+            if features.sleep_storage {
+                capabilities.push(pilot_link::SLEEP_STORAGE_CAPABILITY);
+            }
         }
         if self.types.features().elastic {
             capabilities.push(pilot_link::ELASTIC_CAPABILITY);

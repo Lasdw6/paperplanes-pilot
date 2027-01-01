@@ -18,7 +18,8 @@ from backup_cleanup_review import ApprovalClockSkew, ApprovalExpired, Review, pr
 from early_stack import active
 from fleet_gate import STATE, internet_apply_source, read, write
 from fleet_host import Host, protected
-from guided_backup import PREFIX, RETENTION_DAYS
+from guided_backup import PREFIX, RETENTION_DAYS, cleanup_environment, namespace
+from sleep_storage import missing_rights, saved_sandboxes
 
 BINARY = Path("/usr/local/lib/pilot/paperplanes-backup-cleanup")
 SCRATCH_PREFIX = "pilot-backup-cleanup-"
@@ -34,6 +35,8 @@ TERMINATION_GRACE_SECONDS = 25
 PREVIEW_LIMIT = 128 * 1024 * 1024
 METADATA_LIMIT = 256 * 1024
 TOTALS = ("snapshots", "chunks", "self_test_objects", "bytes")
+# The cleaner leaves this out while it has nothing to say about sleeping sandboxes.
+SLEEP_TOTAL = "sleep_objects"
 STATUSES = {
     0: {"complete"}, 1: {"storage_error", "unconfirmed"}, 2: {"invalid_preview"},
     3: {"safety_stop"}, 4: {"blocked"}, 5: {"time_limit"}, 6: {"cancelled"},
@@ -44,7 +47,7 @@ SAFETY_REASONS = {
 REASONS = {
     "complete": {None},
     "safety_stop": SAFETY_REASONS,
-    "blocked": {"coordination_busy"},
+    "blocked": {"coordination_busy", "too_many_unfinished_cleanups"},
     "time_limit": {"deadline_reached", "inventory_scan_timeout"},
     "cancelled": {"interrupted"},
     "invalid_preview": {"invalid_preview", "preview_too_large", "preview_digest_mismatch"},
@@ -55,7 +58,7 @@ EMPTY = dict.fromkeys(TOTALS, 0)
 
 
 def totals(data):
-    if not isinstance(data, dict) or set(data) != set(TOTALS) or any(
+    if not isinstance(data, dict) or set(data) - {SLEEP_TOTAL} != set(TOTALS) or any(
         type(value) is not int or not 0 <= value <= (1 << 53) - 1 for value in data.values()
     ):
         raise ValueError("invalid cleanup totals")
@@ -166,7 +169,7 @@ def cleanup_round(settings, env, scratch, preview_audit, command, versioning, de
             preview = preview_metadata(preview_path)
             if preview is None:
                 return {**event, "status": "invalid_preview", "reason": "preview_too_large"}
-            prefix = f"{PREFIX}/hosted/{settings['account']}/v1/"
+            prefix = namespace(settings["account"])
             if (preview.get("version") != 1 or preview.get("bucket") != settings["bucket"]
                     or preview.get("prefix") != prefix
                     or preview.get("policy") != {"retention_days": RETENTION_DAYS, "tiered_retention": True}):
@@ -229,12 +232,7 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
 
     with tempfile.TemporaryDirectory(prefix=SCRATCH_PREFIX) as tmp:
         scratch = Path(tmp)
-        profile = scratch / "aws-config"
-        profile.write_text("[default]\nrole_arn = " + settings["role"] + "\ncredential_source = Ec2InstanceMetadata\n",
-                           encoding="ascii")
-        env = {
-            "PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": tmp, "TMPDIR": tmp, "AWS_CONFIG_FILE": str(profile),
-            "AWS_REGION": settings["region"], "AWS_DEFAULT_REGION": settings["region"], "AWS_RETRY_MODE": "standard",
+        env = cleanup_environment(settings, scratch) | {
             "PP_BACKUP_BUCKET": settings["bucket"], "PP_BACKUP_REGION": settings["region"],
             "PP_BACKUP_HOSTED_ACCOUNT": settings["account"], "PP_BACKUP_PREFIX": PREFIX, "PP_BACKUP_SSE": "aes256",
             "PP_BACKUP_RETENTION_DAYS": str(RETENTION_DAYS), "PP_BACKUP_TIERED_RETENTION": "1",
@@ -259,13 +257,32 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
             progress = result["deleted"]
             if progress is None:
                 return {**result, "more_remaining": last_completed is not None or result["more_remaining"]}
-            for key in TOTALS:
-                deleted[key] += progress[key]
+            for key, count in progress.items():
+                deleted[key] = deleted.get(key, 0) + count
             if result["status"] != "complete":
                 return {**result, "deleted": deleted, "more_remaining": last_completed is not None or result["more_remaining"]}
             if not result["more_remaining"] or not any(progress.values()) or deadline - clock() < 1:
                 return {**result, "deleted": deleted}
             last_completed = result
+
+
+def sleep_report(settings, result, *, sandboxes=saved_sandboxes, missing=missing_rights):
+    """Why the bucket exists, and whether a failed run only lacked rights on sleeping sandboxes."""
+    if "sleep" not in settings:
+        return {}
+    report = {}
+    try:
+        with tempfile.TemporaryDirectory(prefix=SCRATCH_PREFIX) as tmp:
+            env = cleanup_environment(settings, Path(tmp))
+            count = sandboxes(settings, env)
+            if settings["sleep"] != "off" or count:
+                report["sleep"] = {"copies": settings["sleep"] == "on", **({} if count is None else {"sandboxes": count})}
+            if result["status"] == "storage_error" and result["reason"] == "storage_unavailable":
+                if rights := missing(settings, env):
+                    report.update(reason="sleep_rights_missing", missing_rights=rights)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return report
 
 
 def record_backlog(path, settings, result, *, wall_clock=time.time):
@@ -637,6 +654,7 @@ def main(*, review_only=False):
                 result["backlog_days"] = days
                 if days >= BACKLOG_ALERT_DAYS:
                     note("backup_cleanup_backlog", {"days": days})
+            result.update(sleep_report(settings, result))
             note("backup_cleanup_finished", result)
         finally:
             request("backup-cleanup-report", lease_id=lease, result=result)
