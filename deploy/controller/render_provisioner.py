@@ -696,14 +696,15 @@ def offered_instance_types(pins):
     return pins.get("instance_types", defaults)
 
 
-def slowdown_accepted(record, accepted, runtime):
-    """Whether someone accepted exactly these slower timings for exactly this runtime release."""
-    return not record.get("slower") or (
-        isinstance(accepted, dict)
-        and all(isinstance(accepted.get(field), str) and accepted[field].strip() for field in ("accepted_at", "accepted_by", "reason"))
-        and all(accepted.get("runtime_" + field) == runtime[field] for field in ("commit", "checksums_sha256"))
-        and isinstance(accepted.get("slower"), dict) and accepted["slower"].get(record["instance_type"]) == record["slower"]
-    )
+def unaccepted_slowdown(record, decisions, runtime):
+    """List the slower timings that no decision accepts for exactly this runtime release."""
+    accepted = {
+        line for decision in decisions
+        if all(isinstance(decision.get(field), str) and decision[field].strip() for field in ("accepted_at", "accepted_by", "reason"))
+        and all(decision.get("runtime_" + field) == runtime[field] for field in ("commit", "checksums_sha256"))
+        for line in decision.get("slower", {}).get(record["instance_type"], [])
+    }
+    return [line for line in record.get("slower") or [] if line not in accepted]
 
 
 def qualified_capacity(pins):
@@ -715,7 +716,9 @@ def qualified_capacity(pins):
     results = pins.pop("runtime_capacity_acceptance", [])
     if not isinstance(results, list) or any(not isinstance(result, dict) for result in results):
         raise ValueError("runtime_capacity_acceptance must contain completed test reports")
-    accepted = pins.pop("runtime_capacity_accepted_slowdown", None)
+    decisions = pins.pop("runtime_capacity_accepted_slowdown", [])
+    if not isinstance(decisions, list) or any(not isinstance(decision, dict) for decision in decisions):
+        raise ValueError("runtime_capacity_accepted_slowdown must be a list of decisions")
     regions = {}
     for kind in sorted(selected):
         candidate = candidates.get(kind)
@@ -746,11 +749,11 @@ def qualified_capacity(pins):
         ]
         if not passed:
             raise ValueError(f"{kind} requires a passing AWS capacity test for the pinned region, AMI, runtime and Terraform module")
-        approved = list(dict.fromkeys(region for region, record in passed
-                                      if slowdown_accepted(record, accepted, pins["deployment"]["runtime"])))
+        open_lines = [(region, unaccepted_slowdown(record, decisions, pins["deployment"]["runtime"])) for region, record in passed]
+        approved = list(dict.fromkeys(region for region, lines in open_lines if not lines))
         if not approved:
             raise ValueError(f"{kind} is slower than the margins, and runtime_capacity_accepted_slowdown does not accept "
-                             f"that for this runtime release: " + "; ".join(passed[0][1]["slower"]))
+                             "that for this runtime release: " + "; ".join(open_lines[0][1]))
         pins["hardware_capacity"][kind] = capacity
         regions[kind] = approved
     return regions

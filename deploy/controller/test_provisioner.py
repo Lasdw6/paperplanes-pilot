@@ -1235,30 +1235,39 @@ class ProvisionerTests(unittest.TestCase):
 
     def a_slowdown_needs_a_decision(self, pins, rows):
         kind, line = rows[-1]["instance_type"], "than the earlier release: warm_create median_ms 120 against 100"
+        other = "than without disk limits: warm_create median_ms 120 against 110"
         # The sweep's own option only lets the next sizes start.
-        rows = [*rows[:-1], rows[-1] | {"slower": [line], "continue_when_slower": "Owner: measure every size"}]
+        rows = [*rows[:-1], rows[-1] | {"slower": [line, other], "continue_when_slower": "Owner: measure every size"}]
         accepted = {"runtime_commit": "a" * 40, "runtime_checksums_sha256": "b" * 64, "accepted_at": "2027-01-01",
                     "accepted_by": "Owner", "reason": "it stops a data loss", "slower": {kind: [line]}}
+        limits = accepted | {"reason": "disk limits protect other sandboxes", "slower": {kind: [other]}}
 
-        def qualify(**decision):
-            return qualified_capacity(pins | {"runtime_capacity_acceptance": rows} | decision)
+        def qualify(*decisions):
+            return qualified_capacity(pins | {"runtime_capacity_acceptance": rows, "runtime_capacity_accepted_slowdown": list(decisions)})
 
-        for refused in (None, {"runtime_commit": "d" * 40}, {"runtime_checksums_sha256": "d" * 64}, {"reason": " "}, {"reason": None},
-                        {"accepted_by": ""}, {"accepted_at": ""}, {"slower": {}}, {"slower": {kind: [line, "burst_ms 300 against 200"]}}):
-            decision = {} if refused is None else {"runtime_capacity_accepted_slowdown": accepted | refused}
-            with self.subTest(refused=refused), self.assertRaisesRegex(ValueError, f"{kind} is slower .* this runtime release: {line}"):
-                qualify(**decision)
-        self.assertEqual(qualify(runtime_capacity_accepted_slowdown=accepted)[kind], ["us-east-2"])
+        for refused in ({"runtime_commit": "d" * 40}, {"runtime_checksums_sha256": "d" * 64}, {"reason": " "}, {"reason": None},
+                        {"accepted_by": ""}, {"accepted_at": ""}, {"slower": {}}, {"slower": {"c8i.2xlarge": [line]}}, {"slower": {kind: [line.replace("120", "119")]}}):
+            with self.subTest(refused=refused), self.assertRaisesRegex(ValueError, f"{kind} is slower .* this runtime release: {line}$"):
+                qualify(accepted | refused, limits)
+        # Each slower timing needs a decision of its own.
+        with self.assertRaisesRegex(ValueError, f"this runtime release: {line}; {other}$"):
+            qualify()
+        with self.assertRaisesRegex(ValueError, f"this runtime release: {other}$"):
+            qualify(accepted)
+        with self.assertRaisesRegex(ValueError, "must be a list of decisions"):
+            qualified_capacity(pins | {"runtime_capacity_acceptance": rows, "runtime_capacity_accepted_slowdown": accepted})
+        self.assertEqual(qualify(accepted, limits)[kind], ["us-east-2"])
 
     def test_published_slowdowns_are_accepted_for_their_release(self):
-        from render_provisioner import HERE, slowdown_accepted
+        from render_provisioner import HERE, unaccepted_slowdown
 
         receipts = json.loads((HERE / "runtime-capacity.alpha28-ohio.json").read_bytes())
-        slower = {row["instance_type"]: row["slower"] for row in receipts["qualified"] if row["slower"]}
-        self.assertEqual(slower, receipts["accepted_slowdown"]["slower"])
+        measured = {(row["instance_type"], line) for row in receipts["qualified"] for line in row["slower"]}
+        accepted = [(kind, line) for decision in receipts["accepted_slowdown"] for kind, lines in decision["slower"].items() for line in lines]
+        self.assertEqual(sorted(accepted), sorted(measured))
         for row in receipts["qualified"]:
-            self.assertTrue(slowdown_accepted(row, receipts["accepted_slowdown"], receipts["runtime"]), row["instance_type"])
-            self.assertEqual(slowdown_accepted(row, None, receipts["runtime"]), not row["slower"])
+            self.assertEqual(unaccepted_slowdown(row, receipts["accepted_slowdown"], receipts["runtime"]), [])
+            self.assertEqual(unaccepted_slowdown(row, [], receipts["runtime"]), row["slower"])
 
     def test_capacity_summary_names_every_purchase_and_unfair_timings(self):
         from capacity_acceptance import summary

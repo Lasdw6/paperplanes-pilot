@@ -8,33 +8,46 @@
   "region": "us-east-2",
   "ami": "ami-064e9f551eeaee19a",
   "maximum_estimated_usd": "5.57",
-  "accepted_slowdown": {
-    "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
-    "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
-    "accepted_at": "2027-01-01",
-    "accepted_by": "Release coordinator, after the run",
-    "reason": "alpha.28 stops a data loss; prepared starts slower than alpha.27",
-    "slower": {
-      "c8i.2xlarge": [
-        "than the earlier release: warm_create median_ms 127.425 against 106.472",
-        "than the earlier release: warm_create p95_ms 131.731 against 109.986"
-      ],
-      "c8i.8xlarge": [
-        "than the earlier release: warm_create median_ms 142.209 against 125.535"
-      ],
-      "m8i.2xlarge": [
-        "than the earlier release: warm_create median_ms 130.679 against 111.063",
-        "than the earlier release: warm_create p95_ms 133.368 against 115.732"
-      ],
-      "r8i.2xlarge": [
-        "than the earlier release: warm_create median_ms 113.665 against 103.112"
-      ],
-      "r8i.4xlarge": [
-        "than the earlier release: warm_create median_ms 132.486 against 120.149",
-        "than without disk limits: warm_create median_ms 138.334 against 130.868"
-      ]
+  "accepted_slowdown": [
+    {
+      "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
+      "accepted_at": "2027-01-01",
+      "accepted_by": "Release coordinator, after the run",
+      "reason": "alpha.28 stops a data loss; prepared starts slower than alpha.27",
+      "slower": {
+        "c8i.2xlarge": [
+          "than the earlier release: warm_create median_ms 127.425 against 106.472",
+          "than the earlier release: warm_create p95_ms 131.731 against 109.986"
+        ],
+        "c8i.8xlarge": [
+          "than the earlier release: warm_create median_ms 142.209 against 125.535"
+        ],
+        "m8i.2xlarge": [
+          "than the earlier release: warm_create median_ms 130.679 against 111.063",
+          "than the earlier release: warm_create p95_ms 133.368 against 115.732"
+        ],
+        "r8i.2xlarge": [
+          "than the earlier release: warm_create median_ms 113.665 against 103.112"
+        ],
+        "r8i.4xlarge": [
+          "than the earlier release: warm_create median_ms 132.486 against 120.149"
+        ]
+      }
+    },
+    {
+      "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
+      "accepted_at": "2027-01-01",
+      "accepted_by": "Release coordinator, after the run",
+      "reason": "disk limits protect other sandboxes on the same server; about 6 % slower prepared start",
+      "slower": {
+        "r8i.4xlarge": [
+          "than without disk limits: warm_create median_ms 138.334 against 130.868"
+        ]
+      }
     }
-  },
+  ],
   "qualified": [
     {
       "run": "ppr-capacity-6c8716053398",

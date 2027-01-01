@@ -728,10 +728,11 @@ release files, the disk settings of that size, complete timings with and
 without the limits, and the list of `slower` timings, which may be empty.
 
 The renderer refuses a receipt with `slower` timings until someone accepts them.
-Put that decision in the release pins' `runtime_capacity_accepted_slowdown`:
-`accepted_at`, `accepted_by`, `reason`, the runtime's commit and checksum as
-`runtime_commit` and `runtime_checksums_sha256`, and under `slower` the exact
+Put each decision in the release pins' `runtime_capacity_accepted_slowdown`
+list: `accepted_at`, `accepted_by`, `reason`, the runtime's commit and checksum
+as `runtime_commit` and `runtime_checksums_sha256`, and under `slower` the exact
 lines for each size. It counts for that runtime release and those timings only.
+Write a separate decision for timings that were accepted for another reason.
 `--continue-when-slower` does not replace it, because that option only lets the
 sweep measure the next sizes.
 IAM conditions and the manager's guarded transport
