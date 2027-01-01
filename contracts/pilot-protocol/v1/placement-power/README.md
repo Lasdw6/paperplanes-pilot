@@ -166,6 +166,11 @@ If sleep is off on the server, or not possible for this sandbox, a sleep order
 or a sleep policy is answered with `sleep_unavailable` and `not_dispatched`.
 Nothing was changed.
 
+Errors of `runtime.hosted.sleep_policy`, `runtime.hosted.sleep` and
+`runtime.hosted.wake` have the shape `PowerErrorResponse`. It is the `RpcError`
+of the base protocol for these three operations, with the codes
+`runtime_conflict`, `runtime_capacity_exceeded` and `sleep_unavailable` added.
+
 `runtime.hosted.sleep_policy` carries the enrolled account, host, profile
 and runtime policy. Express idle time and memory retention in seconds
 (`idle_seconds` and `max_sleep_seconds`). Manual sleep uses the exact

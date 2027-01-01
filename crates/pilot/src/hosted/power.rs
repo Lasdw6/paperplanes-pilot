@@ -336,6 +336,7 @@ mod tests {
                 }
             );
             assert_eq!(response["dispatch"], dispatch, "{status} {body}");
+            assert!(valid("PowerErrorResponse", &response), "{response}");
         }
         fake.await.unwrap();
     }
@@ -402,6 +403,7 @@ mod tests {
                 let response = request.response(outcome);
                 assert_eq!(response["code"], code);
                 assert_eq!(response["dispatch"], dispatch);
+                assert!(valid("PowerErrorResponse", &response), "{response}");
             }
         }
         fake.await.unwrap();

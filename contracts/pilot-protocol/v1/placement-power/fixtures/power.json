@@ -485,6 +485,66 @@
           "boot": 1
         }
       }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "wake-1",
+        "op": "runtime.hosted.wake",
+        "status": "error",
+        "code": "runtime_capacity_exceeded",
+        "dispatch": "not_dispatched"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "wake-1",
+        "op": "runtime.hosted.wake",
+        "status": "error",
+        "code": "busy",
+        "dispatch": "not_dispatched"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "wake-1",
+        "op": "runtime.hosted.wake",
+        "status": "error",
+        "code": "runtime_conflict",
+        "dispatch": "outcome_unknown"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "sleep_unavailable",
+        "dispatch": "not_dispatched"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep_policy-1",
+        "op": "runtime.hosted.sleep_policy",
+        "status": "error",
+        "code": "sleep_unavailable",
+        "dispatch": "not_dispatched"
+      }
     }
   ],
   "invalid": [
@@ -847,6 +907,66 @@
           ],
           "next_cursor": null
         }
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "wake-1",
+        "op": "runtime.hosted.wake",
+        "status": "error",
+        "code": "runtime_capacity_exceeded",
+        "dispatch": "outcome_unknown"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "wake-1",
+        "op": "runtime.hosted.wake",
+        "status": "error",
+        "code": "sleep_unavailable",
+        "dispatch": "not_dispatched"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "runtime_capacity_exceeded",
+        "dispatch": "not_dispatched"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "sleep_unavailable",
+        "dispatch": "outcome_unknown"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "delete-1",
+        "op": "runtime.hosted.delete",
+        "status": "error",
+        "code": "runtime_capacity_exceeded",
+        "dispatch": "not_dispatched"
       }
     }
   ]
