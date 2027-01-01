@@ -1270,6 +1270,8 @@ impl Budget {
 }
 
 #[cfg(test)]
+mod recorded_tests;
+#[cfg(test)]
 mod tests {
     use super::*;
 
