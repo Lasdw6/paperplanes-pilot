@@ -14,7 +14,8 @@
 - Setup reads the hardware ID and the size from the drive that it opened, and checks the
   connection again right before it formats the drive and before it mounts it.
 - A server that is set up keeps its sandbox drive when a second controller appears.
-  `pilot status` then shows a warning.
+  `pilot status` then shows a warning. When `multipathd` makes its own device from both
+  ways, sandboxes can't start, and the warning says what to do.
 - Find drives that `/etc/fstab` or `/etc/crypttab` names with escaped characters, and refuse
   a drive when such an entry leads nowhere and could mean it.
 - Tell the Console whether sleep is on at a server. It can then offer sleep only there.

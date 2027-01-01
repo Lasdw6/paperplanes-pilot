@@ -15,7 +15,7 @@ use std::{
     fs,
     io::{self, ErrorKind},
     os::unix::fs::{FileTypeExt, MetadataExt},
-    path::{Path, PathBuf},
+    path::Path,
     process::Stdio,
     time::Duration,
 };
@@ -347,25 +347,33 @@ fn allowed(ways: &[(&Block, u64)], stage: Stage) -> io::Result<Vec<u64>> {
     Ok(allowed)
 }
 
-/// Whether the mounted sandbox drive can now be reached through more than one controller.
-pub(super) fn has_second_controller() -> io::Result<bool> {
+/// How the mounted sandbox drive is connected by now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ways {
+    One,
+    Several,
+    /// `multipathd` made its own device, and does so again with one way left. The runtime does not
+    /// start on a stacked device.
+    Combined,
+}
+
+pub(super) fn ways() -> io::Result<Ways> {
     let mounts = read("/proc/self/mountinfo", 1024 * 1024)?;
     let Some(device) = mounts.lines().find_map(|line| {
         let mut fields = line.split_ascii_whitespace().skip(2);
         let device = fields.next()?;
         (fields.nth(1)? == SANDBOXES).then_some(device)
     }) else {
-        return Ok(false);
+        return Ok(Ways::One);
     };
     let disk = Path::new("/sys/dev/block").join(device).canonicalize()?;
-    let ways = fs::read_dir(disk.join("slaves"))?
-        .map(|way| way?.path().canonicalize())
-        .collect::<io::Result<Vec<PathBuf>>>()?;
-    Ok(ways.len() > 1
-        || matches!(
-            drive::connection(ways.first().unwrap_or(&disk)),
-            Err(Refused::SecondController)
-        ))
+    if fs::read_dir(disk.join("slaves"))?.next().is_some() {
+        return Ok(Ways::Combined);
+    }
+    Ok(match drive::connection(&disk) {
+        Err(Refused::SecondController) => Ways::Several,
+        _ => Ways::One,
+    })
 }
 
 pub(super) async fn mounted_as_approved(uuid: &str) -> io::Result<bool> {

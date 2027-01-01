@@ -917,9 +917,9 @@ def case_shared(lab):
     assert warning not in server.out("pilot status", check=False)
 
     def works(what):
-        wait(lambda: server.run("systemctl is-active --quiet paperplanes-node paperplanes-server pilot && mountpoint -q /var/lib/paperplanes-sandboxes "
-                                "&& ! systemctl is-active --quiet pilot-datacenter-install.service", check=False).returncode == 0
-             and install.web("/healthz")[0] == 404, 240, what)
+        units = "paperplanes-node paperplanes-server pilot pilot-datacenter-install"
+        wait(lambda: server.out(f"systemctl is-active {units}; mountpoint -q /var/lib/paperplanes-sandboxes && echo mounted", check=False).split()
+             == ["active"] * 4 + ["mounted"] and install.web("/healthz")[0] == 404, 120, what)
         check_running(install)
         sandbox, boot = sandbox_of(install)
         assert boot()["exit_code"] == 0
@@ -930,16 +930,31 @@ def case_shared(lab):
     works("a second controller")
     assert warning in server.out("pilot status", check=False), server.out("pilot status", check=False)
     server.run("printf 'GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX nvme_core.multipath=N\"\\n' >/etc/default/grub.d/99-multipath.cfg; "
-               "echo 'options nvme_core multipath=N' >/etc/modprobe.d/multipath.conf; update-grub 2>/dev/null; sync")
+               "echo 'options nvme_core multipath=N' >/etc/modprobe.d/multipath.conf; update-grub 2>/dev/null; sync; "
+               # GRUB does not read the journal of /boot, so the new file has to be in its place before the power goes.
+               "fsfreeze -f /boot && fsfreeze -u /boot")
     boot_with(2)
     assert server.out("cat /sys/module/nvme_core/parameters/multipath") == "N"
-    works("a second controller without Linux's own multipath")
+    # Now multipathd makes one device of both ways. The drive stays mounted, but the runtime refuses a stacked device.
+    wait(lambda: server.out("findmnt -no SOURCE,FSTYPE /var/lib/paperplanes-sandboxes", check=False).split()[1:] == ["xfs"], 120, "the mount")
+    assert server.out("findmnt -no SOURCE /var/lib/paperplanes-sandboxes").startswith("/dev/mapper/")
+    wait(lambda: "stacked block devices are unsupported" in server.out("journalctl -b --no-pager -u paperplanes-node", check=False), 120, "the refusal")
+    status = server.out("pilot status", check=False)
+    assert "Sandboxes can't start on that device" in status, status
+    say("a second controller without Linux's own multipath: still mounted, and the status says that sandboxes can't start")
+    # What the status tells the owner to do.
+    server.run("""id=$(multipath -ll | sed -n 's/^mpatha (\\(.*\\)) .*/\\1/p'); test -n "$id"; """
+               """printf 'blacklist {\\n    wwid "%s"\\n}\\n' "$id" >>/etc/multipath.conf; sync""")
+    boot_with(2)
+    works("the drive on multipathd's blacklist")
     assert warning in server.out("pilot status", check=False), server.out("pilot status", check=False)
     boot_with(1)
     works("one controller again")
     assert warning not in server.out("pilot status", check=False)
     install.remove()
     wait(lambda: server.journal()["phase"] == "removed", 180, "the removal")
+    # These are from this case and from multipathd, not from the install.
+    server.run("rm /etc/default/grub.d/99-multipath.cfg /etc/modprobe.d/multipath.conf /etc/multipath/wwids")
     check_removed(install)
 
 
