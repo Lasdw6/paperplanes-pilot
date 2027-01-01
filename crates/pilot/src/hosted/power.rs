@@ -67,8 +67,10 @@ impl Operation {
 }
 
 impl Hosted {
+    /// The Console decides whether it uses this. It needs the placement orders too.
     pub(super) fn power_enabled(&self) -> bool {
-        self.power_enabled && self.types.features().power
+        let features = self.types.features();
+        features.power && features.placement_boot.is_some()
     }
 
     pub(super) async fn execute_power(
@@ -177,8 +179,7 @@ mod tests {
             .await
             .unwrap();
         let relay = Relay::new(&listener).await;
-        let mut hosted = relay.open();
-        hosted.power_enabled = true;
+        let hosted = relay.open();
         let wake = fixture_entry("power", "WakeRequest");
         let waking = fixture_entry("power", "WakeResponse")["result"].clone();
         let sandbox = json!({
@@ -259,8 +260,7 @@ mod tests {
             .await
             .unwrap();
         let relay = Relay::new(&listener).await;
-        let mut hosted = relay.open();
-        hosted.power_enabled = true;
+        let hosted = relay.open();
         let wake = fixture_entry("power", "WakeRequest");
         let refusal = |code: &str, message: &str| json!({"code": code, "message": message});
         let answers = [
