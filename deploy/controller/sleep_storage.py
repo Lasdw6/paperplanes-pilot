@@ -10,7 +10,7 @@ from aws_guard import GuardDenied
 from guided_backup import cleanup_environment, namespace
 
 # The cleaner has to know this layout of sleeping sandboxes. An older one could delete disk blocks that they need.
-LAYOUT = 2
+LAYOUT = 1
 DENIED = ("AccessDenied", "Forbidden", "(403)")
 # For a missing object, S3 answers 403 instead of 404 if the role may not list the bucket. AWS doesn't say what it does for a
 # role that may list only one folder. Then only the named right tells this apart from a refused read.
@@ -34,10 +34,14 @@ def s3(settings, env, operation, *args, run=subprocess.run):
 
 def saved_sandboxes(settings, env, *, run=subprocess.run):
     """How many sandboxes have sleeping state in the bucket. None if the role may not list it."""
-    answer = s3(settings, env, "list-objects-v2", "--prefix", namespace(settings["account"]) + "sleep/",
-                "--delimiter", "/", "--output", "json", run=run)
+    folder = namespace(settings["account"]) + "sleep/"
+    answer = s3(settings, env, "list-objects-v2", "--prefix", folder, "--delimiter", "/", "--output", "json", run=run)
+    if answer is None:
+        return None
     # Nobody writes files next to the folders. If there are some, something is in the bucket that we don't know.
-    return None if answer is None else len(answer.get("CommonPrefixes") or ()) + len(answer.get("Contents") or ())
+    # The S3 console makes an empty object with the name of the folder itself. That one is no sandbox.
+    files = [file for file in answer.get("Contents") or () if file.get("Key") != folder]
+    return len(answer.get("CommonPrefixes") or ()) + len(files)
 
 
 def unused(settings, *, run=subprocess.run):

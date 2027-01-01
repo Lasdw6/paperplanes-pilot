@@ -180,7 +180,7 @@ NOT_LISTED = ("An error occurred (AccessDenied) when calling the GetObject opera
               "is not authorized to perform: {} on resource: \"arn:aws:s3:::sandbox-fixture\" because no identity-based policy allows it")
 
 
-def s3_role(missing=(), *, versions="", sandboxes=0, layout="2\n", absent=ABSENT):
+def s3_role(missing=(), *, versions="", sandboxes=0, layout="1\n", absent=ABSENT):
     """S3 and the cleaner as the manager's check sees them. `absent` is the answer for a file that doesn't exist."""
     def run(args, **_options):
         if args[1:] == ["version", "--sleep-storage"]:
@@ -237,10 +237,18 @@ class SleepStorageCleanupTests(unittest.TestCase):
         answer = Mock(return_value=SimpleNamespace(returncode=0, stdout='{"Contents": [{"Key": "sleep/file"}]}', stderr=""))
         self.assertEqual(saved_sandboxes(SETTINGS, {}, run=answer), 1)
 
+    def test_the_empty_folder_object_of_the_s3_console_is_no_sandbox(self):
+        folder = {"Key": "paperplanes/hosted/test-account/v1/sleep/", "Size": 0}
+        for listed, count in (({"Contents": [folder]}, 0), ({"Contents": [folder, {"Key": folder["Key"] + "file"}]}, 1),
+                              ({"Contents": [folder], "CommonPrefixes": [{"Prefix": "sandbox/"}]}, 1)):
+            with self.subTest(count=count, listed=listed):
+                answer = Mock(return_value=SimpleNamespace(returncode=0, stdout=json.dumps(listed), stderr=""))
+                self.assertEqual(saved_sandboxes(SETTINGS, {}, run=answer), count)
+
     def test_a_server_gets_the_switch_only_after_the_cleaner_works(self):
         require_cleanup(SETTINGS, "cleaner", run=s3_role())
         for role, message in (
-            (s3_role(layout="1\n"), "too old"), (s3_role(layout=""), "too old"), (s3_role(layout="two\n"), "too old"),
+            (s3_role(layout="0\n"), "too old"), (s3_role(layout=""), "too old"), (s3_role(layout="two\n"), "too old"),
             (s3_role(("delete",)), "role delete sleeping"), (s3_role(("list", "read")), "role list, read sleeping"),
             (s3_role(("versions",)), "settings of the S3 bucket"), (s3_role(versions='{"Status": "Suspended"}'), "Turn off versions"),
         ):
@@ -265,7 +273,7 @@ class SleepStorageCleanupTests(unittest.TestCase):
             self.assertEqual(check.call_count, checked)
 
     def test_a_package_needs_a_cleaner_that_knows_sleeping_sandboxes(self):
-        for version, accepted in (("echo 2", True), ("echo 3", True), ("echo 1", False), ("echo unknown flag >&2; exit 2", False)):
+        for version, accepted in (("echo 1", True), ("echo 2", True), ("echo 0", False), ("echo unknown flag >&2; exit 2", False)):
             script = f"#!/bin/sh\n[ \"$*\" = 'version --sleep-storage' ] || exit 9\n{version}\n".encode()
             with self.subTest(version=version):
                 if accepted:
@@ -453,7 +461,7 @@ class SleepStoragePlanTests(unittest.TestCase):
         gate, role = self.gate(storage), s3_role()
         self.assertEqual(self.plan(gate, "apply", reviewed(storage), role), storage)
         self.assertIn("delete-object", [args[2] for args in role.calls])
-        for role in (s3_role(layout="1\n"), s3_role(("delete",)), s3_role(("read",))):
+        for role in (s3_role(layout="0\n"), s3_role(("delete",)), s3_role(("read",))):
             gate = self.gate(storage)
             with self.assertRaises(GuardDenied) as refused:
                 self.plan(gate, "apply", reviewed(storage), role)
@@ -492,6 +500,8 @@ class SleepStoragePlanTests(unittest.TestCase):
 
         def remote(instance, action, key, *args, **options):
             asked.append(action)
+            if action == "sleep-storage-probe":
+                return {"sleep_storage_check": "failed", "sleep_storage_reason": "access_denied"}
             return {"backup_check": "passed"} if backed_up else {"backup_check": "failed", "backup_reason": "not_configured"}
 
         host.remote = remote
@@ -524,13 +534,18 @@ class SleepStoragePlanTests(unittest.TestCase):
                     self.assertEqual(result["phase"], "verified")
                     self.assertEqual(result.get("backup_check"), "passed" if backups == "on" else None)
                     self.assertNotIn("backup_reason", result)
-                    self.assertEqual(asked, ["backup-probe"] if backups == "on" else [])
+                    self.assertEqual(asked, ["backup-probe"] if backups == "on" else ["sleep-storage-probe"] if sleep == "on" else [])
+                    # Without backups this is the only check of the server's own rights, under its own name.
+                    self.assertEqual({field: value for field, value in result.items() if field.startswith("sleep_storage")},
+                                     {"sleep_storage_check": "failed", "sleep_storage_reason": "access_denied"}
+                                     if (backups, sleep) == ("off", "on") else {})
+                    asked.clear()
 
                     check = str(uuid.uuid4())
                     self.assertTrue(gate.step({**self.frame, "command": {
                         "kind": "reconcile", "durable_result": True, "backup_recheck": True, "check_id": check}}))
                     self.assertEqual(read(gate.results / f"{check}.json")["backup_check"], "passed" if backups == "on" else "not_checked")
-                    self.assertEqual(asked, ["backup-probe"] * 2 if backups == "on" else [])
+                    self.assertEqual(asked, ["backup-probe"] if backups == "on" else [])
                     self.assertEqual(gate.hook.call_count, 2 if backups == "on" else 1)
 
 

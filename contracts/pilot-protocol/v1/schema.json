@@ -2204,8 +2204,12 @@
           "type": "integer",
           "minimum": 0
         },
-        "unlisted_deletes": {
-          "type": "boolean"
+        "deletes_settle_at_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -2220,7 +2224,9 @@
         "capture",
         "incompatible",
         "corrupt",
-        "limit"
+        "limit",
+        "unfinished_cleanup",
+        "given_up"
       ]
     },
     "RuntimeV0_BackupHealth": {
@@ -2260,7 +2266,8 @@
           "enum": [
             "pending",
             "complete",
-            "failed"
+            "failed",
+            "off"
           ]
         },
         "coordination": {
@@ -2313,6 +2320,14 @@
         },
         "hosted": {
           "type": "boolean"
+        },
+        "final_backups_waiting": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "final_backups_lost": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "additionalProperties": false

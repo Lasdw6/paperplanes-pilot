@@ -317,6 +317,15 @@ def backup_progress_fields(status, reason):
     return fields
 
 
+def sleep_storage_progress_fields(result):
+    """The server's own check of the folder of sleeping sandboxes. It never counts as a backup check."""
+    status, reason = result.get("sleep_storage_check"), result.get("sleep_storage_reason")
+    if status not in ("passed", "failed", "not_checked"):
+        return {}
+    return {"sleep_storage_check": status,
+            **({"sleep_storage_reason": reason} if status == "failed" and reason in ("access_denied", "storage_unreachable") else {})}
+
+
 def internet_apply_source(private, progress):
     if not progress:
         return None
@@ -432,7 +441,7 @@ class Gate:
             return
 
     def emit(self, frame, phase, manifest=None, *, reason=None, reconcile_manifest=None, inventory_verified=False,
-             backup_check=None, backup_reason=None):
+             backup_check=None, backup_reason=None, sleep_storage=None):
         if phase == "empty" and not inventory_verified:
             raise ValueError("A fleet can report empty only after live inventory verification.")
         prior = self.current
@@ -444,7 +453,7 @@ class Gate:
         if reason is not None:
             progress["reason"] = reason
         if phase == "verified":
-            progress.update(backup_progress_fields(backup_check, backup_reason))
+            progress.update(backup_progress_fields(backup_check, backup_reason) | sleep_storage_progress_fields(sleep_storage or {}))
         if reconcile_manifest is not None:
             progress["reconcile_id"] = frame["command"]["check_id"]
             progress["manifest_sha256"] = digest(reconcile_manifest)
@@ -844,9 +853,12 @@ class Gate:
         return result
 
     def verify_host(self, frame, handoff, action):
+        from guided_backup import backups_on
         result = self.hook(action, handoff)
-        if self.config.get("sandbox_backup"):
+        if backups_on(self.config.get("sandbox_backup")):
             self.emit(frame, "verified", backup_check=result.get("backup_check"), backup_reason=result.get("backup_reason"))
+        elif self.config.get("sandbox_backup"):
+            self.emit(frame, "verified", sleep_storage=result)
         else:
             self.emit(frame, "verified")
 

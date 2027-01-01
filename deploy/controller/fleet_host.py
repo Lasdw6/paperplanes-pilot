@@ -580,8 +580,11 @@ class Host:
         if not progress.get('smoke'):
             self.mark_verify_step(operation_dir, 'smoke')
         verification = {}
-        if backups_on(self.gate.get('sandbox_backup')):
+        storage = self.gate.get('sandbox_backup')
+        if backups_on(storage):
             verification = self.check_backup(instance_id, key)
+        elif storage and storage.get('sleep') == 'on':
+            verification = self.check_sleep_storage(instance_id, key)
         if not verify_only:
             verification.update(handoff_seconds=round(time.monotonic() - started, 3), first_sandbox_seconds=result['seconds'])
         return verification or None
@@ -594,6 +597,16 @@ class Host:
         except (OSError, ValueError, subprocess.SubprocessError):
             pass
         return {'backup_check': 'not_checked'}
+
+    def check_sleep_storage(self, instance_id, key):
+        """The runtime's own test is about backups. With backups off, this is the only check of the server's rights."""
+        try:
+            check = self.remote(instance_id, 'sleep-storage-probe', key, timeout=60)
+            if isinstance(check, dict) and check.get('sleep_storage_check') in ('passed', 'failed', 'not_checked'):
+                return {field: check[field] for field in ('sleep_storage_check', 'sleep_storage_reason') if field in check}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+        return {'sleep_storage_check': 'not_checked'}
 
     def recheck_backup(self, path):
         handoff = read(Path(path))
@@ -835,11 +848,9 @@ def main():
         host.complete_teardown(read(Path(path)), revoke=action == 'teardown-complete')
     else:
         raise ValueError('unknown host operation')
-    backup_check = timings.pop('backup_check', None) if timings else None
-    backup_reason = timings.pop('backup_reason', None) if timings else None
-    print(json.dumps({'verified': True, **({'timings': timings} if timings else {}),
-                      **({'backup_check': backup_check} if backup_check else {}),
-                      **({'backup_reason': backup_reason} if backup_reason else {})}))
+    checks = {field: timings.pop(field) for field in ('backup_check', 'backup_reason', 'sleep_storage_check', 'sleep_storage_reason')
+              if timings and field in timings}
+    print(json.dumps({'verified': True, **({'timings': timings} if timings else {}), **checks}))
 
 
 if __name__ == '__main__':

@@ -151,15 +151,21 @@ capability also while the setting is off, because sandboxes can still be in S3.
 The backup health in `telemetry.recovery.backup.coordination` can say why a
 server keeps its sleeping sandboxes:
 
-- `unlisted_deletes: true`: no sandbox can leave this server, because an older
-  cleanup deleted files here without listing them first. Only a new backup folder
-  changes that.
-- `unfinished_cleanups`: how many cleanups ended without an answer from S3. Only
-  sandboxes that need an affected file stay on the server.
+- `unfinished_cleanups`: how many cleanups stopped before they were done. Only
+  sandboxes that need a file from their lists stay on the server.
+- `deletes_settle_at_ms`: a time in Unix milliseconds. Soon after it, the server
+  no longer waits for these cleanups.
 
-Both are missing if there is nothing to say. Before you run a Pilot that sends
-these fields, update the Console to a version that knows them. An older Console
-closes the connection when it gets a field that it doesn't know.
+`telemetry.recovery.backup` itself has more:
+
+- `status: "off"`: the server makes no automatic backups, and its storage works.
+- `final_backups_waiting`: deleted sandboxes whose last backup isn't stored yet.
+- `final_backups_lost`: deleted sandboxes whose last backup couldn't be made, in
+  the last seven days.
+
+A field is missing if there is nothing to say. Before you run a Pilot that sends
+any of this, update the Console to a version that knows it. An older Console
+closes the connection when it gets a field or value that it doesn't know.
 
 Use `include_power: true` on `runtime.hosted.list` for the runtime's flat
 per-sandbox power fields. The request can still use `include_disk_released`.
