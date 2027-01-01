@@ -144,9 +144,10 @@ has a capacity sample for power. Fields are `active`, `asleep` and
 the runtime's available resources, and lifecycle keeps its existing states.
 
 With `hosted.power.storage.v1`, the server can keep sleeping sandboxes in S3.
-`power` then has `in_storage` if at least one is there. They are part of
-`asleep`, so `asleep` minus `in_storage` are on the server. Pilot sends this
-capability also while the setting is off, because sandboxes can still be in S3.
+`power` then has `in_storage`, also if it is 0. They are part of `asleep`, so
+`asleep` minus `in_storage` are on the server. If the field is missing, the
+number is unknown. Never show that as 0. Pilot sends this capability also while
+the setting is off, because sandboxes can still be in S3.
 
 The backup health in `telemetry.recovery.backup.coordination` can say why a
 server keeps its sleeping sandboxes:
@@ -186,6 +187,10 @@ If the server has no room to wake a sandbox, the wake is answered with
 `runtime_capacity_exceeded` and `not_dispatched`. The sandbox was not woken, and
 the same order can be sent again later.
 
+If the storage with the files of a sandbox does not answer, the wake is answered
+with `backup_unavailable` and `not_dispatched`. The sandbox is still asleep, and
+the same order can be sent again later.
+
 If sleep is off on the server, or not possible for this sandbox, a sleep order
 or a sleep policy is answered with `sleep_unavailable` and `not_dispatched`.
 Nothing was changed.
@@ -193,7 +198,8 @@ Nothing was changed.
 Errors of `runtime.hosted.sleep_policy`, `runtime.hosted.sleep` and
 `runtime.hosted.wake` have the shape `PowerErrorResponse`. It is the `RpcError`
 of the base protocol for these three operations, with the codes
-`runtime_conflict`, `runtime_capacity_exceeded` and `sleep_unavailable` added.
+`runtime_conflict`, `runtime_capacity_exceeded`, `backup_unavailable` and
+`sleep_unavailable` added.
 
 `runtime.hosted.sleep_policy` carries the enrolled account, host, profile
 and runtime policy. Express idle time and memory retention in seconds
