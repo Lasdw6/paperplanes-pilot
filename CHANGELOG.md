@@ -16,9 +16,19 @@ v0.1.0-alpha.28.
 - Waking a sandbox no longer makes Pilot reconnect. A reconnect kept new sandboxes
   from starting on that server for about 20 seconds.
 - The setup package can now keep sandbox backups in an S3 bucket in the customer's
-  AWS account and clean up old ones from the manager. Both stay off: a setup without
-  them gets no bucket, role or permission for it. The sandbox server can add and
-  read backups but never delete them.
+  AWS account and clean up old ones from the manager. Both are off in every setup.
+  The package is about 15 MB larger, also with backups off.
+  - Backups off: the same AWS resources and permissions as without this change.
+  - Backups on adds six resources: an encrypted private bucket, its policy that
+    refuses unencrypted connections, a cleanup role, and three policies that let the
+    setup create, change and remove one S3 network endpoint. The bucket stays when the
+    stack is deleted.
+  - Only the manager can use the cleanup role. The role can delete only backups, their
+    data and its own work files in this bucket. The sandbox server can list, read and
+    add backups but never delete them.
+  - Cleanup stops before it deletes more than half of the stored backups without a
+    normal reason. Backups of deleted sandboxes, and older backups of a sandbox that
+    keeps a newer one, are normal.
 
 Not offered yet:
 
