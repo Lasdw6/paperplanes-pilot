@@ -5,7 +5,10 @@
 //! still rejects the whole report.
 use super::schema::valid;
 use serde_json::{Map, Value};
-use std::sync::{LazyLock, Mutex};
+use std::{
+    collections::BTreeSet,
+    sync::{LazyLock, Mutex},
+};
 
 static CONTRACT: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!(
@@ -52,6 +55,49 @@ fn fit_report(value: &Value) -> (Option<Value>, Vec<String>) {
         omitted.push("recovery.backup.coordination.gc_unconfirmed_write".to_owned());
     }
     (report, omitted)
+}
+
+/// Leaves out the fields of a backup's details that the Console's contract does not
+/// list. Values stay as they are, so the contract check still rejects an unknown one.
+pub(super) fn fit_backup(backup: &mut Value) {
+    static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let mut omitted = Vec::new();
+    drop_unknown_fields(
+        &CONTRACT["$defs"]["RuntimeV0_StateSnapshot"],
+        backup,
+        "backup",
+        &mut omitted,
+    );
+    let mut logged = LOGGED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    omitted.retain(|path| logged.len() < 64 && logged.insert(path.clone()));
+    if !omitted.is_empty() {
+        tracing::warn!(fields = ?omitted, "left out backup fields that this Pilot does not know");
+    }
+}
+
+fn drop_unknown_fields(
+    schema: &'static Value,
+    value: &mut Value,
+    path: &str,
+    omitted: &mut Vec<String>,
+) {
+    let (Some(properties), Some(fields)) = (
+        resolve(schema)["properties"].as_object(),
+        value.as_object_mut(),
+    ) else {
+        return;
+    };
+    fields.retain(|name, value| {
+        let path = format!("{path}.{}", printable(name));
+        let Some(property) = properties.get(name) else {
+            omitted.push(path);
+            return false;
+        };
+        drop_unknown_fields(property, value, &path, omitted);
+        true
+    });
 }
 
 fn resolve(mut schema: &'static Value) -> &'static Value {

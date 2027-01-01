@@ -1169,6 +1169,9 @@ async fn forward(
             HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
             _ => (ErrorCode::RuntimeUnavailable, true),
         })?;
+    if op == HostedOp::SnapshotGet {
+        recovery::fit_backup(&mut result);
+    }
     if matches!(
         op,
         HostedOp::Create | HostedOp::CreateStatus | HostedOp::SnapshotRestore
@@ -1383,6 +1386,58 @@ mod tests {
         let mut unexpected = report.clone();
         unexpected["backup"]["credentials"] = json!("unexpected");
         assert_eq!(recovery::report(&unexpected), Some(report));
+    }
+
+    #[tokio::test]
+    async fn backup_details_pass_without_fields_the_console_does_not_know() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let runtime = HostedHttp::new(
+            origin.parse().unwrap(),
+            "test-lifecycle",
+            "test-delete",
+            "test-trust",
+        )
+        .unwrap();
+        let (id, source) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let known = json!({
+            "id": id, "status": "complete", "captured_at_ms": 1, "uploaded_bytes": 2,
+            "source": {"id": source, "profile_id": "agent", "template_id": "agent", "node_id": "node",
+                "state": "running", "labels": {"any.name": "kept"}, "created_at_ms": 1}
+        });
+        let changed = |path: &str, value: Value| {
+            let mut backup = known.clone();
+            let (parent, name) = path.rsplit_once('/').unwrap();
+            backup.pointer_mut(parent).unwrap()[name] = value;
+            backup
+        };
+        let rejected = Err((ErrorCode::ResultUnavailable, true));
+        let cases = [
+            (known.clone(), Ok(known.clone())),
+            (changed("/checked_at_ms", json!(3)), Ok(known.clone())),
+            (
+                changed("/source/new_field", json!({"a": 1})),
+                Ok(known.clone()),
+            ),
+            // An unknown value can change the meaning, so it is never left out.
+            (changed("/status", json!("new_status")), rejected.clone()),
+            (changed("/error", json!("new_error")), rejected.clone()),
+            (changed("/source/state", json!("new_state")), rejected),
+        ];
+        let replies = cases
+            .iter()
+            .map(|(reply, _)| ("POST", "/hosted/v1/snapshots/get", 200, reply.clone()))
+            .collect();
+        let fake = tokio::spawn(types::tests::fake_runtime_requests(listener, replies));
+        let query =
+            json!({"account_id": "a", "host_id": "h", "sandbox_id": source, "snapshot_id": id});
+        for (reply, expected) in cases {
+            let result = forward(&runtime, HostedOp::SnapshotGet, &query, RPC_TIMEOUT).await;
+            assert_eq!(result, expected, "{reply}");
+        }
+        fake.await.unwrap();
     }
 
     #[tokio::test]
