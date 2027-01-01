@@ -1269,6 +1269,19 @@ class ProvisionerTests(unittest.TestCase):
             self.assertEqual(unaccepted_slowdown(row, receipts["accepted_slowdown"], receipts["runtime"]), [])
             self.assertEqual(unaccepted_slowdown(row, [], receipts["runtime"]), row["slower"])
 
+    def test_published_slowdowns_match_the_published_timings(self):
+        from capacity_acceptance import LIMITS_MARGIN, RELEASE_MARGIN, slower_results
+        from render_provisioner import HERE
+
+        read = lambda name: json.loads((HERE / f"runtime-capacity.{name}-ohio.json").read_bytes())["qualified"]
+        earlier = {row["instance_type"]: row for row in read("alpha27")}
+        for row in read("alpha28"):
+            sides = row["comparison"]
+            slower = [f"than the earlier release: {line}" for line in slower_results(row, earlier[row["instance_type"]], RELEASE_MARGIN)]
+            slower += [f"than without disk limits: {line}" for line in slower_results(
+                sides["with_limits"], sides["without_limits"], LIMITS_MARGIN)]
+            self.assertEqual(row["slower"], slower, row["instance_type"])
+
     def test_capacity_summary_names_every_purchase_and_unfair_timings(self):
         from capacity_acceptance import summary
 
