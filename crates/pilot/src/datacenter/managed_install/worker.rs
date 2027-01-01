@@ -1856,7 +1856,7 @@ pub(in crate::datacenter) async fn remove_locally(
                     );
                 }
             }
-            if operation.step == Step::Drain
+            if matches!(operation.step, Step::Drain | Step::ClearDisk)
                 && !disk_lost
                 && (operation.error_code.as_deref() == Some("disk_mount_failed")
                     || executor::disk_is_missing(&operation))

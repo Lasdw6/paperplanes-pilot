@@ -569,15 +569,15 @@ fn behind_a_controller(sysfs: &Path) -> io::Result<bool> {
 
 /// Whether the system's settings name this drive, or the server offers drives to other servers.
 pub(crate) fn configured(path: &Path, device: u64) -> io::Result<bool> {
-    for (file, source) in [("/etc/fstab", 0), ("/etc/crypttab", 1), ("/proc/swaps", 0)] {
-        let config = match read(file, CONFIG_LIMIT) {
+    for names in &NAMES {
+        let config = match read(names.file, CONFIG_LIMIT) {
             Ok(config) => config,
-            Err(error) if file == "/etc/crypttab" && error.kind() == ErrorKind::NotFound => {
+            Err(error) if names.file == "/etc/crypttab" && error.kind() == ErrorKind::NotFound => {
                 continue;
             }
             Err(error) => return Err(error),
         };
-        for entry in named(&config, source) {
+        for entry in named(&config, names) {
             if could_be(&entry, path, device)? {
                 return Ok(true);
             }
@@ -595,26 +595,72 @@ pub(crate) fn configured(path: &Path, device: u64) -> io::Result<bool> {
     Ok(false)
 }
 
-/// The paths in such a file that can mean a device: every source, and anything else in `/dev`,
-/// also as the value of an option.
-fn named(config: &str, source: usize) -> Vec<PathBuf> {
+/// What such a file says about devices. Mount points, notes behind an entry and all other fields are
+/// not read, because they can hold any text.
+struct Names {
+    file: &'static str,
+    source: usize,
+    /// A key can also be on a device of its own.
+    key: Option<usize>,
+    options: Option<usize>,
+    /// The options whose value is a device.
+    devices: &'static [&'static str],
+}
+
+const NAMES: [Names; 3] = [
+    Names {
+        file: "/etc/fstab",
+        source: 0,
+        key: None,
+        options: Some(3),
+        devices: &[
+            "logdev",
+            "rtdev",
+            "journal_path",
+            "jdev",
+            "device",
+            "x-systemd.requires",
+        ],
+    },
+    Names {
+        file: "/etc/crypttab",
+        source: 1,
+        key: Some(2),
+        options: Some(3),
+        devices: &["header"],
+    },
+    Names {
+        file: "/proc/swaps",
+        source: 0,
+        key: None,
+        options: None,
+        devices: &[],
+    },
+];
+
+/// The paths in such a file that can mean a device.
+fn named(config: &str, names: &Names) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for line in config.lines() {
-        if line.trim_start().starts_with('#') {
+        let fields: Vec<_> = line.split_ascii_whitespace().collect();
+        if fields.first().is_none_or(|field| field.starts_with('#')) {
             continue;
         }
-        for (index, field) in line.split_ascii_whitespace().enumerate() {
-            let whole = unescape(field);
-            if whole.starts_with(b"/dev/") || index == source && whole.starts_with(b"/") {
-                found.push(path_of(whole));
-            }
-            for option in field.split(',').filter_map(|part| part.split_once('=')) {
-                let value = unescape(option.1);
-                if value.starts_with(b"/dev/") {
-                    found.push(path_of(value));
-                }
-            }
-        }
+        let field = |index: Option<usize>| index.and_then(|index| fields.get(index).copied());
+        let options = field(names.options)
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|option| option.split_once('='))
+            .filter_map(|(name, value)| names.devices.contains(&name).then_some(value));
+        found.extend(
+            [field(Some(names.source)), field(names.key)]
+                .into_iter()
+                .flatten()
+                .chain(options)
+                .map(unescape)
+                .filter(|path| path.starts_with(b"/"))
+                .map(path_of),
+        );
     }
     found
 }
@@ -649,21 +695,61 @@ fn could_be(entry: &Path, path: &Path, device: u64) -> io::Result<bool> {
     match entry.metadata() {
         Ok(meta) => Ok(meta.file_type().is_block_device() && meta.rdev() == device
             || entry.canonicalize()? == path),
-        Err(error) if error.kind() == ErrorKind::NotFound => {
-            // An empty drive has no filesystem or partition that these could be named after.
-            let of_contents = [
-                "/dev/disk/by-uuid",
-                "/dev/disk/by-label",
-                "/dev/disk/by-partuuid",
-                "/dev/disk/by-partlabel",
-                "/dev/mapper",
-            ];
-            Ok(!of_contents.iter().any(|folder| entry.starts_with(folder))
-                && !entry.as_os_str().as_encoded_bytes().starts_with(b"/dev/md")
-                && (entry.starts_with("/dev") || entry.symlink_metadata().is_ok()))
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(if entry.starts_with("/dev") {
+            !never_a_drive(entry)
+        } else {
+            entry.symlink_metadata().is_ok()
+        }),
+        // A folder or file that only its owner may see, for example one that is mounted elsewhere.
+        Err(error)
+            if !entry.starts_with("/dev")
+                && matches!(
+                    error.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::NotADirectory
+                ) =>
+        {
+            Ok(false)
         }
         Err(error) => Err(error),
     }
+}
+
+/// Whether a missing name in `/dev` cannot mean an empty drive.
+fn never_a_drive(entry: &Path) -> bool {
+    let folders = [
+        // Named after a filesystem or partition, which an empty drive does not have.
+        "/dev/disk/by-uuid",
+        "/dev/disk/by-label",
+        "/dev/disk/by-partuuid",
+        "/dev/disk/by-partlabel",
+        "/dev/mapper",
+        // Not for devices.
+        "/dev/shm",
+        "/dev/pts",
+        "/dev/mqueue",
+        "/dev/hugepages",
+    ];
+    // RAID and LVM volumes, and the names that they give their members.
+    let volumes: [&[u8]; 4] = [
+        b"/dev/md",
+        b"/dev/disk/by-id/md-",
+        b"/dev/disk/by-id/dm-",
+        b"/dev/disk/by-id/lvm-",
+    ];
+    // Optical and floppy drives, and disks in memory or in a file.
+    let others = [
+        "sr", "cdrom", "cdrw", "dvd", "dvdrw", "scd", "fd", "floppy", "loop", "ram", "zram",
+    ];
+    let bytes = entry.as_os_str().as_encoded_bytes();
+    folders.iter().any(|folder| entry.starts_with(folder))
+        || volumes.iter().any(|start| bytes.starts_with(start))
+        || entry
+            .strip_prefix("/dev")
+            .ok()
+            .and_then(Path::to_str)
+            .is_some_and(|name| {
+                others.contains(&name.trim_end_matches(|digit: char| digit.is_ascii_digit()))
+            })
 }
 
 pub(crate) fn mounted(device: &str, asker: Asker) -> io::Result<bool> {
@@ -955,8 +1041,9 @@ mod tests {
             std::os::unix::fs::symlink(target, folder.join(name)).unwrap();
         }
         let here = folder.to_str().unwrap();
-        let names = |config: &str, source| {
-            named(config, source)
+        let [fstab, crypttab, _] = &NAMES;
+        let names = |config: &str, kind: &Names| {
+            named(config, kind)
                 .iter()
                 .any(|entry| could_be(entry, &drive, 0).unwrap())
         };
@@ -969,8 +1056,10 @@ mod tests {
             "/dev/nosuch0n1p1 /data xfs defaults 0 0".into(),
             "UUID=1 /data xfs logdev=/dev/nosuch0n1,noauto 0 0".into(),
             "UUID=1 /data ext4 journal_path=/dev/nosuch\\0401 0 0".into(),
+            "UUID=1 /data btrfs noauto,device=/dev/nosuch0n1 0 0 # two drives".into(),
+            "UUID=1 /data xfs x-systemd.requires=/dev/disk/by-id/ata-GONE".into(),
         ] {
-            assert!(names(&bad, 0), "{bad}");
+            assert!(names(&bad, fstab), "{bad}");
         }
         for good in [
             format!("# {here}/drive /data xfs defaults 0 0"),
@@ -981,14 +1070,93 @@ mod tests {
             "/dev/mapper/vg-gone /data xfs defaults 0 0".into(),
             "/dev/md127 /data xfs defaults 0 0".into(),
             "/swap.img none swap sw 0 0".into(),
-            "tmpfs /dev/null tmpfs defaults 0 0".into(),
+            "LABEL=cloudimg-rootfs / ext4 defaults 0 1 # was /dev/nosuch0n1".into(),
+            "LABEL=cloudimg-rootfs / ext4 defaults # old=/dev/nosuch0n1,logdev=/dev/nosuch0n1"
+                .into(),
+            "tmpfs /dev/shm/nosuch tmpfs nofail,size=1G 0 0".into(),
+            "/dev/shm/nosuch /data none bind,nofail 0 0".into(),
+            "/drive/nosuch /data none bind,x-systemd.requires-mounts-for=/dev/shm/nosuch 0 0"
+                .into(),
+            "10.0.0.2:/dev/nosuch0n1 /data nfs4 _netdev,nofail 0 0".into(),
+            "//files/dev /data cifs credentials=/dev/nosuch,uid=0 0 0".into(),
+            "user@host:/dev /data fuse.sshfs noauto,IdentityFile=/dev/nosuch 0 0".into(),
+            "overlay /data overlay lowerdir=/dev/nosuch,upperdir=/u,workdir=/w 0 0".into(),
+            "/dev/cdrom /media/cdrom udf,iso9660 user,noauto 0 0".into(),
+            "/dev/sr9 /media/cdrom0 udf,iso9660 user,noauto 0 0".into(),
+            "/dev/fd9 /media/floppy0 auto rw,user,noauto 0 0".into(),
+            "/dev/zram9 none swap defaults 0 0".into(),
+            format!("{here}/drive/below /data none bind 0 0"),
         ] {
-            assert!(!names(&good, 0), "{good}");
+            assert!(!names(&good, fstab), "{good}");
         }
-        assert!(names(&format!("vault {here}/drive none luks"), 1));
-        assert!(names("vault UUID=1 /dev/nosuch0n1 luks", 1));
-        assert!(names("vault UUID=1 none luks,header=/dev/nosuch0n1", 1));
-        assert!(!names(&format!("vault UUID=1 {here}/drive luks"), 1));
+        assert!(names(&format!("vault {here}/drive none luks"), crypttab));
+        assert!(names("vault UUID=1 /dev/nosuch0n1 luks", crypttab));
+        assert!(names(
+            "vault UUID=1 none luks,header=/dev/nosuch0n1",
+            crypttab
+        ));
+        assert!(!names("vault UUID=1 none luks # /dev/nosuch0n1", crypttab));
+    }
+
+    /// As these systems write them. No device in them exists where the tests run.
+    #[test]
+    fn the_settings_of_a_freshly_installed_server_name_no_drive() {
+        let ubuntu_cloud = "\
+LABEL=cloudimg-rootfs\t/\t ext4\tdiscard,commit=30,errors=remount-ro\t0 1
+LABEL=BOOT\t/boot\text4\tdefaults\t0 2
+LABEL=UEFI\t/boot/efi\tvfat\tumask=0077\t0 1
+";
+        let ubuntu_installer = "\
+# /etc/fstab: static file system information.
+#
+# Use 'blkid' to print the universally unique identifier for a
+# device; this may be used with UUID= as a more robust way to name devices
+# that works even if disks are added and removed. See fstab(5).
+#
+# <file system> <mount point>   <type>  <options>       <dump>  <pass>
+# / was on /dev/ubuntu-vg/ubuntu-lv during curtin installation
+/dev/disk/by-id/dm-uuid-LVM-0Xb1nosuch / ext4 defaults 0 1
+# /boot was on /dev/nosuch0n1p2 during curtin installation
+/dev/disk/by-uuid/5d0c1f3e-0000-4000-8000-000000000001 /boot ext4 defaults 0 1
+# /boot/efi was on /dev/nosuch0n1p1 during curtin installation
+/dev/disk/by-uuid/0000-0001 /boot/efi vfat defaults 0 1
+/swap.img\tnone\tswap\tsw\t0\t0
+";
+        let hetzner_raid = "\
+proc /proc proc defaults 0 0
+# /dev/md/0
+UUID=5d0c1f3e-0000-4000-8000-000000000002 none swap sw 0 0
+# /dev/md/1
+UUID=5d0c1f3e-0000-4000-8000-000000000003 /boot ext3 defaults 0 0
+# /dev/md/2
+UUID=5d0c1f3e-0000-4000-8000-000000000004 / ext4 defaults 0 0
+";
+        let hetzner_single = "\
+proc /proc proc defaults 0 0
+# efi-boot-partiton
+UUID=0000-0002 /boot/efi vfat umask=0077 0 1
+# /dev/nosuch0n1p2
+UUID=5d0c1f3e-0000-4000-8000-000000000005 none swap sw 0 0
+# /dev/nosuch0n1p3
+UUID=5d0c1f3e-0000-4000-8000-000000000006 /boot ext3 defaults 0 0
+/dev/md/2 / ext4 defaults 0 0 # was /dev/nosuch0n1p4
+";
+        for config in [ubuntu_cloud, ubuntu_installer, hetzner_raid, hetzner_single] {
+            for entry in named(config, &NAMES[0]) {
+                assert!(
+                    !could_be(&entry, Path::new("/dev/spare"), 0).unwrap(),
+                    "{entry:?}"
+                );
+            }
+        }
+        let swaps = "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority
+/dev/md0                                partition\t33520640\t0\t\t-2
+/swap.img                               file\t\t8388604\t\t0\t\t-3
+";
+        assert_eq!(
+            named(swaps, &NAMES[2]),
+            [Path::new("/dev/md0"), Path::new("/swap.img")]
+        );
     }
 
     #[test]

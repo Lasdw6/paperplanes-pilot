@@ -17,7 +17,11 @@
   `pilot status` then shows a warning. When `multipathd` makes its own device from both
   ways, sandboxes can't start, and the warning says what to do.
 - Find drives that `/etc/fstab` or `/etc/crypttab` names with escaped characters, and refuse
-  a drive when such an entry leads nowhere and could mean it.
+  a drive when such an entry leads nowhere and could mean it. Notes, mount points, and entries
+  for memory, network or optical drives do not count.
+- A setup that stops because of the approved drive says why: a second controller, not
+  connected by PCIe, or named in the server's own settings.
+- `pilot datacenter-remove --disk-lost` also works when the drive breaks while it is cleared.
 - Tell the Console whether sleep is on at a server. It can then offer sleep only there.
   Sandboxes that are still asleep stay visible and can be woken everywhere.
 - Report why an idle sandbox cannot sleep, when the runtime says so.

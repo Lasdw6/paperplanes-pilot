@@ -2,7 +2,8 @@ use super::worker::Refusal;
 use crate::assessment::{
     self, LabelKey,
     drive::{
-        self, Asker, Block, Examined, Geometry, Refused, inventory, mounted, probe, probe_within,
+        self, Asker, Block, Device, Examined, Geometry, Refused, inventory, mounted, probe,
+        probe_within,
     },
     read,
 };
@@ -26,7 +27,7 @@ pub(super) const LABEL: &str = "paperplanes";
 /// The Console shows its own text for each of these.
 const DISK_USED_BEFORE: &str = "disk_used_before";
 const DISK_UNREADABLE: &str = "disk_unreadable";
-/// The reason in the report, and what a setup without any usable disk then says.
+/// The reason in the report, and the code of a setup that stops because of it.
 const DISK_REFUSED: [(&str, &str); 3] = [
     ("second_controller", "disk_second_controller"),
     ("not_pcie", "disk_not_pcie"),
@@ -222,6 +223,42 @@ fn identity(hardware: &str, (size, logical, physical): Geometry, key: &LabelKey)
     hex::encode(context.sign().as_ref())
 }
 
+fn approved_hardware(approved: &Value, device: &Device, hardware: &str, key: &LabelKey) -> bool {
+    device
+        .geometry()
+        .is_some_and(|geometry| approved["identity_sha256"] == identity(hardware, geometry, key))
+}
+
+/// Why the approved disk was refused, when that is something the owner can change on the server.
+/// The system's settings only count before the format.
+pub(super) async fn refusal(
+    approved: &Value,
+    key: &LabelKey,
+    settings: bool,
+) -> Option<&'static str> {
+    let inventory = inventory().await.ok()?;
+    let reason = inventory
+        .blockdevices
+        .iter()
+        .filter(|item| item.kind == "disk")
+        .find_map(|item| {
+            let (device, hardware) = drive::identify(&item.kname).ok()?;
+            if !approved_hardware(approved, &device, &hardware, key) {
+                return None;
+            }
+            let sysfs = Path::new("/sys/class/block").join(&item.kname);
+            if let Err(refused) = drive::connection(&sysfs.canonicalize().ok()?) {
+                return Some(refused.reason());
+            }
+            let path = Path::new("/dev").join(&item.kname);
+            (settings && drive::configured(&path, device.rdev).unwrap_or(false))
+                .then(|| Refused::Named.reason())
+        })?;
+    DISK_REFUSED
+        .into_iter()
+        .find_map(|(known, code)| (known == reason).then_some(code))
+}
+
 /// How strictly the approved disk is checked before it is mounted.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Stage {
@@ -245,9 +282,7 @@ pub(super) async fn formatted(approved: &Value, key: &LabelKey, stage: Stage) ->
     {
         match drive::identify(&item.kname) {
             Ok((device, hardware)) => {
-                if device.geometry().is_some_and(|geometry| {
-                    approved["identity_sha256"] == identity(&hardware, geometry, key)
-                }) {
+                if approved_hardware(approved, &device, &hardware, key) {
                     ways.push((item, device.rdev));
                 }
             }

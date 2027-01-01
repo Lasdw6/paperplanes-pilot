@@ -899,9 +899,20 @@ def case_shared(lab):
             refused.append("waiting")
             boot_with(2)
             return True
-        if saved["error_code"] == "disk_changed" and refused == ["waiting"]:
+        if saved["error_code"] == "disk_second_controller" and refused == ["waiting"]:
             assert not saved["format_handoff_recorded"], saved
             refused.append("refused")
+            boot_with(1)
+            say("resumed with one controller:", made[0].server.ok(made[0].v2("resume", plan_sha256=made[0].plan_sha))["phase"])
+            return True
+        # The same once the drive is formatted, until the setup is done.
+        if saved["step"] in ("configure_guard", "configure_https", "run_canary") and refused == ["waiting", "refused"]:
+            refused.append("formatted")
+            boot_with(2)
+            return True
+        if refused[2:] == ["formatted"] and saved["error_code"]:
+            assert saved["error_code"] == "disk_second_controller", saved
+            refused.append("not mounted")
             boot_with(1)
             say("resumed with one controller:", made[0].server.ok(made[0].v2("resume", plan_sha256=made[0].plan_sha))["phase"])
             return True
@@ -909,7 +920,7 @@ def case_shared(lab):
 
     install = installed(lab, on_step, kind=lambda server: made.append(Install(server)) or made[0])
     server = install.server
-    assert refused == ["waiting", "refused"], refused
+    assert refused == ["waiting", "refused", "formatted", "not mounted"], refused
     install.activate()
     wait(lambda: server.journal()["cutover_done"], 60, "the cutover")
     check_running(install)
