@@ -8,6 +8,7 @@ import gzip
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -1279,7 +1280,8 @@ class ProvisionerTests(unittest.TestCase):
 
         offers = {"InstanceTypeOfferings": [{"Location": "us-east-2a"}]}
         for seconds, late in ((840, False), (841, True)):
-            args, stop = Namespace(sweep=True, zone=None, purchase="on-demand", instance_type="c8i.2xlarge", earlier={}), Event()
+            args, stop = Namespace(sweep=True, zone=None, purchase="on-demand", instance_type="c8i.2xlarge", earlier={},
+                                   continue_when_slower=None), Event()
             with self.subTest(seconds=seconds), tempfile.TemporaryDirectory() as folder, patch(
                 "capacity_acceptance.qualify", return_value={"seconds_since_boot": seconds},
             ), redirect_stdout(io.StringIO()):
@@ -1422,19 +1424,54 @@ class ProvisionerTests(unittest.TestCase):
             (timings(100, 1000, 251), earlier, earlier, ["than the earlier release: burst_ms 251 against 200"]),
             (earlier, timings(100, 1060, 200), earlier, ["than without disk limits: cold_create median_ms 1060 against 1000"]),
         )
-        for result, limited, unlimited, slower in cases:
+        for (result, limited, unlimited, slower), decision in itertools.product(cases, (None, "Owner: measure every size")):
             args = Namespace(sweep=True, zone=None, purchase="on-demand", instance_type="c8i.2xlarge",
-                             earlier={"c8i.2xlarge": earlier})
+                             earlier={"c8i.2xlarge": earlier}, continue_when_slower=decision)
             offers = {"InstanceTypeOfferings": [{"Location": "us-east-2a"}]}
             stop = Event()
             measured = {**result, "comparison": {"with_limits": limited, "without_limits": unlimited}}
-            with self.subTest(slower=slower), tempfile.TemporaryDirectory() as folder, patch(
+            with self.subTest(slower=slower, decision=decision), tempfile.TemporaryDirectory() as folder, patch(
                 "capacity_acceptance.qualify", return_value=measured,
             ), redirect_stdout(io.StringIO()):
                 report = Path(folder) / "qualification.json"
                 passed = run_candidate(args, Mock(return_value=offers), report, {}, Decimal(1), Mock(), Mock(), stop)
-                self.assertEqual((passed, stop.is_set()), (not slower, bool(slower)))
-                self.assertEqual(json.loads(report.read_text())["slower"], slower)
+                goes_on = not slower or bool(decision)
+                self.assertEqual((passed, stop.is_set()), (goes_on, not goes_on))
+                record = json.loads(report.read_text())
+                self.assertEqual((record["slower"], record.get("continue_when_slower")), (slower, decision))
+
+    def test_capacity_sweep_always_stops_for_a_failed_server_or_a_slow_cold_start(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        from decimal import Decimal
+        from threading import Event
+
+        from capacity_acceptance import CleanupFailed, run_candidate
+
+        def cold(p95, other=1000):
+            return {"cold_create": {"median_ms": 1000, "p95_ms": p95}, "warm_create": {"median_ms": 100, "p95_ms": 100}, "burst_ms": 200,
+                    "comparison": {side: {"cold_create": {"median_ms": 1000, "p95_ms": value}, "warm_create": {"median_ms": 100, "p95_ms": 100},
+                                          "burst_ms": 200} for side, value in (("with_limits", 1000), ("without_limits", other))}}
+
+        # The outcome, whether its server had started, and whether the sweep has to stop.
+        for outcome, launched, stops in ((cold(3000), True, False), (cold(3001), True, True), (cold(1000, 3001), True, True),
+                                         (RuntimeError("guest failed"), True, True), (ValueError("wrong count"), True, True),
+                                         (RuntimeError("launch failed"), False, False), (CleanupFailed("left"), False, True)):
+            def attempt(_args, _aws, _capacity, _cost, receipt, _log):
+                if launched:
+                    receipt["instance_launched"] = True
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+            args = Namespace(sweep=True, zone=None, purchase="on-demand", instance_type="c8i.2xlarge", earlier={},
+                             continue_when_slower="Owner: measure every size")
+            offers, stop = {"InstanceTypeOfferings": [{"Location": "us-east-2a"}]}, Event()
+            with self.subTest(outcome=str(outcome)[:60]), tempfile.TemporaryDirectory() as folder, patch(
+                "capacity_acceptance.qualify", side_effect=attempt,
+            ), redirect_stdout(io.StringIO()):
+                passed = run_candidate(args, Mock(return_value=offers), Path(folder) / "result.json", {}, Decimal(1), Mock(), Mock(), stop)
+                self.assertEqual((passed, stop.is_set()), (not stops and not isinstance(outcome, Exception), stops))
 
     def test_capacity_sweep_sees_spot_servers_of_other_tests(self):
         from capacity_acceptance import spot_in_use
@@ -1483,7 +1520,7 @@ class ProvisionerTests(unittest.TestCase):
         from capacity_acceptance import SpotUnavailable, run_candidate
 
         attempts = [("spot", "us-east-2b"), ("spot", "us-east-2c"), ("on-demand", "us-east-2b")]
-        args = Namespace(sweep=True, zone="us-east-2b", purchase="spot", instance_type="r8i.4xlarge", earlier={})
+        args = Namespace(sweep=True, zone="us-east-2b", purchase="spot", instance_type="r8i.4xlarge", earlier={}, continue_when_slower=None)
         offers = {"InstanceTypeOfferings": [{"Location": zone} for zone in ("us-east-2b", "us-east-2c")]}
         reserve, refund = Mock(return_value=True), Mock()
         cost = Decimal("0.64")

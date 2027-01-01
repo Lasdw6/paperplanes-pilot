@@ -35,6 +35,7 @@ POLL_SECONDS = 30
 # than the same server without disk limits. A full burst is a single measurement.
 RELEASE_MARGIN = {"median_ms": 1.10, "p95_ms": 1.15, "burst_ms": 1.25}
 LIMITS_MARGIN = {"median_ms": 1.05, "p95_ms": 1.10, "burst_ms": 1.10}
+SLOWEST_COLD_P95_MS = 3000
 SWEEP_TYPES = tuple(f"{family}.{size}xlarge" for family in ("c8i", "m8i", "r8i") for size in (2, 4, 8))
 
 
@@ -279,6 +280,13 @@ def slower_results(result, earlier, margin):
     return slower
 
 
+def slow_cold_starts(result):
+    """List the cold starts that are too slow for any release, whatever the earlier one did."""
+    rounds = {"qualification": result, **(result.get("comparison") or {})}
+    return [f"{name} cold_create p95_ms {measured['cold_create']['p95_ms']:g}" for name, measured in rounds.items()
+            if measured.get("cold_create", {}).get("p95_ms", 0) > SLOWEST_COLD_P95_MS]
+
+
 def comparison_complete(record):
     """Whether a result has all timings with and without the disk limits."""
     comparison = record.get("comparison")
@@ -379,6 +387,7 @@ def qualify(args, aws, capacity, cost, attempt, guest_log):
                     )
                     raise SpotUnavailable(failure)
                 raise RuntimeError(failure)
+            attempt["instance_launched"] = True
             instance = next(row["OutputValue"] for row in result["Outputs"] if row["OutputKey"] == "Instance")
             workload = console_result(aws, instance, started + ALLOCATION_MINS * 60, guest_log)
             expected = {"sandbox_creation": args.mode, "filesystem": "xfs", "filesystem_reflink": True,
@@ -470,7 +479,8 @@ def run_candidate(args, aws, evidence_path, capacity, cost, reserve, refund, sto
                 attempts[-1].setdefault("failed", str(error))
             json.dump({"instance_type": args.instance_type, "failed": str(error), "attempts": attempts}, report)
             print(f"{args.instance_type}: {error}", flush=True)
-            if isinstance(error, CleanupFailed) or isinstance(error, AwsError) and error.code in {
+            # A server that ran and did not finish its checks says something about the release.
+            if attempts and attempts[-1].get("instance_launched") or isinstance(error, CleanupFailed) or isinstance(error, AwsError) and error.code in {
                 "ExpiredToken", "ExpiredTokenException", "UnauthorizedSSOToken", "InvalidClientTokenId",
             }:
                 stop.set()
@@ -482,16 +492,24 @@ def run_candidate(args, aws, evidence_path, capacity, cost, reserve, refund, sto
         if comparison := evidence.get("comparison"):
             slower += [f"than without disk limits: {row}" for row in slower_results(
                 comparison["with_limits"], comparison["without_limits"], LIMITS_MARGIN)]
+        evidence["slow_cold_starts"] = too_slow = slow_cold_starts(evidence)
+        if args.continue_when_slower:
+            evidence["continue_when_slower"] = args.continue_when_slower
         print(json.dumps(evidence, default=str), file=report)
         print(json.dumps(evidence, default=str), flush=True)
         if slower:
-            print(f"{args.instance_type} is slower, no more servers will start: " + "; ".join(slower), flush=True)
-            stop.set()
+            after = "the sweep goes on" if args.continue_when_slower else "no more servers will start"
+            print(f"{args.instance_type} is slower, {after}: " + "; ".join(slower), flush=True)
+        if too_slow:
+            print(f"{args.instance_type} takes more than {SLOWEST_COLD_P95_MS} ms, no more servers will start: "
+                  + "; ".join(too_slow), flush=True)
         late = evidence.get("seconds_since_boot", 0) > LATEST_RESULT_SECONDS
         if late:
             print(f"{args.instance_type} had less than 4 minutes left, no more servers will start", flush=True)
+        if too_slow or late or slower and not args.continue_when_slower:
             stop.set()
-        return not slower and not late
+            return False
+        return True
 
 
 def summary(kind, path):
@@ -546,6 +564,9 @@ def main():
                         help="limit sandbox disk use as the Terraform module does, and compare with an unlimited runtime")
     parser.add_argument("--earlier", type=Path, metavar="RECEIPTS",
                         help="results of an earlier release; stop the sweep when a size is slower")
+    parser.add_argument("--continue-when-slower", metavar="DECISION",
+                        help="start the next sizes although one is slower than the margins; "
+                             "each result records this text, which says who decided it and why")
     parser.add_argument("--zone", choices=tuple(f"{REGION}{letter}" for letter in "abcdef"))
     parser.add_argument("--purchase", choices=("spot", "on-demand"), default="spot")
     workload = parser.add_mutually_exclusive_group()
@@ -565,6 +586,8 @@ def main():
         parser.error("--sweep runs both workloads and takes no instance type")
     if not args.sweep and (args.only or args.probe_xlarge or args.parallel != 1):
         parser.error("--only, --probe-xlarge and --parallel require --sweep")
+    if args.continue_when_slower is not None and (not args.sweep or not args.continue_when_slower.strip()):
+        parser.error("--continue-when-slower requires --sweep and the decision in words")
     if not args.sweep and args.instance_type not in CATALOG:
         parser.error("choose a candidate instance type or specify --sweep")
     args.mode = "sequential_and_burst" if args.sweep else (args.mode or "sequential")

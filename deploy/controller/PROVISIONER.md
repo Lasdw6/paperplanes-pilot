@@ -677,7 +677,11 @@ release is unfair.
 The first size runs alone. A failure there, or any size that is slower
 than the margins in `capacity_acceptance.py`, stops the sweep from starting
 more servers. So does a result that comes less than four minutes before the
-server ends itself. At the end the sweep prints a line for each size with every
+server ends itself, a cold start p95 above 3 seconds, or a server that
+launched and did not pass every check. `--continue-when-slower "DECISION"`
+starts the next sizes although one is slower. It changes no margin, and the
+other reasons still stop the sweep. Each result keeps its `slower` lines and
+records the text, so write down who decided it and why. At the end the sweep prints a line for each size with every
 purchase option it tried and the seconds from boot to the result.
 
 Every server also compares the running program, the kernel, the guest image and
