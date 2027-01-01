@@ -649,8 +649,35 @@ python deploy/controller/capacity_acceptance.py --sweep `
   --runtime-tag $RuntimeTag --runtime-commit $RuntimeCommit `
   --runtime-checksums-sha256 $RuntimeChecksumsSha256 `
   --terraform-module-commit $TerraformModuleCommit `
-  --purchase spot --parallel 3 --budget-usd 8 --evidence ohio-capacity
+  --sandbox-disk-limits --earlier deploy/controller/runtime-capacity.alpha27-ohio.json `
+  --purchase spot --parallel 3 --budget-usd 10 --evidence ohio-capacity
 ```
+
+`--sandbox-disk-limits` writes the same disk settings on the server as the
+Terraform module does for `sandbox_disk_limits`, and stops if the module has
+another rule. The server checks that the running node process and the kernel
+have these limits. After the qualification it repeats the timed creates without
+the limits and then with them again, so the setting can be judged apart from
+the release. Both rounds start when the node has prepared its warm template.
+They also report how long that took and how many sandboxes had to start cold.
+
+`--earlier` compares each size with the results of an earlier release. The
+timings for it come from the qualification, which does not wait for the warm
+template. `template_ready` in the result says whether it was ready before the
+burst and before the warm creates. If not, the comparison with the earlier
+release is unfair.
+
+The first size runs alone. A failure there, or any size that is slower
+than the margins in `capacity_acceptance.py`, stops the sweep from starting
+more servers. So does a result that comes less than four minutes before the
+server ends itself. At the end the sweep prints a line for each size with every
+purchase option it tried and the seconds from boot to the result.
+
+Every server also compares the running program, the kernel, the guest image and
+the `pp-guest` inside it with the release's `SHA256SUMS`, and fails on a
+difference. AWS calls run one at a time under the shared lock, with three
+seconds between them, and status is read every 30 seconds. At the end the sweep
+checks that no resource with a `ppr-capacity-` tag and no test stack is left.
 
 For one candidate, replace `--sweep` with the instance type and `--both`,
 omit `--parallel`, and pass a new JSON file to `--evidence`. To rerun part of the sweep, supply
@@ -668,7 +695,8 @@ including refusal of one request beyond the limit. The instance
 terminates itself after 18 minutes. The runner deletes the stack on exit and
 uses AWS describe calls to check for remaining resources. The cost estimate
 includes the bounded compute, gp3 and IPv4 charges and an allowance for data.
-The runner records workload failures and continues with the other sizes.
+If the first size fails, the sweep starts no others. After a later failure it
+records the failure and continues with the other sizes.
 If Spot capacity is unavailable, it tries other zones and then On-Demand
 when the remaining budget covers another attempt. Use the receipts to
 check teardown and the accompanying guest logs to diagnose failed workloads.
@@ -683,7 +711,10 @@ hardware-scaled release pins and a passing qualification receipt. Put each
 receipt in the release pins' `runtime_capacity_acceptance` array and list the
 size and virtualization mode in `instance_types`. The renderer checks both
 workloads, excess-request refusal, cleanup, XFS with reflink, and the matching
-region, AMI, runtime commit, checksum, Terraform module commit and disk settings.
+region, AMI, runtime commit, checksum and Terraform module commit. When the
+deployment in the pins has `sandbox_disk_limits`, it also requires the checked
+release files, the disk settings of that size and complete timings with and
+without the limits.
 IAM conditions and the manager's guarded transport
 continue to use the one instance type chosen in the stack. The template pins
 the exact slot limit and gp3 size, IOPS and throughput for that choice.
