@@ -1,6 +1,11 @@
 # Install Pilot on Ubuntu 24.04
 
-Use an x86-64 Ubuntu 24.04 host with systemd and outbound access to the console gateway. Install [Paperplanes runtime v0.1.0-alpha.20](https://github.com/Lasdw6/Paperplanes/blob/main/docs/install.md) and issue distinct `operate` and `admin` tokens. Keep the runtime on loopback when both services share a host.
+Use an x86-64 Ubuntu 24.04 host with systemd and outbound access to the
+console gateway. Follow the
+[runtime v0.1.0-alpha.28 install guide](https://github.com/Lasdw6/Paperplanes/blob/48ab1138d822c92ad6d66949e4bebb3736b5eb7b/docs/install.md)
+to install runtime commit `7cb48b9e9996546c79d41b5acb25846b0a937b5f`.
+Issue distinct `operate` and `admin` tokens. Keep the runtime on loopback
+when both services share a host.
 
 Pilot release operators can follow the [release reliability checklist](reliability/README.md) to validate a staged candidate.
 
@@ -8,38 +13,26 @@ If this host will serve the hosted sandbox API, prepare the independently verifi
 
 ## 1. Verify and install the Pilot binary
 
-From a private staging directory, download the published
-[Pilot v0.1.0-alpha.10 release](https://github.com/Lasdw6/paperplanes-pilot/releases/tag/v0.1.0-alpha.10)
-with an authenticated [GitHub CLI](https://cli.github.com/manual/gh_auth_login).
-Pilot v0.1.0-alpha.10 pairs with
-[runtime v0.1.0-alpha.20](https://github.com/Lasdw6/Paperplanes/releases/tag/v0.1.0-alpha.20).
+Download [Pilot v0.1.0-alpha.18](https://github.com/Lasdw6/paperplanes-pilot/releases/tag/v0.1.0-alpha.18)
+from commit `642059f7f62d6a893d64bc6961f65e74947befbf`. These releases have
+published checksums but no GitHub build attestation.
 
-```sh
-set -eu
-umask 077
-version='v0.1.0-alpha.10'
-repo=Lasdw6/paperplanes-pilot
-archive=pilot-linux-x86_64.tar.gz
-gh release download "$version" --repo "$repo" --pattern "$archive" --pattern SHA256SUMS
-sha256sum --check SHA256SUMS
-gh attestation verify "$archive" --repo "$repo" \
-  --signer-workflow "$repo/.github/workflows/release.yml" --source-ref "refs/tags/$version"
-tar -xzf "$archive"
-sudo install -m 0755 pilot-linux-x86_64/pilot /usr/local/bin/pilot
-```
-
-If the Pilot host has no GitHub CLI credentials, run the download, checksum and attestation commands on your workstation. Capture the digest of the attested archive with `sha256sum "$archive"`. On the Pilot host, run the following as one Bash block from a private staging directory. It downloads the same pinned archive and verifies it before unpacking it.
+In a new private directory, run this Bash block to compare the published checksum
+with the pin below and verify the archive before installing it.
 
 ```bash
 (
 set -euo pipefail
 umask 077
-version='v0.1.0-alpha.10'
+version='v0.1.0-alpha.18'
 archive=pilot-linux-x86_64.tar.gz
-verified_sha256='REPLACE_WITH_VERIFIED_SHA256'
-curl --fail --silent --show-error --location --proto '=https' \
-  "https://github.com/Lasdw6/paperplanes-pilot/releases/download/$version/$archive" -o "$archive"
-printf '%s  %s\n' "$verified_sha256" "$archive" | sha256sum --strict --check
+archive_sha256='51e11418fb3060d3ed7826b94d1b62c2de4ff3184302c8ef6fb1a81aeef8bd39'
+release="https://github.com/Lasdw6/paperplanes-pilot/releases/download/$version"
+curl --fail --silent --show-error --location --proto '=https' "$release/$archive" -o "$archive"
+curl --fail --silent --show-error --location --proto '=https' "$release/SHA256SUMS" -o SHA256SUMS
+printf '%s  %s\n' "$archive_sha256" "$archive" > expected.sha256
+cmp expected.sha256 SHA256SUMS
+sha256sum --check --strict SHA256SUMS
 tar -xzf "$archive"
 sudo install -m 0755 pilot-linux-x86_64/pilot /usr/local/bin/pilot
 )

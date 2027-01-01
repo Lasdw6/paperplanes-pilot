@@ -18,6 +18,8 @@
     a server keeps them. Update the Console first: older versions don't know these fields.
 - When a server is too full to wake a sandbox, or cannot put one to sleep, say clearly
   that the order was not carried out. Before, the outcome was reported as unknown.
+- Price a setup with sandbox backups on. The manager did not know that the S3 network
+  endpoint is free, so it refused every such plan. Setups with backups off did not have this problem.
 
 ## v0.1.0-alpha.18
 
