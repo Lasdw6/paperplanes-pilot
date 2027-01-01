@@ -10,10 +10,10 @@ import time
 from uuid import uuid4
 
 from automatic_capacity_plan import (
-    APPROVAL_SECONDS, FORMAT, HOUR, MIN_LIFETIME, SHUTDOWN_SECONDS, billing_month, canonical, digest, hourly_rate,
-    longest_lease, modeled_cost, parse, still_offered, uuid_text,
+    APPROVAL_SECONDS, END_FORMAT, END_SECONDS, FORMAT, HOUR, MIN_LIFETIME, SHUTDOWN_SECONDS, billing_month, canonical,
+    digest, fields, hourly_rate, longest_lease, match, modeled_cost, number, parse, still_offered, uuid_text,
 )
-from elastic_receipt import verify_empty
+from elastic_receipt import holds_protected, verify_empty, verify_inventory
 
 SCOPE = ("account_id", "aws_account_id", "setup_id", "manager_id", "epoch")
 SCHEMA = """
@@ -27,7 +27,7 @@ CREATE TABLE attempts (id TEXT PRIMARY KEY, demand_id TEXT UNIQUE NOT NULL,
   phase TEXT NOT NULL, request TEXT NOT NULL,
   dispatches INTEGER NOT NULL DEFAULT 0, dispatched_at INTEGER, missing_since INTEGER,
   instance TEXT, volumes TEXT, server TEXT, ready_at INTEGER, opened_at INTEGER,
-  nonce TEXT, receipt TEXT, reason TEXT, ended INTEGER);
+  nonce TEXT, receipt TEXT, protected INTEGER NOT NULL DEFAULT 0, end_request TEXT, end_assertion TEXT, reason TEXT, ended INTEGER);
 CREATE UNIQUE INDEX single_open_slot ON attempts ((1)) WHERE ended IS NULL;
 CREATE TABLE spend (attempt TEXT NOT NULL REFERENCES attempts(id), month TEXT NOT NULL,
   micros INTEGER NOT NULL CHECK(micros >= 0), PRIMARY KEY(attempt, month));
@@ -41,8 +41,8 @@ LONGEST_PAUSE = 6 * HOUR
 CLOCK_STEP = 300
 
 
-def verify_passkey(trust, exact, assertion):
-    proof = canonical({"manifest": FORMAT + "\n" + exact, "assertion": assertion})
+def verify_passkey(trust, exact, assertion, *, form=FORMAT):
+    proof = canonical({"manifest": form + "\n" + exact, "assertion": assertion})
     subprocess.run(["/usr/local/bin/pilot", "verify-fleet-approval", "--trust", str(trust)],
                    input=proof.encode(), stdout=subprocess.DEVNULL, check=True, timeout=5)
 
@@ -367,8 +367,8 @@ class Ledger:
 
     @staticmethod
     def needs_receipt(attempt):
-        """It may hold sandboxes. AWS not listing it for a while does not change that."""
-        return attempt["opened_at"] is not None and attempt["receipt"] is None
+        """It may hold sandboxes. AWS not listing it for a while does not change that. Only the owner can."""
+        return attempt["opened_at"] is not None and attempt["receipt"] is None and attempt["end_assertion"] is None
 
     def reconcile(self, db, now, servers):
         """Account for every server that AWS shows in the slot, also when no launch is running.
@@ -432,4 +432,63 @@ class Ledger:
             verify_empty(json.loads(attempt["server"]), receipt, account_id=self.scope["account_id"],
                          nonce=attempt["nonce"], now=self.clock())
             self.move(db, now, attempt, "terminating", receipt=receipt, reason="empty")
+            return self.status(db, now)
+
+    def prepare_end(self, attempt_id, losses, inventory=None, *, epoch=None):
+        """The exact bytes for an owner who ends a server that may still hold work.
+
+        `losses` is what the Console found and shows: how many sandboxes, the digest of that list, and whether the
+        server itself answered. This works without the server, the switch or a valid plan.
+
+        `inventory` is the server's own signed answer to this manager's latest value, or None when it gives none.
+        A server whose last answer showed a protected sandbox is never ended, also when it is silent now.
+        """
+        self.same_manager(epoch)
+        fields(losses, "sandboxes sha256 server_answered")
+        number(losses["sandboxes"], low=0)
+        match(losses["sha256"], "sha256")
+        if type(losses["server_answered"]) is not bool:
+            raise CapacityError("invalid list of losses")
+        if losses["server_answered"] != (inventory is not None):
+            raise CapacityError("the list of losses must say whether the server answered")
+        with self.change(attempt_id, "open") as (db, now, attempt):
+            protected = bool(attempt["protected"])
+            if inventory is not None:
+                if attempt["nonce"] is None:
+                    raise CapacityError("ask for a receipt value first")
+                protected = holds_protected(verify_inventory(
+                    json.loads(attempt["server"]), inventory, account_id=self.scope["account_id"],
+                    nonce=attempt["nonce"], now=self.clock()))
+            host, exact = json.loads(attempt["server"])["host_id"], None
+            if not protected:
+                exact = canonical({**self.scope, "format": END_FORMAT, "nonce": str(uuid4()), "issued_at": now,
+                                   "expires_at": now + END_SECONDS, "server": attempt["id"], "host_id": host,
+                                   "instance_id": attempt["instance"], "losses": losses, "confirmation": "DELETE " + host})
+            # Saved also for a refusal, so an older request cannot end the server either.
+            self.move(db, now, attempt, protected=int(protected), end_request=exact)
+        if protected:
+            raise CapacityError("this server holds a protected sandbox")
+        return {"exact": exact}
+
+    def end(self, exact, assertion, *, trust, epoch=None, verify=verify_passkey):
+        """The owner's passkey takes the place of the empty receipt. One way, like `retire`."""
+        self.same_manager(epoch)
+        encoded = canonical(assertion)
+        if not isinstance(exact, str) or len(encoded) > 32768:
+            raise CapacityError("invalid request to end an extra server")
+        with self.transaction() as (db, now):
+            attempt = db.execute("SELECT * FROM attempts WHERE end_request=?", (exact,)).fetchone()
+            if attempt is None:
+                raise CapacityError("this request was not prepared here, or a newer one replaced it")
+            if attempt["end_assertion"] == encoded:
+                return self.status(db, now)
+            request = json.loads(exact)
+            if (attempt["phase"] != "open" or attempt["instance"] != request["instance_id"]
+                    or not request["issued_at"] <= now < request["expires_at"]):
+                raise CapacityError("the request to end this extra server is stale")
+            # The last look before the worker ends it in AWS. From here on the answer cannot change any more.
+            if attempt["protected"]:
+                raise CapacityError("this server holds a protected sandbox")
+            verify(trust, exact, assertion, form=END_FORMAT)
+            self.move(db, now, attempt, "terminating", end_assertion=encoded, reason="ended_by_owner")
             return self.status(db, now)

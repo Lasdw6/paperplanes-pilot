@@ -6,9 +6,11 @@ import re
 from uuid import UUID
 
 FORMAT = "paperplanes.automatic-capacity.plan.v1"
+END_FORMAT = "paperplanes.automatic-capacity.end.v1"
 HOUR = 3_600
 DAY = 24 * HOUR
 APPROVAL_SECONDS = 90 * DAY
+END_SECONDS = 600
 MIN_LIFETIME = 2 * HOUR
 MAX_LIFETIME = 72 * HOUR
 DEFAULT_LIFETIME = DAY

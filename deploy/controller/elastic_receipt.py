@@ -1,4 +1,4 @@
-"""Check the runtime's signed proof that an extra server is empty and can never take work again."""
+"""Check what an extra server's runtime signed about the work it holds."""
 import base64
 import json
 from pathlib import Path
@@ -68,7 +68,7 @@ def verify_signature(server, signed, signature):
         raise ReceiptError("receipt signature does not match the enrolled server")
 
 
-def verify_empty(server, token, *, account_id, nonce, now):
+def verify_inventory(server, token, *, account_id, nonce, now):
     """The nonce comes from this manager, so an older receipt from the same server cannot pass."""
     parts = token.split(".") if isinstance(token, str) and len(token) <= 16_384 else ()
     if len(parts) != 3:
@@ -89,11 +89,28 @@ def verify_empty(server, token, *, account_id, nonce, now):
     if (type(issued) is not int or type(expires) is not int or not 0 < expires - issued <= LIFETIME
             or not issued - CLOCK_SKEW <= now < expires):
         raise ReceiptError("receipt is not current")
-    # A closed server can open again. Only a retiring one is final.
-    if (claims["admission"], claims["result"], claims["blockers"]) != ("retiring", "empty", []):
-        raise ReceiptError("server is not empty and closed for good")
     for name in ("boot_id", "runtime_instance", "node_instance"):
         if not isinstance(claims[name], str):
             raise ReceiptError("receipt has no working node")
         UUID(claims[name])
+    blockers = claims["blockers"]
+    if type(blockers) is not list or not all(type(row) is dict and isinstance(row.get("reason"), str) for row in blockers):
+        raise ReceiptError("receipt has no list of blockers")
     return claims
+
+
+def verify_empty(server, token, *, account_id, nonce, now):
+    """Proof that the server is empty and can never take work again."""
+    claims = verify_inventory(server, token, account_id=account_id, nonce=nonce, now=now)
+    # A closed server can open again. Only a retiring one is final.
+    if (claims["admission"], claims["result"], claims["blockers"]) != ("retiring", "empty", []):
+        raise ReceiptError("server is not empty and closed for good")
+    return claims
+
+
+def holds_protected(claims):
+    """Whether a sandbox there must never be deleted. A receipt that could not see everything proves nothing."""
+    reasons = {row["reason"] for row in claims["blockers"]}
+    if "inventory_unavailable" in reasons:
+        raise ReceiptError("server could not list what it holds")
+    return "protected" in reasons

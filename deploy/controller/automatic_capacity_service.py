@@ -20,6 +20,12 @@ MAX_REQUEST = 48 * 1024
 STEP_SECONDS = 10
 
 
+def passkey_response(value):
+    fields(value, "credential_id authenticator_data client_data_json signature")
+    if not all(isinstance(part, str) for part in value.values()):
+        raise ValueError("invalid passkey response")
+
+
 def dispatch(config, ledger, command, *, installed=None):
     """`installed` is None until the setup has a checked main server. Nothing can be approved or start before that."""
     action = command.get("action")
@@ -34,9 +40,7 @@ def dispatch(config, ledger, command, *, installed=None):
         return ledger.prepare(installed, command)
     if action == "approve":
         fields(command, "action exact assertion")
-        fields(command["assertion"], "credential_id authenticator_data client_data_json signature")
-        if not all(isinstance(value, str) for value in command["assertion"].values()):
-            raise ValueError("invalid passkey response")
+        passkey_response(command["assertion"])
         return ledger.approve(command["exact"], command["assertion"], trust=config["passkeys"])
     if action == "disable":
         fields(command, "action revision epoch")
@@ -53,6 +57,13 @@ def dispatch(config, ledger, command, *, installed=None):
     if action == "retire":
         fields(command, "action server receipt epoch")
         return ledger.retire(command["server"], command["receipt"], epoch=command["epoch"])
+    if action == "prepare_end":
+        fields(command, "action server losses inventory epoch")
+        return ledger.prepare_end(command["server"], command["losses"], command["inventory"], epoch=command["epoch"])
+    if action == "end":
+        fields(command, "action exact assertion epoch")
+        passkey_response(command["assertion"])
+        return ledger.end(command["exact"], command["assertion"], trust=config["passkeys"], epoch=command["epoch"])
     raise ValueError("unknown automatic capacity action")
 
 

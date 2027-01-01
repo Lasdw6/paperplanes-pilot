@@ -100,6 +100,19 @@ The manager checks the signature with the key from the server's enrollment, that
 
 Without such a receipt the server stays, also when the switch is off or its time is over. `status` then shows its phase, cost and `overdue`. A server that was never opened ends without a receipt, because `opening` is saved before it may take its first sandbox.
 
+### The owner ends it
+
+A server that keeps unsaved work, or no longer answers, stays and keeps costing money until it is empty or the owner ends it. This is the only way to end an opened server without an empty receipt:
+
+1. The Console lists what would be lost and asks for `prepare_end` with the number of sandboxes, the SHA-256 of that list and whether the server answered. If it did, the request carries the server's signed inventory for a fresh `challenge`.
+2. The manager returns the exact bytes. They name this one server and the text to type, and are valid for 10 minutes. A newer request replaces an older one.
+3. The owner types the text and signs with a passkey. The challenge is SHA-256 over `paperplanes.automatic-capacity.end.v1`, one LF and those bytes.
+4. The Console sends both with `end`. The manager checks the passkey, saves the signed request with the server's record and ends the server. The reason is `ended_by_owner`.
+
+A server that holds a sandbox protected with `ppr.ignore` is never ended this way. The manager checks the signed inventory itself, saves the result and refuses until a newer inventory shows none, also when the server is silent. It looks at the saved result once more right before it ends the server. The manager cannot reach the server, so if it never saw an inventory it cannot know. The signed bytes then say `"server_answered":false`, and the Console warns the owner that protected sandboxes would be lost too.
+
+It works while the switch is off, after the approval has expired and without any answer from the server. A server on its way out still has to be gone in AWS with all of its disks before the slot is free.
+
 ## Requests
 
 The root service answers the `automatic.capacity.v1` controller operation on a local socket. It reads `/etc/pilot/automatic-capacity.json`.
@@ -113,6 +126,8 @@ The root service answers the `automatic.capacity.v1` controller operation on a l
 | `demand` | `demand_id`, `epoch` |
 | `opening`, `challenge` | `server`, `epoch` |
 | `retire` | `server`, `receipt`, `epoch` |
+| `prepare_end` | `server`, `losses` (`sandboxes`, `sha256`, `server_answered`), `inventory` (or `null`), `epoch` |
+| `end` | `exact`, `assertion`, `epoch` |
 
 `demand` can be repeated with the same `demand_id` and never starts a second server. A normal reason not to start comes back as `declined`: `off`, `approval_expired`, `setup_changed`, `budget_reached`, `slot_in_use`, `waiting_after_failure` or `not_available`.
 

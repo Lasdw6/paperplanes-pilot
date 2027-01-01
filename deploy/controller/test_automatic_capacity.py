@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from automatic_capacity import CLOCK_STEP, CapacityError, Declined, Ledger, SCOPE, verify_passkey
 from automatic_capacity_plan import (
-    DAY, FORMAT, HOUR, canonical, hourly_rate, longest_lease, modeled_cost, offers, parse, smallest_budget,
+    DAY, END_FORMAT, END_SECONDS, FORMAT, HOUR, canonical, hourly_rate, longest_lease, modeled_cost, offers, parse, smallest_budget,
 )
 from automatic_capacity_worker import (
     MISSING_SECONDS, REPEAT_SECONDS, SWEEP_SECONDS, UNUSED_SECONDS, LaunchRefused, Worker,
@@ -488,6 +488,126 @@ class WorkerTests(Base):
         self.until(None)
         self.assertEqual(self.aws.live(), [])
 
+    def end(self, exact, assertion=None):
+        return self.ledger.end(exact, assertion or {"signature": "owner"}, trust="/root/passkeys", verify=self.verify)
+
+    def test_the_owner_can_end_a_server_that_still_holds_work(self):
+        name = self.serving()
+        # Switched off, long past its time, and the server gives no receipt.
+        self.ledger.disable(1)
+        self.now += 100 * DAY
+        self.worker.step()
+        self.assertEqual((self.phase(), self.ledger.status()["server"]["overdue"]), ("open", True))
+        losses = {"sandboxes": 2, "sha256": "a" * 64, "server_answered": False}
+        old = self.ledger.prepare_end(name, losses)["exact"]
+        exact = self.ledger.prepare_end(name, losses)["exact"]
+        request = json.loads(exact)
+        self.assertEqual({key: request[key] for key in ("format", "server", "host_id", "instance_id", "losses", "confirmation")}, {
+            "format": END_FORMAT, "server": name, "host_id": "extra-1", "instance_id": self.last()["instance"],
+            "losses": losses, "confirmation": "DELETE extra-1"})
+        self.assertEqual({key: request[key] for key in SCOPE}, self.scope)
+        # Preparing alone ends nothing, and only the newest request counts.
+        self.worker.step()
+        self.verify.reset_mock()
+        for wrong in (old, exact.replace('"sandboxes":2', '"sandboxes":0'), EXACT, None):
+            with self.assertRaises(CapacityError):
+                self.end(wrong)
+        self.verify.assert_not_called()
+        self.verify.side_effect = ValueError("wrong passkey")
+        with self.assertRaises(ValueError):
+            self.end(exact)
+        self.verify.side_effect = None
+        self.assertEqual((self.phase(), self.aws.calls), ("open", ["launch"]))
+        self.assertEqual(self.end(exact)["server"]["phase"], "terminating")
+        self.verify.assert_called_with("/root/passkeys", exact, {"signature": "owner"}, form=END_FORMAT)
+        # A lost answer, then a restart of the manager before AWS heard anything.
+        self.restart()
+        self.assertEqual(self.end(exact)["server"]["phase"], "terminating")
+        with self.assertRaises(CapacityError):
+            self.end(exact, {"signature": "another"})
+        with self.assertRaises(CapacityError):
+            self.ledger.prepare_end(name, losses)
+        self.until(None)
+        last = self.last()
+        self.assertEqual((last["phase"], last["reason"], last["receipt"]), ("ended", "ended_by_owner", None))
+        self.assertEqual((last["end_request"], json.loads(last["end_assertion"])), (exact, {"signature": "owner"}))
+        self.assertEqual((self.aws.live(), self.aws.disks), ([], set()))
+        self.assertIn(("terminating", "ended_by_owner"),
+                      [(event["kind"], event["detail"]) for event in self.ledger.status()["events"]])
+
+    def test_a_server_with_a_protected_sandbox_is_never_ended(self):
+        name = self.serving()
+        silent = {"sandboxes": 1, "sha256": "a" * 64, "server_answered": False}
+        answered = silent | {"server_answered": True}
+
+        def inventory(*reasons, nonce=None, **changes):
+            blockers = [{"reason": reason, "count": 1} for reason in ("admission_open", *reasons)]
+            return self.runtime.receipt(nonce or self.ledger.challenge(name)["nonce"], self.now,
+                                        **{"admission": "open", "result": "not_empty", "blockers": blockers} | changes)
+
+        with self.assertRaisesRegex(CapacityError, "receipt value first"):
+            self.ledger.prepare_end(name, answered, inventory(nonce="n" * 32))
+        old = self.ledger.prepare_end(name, answered, inventory("awake"))["exact"]
+        with self.assertRaisesRegex(CapacityError, "protected"):
+            self.ledger.prepare_end(name, answered, inventory("awake", "protected"))
+        # The refusal also cancels the request from before, and lasts when the server is silent or this manager restarts.
+        self.restart()
+        with self.assertRaises(CapacityError):
+            self.end(old)
+        with self.assertRaisesRegex(CapacityError, "protected"):
+            self.ledger.prepare_end(name, silent)
+        # Only a sound, newer answer changes that.
+        for token in (lambda: inventory("inventory_unavailable"), lambda: inventory(nonce="n" * 32),
+                      lambda: inventory(host_id="other"), lambda: inventory(blockers=None),
+                      lambda: inventory(iat=self.now - 90, exp=self.now - 30), lambda: "a.b.c", lambda: 7):
+            # Each is made just before its use, so that its nonce is the current one.
+            with self.assertRaises(ValueError):
+                self.ledger.prepare_end(name, answered, token())
+        for losses, token in ((silent, inventory("awake")), (answered, None)):
+            with self.assertRaisesRegex(CapacityError, "whether the server answered"):
+                self.ledger.prepare_end(name, losses, token)
+        with self.assertRaisesRegex(CapacityError, "protected"):
+            self.ledger.prepare_end(name, silent)
+        self.assertEqual((self.phase(), self.aws.calls), ("open", ["launch"]))
+        exact = self.ledger.prepare_end(name, answered, inventory("awake"))["exact"]
+        self.assertTrue(json.loads(exact)["losses"]["server_answered"])
+        # Protected after the approval: the signed request alone is not enough.
+        def protect(value):
+            with self.ledger.transaction() as (db, now):
+                self.ledger.move(db, now, db.execute("SELECT * FROM attempts WHERE id=?", (name,)).fetchone(), protected=value)
+        protect(1)
+        with self.assertRaisesRegex(CapacityError, "protected"):
+            self.end(exact)
+        self.worker.step()
+        self.assertEqual((self.phase(), self.aws.calls), ("open", ["launch"]))
+        protect(0)
+        self.assertEqual(self.end(exact)["server"]["phase"], "terminating")
+
+    def test_a_request_to_end_a_server_is_short_lived_and_for_an_opened_one(self):
+        losses = {"sandboxes": 0, "sha256": "a" * 64, "server_answered": False}
+        self.demand()
+        with self.assertRaises(CapacityError):
+            self.ledger.prepare_end(self.until("ready")["id"], losses)
+        name = self.ledger.status()["server"]["id"]
+        self.ledger.opening(name)
+        for wrong in ({}, {**losses, "sandboxes": -1}, {**losses, "sha256": "x"}, {**losses, "server_answered": 1}):
+            with self.assertRaises(ValueError):
+                self.ledger.prepare_end(name, wrong)
+        with self.assertRaises(CapacityError):
+            self.ledger.prepare_end(name, losses, epoch=str(uuid4()))
+        exact = self.ledger.prepare_end(name, losses)["exact"]
+        self.now += END_SECONDS
+        with self.assertRaises(CapacityError):
+            self.end(exact)
+        self.assertEqual(self.phase(), "open")
+        # The normal end still works, and the request is worth nothing afterwards.
+        exact = self.ledger.prepare_end(name, losses)["exact"]
+        self.retire(name)
+        with self.assertRaises(CapacityError):
+            self.end(exact)
+        self.until(None)
+        self.assertEqual(self.last()["reason"], "empty")
+
     def test_retiring_cannot_be_taken_back(self):
         name = self.serving()
         nonce = self.ledger.challenge(name)["nonce"]
@@ -897,8 +1017,31 @@ class ServiceTests(Base):
             self.assertEqual(self.ask(action=action, server=server["id"], epoch=epoch), rejected)
         self.assertEqual(self.ask(action="retire", server=server["id"], receipt="a.b.c", epoch=epoch), rejected)
         self.assertEqual(self.ask(action="terminate", server=server["id"], epoch=epoch), rejected)
+        losses = {"sandboxes": 1, "sha256": "a" * 64, "server_answered": False}
+        self.assertEqual(self.ask(action="prepare_end", server=server["id"], losses=losses, inventory=None, epoch=epoch), rejected)
+        self.assertEqual(self.ask(action="end", exact="{}", assertion=assertion, epoch=epoch), rejected)
         self.assertEqual(self.ask(action="demand", demand_id=str(uuid4()), epoch=str(uuid4())), rejected)
         self.assertEqual(self.ask(action="disable", revision=1, epoch=epoch)["state"], "off")
+
+    def test_the_owner_ends_a_server_over_the_socket(self):
+        epoch = self.scope["epoch"]
+        self.approve()
+        name = self.demand()["id"]
+        with self.ledger.change(name, "reserved") as (db, now, row):
+            self.ledger.move(db, now, row, "open", opened_at=now, instance="i-00000000000000001", server='{"host_id":"extra-1"}')
+        exact = self.ask(action="prepare_end", server=name, epoch=epoch,
+                         losses={"sandboxes": 1, "sha256": "a" * 64, "server_answered": False}, inventory=None)["exact"]
+        assertion = dict.fromkeys(("credential_id", "authenticator_data", "client_data_json", "signature"), "x")
+        rejected = {"error": "automatic_capacity_request_rejected"}
+        with patch("automatic_capacity.subprocess.run") as run:
+            self.assertEqual(self.ask(action="end", exact=exact, assertion={**assertion, "signature": 1}, epoch=epoch), rejected)
+            self.assertEqual(self.ask(action="end", exact=exact, assertion=assertion, epoch=str(uuid4())), rejected)
+            run.assert_not_called()
+            run.side_effect = subprocess.CalledProcessError(1, "pilot")
+            self.assertEqual(self.ask(action="end", exact=exact, assertion=assertion, epoch=epoch), rejected)
+            run.side_effect = None
+            self.assertEqual(self.ask(action="end", exact=exact, assertion=assertion, epoch=epoch)["server"]["phase"], "terminating")
+            self.assertEqual(json.loads(run.call_args.kwargs["input"])["manifest"], END_FORMAT + "\n" + exact)
 
     def test_nothing_starts_before_the_setup_is_ready_or_after_it_changed(self):
         self.approve()
