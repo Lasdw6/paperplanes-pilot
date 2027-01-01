@@ -785,6 +785,13 @@ pub(in crate::datacenter) async fn check_before_mount() -> io::Result<()> {
         .map(drop)
 }
 
+/// Allows sleep on the new server. Earlier runtime installers refuse options they do not know.
+fn sleep_option(installer: &str) -> Option<&'static str> {
+    installer
+        .contains("--sleep-enabled")
+        .then_some("--sleep-enabled")
+}
+
 async fn install_runtime(
     operation: &Operation,
     plan: &Value,
@@ -869,31 +876,39 @@ async fn install_runtime(
         .div_ceil(1024 * 1024)
         .to_string();
     let path = |value: &Path| value.to_str().map(str::to_owned).unwrap_or_default();
-    run(
-        "/usr/bin/bash",
-        &[
-            &path(&staged("source/install/install.sh")),
-            "--managed-staging",
-            &path(&stage_file),
-            "--release",
-            field(&plan["runtime"], "tag")?,
-            "--release-checksums-sha256",
-            field(&plan["runtime"], "checksums_sha256")?,
-            "--release-artifacts-dir",
-            &path(&staged("artifacts")),
-            "--max-sandboxes",
-            &plan["max_sandboxes"].to_string(),
-            "--disk-reserve-mib",
-            &reserve,
-            "--profiles-dir",
-            &path(&folder),
-            "--token-config",
-            &path(&token_file),
-        ],
-        Duration::from_secs(1500),
-    )
-    .await
-    .map_err(fail(bad))
+    let installer = staged("source/install/install.sh");
+    let source = fs::read_to_string(&installer).map_err(fail(bad))?;
+    let (installer, artifacts, folder, token_file) = (
+        path(&installer),
+        path(&staged("artifacts")),
+        path(&folder),
+        path(&token_file),
+    );
+    let stage_file = path(&stage_file);
+    let max_sandboxes = plan["max_sandboxes"].to_string();
+    let mut arguments = vec![
+        installer.as_str(),
+        "--managed-staging",
+        &stage_file,
+        "--release",
+        field(&plan["runtime"], "tag")?,
+        "--release-checksums-sha256",
+        field(&plan["runtime"], "checksums_sha256")?,
+        "--release-artifacts-dir",
+        &artifacts,
+        "--max-sandboxes",
+        &max_sandboxes,
+        "--disk-reserve-mib",
+        &reserve,
+        "--profiles-dir",
+        &folder,
+        "--token-config",
+        &token_file,
+    ];
+    arguments.extend(sleep_option(&source));
+    run("/usr/bin/bash", &arguments, Duration::from_secs(1500))
+        .await
+        .map_err(fail(bad))
 }
 
 pub(super) fn probe_digest(token: &str, plan_sha256: &str) -> String {
@@ -1740,6 +1755,16 @@ pub(super) fn encode_completion(completion: &str) -> (String, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn allows_sleep_only_where_the_runtime_installer_can() {
+        let installer = "case \"$1\" in\n  --managed-staging) ;;\n  --sleep-enabled) ;;\nesac\n";
+        assert_eq!(sleep_option(installer), Some("--sleep-enabled"));
+        assert_eq!(
+            sleep_option(&installer.replace("--sleep-enabled", "")),
+            None
+        );
+    }
 
     fn rules() -> Value {
         json!([

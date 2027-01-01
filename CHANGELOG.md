@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- New servers can let idle sandboxes sleep, as soon as the pinned runtime can switch it
+  on. Nothing sleeps unless its sandbox type or profile asks for it. Needs a runtime
+  newer than v0.1.0-alpha.28.
+
 ## v0.1.0-alpha.18
 
 Install fresh. Setups from earlier alphas are not carried over. The runtime stays
