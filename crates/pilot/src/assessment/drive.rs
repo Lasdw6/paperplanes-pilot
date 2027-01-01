@@ -4,16 +4,131 @@
 use super::read;
 use serde::Deserialize;
 use std::{
-    fs,
+    collections::HashSet,
+    fs::{self, File, OpenOptions},
     io::{self, ErrorKind},
-    os::unix::fs::{FileTypeExt, MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
 };
+use tokio::{io::AsyncReadExt, process::Command, time::timeout};
 
 pub(crate) const COLUMNS: &str =
     "KNAME,TYPE,WWN,SERIAL,TRAN,SIZE,LOG-SEC,PHY-SEC,RO,RM,ROTA,MODEL,FSTYPE,MOUNTPOINTS,FSUSED";
 const MIN_BYTES: u64 = 300 * 1024 * 1024;
 const CONFIG_LIMIT: usize = 64 * 1024;
+/// An NVMe drive without an ID of its own gets one from its long serial number and model.
+const ID_LIMIT: usize = 256;
+const PROBE_LIMIT: usize = 1024 * 1024;
+const SAMPLE_BYTES: usize = 64 * 1024;
+const BLKGETDISKSEQ: libc::Ioctl = 0x8008_1280_u32 as libc::Ioctl;
+const BLKGETSIZE64: libc::Ioctl = 0x8008_1272_u32 as libc::Ioctl;
+const BLKSSZGET: libc::Ioctl = 0x1268_u32 as libc::Ioctl;
+const BLKPBSZGET: libc::Ioctl = 0x127b_u32 as libc::Ioctl;
+
+/// Why a drive cannot be used for sandboxes.
+#[derive(Debug)]
+pub(crate) enum Refused {
+    /// Something uses it, or it is not empty.
+    Used,
+    /// The system's settings name it, or name a device that is missing and could be this one.
+    Named,
+    SecondController,
+    NotPcie,
+    Unreadable(io::Error),
+}
+
+impl Refused {
+    /// The reason in the report. The Console has a text for each of these.
+    pub(crate) fn reason(&self) -> &'static str {
+        match self {
+            Self::Used => "device_unverified",
+            Self::Named => "named_in_settings",
+            Self::SecondController => "second_controller",
+            Self::NotPcie => "not_pcie",
+            Self::Unreadable(_) => "unreadable",
+        }
+    }
+}
+
+impl From<io::Error> for Refused {
+    fn from(error: io::Error) -> Self {
+        Self::Unreadable(error)
+    }
+}
+
+impl From<Refused> for io::Error {
+    fn from(refused: Refused) -> Self {
+        match refused {
+            Refused::Unreadable(error) => error,
+            other => Self::new(ErrorKind::InvalidData, other.reason()),
+        }
+    }
+}
+
+/// An opened block device. The kernel gives every disk that appears its own sequence number, so
+/// another drive that takes over the name is never equal.
+#[derive(Debug, Eq, PartialEq)]
+pub(crate) struct Device {
+    pub(crate) rdev: u64,
+    sequence: u64,
+    size: u64,
+    logical_sector: u32,
+    physical_sector: u32,
+}
+
+impl Device {
+    pub(crate) fn read(file: &File) -> io::Result<Self> {
+        let info = file.metadata()?;
+        if !info.file_type().is_block_device() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(Self {
+            rdev: info.rdev(),
+            sequence: ioctl(file, BLKGETDISKSEQ)?,
+            size: ioctl(file, BLKGETSIZE64)?,
+            logical_sector: ioctl(file, BLKSSZGET)?,
+            physical_sector: ioctl(file, BLKPBSZGET)?,
+        })
+    }
+
+    fn number(&self) -> String {
+        format!("{}:{}", libc::major(self.rdev), libc::minor(self.rdev))
+    }
+
+    pub(crate) fn geometry(&self) -> Option<Geometry> {
+        geometry(
+            self.size,
+            self.logical_sector.into(),
+            self.physical_sector.into(),
+        )
+    }
+}
+
+fn ioctl<T: Default>(file: &File, request: libc::Ioctl) -> io::Result<T> {
+    let mut output = T::default();
+    // Each of the fixed block read ioctls writes its known unsigned integer type.
+    if unsafe { libc::ioctl(file.as_raw_fd(), request, &mut output) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(output)
+}
+
+/// Size, logical sector and physical sector in bytes.
+pub(crate) type Geometry = (u64, u64, u64);
+
+fn geometry(size: u64, logical: u64, physical: u64) -> Option<Geometry> {
+    (size >= MIN_BYTES
+        && matches!(logical, 512 | 4096)
+        && matches!(physical, 512 | 4096)
+        && physical >= logical
+        && size.is_multiple_of(logical))
+    .then_some((size, logical, physical))
+}
 
 #[derive(Deserialize)]
 pub(crate) struct Inventory {
@@ -47,25 +162,20 @@ pub(crate) struct Block {
 impl Block {
     pub(crate) fn hardware_id(&self) -> Option<&str> {
         self.wwn.as_deref().or(self.serial.as_deref()).filter(|id| {
-            (8..=128).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic())
+            (8..=ID_LIMIT).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic())
         })
     }
 
-    pub(crate) fn geometry(&self) -> Option<(u64, u64, u64)> {
-        let (size, logical, physical) = (self.size?, self.logical?, self.physical?);
-        (size >= MIN_BYTES
-            && matches!(logical, 512 | 4096)
-            && matches!(physical, 512 | 4096)
-            && physical >= logical
-            && size % logical == 0)
-            .then_some((size, logical, physical))
+    fn geometry(&self) -> Option<Geometry> {
+        geometry(self.size?, self.logical?, self.physical?)
     }
 
     /// A drive that the kernel reaches itself. A volume of a RAID controller has no transport,
     /// and a drive in a USB case has its own.
     fn direct(&self) -> bool {
         match self.tran.as_deref() {
-            Some("nvme") => true,
+            // How the drive is connected is looked at later, with a reason of its own.
+            _ if self.kname.starts_with("nvme") => true,
             // A spinning disk is too slow for sandboxes.
             Some("sata" | "sas") => self.rota == Some(false),
             _ => false,
@@ -105,41 +215,320 @@ impl Block {
     }
 }
 
-/// Whether nothing is built on this drive, and the drive is not built on something else.
-pub(crate) fn stands_alone(sysfs: &Path) -> io::Result<bool> {
-    Ok(sysfs.starts_with("/sys/devices")
-        && (!sysfs.starts_with("/sys/devices/virtual") || has_one_controller(sysfs)?)
-        && unused_hardware(sysfs)?)
-}
-
-/// Linux shows an NVMe drive that can have several controllers as a virtual disk above them.
-/// With one PCIe controller it is an ordinary drive. With more there are several ways to it, and
-/// something else could use the other one.
-fn has_one_controller(sysfs: &Path) -> io::Result<bool> {
-    let Some(subsystem) = sysfs.parent().filter(|path| {
-        path.parent()
-            .is_some_and(|parent| parent.ends_with("nvme-subsystem"))
-    }) else {
-        return Ok(false);
-    };
-    let mut controllers = Vec::new();
-    for entry in fs::read_dir(subsystem)? {
-        let entry = entry?;
-        if entry
-            .file_name()
-            .to_str()
-            .and_then(|name| name.strip_prefix("nvme"))
-            .is_some_and(|number| {
-                !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-            })
-        {
-            controllers.push(entry.path());
+#[cfg(test)]
+impl Examined {
+    pub(crate) fn example(
+        file: File,
+        hardware: &str,
+        geometry: Geometry,
+        sample: Vec<(u64, Vec<u8>)>,
+    ) -> Self {
+        Self {
+            file,
+            device: Device {
+                rdev: 0,
+                sequence: 1,
+                size: geometry.0,
+                logical_sector: geometry.1 as u32,
+                physical_sector: geometry.2 as u32,
+            },
+            hardware: hardware.into(),
+            geometry,
+            sample,
         }
     }
-    let [controller] = controllers.as_slice() else {
-        return Ok(false);
+}
+
+/// The list of drives. The check and the setup read it with the same limits.
+pub(crate) async fn list() -> io::Result<Vec<u8>> {
+    let (status, bytes) = probe(
+        "/usr/bin/lsblk",
+        &["--json", "--bytes", "--tree=KNAME", "--output", COLUMNS],
+    )
+    .await?;
+    if status != 0 {
+        return Err(io::Error::other("lsblk failed"));
+    }
+    Ok(bytes)
+}
+
+pub(crate) async fn inventory() -> io::Result<Inventory> {
+    serde_json::from_slice(&list().await?).map_err(io::Error::other)
+}
+
+pub(crate) struct Examined {
+    pub(crate) file: File,
+    pub(crate) device: Device,
+    pub(crate) hardware: String,
+    pub(crate) geometry: Geometry,
+    /// A spot check of the bytes at five places. It does not show that the rest is empty.
+    pub(crate) sample: Vec<(u64, Vec<u8>)>,
+}
+
+/// The check runs in a service that may not look into other processes, so it only sees its own mounts.
+/// A mounted filesystem also has a signature, which the check does find. Setup looks at all mounts.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Asker {
+    Check,
+    Setup,
+}
+
+/// Whether setup can take this drive. The check and the setup both ask here. A busy server gets
+/// three more tries.
+pub(crate) async fn examine(name: &str, asker: Asker) -> Result<Examined, Refused> {
+    let mut tries = 0;
+    loop {
+        match examine_once(name, asker, false).await {
+            Err(Refused::Unreadable(error))
+                if tries < 3
+                    && !matches!(
+                        error.kind(),
+                        ErrorKind::InvalidData
+                            | ErrorKind::TimedOut
+                            | ErrorKind::NotFound
+                            | ErrorKind::PermissionDenied
+                    ) =>
+            {
+                tracing::info!(%error, "a drive could not be read, trying again");
+                tries += 1;
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
+pub(crate) async fn examine_once(
+    name: &str,
+    asker: Asker,
+    lock: bool,
+) -> Result<Examined, Refused> {
+    let path = Path::new("/dev").join(name);
+    let sysfs = Path::new("/sys/class/block").join(name).canonicalize()?;
+    stands_alone(&sysfs)?;
+    let file = open(&path)?;
+    if lock {
+        fs2::FileExt::try_lock_exclusive(&file)?;
+    }
+    let device = Device::read(&file)?;
+    let geometry = device.geometry().ok_or(Refused::Used)?;
+    let free = || {
+        if mounted(&device.number(), asker)? {
+            return Err(Refused::Used);
+        }
+        if configured(&path, device.rdev)? {
+            return Err(Refused::Named);
+        }
+        Ok(())
     };
-    Ok(fs::read_to_string(controller.join("transport"))?.trim() == "pcie")
+    free()?;
+    let hardware = hardware(&sysfs, &device)?;
+    let name = path
+        .to_str()
+        .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
+    let (blkid, found) = probe("/usr/sbin/blkid", &["-p", "-o", "export", "--", name]).await?;
+    if blkid != 2 || !found.is_empty() {
+        return Err(Refused::Used);
+    }
+    // With --no-act, wipefs only lists the signatures that it knows.
+    let (wipefs, signatures) = probe(
+        "/usr/sbin/wipefs",
+        &["--no-act", "--noheadings", "--output", "TYPE", "--", name],
+    )
+    .await?;
+    if wipefs != 0 {
+        return Err(io::Error::other("wipefs failed").into());
+    }
+    if !signatures.iter().all(u8::is_ascii_whitespace) {
+        return Err(Refused::Used);
+    }
+    let sample = sample(&file, geometry)?;
+    // The tools used the name. This shows that it still means the opened drive.
+    if Device::read(&open(&path)?)? != device
+        || Device::read(&file)? != device
+        || self::hardware(&sysfs, &device)? != hardware
+    {
+        return Err(changed().into());
+    }
+    stands_alone(&sysfs)?;
+    free()?;
+    Ok(Examined {
+        file,
+        device,
+        hardware,
+        geometry,
+        sample,
+    })
+}
+
+fn open(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
+fn changed() -> io::Error {
+    io::Error::other("the drive changed while it was read")
+}
+
+/// The opened drive and its hardware ID, whatever is on it.
+pub(crate) fn identify(name: &str) -> io::Result<(Device, String)> {
+    let device = Device::read(&open(&Path::new("/dev").join(name))?)?;
+    let sysfs = Path::new("/sys/class/block").join(name).canonicalize()?;
+    let hardware = hardware(&sysfs, &device)?;
+    Ok((device, hardware))
+}
+
+/// The hardware ID that the kernel read from the opened drive itself. Lists made by other
+/// programs can still describe the drive that had this name before.
+fn hardware(sysfs: &Path, device: &Device) -> io::Result<String> {
+    let same = || {
+        Ok::<_, io::Error>(
+            Path::new("/sys/dev/block")
+                .join(device.number())
+                .canonicalize()?
+                == sysfs
+                && read(sysfs.join("diskseq"), 64)?.trim() == device.sequence.to_string(),
+        )
+    };
+    if !same()? {
+        return Err(changed());
+    }
+    let id = kernel_id(sysfs)?;
+    if !same()? {
+        return Err(changed());
+    }
+    Ok(id)
+}
+
+fn kernel_id(sysfs: &Path) -> io::Result<String> {
+    for file in ["wwid", "device/wwid"] {
+        let id = match read(sysfs.join(file), 4096) {
+            Ok(text) => text.split_whitespace().collect::<Vec<_>>().join("_"),
+            Err(error) if error.kind() == ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if (8..=ID_LIMIT).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Ok(id);
+        }
+    }
+    Err(io::Error::new(
+        ErrorKind::NotFound,
+        "the drive has no hardware ID",
+    ))
+}
+
+fn sample(file: &File, (size, logical, _): Geometry) -> Result<Vec<(u64, Vec<u8>)>, Refused> {
+    let window = SAMPLE_BYTES as u64;
+    let mut found = Vec::new();
+    for offset in [0, size / 4, size / 2, size - size / 4, size - window] {
+        let offset = offset / logical * logical;
+        let mut bytes = vec![0; SAMPLE_BYTES];
+        file.read_exact_at(&mut bytes, offset)?;
+        let header = |at: u64| bytes.get(at as usize..at as usize + 8) == Some(b"EFI PART");
+        if offset == 0 && (bytes.get(510..512) == Some(&[0x55, 0xaa]) || header(logical))
+            || offset == size - window && header(window - logical)
+        {
+            return Err(Refused::Used);
+        }
+        found.push((offset, bytes));
+    }
+    Ok(found)
+}
+
+/// Whether nothing is built on this drive, and the drive is not built on something else.
+fn stands_alone(sysfs: &Path) -> Result<(), Refused> {
+    if !sysfs.starts_with("/sys/devices") {
+        return Err(Refused::Used);
+    }
+    connection(sysfs)?;
+    if unused_hardware(sysfs)? {
+        Ok(())
+    } else {
+        Err(Refused::Used)
+    }
+}
+
+/// Nothing may have changed since the drive was examined. Asked again right before the first write.
+pub(crate) fn still_alone(device: &Device) -> Result<(), Refused> {
+    stands_alone(
+        &Path::new("/sys/dev/block")
+            .join(device.number())
+            .canonicalize()?,
+    )
+}
+
+/// Whether there is only one way to this drive, straight from this server.
+pub(crate) fn connection(sysfs: &Path) -> Result<(), Refused> {
+    let nvme = sysfs
+        .file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"nvme"));
+    if nvme {
+        return one_controller(&controllers(sysfs, Path::new("/sys/class/nvme-subsystem"))?);
+    }
+    if sysfs.starts_with("/sys/devices/virtual") {
+        return Err(Refused::Used);
+    }
+    Ok(())
+}
+
+/// With more than one controller there are several ways to the drive, and something else could use
+/// the other one.
+fn one_controller(controllers: &[PathBuf]) -> Result<(), Refused> {
+    let [controller] = controllers else {
+        return Err(Refused::SecondController);
+    };
+    if read(controller.join("transport"), 64)?.trim() != "pcie" {
+        return Err(Refused::NotPcie);
+    }
+    Ok(())
+}
+
+/// Every controller of the NVMe subsystem that this drive belongs to. Linux shows the drive below
+/// the subsystem when it uses several ways to it itself. Otherwise the drive is below its own
+/// controller, and only the subsystem knows the others.
+fn controllers(sysfs: &Path, subsystems: &Path) -> io::Result<Vec<PathBuf>> {
+    let missing = |what| io::Error::new(ErrorKind::NotFound, what);
+    let parent = sysfs
+        .parent()
+        .ok_or_else(|| missing("the drive has no controller"))?;
+    let members = |subsystem: &Path| -> io::Result<Vec<PathBuf>> {
+        let mut found = Vec::new();
+        for entry in fs::read_dir(subsystem)? {
+            let entry = entry?;
+            if entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("nvme"))
+                .is_some_and(|number| {
+                    !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
+                })
+            {
+                found.push(entry.path().canonicalize()?);
+            }
+        }
+        Ok(found)
+    };
+    let found = if parent
+        .parent()
+        .is_some_and(|above| above.ends_with("nvme-subsystem"))
+    {
+        members(parent)?
+    } else {
+        let mut own = None;
+        for entry in fs::read_dir(subsystems)? {
+            let found = members(&entry?.path().canonicalize()?)?;
+            if found.iter().any(|controller| controller == parent) && own.replace(found).is_some() {
+                return Err(missing("the controller is in two subsystems"));
+            }
+        }
+        own.ok_or_else(|| missing("the drive's NVMe subsystem is not known"))?
+    };
+    if found.is_empty() {
+        return Err(missing("the drive's NVMe controller is not known"));
+    }
+    Ok(found)
 }
 
 fn unused_hardware(sysfs: &Path) -> io::Result<bool> {
@@ -180,7 +569,7 @@ fn behind_a_controller(sysfs: &Path) -> io::Result<bool> {
 
 /// Whether the system's settings name this drive, or the server offers drives to other servers.
 pub(crate) fn configured(path: &Path, device: u64) -> io::Result<bool> {
-    for file in ["/etc/fstab", "/etc/crypttab", "/proc/swaps"] {
+    for (file, source) in [("/etc/fstab", 0), ("/etc/crypttab", 1), ("/proc/swaps", 0)] {
         let config = match read(file, CONFIG_LIMIT) {
             Ok(config) => config,
             Err(error) if file == "/etc/crypttab" && error.kind() == ErrorKind::NotFound => {
@@ -188,20 +577,9 @@ pub(crate) fn configured(path: &Path, device: u64) -> io::Result<bool> {
             }
             Err(error) => return Err(error),
         };
-        for value in config
-            .lines()
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .flat_map(str::split_ascii_whitespace)
-        {
-            if value.starts_with("/dev/") {
-                let entry = PathBuf::from(value);
-                if entry == path
-                    || entry.metadata().is_ok_and(|meta| {
-                        meta.file_type().is_block_device() && meta.rdev() == device
-                    })
-                {
-                    return Ok(true);
-                }
+        for entry in named(&config, source) {
+            if could_be(&entry, path, device)? {
+                return Ok(true);
             }
         }
     }
@@ -215,6 +593,195 @@ pub(crate) fn configured(path: &Path, device: u64) -> io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// The paths in such a file that can mean a device: every source, and anything else in `/dev`,
+/// also as the value of an option.
+fn named(config: &str, source: usize) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    for line in config.lines() {
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        for (index, field) in line.split_ascii_whitespace().enumerate() {
+            let whole = unescape(field);
+            if whole.starts_with(b"/dev/") || index == source && whole.starts_with(b"/") {
+                found.push(path_of(whole));
+            }
+            for option in field.split(',').filter_map(|part| part.split_once('=')) {
+                let value = unescape(option.1);
+                if value.starts_with(b"/dev/") {
+                    found.push(path_of(value));
+                }
+            }
+        }
+    }
+    found
+}
+
+fn path_of(bytes: Vec<u8>) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    std::ffi::OsString::from_vec(bytes).into()
+}
+
+/// A space in such a path is written as `\040`, and other special characters the same way.
+fn unescape(field: &str) -> Vec<u8> {
+    let bytes = field.as_bytes();
+    let mut plain = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let octal = (bytes[at] == b'\\')
+            .then(|| field.get(at + 1..at + 4))
+            .flatten()
+            .filter(|digits| digits.bytes().all(|byte| byte.is_ascii_digit()))
+            .and_then(|digits| u8::from_str_radix(digits, 8).ok());
+        plain.push(octal.unwrap_or(bytes[at]));
+        at += if octal.is_some() { 4 } else { 1 };
+    }
+    plain
+}
+
+/// A name that leads nowhere now can still be meant for this drive.
+fn could_be(entry: &Path, path: &Path, device: u64) -> io::Result<bool> {
+    if entry == path {
+        return Ok(true);
+    }
+    match entry.metadata() {
+        Ok(meta) => Ok(meta.file_type().is_block_device() && meta.rdev() == device
+            || entry.canonicalize()? == path),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            // An empty drive has no filesystem or partition that these could be named after.
+            let of_contents = [
+                "/dev/disk/by-uuid",
+                "/dev/disk/by-label",
+                "/dev/disk/by-partuuid",
+                "/dev/disk/by-partlabel",
+                "/dev/mapper",
+            ];
+            Ok(!of_contents.iter().any(|folder| entry.starts_with(folder))
+                && !entry.as_os_str().as_encoded_bytes().starts_with(b"/dev/md")
+                && (entry.starts_with("/dev") || entry.symlink_metadata().is_ok()))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn mounted(device: &str, asker: Asker) -> io::Result<bool> {
+    let mut checked = HashSet::new();
+    for entry in fs::read_dir("/proc")? {
+        let entry = entry?;
+        if !entry
+            .file_name()
+            .as_encoded_bytes()
+            .iter()
+            .all(u8::is_ascii_digit)
+        {
+            continue;
+        }
+        let pid = entry.path();
+        if asker == Asker::Check
+            && fs::read_link(pid.join("ns/mnt"))
+                .is_err_and(|error| error.kind() == ErrorKind::PermissionDenied)
+        {
+            continue;
+        }
+        let Some((namespace, table)) = mounts(&pid, &checked)? else {
+            continue;
+        };
+        if table
+            .lines()
+            .any(|line| line.split_ascii_whitespace().nth(2) == Some(device))
+        {
+            return Ok(true);
+        }
+        checked.insert(namespace);
+    }
+    Ok(false)
+}
+
+/// The mounts that a process sees and the namespace they belong to. Nothing for a process that has
+/// none or whose namespace is already checked.
+fn mounts(pid: &Path, checked: &HashSet<PathBuf>) -> io::Result<Option<(PathBuf, String)>> {
+    let look = || {
+        let namespace = fs::read_link(pid.join("ns/mnt"))?;
+        if checked.contains(&namespace) {
+            return Ok(None);
+        }
+        let table = read(pid.join("mountinfo"), 1024 * 1024)?;
+        if fs::read_link(pid.join("ns/mnt"))? != namespace {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(Some((namespace, table)))
+    };
+    let mut tries = 0;
+    loop {
+        let error: io::Error = match look() {
+            Ok(found) => return Ok(found),
+            Err(error) => error,
+        };
+        if no_mount_namespace(pid)? {
+            return Ok(None);
+        }
+        // A process that is ending loses its mounts a moment before it counts as ended.
+        tries += 1;
+        if tries == 20 {
+            tracing::info!(process = %pid.display(), %error, "cannot read the mounts of a process");
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn no_mount_namespace(pid: &Path) -> io::Result<bool> {
+    match read(pid.join("status"), PROBE_LIMIT) {
+        Ok(status) => Ok(status.lines().any(|line| {
+            line.strip_prefix("Kthread:")
+                .is_some_and(|value| value.trim() == "1")
+                || line
+                    .strip_prefix("State:")
+                    .is_some_and(|value| value.trim().starts_with('Z'))
+        })),
+        Err(error) => match pid.try_exists()? {
+            true => Err(error),
+            false => Ok(true),
+        },
+    }
+}
+
+pub(crate) async fn probe(program: &str, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
+    probe_within(Duration::from_secs(6), program, args).await
+}
+
+pub(crate) async fn probe_within(
+    limit: Duration,
+    program: &str,
+    args: &[&str],
+) -> io::Result<(i32, Vec<u8>)> {
+    let mut command = Command::new(program);
+    let mut child = command
+        .args(args)
+        .env_clear()
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let output = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
+    let mut bytes = Vec::new();
+    timeout(limit, async {
+        output
+            .take(PROBE_LIMIT as u64 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() > PROBE_LIMIT {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        let code = child.wait().await?.code().ok_or(ErrorKind::Interrupted)?;
+        Ok((code, bytes))
+    })
+    .await
+    .map_err(|_| io::Error::from(ErrorKind::TimedOut))?
 }
 
 #[cfg(test)]
@@ -301,35 +868,181 @@ mod tests {
         fs::remove_dir(path.join("holders")).unwrap();
         assert!(unused_hardware(path).is_err());
         for elsewhere in ["/sys/devices/virtual/block/dm-0", "/tmp/sda"] {
-            assert!(!stands_alone(Path::new(elsewhere)).unwrap());
+            let refused = stands_alone(Path::new(elsewhere)).unwrap_err();
+            assert_eq!(refused.reason(), "device_unverified");
         }
     }
 
+    /// The same two layouts as in Linux: below the subsystem when Linux handles several ways itself,
+    /// and below the controller when it does not.
     #[test]
     fn an_nvme_drive_needs_exactly_one_pcie_controller() {
         let root = tempfile::tempdir().unwrap();
         let root = root.path().canonicalize().unwrap();
-        let subsystem = root.join("nvme-subsystem/nvme-subsys0");
-        let disk = subsystem.join("nvme0n1");
-        fs::create_dir_all(&disk).unwrap();
-        let attach = |name: &str, transport: &str| {
+        let class = root.join("class/nvme-subsystem");
+        fs::create_dir_all(&class).unwrap();
+        let link = std::os::unix::fs::symlink::<PathBuf, PathBuf>;
+        let subsystem = |number: u32| {
+            let name = format!("nvme-subsys{number}");
+            let path = root.join("virtual/nvme-subsystem").join(&name);
+            fs::create_dir_all(&path).unwrap();
+            link(path.clone(), class.join(name)).unwrap();
+            path
+        };
+        let attach = |subsystem: &Path, name: &str, transport: &str| {
             let controller = root.join("pci0000:00").join(name);
             fs::create_dir_all(&controller).unwrap();
             fs::write(controller.join("transport"), format!("{transport}\n")).unwrap();
-            std::os::unix::fs::symlink(&controller, subsystem.join(name)).unwrap();
+            link(controller.clone(), subsystem.join(name)).unwrap();
             controller
         };
-        assert!(!has_one_controller(&disk).unwrap());
-        let first = attach("nvme0", "pcie");
-        assert!(has_one_controller(&disk).unwrap());
-        attach("nvme12", "pcie");
-        assert!(!has_one_controller(&disk).unwrap());
-        fs::remove_file(subsystem.join("nvme12")).unwrap();
+        let (mine, other) = (subsystem(0), subsystem(1));
+        let shared = mine.join("nvme0n1");
+        fs::create_dir_all(&shared).unwrap();
+        let first = attach(&mine, "nvme0", "pcie");
+        let direct = first.join("nvme0n1");
+        fs::create_dir(&direct).unwrap();
+        attach(&other, "nvme1", "pcie");
+        let state = |drive: &Path| {
+            match controllers(drive, &class).map_err(Refused::from) {
+                Ok(found) => one_controller(&found).err(),
+                Err(refused) => Some(refused),
+            }
+            .map(|refused| refused.reason())
+        };
+
+        for drive in [&shared, &direct] {
+            assert_eq!(state(drive), None, "{}", drive.display());
+        }
+        // The second controller shows no drive of its own, so only the subsystem tells.
+        let second = attach(&mine, "nvme12", "pcie");
+        for drive in [&shared, &direct] {
+            assert_eq!(
+                state(drive),
+                Some("second_controller"),
+                "{}",
+                drive.display()
+            );
+        }
+        fs::remove_dir_all(&second).unwrap();
+        for drive in [&shared, &direct] {
+            assert_eq!(state(drive), Some("unreadable"), "{}", drive.display());
+        }
+        fs::remove_file(mine.join("nvme12")).unwrap();
         fs::write(first.join("transport"), "tcp\n").unwrap();
-        assert!(!has_one_controller(&disk).unwrap());
+        for drive in [&shared, &direct] {
+            assert_eq!(state(drive), Some("not_pcie"), "{}", drive.display());
+        }
         fs::remove_file(first.join("transport")).unwrap();
-        assert!(has_one_controller(&disk).is_err());
-        assert!(!has_one_controller(&root.join("block/dm-0")).unwrap());
+        for drive in [&shared, &direct] {
+            assert_eq!(state(drive), Some("unreadable"), "{}", drive.display());
+        }
+        fs::remove_file(mine.join("nvme0")).unwrap();
+        for drive in [&shared, &direct] {
+            assert_eq!(state(drive), Some("unreadable"), "{}", drive.display());
+        }
+        fs::remove_dir_all(&class).unwrap();
+        assert_eq!(state(&direct), Some("unreadable"));
+    }
+
+    #[test]
+    fn settings_that_name_a_drive_or_could_mean_it_are_found() {
+        let folder = tempfile::tempdir().unwrap();
+        let folder = folder.path().canonicalize().unwrap();
+        let drive = folder.join("drive");
+        fs::write(&drive, "").unwrap();
+        for (name, target) in [("with space", &drive), ("gone", &folder.join("missing"))] {
+            std::os::unix::fs::symlink(target, folder.join(name)).unwrap();
+        }
+        let here = folder.to_str().unwrap();
+        let names = |config: &str, source| {
+            named(config, source)
+                .iter()
+                .any(|entry| could_be(entry, &drive, 0).unwrap())
+        };
+        for bad in [
+            format!("{here}/drive /data xfs defaults 0 0"),
+            format!("{here}/with\\040space /data xfs defaults 0 0"),
+            format!("  {here}/gone /data xfs defaults 0 0"),
+            "/dev/disk/by-id/ata-MODEL\\040X_1 /data xfs defaults 0 0".into(),
+            "/dev/nosuch0n1 /data xfs defaults 0 0".into(),
+            "/dev/nosuch0n1p1 /data xfs defaults 0 0".into(),
+            "UUID=1 /data xfs logdev=/dev/nosuch0n1,noauto 0 0".into(),
+            "UUID=1 /data ext4 journal_path=/dev/nosuch\\0401 0 0".into(),
+        ] {
+            assert!(names(&bad, 0), "{bad}");
+        }
+        for good in [
+            format!("# {here}/drive /data xfs defaults 0 0"),
+            format!("{here}/with\\040spaces /data none bind 0 0"),
+            "LABEL=cloudimg-rootfs / ext4 discard,errors=remount-ro 0 1".into(),
+            "UUID=3E2F-1A /boot/efi vfat umask=0077 0 1".into(),
+            "/dev/disk/by-uuid/0b7ab7a4 /data xfs defaults 0 0".into(),
+            "/dev/mapper/vg-gone /data xfs defaults 0 0".into(),
+            "/dev/md127 /data xfs defaults 0 0".into(),
+            "/swap.img none swap sw 0 0".into(),
+            "tmpfs /dev/null tmpfs defaults 0 0".into(),
+        ] {
+            assert!(!names(&good, 0), "{good}");
+        }
+        assert!(names(&format!("vault {here}/drive none luks"), 1));
+        assert!(names("vault UUID=1 /dev/nosuch0n1 luks", 1));
+        assert!(names("vault UUID=1 none luks,header=/dev/nosuch0n1", 1));
+        assert!(!names(&format!("vault UUID=1 {here}/drive luks"), 1));
+    }
+
+    #[test]
+    fn a_partition_table_is_found_and_a_short_drive_is_an_error() {
+        let disk = tempfile::tempfile().unwrap();
+        let size = 1024 * 1024;
+        let look = |logical| match sample(&disk, (size, logical, 4096)) {
+            Ok(found) => Ok(found
+                .iter()
+                .any(|(_, bytes)| bytes.iter().any(|value| *value != 0))),
+            Err(refused) => Err(refused.reason()),
+        };
+        assert_eq!(look(4096), Err("unreadable"));
+        disk.set_len(size).unwrap();
+        assert_eq!(look(4096), Ok(false));
+        for (bytes, offset, logical) in [
+            (&b"EFI PART"[..], size - 4096, 4096),
+            (b"EFI PART", 4096, 4096),
+            (b"EFI PART", 512, 512),
+            (&[0x55, 0xaa], 510, 512),
+        ] {
+            disk.write_all_at(bytes, offset).unwrap();
+            assert_eq!(look(logical), Err("device_unverified"), "{offset}");
+            disk.write_all_at(&[0; 8], offset).unwrap();
+        }
+        disk.write_all_at(b"old data", size / 2).unwrap();
+        assert_eq!(look(4096), Ok(true));
+    }
+
+    #[test]
+    fn the_kernel_hardware_id_is_used_with_any_spaces_replaced() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let path = sysfs.path();
+        assert!(kernel_id(path).is_err());
+        fs::create_dir(path.join("device")).unwrap();
+        fs::write(path.join("device/wwid"), "t10.ATA     MODEL X   S123\n").unwrap();
+        assert_eq!(kernel_id(path).unwrap(), "t10.ATA_MODEL_X_S123");
+        fs::write(path.join("wwid"), "eui.0025385b21404321\n").unwrap();
+        assert_eq!(kernel_id(path).unwrap(), "eui.0025385b21404321");
+    }
+
+    /// Processes start and end all the time while the disks are checked.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_process_that_is_ending_does_not_fail_the_check() {
+        for _ in 0..1500 {
+            let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
+            let pid = PathBuf::from(format!("/proc/{}", child.id()));
+            for _ in 0..40 {
+                mounts(&pid, &HashSet::new()).unwrap();
+            }
+            child.wait().unwrap();
+            assert!(mounts(&pid, &HashSet::new()).unwrap().is_none());
+        }
     }
 
     #[test]

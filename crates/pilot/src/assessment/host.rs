@@ -2,7 +2,7 @@ use super::errors::{LocalIssue, ReadArea};
 use super::hardware_labels::HardwareLabels;
 use super::{
     Errors, GIB, MIB, aliases,
-    drive::{self, Block},
+    drive::{self, Block, Refused},
     read, tool,
 };
 use serde_json::{Value, json};
@@ -401,18 +401,7 @@ pub(super) async fn disks(
     key: Option<&[u8]>,
     errors: &mut Errors,
 ) -> (Vec<Value>, Option<u64>) {
-    let result = tool(
-        "/usr/bin/lsblk",
-        &[
-            "--json",
-            "--bytes",
-            "--tree=KNAME",
-            "--output",
-            drive::COLUMNS,
-        ],
-    )
-    .await;
-    let Some((true, bytes)) = errors.read(ReadArea::Disk, result) else {
+    let Some(bytes) = errors.read(ReadArea::Disk, drive::list().await) else {
         errors.add(LocalIssue::BlockInventoryUnavailable);
         return (Vec::new(), None);
     };
@@ -514,10 +503,28 @@ pub(super) async fn disks(
                 "layers":part_layers,
             }));
         }
-        let free = swaps.is_some()
-            && !active_swap
-            && block.offered(&list.blockdevices)
-            && free_drive(block, errors).await;
+        let refused = if swaps.is_some() && !active_swap && block.offered(&list.blockdevices) {
+            // Setup asks the same again.
+            Some(
+                drive::examine(&block.kname, drive::Asker::Check)
+                    .await
+                    .map(drop),
+            )
+        } else {
+            None
+        };
+        let free = matches!(refused, Some(Ok(())));
+        let refused = match refused {
+            Some(Err(refused)) => {
+                if let Refused::Unreadable(error) = &refused {
+                    tracing::warn!(%error, "a drive could not be read");
+                    errors.add(ReadArea::Disk.io_issue(error));
+                }
+                Some(refused.reason())
+            }
+            None if !is_system => second_way(&block.kname),
+            _ => None,
+        };
         if free && let Some(size) = block.size {
             best = Some(best.unwrap_or(0).max(size / MIB));
         }
@@ -546,6 +553,8 @@ pub(super) async fn disks(
             "active_swap"
         } else if is_system {
             "system_disk"
+        } else if let Some(reason) = refused {
+            reason
         } else if raid_member || has_lvm || has_crypt {
             "stacked_device"
         } else if used {
@@ -678,39 +687,16 @@ fn tree_has_active_swap(block: &Block, devices: Option<&BTreeSet<u64>>) -> bool 
             .any(|child| tree_has_active_swap(child, devices))
 }
 
-/// Whether setup would take this drive. Setup checks it again, and also asks what other programs use.
-async fn free_drive(block: &Block, errors: &mut Errors) -> bool {
-    let sysfs = Path::new("/sys/class/block").join(&block.kname);
-    let path = format!("/dev/{}", block.kname);
-    let alone = || {
-        Ok(drive::stands_alone(&sysfs.canonicalize()?)?
-            && !drive::configured(Path::new(&path), fs::metadata(&path)?.rdev())?)
-    };
-    if errors.read(ReadArea::Disk, alone()) != Some(true) {
-        return false;
+/// Linux claims a drive that it reaches in two ways, so the list of drives shows it as used.
+fn second_way(name: &str) -> Option<&'static str> {
+    let sysfs = Path::new("/sys/class/block")
+        .join(name)
+        .canonicalize()
+        .ok()?;
+    match drive::connection(&sysfs) {
+        Err(refused @ (Refused::SecondController | Refused::NotPcie)) => Some(refused.reason()),
+        _ => None,
     }
-    // wipefs with no erase option lists only recognized on-disk signatures.
-    // A missing signature is evidence of a candidate, not proof it has no data.
-    match tool(
-        "/usr/sbin/wipefs",
-        &["--no-act", "--noheadings", "--output", "TYPE", "--", &path],
-    )
-    .await
-    {
-        Ok((true, bytes)) => signatures_absent(&bytes),
-        Ok((false, _)) => {
-            errors.add(LocalIssue::SignatureProbeFailed);
-            false
-        }
-        Err(error) => {
-            errors.add(ReadArea::Disk.io_issue(&error));
-            false
-        }
-    }
-}
-
-fn signatures_absent(bytes: &[u8]) -> bool {
-    bytes.iter().all(u8::is_ascii_whitespace)
 }
 
 pub(super) async fn network(errors: &mut Errors) -> Value {
@@ -1120,10 +1106,7 @@ mod tests {
     }
 
     #[test]
-    fn signatures_and_active_swap_block_candidates() {
-        assert!(signatures_absent(b"\n"));
-        assert!(!signatures_absent(b"LVM2_member\n"));
-        assert!(!signatures_absent(b"swap\n"));
+    fn active_swap_blocks_candidates() {
         let active: Block =
             serde_json::from_value(json!({"kname":"sda2","type":"part","mountpoints":["[SWAP]"]}))
                 .unwrap();

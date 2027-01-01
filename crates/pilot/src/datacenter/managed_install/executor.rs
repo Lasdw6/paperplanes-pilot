@@ -734,7 +734,7 @@ async fn format_disk(
     let key = pending.label_key.clone();
     let selected = plan["disk"].clone();
     if operation.format_handoff_recorded {
-        return disk::formatted(&selected, &key, true)
+        return disk::formatted(&selected, &key, disk::Stage::Formatted)
             .await
             .map(drop)
             .map_err(uncertain);
@@ -764,7 +764,7 @@ async fn format_disk(
             fail("disk_changed")(error)
         });
     }
-    disk::formatted(&selected, &key, true)
+    disk::formatted(&selected, &key, disk::Stage::Formatted)
         .await
         .map(drop)
         .map_err(uncertain)
@@ -780,7 +780,13 @@ pub(in crate::datacenter) async fn check_before_mount() -> io::Result<()> {
     {
         return Err(invalid());
     }
-    disk::formatted(&plan["disk"], &pending.label_key, false)
+    // Before the first sandbox, another way to the drive is a reason to stop.
+    let stage = if operation.completion.is_some() || operation.phase == Phase::Removing {
+        disk::Stage::SetUp
+    } else {
+        disk::Stage::Setup
+    };
+    disk::formatted(&plan["disk"], &pending.label_key, stage)
         .await
         .map(drop)
 }

@@ -1771,8 +1771,15 @@ pub(in crate::datacenter) fn notice() -> Option<&'static str> {
     if operation.waits_for_receipt() {
         return Some(WAITS_FOR_CONSOLE);
     }
+    if super::disk::has_second_controller().unwrap_or(false) {
+        return Some(SECOND_CONTROLLER);
+    }
     operation.internet_hint(ufw_blocks)
 }
+
+const SECOND_CONTROLLER: &str = "\
+The sandbox drive is now connected through more than one controller. Sandboxes keep working. \
+Make sure that no other server uses this drive, because that would destroy the data on it.";
 
 const WAITS_FOR_CONSOLE: &str = "\
 Waiting to tell the Paperplanes Console that this server was removed. Until then the server stays \

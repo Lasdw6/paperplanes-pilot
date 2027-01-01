@@ -7,7 +7,16 @@
   and setup then had no drive to offer. The check now says that a whole, empty NVMe drive
   or SSD is needed. `partition` is gone from `fit` in the report.
 - Accept data center NVMe drives that can have several controllers, as long as only one is
-  connected. Setup refused them before.
+  connected. Setup refused them before. With a second controller, every NVMe drive is now
+  refused, also when Linux shows only one way to it.
+- Say why a drive can't be used: a second controller, not connected by PCIe, could not be
+  read, or named in the server's own settings.
+- Setup reads the hardware ID and the size from the drive that it opened, and checks the
+  connection again right before it formats the drive and before it mounts it.
+- A server that is set up keeps its sandbox drive when a second controller appears.
+  `pilot status` then shows a warning.
+- Find drives that `/etc/fstab` or `/etc/crypttab` names with escaped characters, and refuse
+  a drive when such an entry leads nowhere and could mean it.
 - Tell the Console whether sleep is on at a server. It can then offer sleep only there.
   Sandboxes that are still asleep stay visible and can be woken everywhere.
 - Report why an idle sandbox cannot sleep, when the runtime says so.
