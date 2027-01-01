@@ -224,11 +224,14 @@ fn public_profile(profile: &Value) -> Value {
     })
 }
 
-fn runtime_supports_types(features: &Value) -> bool {
+pub(super) fn runtime_supports_types(features: &Value) -> bool {
     valid("RuntimeTypeFeatures", features)
 }
 
-async fn fetch_catalog(runtime: &HostedHttp, timeout: Duration) -> Result<Value, HostedHttpError> {
+pub(super) async fn fetch_catalog(
+    runtime: &HostedHttp,
+    timeout: Duration,
+) -> Result<Value, HostedHttpError> {
     let catalog = runtime
         .send(
             Method::GET,
@@ -753,10 +756,10 @@ pub(super) mod tests {
             let mut line = String::new();
             socket.read_line(&mut line).await.unwrap();
             assert_eq!(line.trim_end(), format!("{method} {path} HTTP/1.1"));
-            let credential = if path == "/hosted/v1/sandboxes/delete" {
-                "authorization: Bearer test-delete"
-            } else {
-                "authorization: Bearer test-lifecycle"
+            let credential = match path {
+                "/hosted/v1/sandboxes/delete" => "authorization: Bearer test-delete",
+                "/hosted/v1/signer-set" => "authorization: Bearer test-trust",
+                _ => "authorization: Bearer test-lifecycle",
             };
             let mut authorized = false;
             loop {
