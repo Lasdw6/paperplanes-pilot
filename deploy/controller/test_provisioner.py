@@ -2204,6 +2204,62 @@ class ProvisionerTests(unittest.TestCase):
                         .isdisjoint(iam["Plan"] | iam["Apply"] | iam["Host"] | iam["Bootstrap"]))
         self.assertNotIn("ec2:RunInstances", iam["Teardown"])
 
+    def test_the_extra_server_role_exists_only_when_pinned_and_reaches_only_its_slot(self):
+        artifact = "https://release.example/v2.tar.gz", "a" * 64, 12345
+        default = template(policy_fixture, PINS, *artifact)
+        enabled = template(policy_fixture, PINS | {"extra_server": True}, *artifact)
+        self.assertNotIn("ExtraRole", default["Resources"])
+        self.assertNotIn("extra_role", json.dumps(default))
+        self.assertEqual({name for name in enabled["Resources"] if name not in default["Resources"]},
+                         {"ExtraRole", "ExtraPolicy0"})
+        self.assertIn('extra_role', json.dumps(enabled["Resources"]["ControllerLaunch"]))
+        role = enabled["Resources"]["ExtraRole"]["Properties"]
+        self.assertEqual(role["ManagedPolicyArns"], [{"Ref": "ExtraPolicy0"}])
+        trust, = role["AssumeRolePolicyDocument"]["Statement"]
+        self.assertEqual((trust["Principal"], trust["Action"]),
+                         ({"AWS": {"Fn::GetAtt": ["ControllerRole", "Arn"]}}, "sts:AssumeRole"))
+        statements = enabled["Resources"]["ExtraPolicy0"]["Properties"]["PolicyDocument"]["Statement"]
+
+        def values(item):
+            return item if isinstance(item, list) else [item]
+
+        self.assertEqual({action for statement in statements for action in values(statement["Action"])}, {
+            "ec2:DescribeInstances", "ec2:DescribeVolumes", "ec2:RunInstances", "ec2:CreateTags",
+            "ec2:TerminateInstances", "pricing:GetProducts", "iam:PassRole"})
+        for statement in statements:
+            condition = json.dumps(statement.get("Condition", {}))
+            if statement["Action"] in ("ec2:TerminateInstances", "ec2:CreateTags"):
+                self.assertIn("PaperplanesElasticSlot", condition)
+                self.assertIn("PaperplanesDeployment", condition)
+            if statement["Action"] == "ec2:CreateTags":
+                self.assertEqual(statement["Condition"]["StringEquals"]["ec2:CreateAction"], "RunInstances")
+            if statement["Action"] == "ec2:RunInstances":
+                self.assertRegex(condition, "PaperplanesElasticSlot|IsLaunchTemplateResource|PaperplanesDeployment")
+        installation = statements[2]["Condition"]["StringEquals"]["aws:ResourceTag/PaperplanesDeployment"]
+        self.assertIn("SetupAttemptId", json.dumps(installation))
+
+        def launch_allowed(kind, tag=None, from_template=False):
+            """One part of a launch, as AWS describes it to the role."""
+            facts = {"aws:RequestedRegion": {"Fn::Sub": "${AWS::Region}"}, "aws:ResourceTag/PaperplanesDeployment": tag,
+                     "ec2:IsLaunchTemplateResource": str(from_template).lower()}
+            return any(
+                f":{kind}/*" in json.dumps(arn)
+                for statement in statements if statement["Action"] == "ec2:RunInstances"
+                and all(facts.get(key) == value for test in statement["Condition"].values() for key, value in test.items())
+                for arn in values(statement["Resource"]))
+
+        instance, = (statement for statement in statements if "ec2:InstanceType" in json.dumps(statement))
+        self.assertEqual(instance["Condition"]["StringEquals"]["ec2:InstanceType"], ["c8i.2xlarge", "c8i.4xlarge"])
+        # AWS describes the subnet and group of the slot's interface as not from the template.
+        for kind in ("subnet", "security-group"):
+            self.assertTrue(launch_allowed(kind, installation), kind)
+            self.assertFalse(launch_allowed(kind, "another-setup"), kind)
+            self.assertFalse(launch_allowed(kind), kind)
+            self.assertFalse(launch_allowed(kind, from_template=True), kind)
+        for kind in ("image", "key-pair"):
+            self.assertTrue(launch_allowed(kind, from_template=True), kind)
+            self.assertFalse(launch_allowed(kind, installation), kind)
+
     def test_cleanup_delete_access_is_confined_to_the_manager_maintenance_role(self):
         args = policy_fixture, PINS | {"sandbox_backups": True}
         artifact = "https://release.example/v2.tar.gz", "a" * 64, 12345

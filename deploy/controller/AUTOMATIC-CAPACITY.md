@@ -2,7 +2,7 @@
 
 One switch and one server type for peaks. When the main server is almost full, the manager starts one extra On-Demand server. When that server is empty again, the manager ends it.
 
-This part holds the approval, the budget, the record of the server and the steps from start to end. It is off by default. The parts that reach AWS and enroll the new server come separately. Until they are installed, a demand gets `not_available` and nothing starts.
+This part holds the approval, the budget, the record of the server and the steps from start to end. It is off by default. The part that enrolls the new server comes separately. Until it is installed, a demand gets `not_available` and nothing starts.
 
 ## What the owner approves
 
@@ -39,6 +39,33 @@ Each step is saved before its effect. After a crash the manager looks for the se
 The manager also looks at the slot every 5 minutes, and before each launch, whether or not an extra server is running. A server of an earlier launch that turns up late gets its record and its cost back. If it was never opened it ends. If it was, it is open again and needs a receipt like any other. A server that the manager did not start is never ended. `status` lists it under `unknown_servers`, and nothing new starts until it is gone.
 
 After a start that failed, the next one waits 5 minutes, then 10, up to 6 hours. A new approval clears the wait.
+
+## In AWS
+
+The setup stack creates one more role for this, `Extra`, only when the release pins have `"extra_server": true`. The manager's own server role may assume it. No access key exists. Terraform and the other tools cannot ask for it.
+
+With this role the manager can list servers and disks, read the price list, start a server and end one.
+
+- A start must use a launch template and the network interface that carry this setup's tags. AWS lets one server at a time use that interface, so a second one cannot start.
+- The image and key can only come from the template. The subnet and security group must carry this setup's tag. The server must be On-Demand, of a type that this release offers, with an encrypted disk. The role allows every offered type and not only the approved one, because the owner can choose another one later without a stack update.
+- The startup script is protected by the manager, not by AWS. The manager refuses every launch that changes more than the template's tags, but AWS has no permission for this. Somebody who takes over the manager could still start an extra server with another startup script.
+- Tags can be set only while the server is created.
+- Only a server with this setup's tags can be ended. The role cannot tell an extra server that is empty from one that is not. The receipt check in the manager does that.
+
+Before a start the manager reads today's On-Demand price of the server type. A start that did not happen is `ended` with one of these reasons, and costs nothing:
+
+| Reason | Meaning |
+| --- | --- |
+| `price_higher` | AWS asks more than the approved price. A new approval takes over the new price. |
+| `price_unknown` | The price could not be read. |
+| `no_capacity` | AWS has no free server of this type in the zone. |
+| `not_offered` | AWS does not offer this type or setting in the zone. |
+| `quota_reached` | The AWS account's limit for running servers is reached. |
+| `not_allowed` | The AWS account or its rules refused the start. |
+| `slot_in_use` | Another server uses the network interface. |
+| `refused_by_aws` | AWS refused the request for another reason. |
+
+Any other answer, or none, leaves open whether a server started. The manager then looks for it as described under [Steps](#steps).
 
 ## Ending a server
 

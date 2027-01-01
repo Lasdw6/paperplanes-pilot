@@ -566,9 +566,47 @@ def role_policies(runtime_policies, pins):
             apply.append(allow("ec2:RunInstances", instance_arn, {"StringEquals": {
                 **tags, "aws:RequestTag/ppr.owner": OWNER, "aws:RequestTag/Name": NAME,
                 "aws:RequestedRegion": REGION, "ec2:InstanceType": INSTANCE_TYPE}}))
-    return {"Plan": list(compact(plan)), "Bootstrap": list(compact(bootstrap)), "Apply": list(compact(apply)),
+    extra = {"Extra": list(compact(extra_server_access(regional_reads, sorted(
+        kind for kind, mode in offered_instance_types(pins).items() if mode == "nested"))))} if pins.get("extra_server") is True else {}
+    return {**extra, "Plan": list(compact(plan)), "Bootstrap": list(compact(bootstrap)), "Apply": list(compact(apply)),
             "Teardown": list(compact(teardown)), "Host": list(compact(host_access)),
             "Boundary": substitute(rendered["runtime_boundary"])}
+
+
+def extra_server_access(regional_reads, types):
+    """Start and end one more server through the slot that Terraform prepared, and nothing else.
+
+    A server always needs one of the slot's launch templates and its one network interface. AWS lets one server at a
+    time use that interface.
+    """
+    def arn(kind):
+        return f"arn:aws:ec2:{REGION}:{ACCOUNT}:{kind}/*"
+
+    slot = {"PaperplanesDeployment": NAME, "PaperplanesElasticSlot": NAME}
+    existing = {f"aws:ResourceTag/{key}": value for key, value in slot.items()}
+    created = {f"aws:RequestTag/{key}": value for key, value in slot.items()}
+    region = {"aws:RequestedRegion": REGION}
+    return [
+        allow(["ec2:DescribeInstances", "ec2:DescribeVolumes"], "*", regional_reads),
+        allow("pricing:GetProducts", "*"),
+        allow("ec2:RunInstances", [arn("launch-template"), arn("network-interface")], {"StringEquals": existing | region}),
+        allow("ec2:RunInstances", arn("instance"), {
+            "StringEquals": created | region | {"ec2:InstanceMarketType": "on-demand", "ec2:InstanceType": types},
+            "Null": {"aws:RequestTag/PaperplanesElasticAttempt": "false", "aws:RequestTag/PaperplanesStopAt": "false"}}),
+        allow("ec2:RunInstances", arn("volume"), {"StringEquals": created | region, "Bool": {"ec2:Encrypted": "true"}}),
+        # The image and the key can only come from the template.
+        allow("ec2:RunInstances", [f"arn:aws:ec2:{REGION}::image/*", arn("key-pair")],
+              {"StringEquals": region, "Bool": {"ec2:IsLaunchTemplateResource": "true"}}),
+        # The template names only the interface, so AWS does not count the interface's own subnet and security group as
+        # part of it. They must be this setup's. Their IDs are not known yet when the stack creates this role.
+        allow("ec2:RunInstances", [arn("subnet"), arn("security-group")],
+              {"StringEquals": region | {"aws:ResourceTag/PaperplanesDeployment": NAME}}),
+        allow("ec2:CreateTags", [arn("instance"), arn("volume")],
+              {"StringEquals": created | region | {"ec2:CreateAction": "RunInstances"}}),
+        allow("ec2:TerminateInstances", arn("instance"), {"StringEquals": existing | region}),
+        allow("iam:PassRole", f"arn:aws:iam::{ACCOUNT}:role/{NAME}-runtime",
+              {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}),
+    ]
 
 
 def backup_endpoint_policies(installation):
@@ -1038,7 +1076,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             logical = phase + "Policy" + str(index)
             resources[logical] = resource("IAM::ManagedPolicy", PolicyDocument=document)
             managed.append(ref(logical))
-        needs_dns_tags = early and not private and phase != "Bootstrap"
+        needs_dns_tags = early and not private and phase not in ("Bootstrap", "Extra")
         trust = allow_trust(getatt("ControllerRole", "Arn"), needs_dns_tags)
         if needs_dns_tags:
             tagged_role_arns.append(getatt(role, "Arn"))
@@ -1093,6 +1131,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             del config[key]
         substitutions["RuntimePublicZoneId"] = ref("ManagedRuntimeZone")
         del substitutions["RuntimeVirtualization"]
+    if pins.get("extra_server") is True:
+        config["extra_role"] = "${ExtraRole.Arn}"
     if pins.get("sandbox_backups") is True:
         attach_backups(result, config, substitutions, cleanup_enabled="backup_cleanup_binary_sha256" in pins,
                        cleanup_runtime_tag=pins["deployment"].get("runtime", {}).get("tag"))

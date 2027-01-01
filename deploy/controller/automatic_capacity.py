@@ -318,7 +318,9 @@ class Ledger:
             request = {"client_token": attempt, "template_id": slot["template_id"],
                        "template_version": slot["template_version"], "region": slot["region"],
                        "instance_type": plan["server"]["instance_type"], "interface_id": slot["interface_id"],
-                       "tags": {"PaperplanesElasticSlot": self.scope["setup_id"], "PaperplanesElasticAttempt": attempt,
+                       # A launch at a higher price than the approved one does not happen.
+                       "compute_micros_per_hour": plan["pricing"]["compute_micros_per_hour"],
+                       "tags": {"PaperplanesElasticAttempt": attempt,
                                 "PaperplanesLeaseDeadline": utc(lease), "PaperplanesStopAt": utc(stop)}}
             db.execute("""INSERT INTO attempts (id,demand_id,revision,started,lease_deadline,stop_at,funded_until,
                           phase,request) VALUES (?,?,?,?,?,?,?,'reserved',?)""",

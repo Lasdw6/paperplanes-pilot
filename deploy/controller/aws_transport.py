@@ -79,6 +79,9 @@ def isolated_command(command, scope=None):
 def endpoint(service, region):
     if service in {"iam", "route53"}:
         return f"{service}.amazonaws.com", "us-east-1"
+    if service == "pricing":
+        # The price list for every region lives here.
+        return "api.pricing.us-east-1.amazonaws.com", "us-east-1"
     return f"{service}.{region}.amazonaws.com", region
 
 
