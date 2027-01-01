@@ -567,6 +567,15 @@ The overlay names runtime alpha.28. Copy `qualified` from the
 The [alpha.27 receipts](runtime-capacity.alpha27-ohio.json)
 only serve as the comparison, and the renderer refuses them for alpha.28.
 
+The overlay also sets `sandbox_backups` and `backup_cleanup`. They put the two
+options into the package and switch nothing on. The stack's `SandboxBackups`
+parameter stays `off`, and then the stack has no backup bucket, cleanup role or
+permission for them. With backups on, only the manager can take the
+`BackupCleanupRole`, and only that role can delete backup objects. The sandbox
+server never can. Before the Console offers a template with backups, it must know
+this runtime commit as one with a cleanup manager. Otherwise the manager refuses
+the plan, because the reviewed backup storage differs from its own.
+
 `CLEANUP_RUNTIME_COMMIT` in `guided_backup.py` must name the same runtime
 commit. Compare the runtime's `backup-gc` code before you change it.
 
@@ -590,7 +599,9 @@ server compares them with those files, so check them for every runtime:
 - `profile_revision` is the SHA-256 of `profiles/agent.json` with
   `start.pool_size` set to 2, as compact JSON with sorted keys. Set the
   Console's `PPR_AWS_SETUP_SCALED_CAPACITY_PROFILE_REVISION` to the same value
-  when it gets the new template. Enrollment fails if they differ.
+  in the same step as the new template. Enrollment fails if they differ. To
+  check, compare the setting with `deployment.profile_revision` in the
+  `release.json` of the published bundle.
 
 The renderer derives the bundle's size and SHA-256. Record the published template
 key, its object version ID, and the bundle's SHA-256 and object version ID

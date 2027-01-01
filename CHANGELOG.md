@@ -15,6 +15,15 @@ v0.1.0-alpha.28.
   `PILOT_HOSTED_PLACEMENT` and `PILOT_HOSTED_POWER` are gone.
 - Waking a sandbox no longer makes Pilot reconnect. A reconnect kept new sandboxes
   from starting on that server for about 20 seconds.
+- The setup package can now keep sandbox backups in an S3 bucket in the customer's
+  AWS account and clean up old ones from the manager. Both stay off: a setup without
+  them gets no bucket, role or permission for it. The sandbox server can add and
+  read backups but never delete them.
+
+Not offered yet:
+
+- Backups in guided setup, and cleanup of old backups. Until cleanup is switched on,
+  every backup is kept.
 
 ## v0.1.0-alpha.17
 

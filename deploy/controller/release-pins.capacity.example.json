@@ -18,6 +18,8 @@
     "build_digest": "sha256:54edee3e006bf3b265f854f9ea6e88334f8a8442843cc6dd1d335177bf430c1f"
   },
   "scale_with_hardware": true,
+  "sandbox_backups": true,
+  "backup_cleanup": true,
   "runtime_amis": {
     "us-east-2": "ami-064e9f551eeaee19a"
   },
