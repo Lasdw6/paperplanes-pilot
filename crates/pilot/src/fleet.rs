@@ -285,6 +285,19 @@ pub async fn diagnostics(
     params: &pilot_proto::Params,
     deadline_ms: u64,
 ) -> Result<Value, pilot_proto::ErrorCode> {
+    controller_socket(
+        "diagnostics.sock",
+        &json!({"op": op, "params": params}),
+        deadline_ms,
+    )
+    .await
+}
+
+pub async fn controller_socket(
+    name: &str,
+    command: &Value,
+    deadline_ms: u64,
+) -> Result<Value, pilot_proto::ErrorCode> {
     use pilot_proto::ErrorCode;
     #[cfg(unix)]
     {
@@ -298,11 +311,10 @@ pub async fn diagnostics(
                 .min(30_000),
         );
         tokio::time::timeout(timeout, async {
-            let mut socket = UnixStream::connect(Path::new(STATE).join("diagnostics.sock"))
+            let mut socket = UnixStream::connect(Path::new(STATE).join(name))
                 .await
                 .map_err(|_| ErrorCode::RuntimeUnavailable)?;
-            let mut request = serde_json::to_vec(&json!({"op": op, "params": params}))
-                .map_err(|_| ErrorCode::Internal)?;
+            let mut request = serde_json::to_vec(command).map_err(|_| ErrorCode::Internal)?;
             request.push(b'\n');
             socket
                 .write_all(&request)
@@ -324,7 +336,7 @@ pub async fn diagnostics(
     }
     #[cfg(not(unix))]
     {
-        let _ = (op, params, deadline_ms);
+        let _ = (name, command, deadline_ms);
         Err(ErrorCode::RuntimeUnavailable)
     }
 }

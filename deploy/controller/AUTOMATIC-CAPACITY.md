@@ -1,0 +1,69 @@
+# Automatic extra server
+
+One switch and one server type for peaks. When the main server is almost full, the manager starts one extra On-Demand server. When that server is empty again, the manager ends it.
+
+This part holds the approval, the budget, the record of the server and the steps from start to end. It is off by default. The parts that reach AWS and enroll the new server come separately. Until they are installed, a demand gets `not_available` and nothing starts.
+
+## What the owner approves
+
+The manager builds a plan from the parts and prices installed on it. The plan names the server type and its launch template, the monthly budget, the maximum lifetime and the one network interface. The owner signs exactly those bytes with a passkey. The challenge is SHA-256 over the format name, one LF and the plan. `fixtures/automatic-capacity-plan.json` has an example for both sides.
+
+One approval covers every start and every end of an extra server for 90 days, within its limits. It never covers the main server, a Terraform change or a removal by hand. A new type, a higher budget or a longer lifetime needs a new approval. Prices are fixed in the approved plan and do not end it early.
+
+| Limit | Range | Default |
+| --- | --- | --- |
+| Monthly budget | at least the cost of 2 hours | none, the owner chooses |
+| Maximum lifetime | 2 to 72 hours | 24 hours |
+
+`status` lists the server types, with the main server's processor type first. `prepare` also answers `longest_lease_seconds`: the maximum lifetime less the time to start and the time to empty. With 24 hours that is 23.5 hours. A sandbox that asks for a longer lease belongs on the main server.
+
+## Budget
+
+A demand reserves the cost of the whole lifetime before anything starts. If the budget does not pay for all of it, the server gets a shorter lifetime, in steps of 30 minutes and never under 2 hours. Otherwise the answer is `budget_reached`. The cost is split at the end of a UTC month. When the server is gone, the real time replaces the reservation.
+
+The budget covers the server and its disks at the prices in the plan. It does not cover traffic, and it is not a limit in AWS. A server that is still there after its lifetime keeps adding to the cost shown.
+
+## Steps
+
+| Phase | Meaning | Next |
+| --- | --- | --- |
+| `reserved` | The cost and the exact launch request are saved. | `launching`, or `ended` if the slot is in use or the switch is off |
+| `launching` | AWS was asked. The answer may be unknown. | `starting`, or `ended` if AWS refused |
+| `starting` | The server exists and is being enrolled. | `ready`, or `terminating` after 20 minutes |
+| `ready` | It may take sandboxes once the Console calls `opening`. | `open`, or `terminating` after 30 unused minutes |
+| `open` | It may hold sandboxes. | `terminating`, only with a receipt or when it is already gone in AWS |
+| `terminating` | It ends. Nothing can take this back. | `ended` when the server and its disks are gone |
+
+Each step is saved before its effect. After a crash the manager looks for the server by its launch token and tags, and continues. It repeats a launch only with the same request and token, and only for 10 minutes. A server that AWS does not list counts as gone after 15 minutes.
+
+The manager also looks at the slot every 5 minutes, and before each launch, whether or not an extra server is running. A server of an earlier launch that turns up late gets its record and its cost back. If it was never opened it ends. If it was, it is open again and needs a receipt like any other. A server that the manager did not start is never ended. `status` lists it under `unknown_servers`, and nothing new starts until it is gone.
+
+After a start that failed, the next one waits 5 minutes, then 10, up to 6 hours. A new approval clears the wait.
+
+## Ending a server
+
+1. The Console closes the server and retires it with the runtime's own signed orders.
+2. It asks this manager for a `challenge`, a one-time value.
+3. It asks the server for an inventory receipt with that value and sends the receipt here with `retire`, unchanged.
+
+The manager checks the signature with the key from the server's enrollment, that the receipt is at most 60 seconds old and has the newest value, and that the server is `retiring` and `empty` with no blockers. `closed` is not enough, because a closed server can open again.
+
+Without such a receipt the server stays, also when the switch is off or its time is over. `status` then shows its phase, cost and `overdue`. A server that was never opened ends without a receipt, because `opening` is saved before it may take its first sandbox.
+
+## Requests
+
+The root service answers the `automatic.capacity.v1` controller operation on a local socket. It reads `/etc/pilot/automatic-capacity.json`.
+
+| Action | Fields |
+| --- | --- |
+| `status` | none |
+| `prepare` | `instance_type`, `lifetime_seconds`, `monthly_micros` |
+| `approve` | `exact`, `assertion` |
+| `disable` | `revision`, `epoch` |
+| `demand` | `demand_id`, `epoch` |
+| `opening`, `challenge` | `server`, `epoch` |
+| `retire` | `server`, `receipt`, `epoch` |
+
+`demand` can be repeated with the same `demand_id` and never starts a second server. A normal reason not to start comes back as `declined`: `off`, `approval_expired`, `budget_reached`, `slot_in_use`, `waiting_after_failure` or `not_available`.
+
+The journal is one SQLite file on the manager's encrypted disk. Create it once with `--initialize`. A manager that cannot find its journal stops, and never makes a new one. If the clock jumps back more than 5 minutes, the switch goes off and needs a new approval.

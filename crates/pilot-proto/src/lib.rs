@@ -89,10 +89,12 @@ pub enum Op {
     FleetCapabilities,
     #[serde(rename = "fleet.preflight.v1")]
     FleetPreflight,
+    #[serde(rename = "automatic.capacity.v1")]
+    AutomaticCapacity,
 }
 
 impl Op {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Health,
         Self::SandboxesList,
         Self::SandboxesGet,
@@ -110,6 +112,7 @@ impl Op {
         Self::HostInstallManaged,
         Self::FleetCapabilities,
         Self::FleetPreflight,
+        Self::AutomaticCapacity,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -131,6 +134,7 @@ impl Op {
             Self::HostInstallManaged => "pilot.host.install.v2",
             Self::FleetCapabilities => "fleet.capabilities.v1",
             Self::FleetPreflight => "fleet.preflight.v1",
+            Self::AutomaticCapacity => "automatic.capacity.v1",
         }
     }
 
@@ -257,6 +261,7 @@ pub enum Params {
     FileRead(FileRead),
     FileWrite(FileWrite),
     FleetCandidate(FleetCandidate),
+    AutomaticCapacity(serde_json::Value),
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &RawValue) -> Result<T, ErrorCode> {
@@ -340,6 +345,10 @@ impl Params {
                 }
                 Ok(Self::FleetCandidate(candidate))
             }
+            Op::AutomaticCapacity if value.get().len() <= 48 * 1024 => {
+                Ok(Self::AutomaticCapacity(decode(value)?))
+            }
+            Op::AutomaticCapacity => Err(ErrorCode::InvalidParams),
             Op::HostInstall | Op::HostInstallManaged => Err(ErrorCode::UnsupportedOp),
             _ => Ok(Self::Empty(decode(value)?)),
         }
@@ -685,6 +694,22 @@ mod tests {
         .unwrap();
         assert!(matches!(
             Params::parse(Op::SandboxesDelete, &json),
+            Err(ErrorCode::InvalidParams)
+        ));
+    }
+
+    #[test]
+    fn automatic_capacity_requests_have_a_size_limit() {
+        let request = |padding: usize| -> Box<RawValue> {
+            let value = serde_json::json!({ "action": "status", "x": "y".repeat(padding) });
+            serde_json::from_str(&value.to_string()).unwrap()
+        };
+        assert!(matches!(
+            Params::parse(Op::AutomaticCapacity, &request(1024)),
+            Ok(Params::AutomaticCapacity(_))
+        ));
+        assert!(matches!(
+            Params::parse(Op::AutomaticCapacity, &request(48 * 1024)),
             Err(ErrorCode::InvalidParams)
         ));
     }
