@@ -1989,7 +1989,7 @@ dependencies = [
 
 [[package]]
 name = "pilot"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2033,7 +2033,7 @@ dependencies = [
 
 [[package]]
 name = "pilot-audit"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "fs2",
  "pilot-proto",
@@ -2043,7 +2043,7 @@ dependencies = [
 
 [[package]]
 name = "pilot-guard"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "base64 0.22.1",
  "ciborium",
@@ -2069,7 +2069,7 @@ dependencies = [
 
 [[package]]
 name = "pilot-link"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -2097,7 +2097,7 @@ dependencies = [
 
 [[package]]
 name = "pilot-proto"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "base64 0.22.1",
  "hex",
@@ -2595,7 +2595,7 @@ dependencies = [
 
 [[package]]
 name = "runtime-client"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "async-trait",
  "pilot-proto",
