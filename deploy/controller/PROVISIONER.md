@@ -630,6 +630,24 @@ both keys during a planned signing key rotation. Use a reviewed
 `deployment.runtime.installer_commit` containing the upgraded executor and
 Spot interlock if the pinned runtime tag predates the installer changes.
 
+Before uploading, plan every server that the new package offers:
+
+```sh
+python3 deploy/controller/check_release_plans.py dist/aws-provisioner/pilot-controller-v2.tar.gz \
+  --prices console-prices.json --output release-plans
+```
+
+It takes each region, size, address type and setting, with sandbox internet and
+backups on and off. For each one it runs the package's own prepare step with the
+pinned Terraform and AWS provider, then the guard's check of the saved plan. It
+uses no credentials and creates nothing, so it doesn't show that AWS accepts a
+plan. It needs Linux, Python 3.12 and a download of Terraform and its providers.
+`--prices` is a file with the highest monthly price the Console shows for each
+size: `{"us-east-2 c8i.4xlarge": {"off": 624, "on": 694.12}}`, with backups off
+and on. The manager refuses a plan that costs more. The check fails for any
+refused plan and lists sizes with less than 1% left to that price.
+Use `--only us-east-2 --only backups-on` for a part of the list.
+
 Upload the exact bundle to the HTTPS URL. Run the same command again with
 `--publish-template s3://BUCKET/KEY` to publish the template. The publish step
 requires versioning and verifies the public Pilot archive and public bundle
