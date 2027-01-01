@@ -806,7 +806,7 @@ class Own(Install):
 
 
 FILES = ("find /etc /usr/local /var/lib/paperplanes* /var/lib/private/paperplanes* /opt /srv -xdev -printf '%p %y %m %u %g %l\\n' 2>/dev/null | "
-         "grep -vE '^/etc/(apt|ssl|ld.so.cache|resolv.conf|alternatives|systemd/system/[^ ]*wants[^ ]* d|mtab|.pwd.lock|(passwd|group|shadow|gshadow|subuid|subgid)-? )' | sort")
+         "grep -vE '^/etc/(fwupd/fwupd[.]conf |apt|ssl|ld.so.cache|resolv.conf|alternatives|systemd/system/[^ ]*wants[^ ]* d|mtab|.pwd.lock|(passwd|group|shadow|gshadow|subuid|subgid)-? )' | sort")
 
 
 def installed(lab, on_step=None, kind=Install, **extra):
@@ -1270,6 +1270,7 @@ saved = json.load(open("{JOURNAL}"))
 saved["waited_ms"] = {minutes} * 60 * 1000
 open("{JOURNAL}", "w").write(json.dumps(saved))
 END
+sync
 systemctl start pilot-datacenter-install""")
 
 
@@ -1285,9 +1286,12 @@ def case_ended(lab):
     assert "Waiting to tell the Paperplanes Console" in told and "sudo pilot disconnect --remove" in told
     whats_left(server, "while the hosted Pilot waits")
     connect = f"/root/pilot connect --console {ORIGIN} --console-ca /root/console-ca.pem --code {wire.b64(os.urandom(24))} --yes 2>&1"
+    # The read-only Pilot is off since the activation.
+    services = lambda: server.out("systemctl show -p MainPID --value pilot pilot-assess pilot-datacenter-install | xargs")
+    before = services()
     refused = server.run(connect, check=False)
     say("connect while it waits:", refused.stdout.decode())
-    assert refused.returncode and server.out("systemctl is-active pilot pilot-assess").split() == ["active"] * 2
+    assert refused.returncode and services() == before, (before, services())
     waited(server, 23 * 60)
     time.sleep(60)
     assert not server.journal()["pilot_removed"] and server.out("systemctl is-active pilot") == "active"
@@ -1403,7 +1407,8 @@ def case_silent(lab):
     waited(server, 24 * 60 - 3)
     server.cut_power()
     server.start()
-    assert not server.journal()["pilot_removed"], "the wait ended too early"
+    saved = server.journal()
+    assert not saved["pilot_removed"] and saved["waited_ms"] >= (24 * 60 - 3) * 60 * 1000, saved["waited_ms"]
     wait(lambda: server.journal()["pilot_removed"], 300, "the end of the hosted Pilot")
     gateway.down = False
     time.sleep(45)
@@ -1884,7 +1889,8 @@ def case_neighbours(lab):
     server.run("apt-get purge -y docker.io && ip link delete docker0", limit=200)
     wait(lambda: told() == [] and online(), 60, "internet access after Docker was removed")
     say("without Docker, the sandbox is online again")
-    server.run("apt-get install -y docker.io", limit=400)
+    # Ubuntu's package does not always start Docker again after a purge.
+    server.run("apt-get install -y docker.io && systemctl daemon-reload && systemctl restart docker.socket docker", limit=400)
     wait(told, 60, "the reason why the sandbox is offline")
     say("with Docker, the sandbox is online:", online(), "forward policy:", server.out("iptables -S FORWARD | head -1"))
     check_running(install)
@@ -1986,6 +1992,21 @@ def case_power(lab):
 
     wait(removed, 600, "the removal")
     check_removed(install)
+
+
+def case_plain(lab):
+    """What Ubuntu changes by itself in the compared folders, on a server that never had Pilot."""
+    server = Server(lab)
+    server.start()
+    server.run("cloud-init status --wait >/dev/null; systemctl is-system-running --wait || :", check=False, limit=180)
+    every = FILES.replace("fwupd/fwupd[.]conf |", "")
+    before = set(server.out(every).splitlines())
+    timers = server.out("systemctl list-unit-files --type=timer --state=enabled --no-legend | cut -d' ' -f1").split()
+    for timer in timers:
+        done = server.run(f"systemctl start $(systemctl show -p Unit --value {timer})", check=False, limit=300)
+        after = set(server.out(every).splitlines())
+        say(timer, "exit", done.returncode, "| gone:", sorted(before - after), "| new:", sorted(after - before))
+        before = after
 
 
 def main():
