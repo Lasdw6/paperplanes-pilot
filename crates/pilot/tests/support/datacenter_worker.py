@@ -137,8 +137,9 @@ class worker:
 
     def ask(self, request):
         with socket.socket(socket.AF_UNIX) as stream:
-            stream.settimeout(30)
+            # With a timeout set, a full queue refuses at once instead of waiting.
             stream.connect(SOCKET)
+            stream.settimeout(30)
             stream.sendall(json.dumps(request).encode())
             stream.shutdown(socket.SHUT_WR)
             return json.loads(b"".join(iter(lambda: stream.recv(65536), b"")))["result"]
