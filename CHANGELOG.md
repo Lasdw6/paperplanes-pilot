@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Tell the Console whether sleep is on at a server. It can then offer sleep only there.
+  Sandboxes that are still asleep stay visible and can be woken everywhere.
+- Report why an idle sandbox cannot sleep, when the runtime says so.
+- When a server is too full to wake a sandbox, or cannot put one to sleep, say clearly
+  that the order was not carried out. Before, the outcome was reported as unknown.
+
 ## v0.1.0-alpha.18
 
 Install fresh. Setups from earlier alphas are not carried over. The runtime stays

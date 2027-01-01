@@ -296,6 +296,13 @@ impl Hosted {
         }
         if self.power_enabled() {
             capabilities.push(pilot_link::POWER_CAPABILITY);
+            let features = self.types.features();
+            if features.sleep_enabled {
+                capabilities.push(pilot_link::POWER_ENABLED_CAPABILITY);
+            }
+            if features.cannot_sleep {
+                capabilities.push(pilot_link::CANNOT_SLEEP_CAPABILITY);
+            }
         }
         if self.types.features().elastic {
             capabilities.push(pilot_link::ELASTIC_CAPABILITY);
@@ -713,7 +720,9 @@ impl Hosted {
                 .await;
         }
         let power_list = op == HostedOp::List && params.get("include_power").is_some();
-        if power_list && !self.power_enabled() {
+        if power_list && !self.power_enabled()
+            || params.get("include_cannot_sleep").is_some() && !self.types.features().cannot_sleep
+        {
             return Err((ErrorCode::UnsupportedOp, false));
         }
         if op == HostedOp::List
@@ -1153,6 +1162,7 @@ async fn forward(
     };
     let extended = op == HostedOp::List && body["include_disk_released"] == true;
     let powered = op == HostedOp::List && body["include_power"] == true;
+    let reasons = powered && body["include_cannot_sleep"] == true;
     let mut runtime_body;
     let (path, body) = if extended || powered {
         runtime_body = body.clone();
@@ -1161,8 +1171,13 @@ async fn forward(
             .expect("validated list request");
         params.remove("include_power");
         params.remove("include_disk_released");
+        params.remove("include_cannot_sleep");
         let path = match (extended, powered) {
+            (true, true) if reasons => {
+                "/hosted/v1/sandboxes/list?power=1&cannot_sleep=1&disk_released=1"
+            }
             (true, true) => "/hosted/v1/sandboxes/list?power=1&disk_released=1",
+            (false, true) if reasons => "/hosted/v1/sandboxes/list?power=1&cannot_sleep=1",
             (false, true) => "/hosted/v1/sandboxes/list?power=1",
             _ => "/hosted/v1/sandboxes/list?disk_released=1",
         };
@@ -1251,6 +1266,8 @@ fn mutation_failure(error: HostedHttpError) -> (ErrorCode, bool) {
         HostedHttpError::Status(StatusCode::CONFLICT) => (ErrorCode::RuntimeConflict, true),
         // The order was not carried out, so the Console may send it again.
         HostedHttpError::SandboxBusy => (ErrorCode::Busy, false),
+        HostedHttpError::NoRoomToWake => (ErrorCode::RuntimeCapacityExceeded, false),
+        HostedHttpError::SleepUnavailable => (ErrorCode::SleepUnavailable, false),
         HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
         _ => (ErrorCode::RuntimeUnavailable, true),
     }

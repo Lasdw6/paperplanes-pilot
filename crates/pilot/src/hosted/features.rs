@@ -11,6 +11,10 @@ pub(super) struct Features {
     pub power: bool,
     pub elastic: bool,
     pub type_sleep: bool,
+    /// The server may put sandboxes to sleep. Without it, one that is asleep can still wake.
+    pub sleep_enabled: bool,
+    /// The runtime says why a sandbox cannot sleep.
+    pub cannot_sleep: bool,
     pub probe_failed: bool,
     pub confirmation: Option<Confirmation>,
 }
@@ -74,6 +78,8 @@ impl Features {
             power: supports("sandbox_sleep_wake"),
             elastic: supports(pilot_link::ELASTIC_CAPABILITY),
             type_sleep: supports("sandbox_type_sleep"),
+            sleep_enabled: supports("sandbox_sleep_enabled"),
+            cannot_sleep: supports("sandbox_cannot_sleep"),
             probe_failed: false,
             confirmation: placement_boot.and_then(|boot| Confirmation::from_runtime(reply, boot)),
         }
@@ -123,6 +129,8 @@ mod tests {
                 power: true,
                 elastic: true,
                 type_sleep: true,
+                sleep_enabled: false,
+                cannot_sleep: false,
                 probe_failed: false,
                 confirmation: Some(Confirmation {
                     waits: false,

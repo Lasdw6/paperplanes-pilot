@@ -451,6 +451,33 @@
       },
       "additionalProperties": false
     },
+    "CannotSleep": {
+      "type": "object",
+      "required": [
+        "reason",
+        "message",
+        "since_ms"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "since_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
     "SandboxPower": {
       "type": "object",
       "required": [
@@ -501,6 +528,9 @@
         },
         "waiting_for_boot_confirmation": {
           "type": "boolean"
+        },
+        "cannot_sleep": {
+          "$ref": "#/$defs/CannotSleep"
         }
       },
       "additionalProperties": false
@@ -687,6 +717,9 @@
         },
         "disk_released": {
           "const": true
+        },
+        "cannot_sleep": {
+          "$ref": "#/$defs/CannotSleep"
         }
       },
       "additionalProperties": false
@@ -1202,6 +1235,9 @@
               "const": true
             },
             "include_power": {
+              "const": true
+            },
+            "include_cannot_sleep": {
               "const": true
             }
           },

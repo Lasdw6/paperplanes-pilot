@@ -148,6 +148,24 @@ per-sandbox power fields. The request can still use `include_disk_released`.
 A runtime can omit the extension for sandboxes without a power state.
 Use the existing list request without `include_power` for legacy inventory.
 
+`hosted.power.v1` only says that power state and wake orders work. Offer sleep
+and sleep policies only with `hosted.power.enabled.v1`, which Pilot sends when
+sleep is on in the server's configuration. A sandbox that is still asleep on a
+server with sleep off stays visible and can be woken.
+
+With `hosted.power.cannot_sleep.v1`, a power list can also ask for
+`include_cannot_sleep: true`. A sandbox that is idle but cannot sleep on this
+server then has `cannot_sleep` with `reason`, a `message` in plain words and
+`since_ms`. Other sandboxes do not have the field. Reasons can be added.
+
+If the server has no room to wake a sandbox, the wake is answered with
+`runtime_capacity_exceeded` and `not_dispatched`. The sandbox was not woken, and
+the same order can be sent again later.
+
+If sleep is off on the server, or not possible for this sandbox, a sleep order
+or a sleep policy is answered with `sleep_unavailable` and `not_dispatched`.
+Nothing was changed.
+
 `runtime.hosted.sleep_policy` carries the enrolled account, host, profile
 and runtime policy. Express idle time and memory retention in seconds
 (`idle_seconds` and `max_sleep_seconds`). Manual sleep uses the exact
