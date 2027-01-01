@@ -172,13 +172,13 @@ access is independent of telemetry and quota messaging.
 ## Runtime feature discovery
 
 Pilot checks `GET /hosted/v1/features?placement=1` before connecting and during
-inventory refresh. Runtimes that do not know the query ignore it. A missing route leaves the existing hello unchanged. If the offers
-change, Pilot reconnects and negotiates them again.
+inventory refresh. Runtimes that do not know the query ignore it. A missing route leaves the existing hello unchanged. If the runtime
+offers something new or has another boot ID, Pilot reconnects and negotiates again.
+An offer that goes away does not close the connection.
 
-The placement and power offers are off by default. For protocol integration,
-set `PILOT_HOSTED_PLACEMENT=1` to offer `hosted.placement.v1` when the runtime
-reports it with a boot ID. Set `PILOT_HOSTED_POWER=1` to offer `hosted.power.v1`
-when the runtime reports `sandbox_sleep_wake`. See
+Pilot offers `hosted.placement.v1` when the runtime reports it with a boot ID.
+It then also offers `hosted.power.v1` if the runtime reports `sandbox_sleep_wake`.
+The Console decides which offers it accepts. See
 [Hosted placement and power](placement-power/README.md) for the negotiated
 operations.
 
@@ -249,8 +249,11 @@ For a new hosted session, Pilot offers the marker only alongside
 An open session withdraws the offer when a successful probe confirms that
 the runtime lacks support or after three consecutive failed probes.
 An overlapping refresh leaves the offer unchanged until its probe completes.
-When the offer changes, Pilot uses the existing capability-change reconnect
-to negotiate again.
+When Pilot has something new to offer, it uses the existing capability-change
+reconnect to negotiate again. A withdrawn offer does not close the connection,
+because the Console admits no sandboxes for a while after a reconnect. The next
+handshake leaves it out. Until then Pilot refuses a type write with sleep
+settings as `type_sleep_unavailable`.
 
 Console considers v2 editing supported only for the active hosted session
 where both capabilities were negotiated. Treat omission, disconnection, or

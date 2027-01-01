@@ -1066,6 +1066,18 @@ impl HostedSession {
             .any(|feature| feature == capability)
     }
 
+    /// Only something new to offer needs a new handshake, because the Console admits no
+    /// sandboxes for a while after one. An offer can also go away, for example when the last
+    /// sleeping sandbox of a server without sleep wakes. An order for it is then refused.
+    fn needs_new_hello(&self, hello: &HostedHello<'_>) -> bool {
+        hello
+            .capabilities
+            .iter()
+            .any(|feature| !self.advertised_capabilities.contains(feature))
+            || (self.placement_boot_id.is_some()
+                && self.placement_boot_id != hello.placement_boot_id)
+    }
+
     fn add_placement(&self, snapshot: &mut Value, confirmation: Option<Value>) {
         let Some(boot) = self.placement_boot_id else {
             return;
@@ -1561,9 +1573,7 @@ async fn session<'a>(
             _ = async { feature_probe.as_mut().expect("pending feature probe").await }, if feature_probe.is_some() => {
                 feature_probe = None;
                 let session = hosted.as_ref().expect("hosted feature probe");
-                if handler.hosted_hello().is_some_and(|hello| {
-                    hello.capabilities != session.advertised_capabilities
-                }) {
+                if handler.hosted_hello().is_some_and(|hello| session.needs_new_hello(&hello)) {
                     return Err(ConnectionError::HostedCapabilitiesChanged);
                 }
             }
@@ -1571,10 +1581,7 @@ async fn session<'a>(
                 report = None;
                 let mut snapshot = message?;
                 let session = hosted.as_mut().expect("hosted report");
-                if handler.hosted_hello().is_some_and(|hello| {
-                    hello.capabilities != session.advertised_capabilities
-                        || (session.placement_boot_id.is_some() && session.placement_boot_id != hello.placement_boot_id)
-                }) {
+                if handler.hosted_hello().is_some_and(|hello| session.needs_new_hello(&hello)) {
                     return Err(ConnectionError::HostedCapabilitiesChanged);
                 }
                 session.add_placement(&mut snapshot, handler.hosted_placement_confirmation());
@@ -2266,6 +2273,46 @@ mod tests {
             POWER_CAPABILITY,
             TYPE_SLEEP_CAPABILITY,
         ]));
+    }
+
+    #[test]
+    fn only_a_new_offer_or_another_boot_needs_a_new_connection() {
+        let boot = Uuid::new_v4();
+        let hello = |placement_boot_id, offers: &[&'static str]| HostedHello {
+            host_id: "host",
+            runtime_revision: "revision",
+            revocation_sequence: 0,
+            placement_boot_id,
+            capabilities: [&[hosted::AUTHORITY_CAPABILITY], offers].concat(),
+        };
+        let all = [
+            TYPES_CAPABILITY,
+            PLACEMENT_CAPABILITY,
+            POWER_CAPABILITY,
+            TYPE_SLEEP_CAPABILITY,
+        ];
+        let ack = serde_json::from_value(json!({
+            "type": "hello_ack", "version": "v1", "session_epoch": 1,
+            "capabilities": all, "create_credit": 1, "usage_event_credit": 32,
+        }))
+        .unwrap();
+        let session =
+            HostedSession::negotiated(&hello(Some(boot), &all), ack, "nonce".into()).unwrap();
+        for (boot_id, offers, expected) in [
+            (Some(boot), all.to_vec(), false),
+            // The last sleeping sandbox woke, or the runtime did not answer for a while.
+            (Some(boot), all[..2].to_vec(), false),
+            (Some(boot), vec![], false),
+            (Some(boot), [&all[..], &["hosted.next.v1"]].concat(), true),
+            (Some(Uuid::new_v4()), all.to_vec(), true),
+            (None, all.to_vec(), true),
+        ] {
+            assert_eq!(
+                session.needs_new_hello(&hello(boot_id, &offers)),
+                expected,
+                "{offers:?}"
+            );
+        }
     }
 
     #[tokio::test]

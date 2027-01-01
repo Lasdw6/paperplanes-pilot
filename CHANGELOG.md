@@ -7,6 +7,11 @@
   order it again. A delete that the server accepted stays final.
 - Open and restore automatic backups from the Console again. Runtime v0.1.0-alpha.24
   and later send a new field with a backup's details, and Pilot refused the whole answer.
+- Offer sleep, wake and moves between servers to the Console as soon as the runtime
+  supports them. The Console decides whether it uses them. The settings
+  `PILOT_HOSTED_PLACEMENT` and `PILOT_HOSTED_POWER` are gone.
+- Waking a sandbox no longer makes Pilot reconnect. A reconnect kept new sandboxes
+  from starting on that server for about 20 seconds.
 
 ## v0.1.0-alpha.17
 

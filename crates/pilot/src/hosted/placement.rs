@@ -175,16 +175,14 @@ impl Journal {
 
 impl Hosted {
     pub(super) fn placement_boot_id(&self) -> Option<Uuid> {
-        self.placement_enabled
-            .then(|| self.types.features().placement_boot)
-            .flatten()
+        self.types.features().placement_boot
     }
 
     /// What the last probe said. Nothing while the runtime does not answer, because
     /// its database may have been replaced since.
     pub(crate) fn placement_confirmation(&self) -> Option<Value> {
         let features = self.types.features();
-        if !self.placement_enabled || features.probe_failed {
+        if features.probe_failed {
             return None;
         }
         let confirmation = features.confirmation?;
@@ -263,10 +261,10 @@ impl Hosted {
         audit_dispatch: impl FnOnce(Option<String>) -> Result<(), ErrorCode>,
     ) -> HostedOutcome {
         let features = self.types.features();
-        if self.placement_enabled && features.probe_failed {
+        if features.probe_failed {
             return Err((ErrorCode::RuntimeUnavailable, false));
         }
-        let Some(boot) = features.placement_boot.filter(|_| self.placement_enabled) else {
+        let Some(boot) = features.placement_boot else {
             return Err((ErrorCode::UnsupportedOp, false));
         };
         let (request_schema, claims_schema, response_schema, typ, path) = operation.contract();

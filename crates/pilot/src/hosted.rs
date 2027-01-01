@@ -129,8 +129,6 @@ pub struct Hosted {
     signer_ack: Mutex<Option<SignerAck>>,
     pub(crate) mutation: AsyncMutex<()>,
     types: types::Types,
-    placement_enabled: bool,
-    power_enabled: bool,
     datacenter: bool,
     activated_epoch: AtomicU64,
 }
@@ -261,8 +259,6 @@ impl Hosted {
             signer_ack: Mutex::new(None),
             mutation: AsyncMutex::new(()),
             types: types::Types::default(),
-            placement_enabled: std::env::var("PILOT_HOSTED_PLACEMENT").as_deref() == Ok("1"),
-            power_enabled: std::env::var("PILOT_HOSTED_POWER").as_deref() == Ok("1"),
             #[cfg(unix)]
             datacenter: datacenter::managed(),
             #[cfg(not(unix))]

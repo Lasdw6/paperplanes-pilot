@@ -224,7 +224,6 @@ pub(super) fn test_legacy() -> HttpRuntime {
 
 pub(super) fn open_hosted(enrollment: &Path, identity: &Identity, legacy: &HttpRuntime) -> Hosted {
     let mut hosted = Hosted::load(enrollment, identity, legacy).unwrap();
-    hosted.placement_enabled = true;
     hosted.datacenter = false;
     hosted
 }
@@ -436,6 +435,56 @@ async fn a_placement_stopped_by_another_snapshot_names_it_to_a_placement_console
         execute_in(&hosted, &fixture.legacy, &status, false).await,
         Ok(failed("creation_failed"))
     );
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn offers_placement_and_power_only_when_the_runtime_reports_them() {
+    use pilot_link::{PLACEMENT_CAPABILITY, PLACEMENT_CONFIRMATION_CAPABILITY, POWER_CAPABILITY};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let hosted = fixture.open();
+    let placement = vec![PLACEMENT_CAPABILITY, PLACEMENT_CONFIRMATION_CAPABILITY];
+    let both = [placement.clone(), vec![POWER_CAPABILITY]].concat();
+    let report = |names: &[&str], boot: &str| json!({"capabilities": names, "boot_id": boot});
+    let sleep = "sandbox_sleep_wake";
+    let cases = [
+        (404, json!({}), vec![]),
+        (200, report(&[sleep], RELEASE_BOOT), vec![]),
+        (200, report(&[sleep, PLACEMENT_CAPABILITY], ""), vec![]),
+        (
+            200,
+            report(&[PLACEMENT_CAPABILITY], RELEASE_BOOT),
+            placement,
+        ),
+        (
+            200,
+            report(&[sleep, PLACEMENT_CAPABILITY], RELEASE_BOOT),
+            both.clone(),
+        ),
+        // A runtime that does not answer keeps its last offers, so Pilot does not reconnect.
+        (503, json!({}), both),
+    ];
+    let replies = cases
+        .iter()
+        .map(|(status, body, _)| ("GET", FEATURES, *status, body.clone()))
+        .collect();
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(listener, replies));
+    for (status, body, expected) in cases {
+        hosted
+            .types
+            .probe_features(&hosted.runtime, RPC_TIMEOUT)
+            .await;
+        let hello = hosted.hello();
+        let offered: Vec<_> = hello
+            .capabilities
+            .iter()
+            .copied()
+            .filter(|name| name.starts_with("hosted.placement") || *name == POWER_CAPABILITY)
+            .collect();
+        assert_eq!(offered, expected, "{status} {body}");
+        assert_eq!(hello.placement_boot_id.is_some(), !expected.is_empty());
+    }
     fake.await.unwrap();
 }
 
@@ -829,5 +878,7 @@ async fn earlier_signer_revocations_and_the_enrolled_issuer_survive_restart() {
     assert!(verify(&hosted, "retired-b", &claims).is_none());
     assert!(verify(&hosted, "current", &claims).is_some());
     claims["iss"] = json!(hosted.enrollment.delete_issuer);
+    assert!(verify(&hosted, "current", &claims).is_none());
+    claims.as_object_mut().unwrap().remove("iss");
     assert!(verify(&hosted, "current", &claims).is_none());
 }
