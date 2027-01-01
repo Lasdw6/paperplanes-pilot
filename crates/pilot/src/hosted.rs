@@ -3,6 +3,7 @@ pub(crate) mod capacity;
 mod create_failure;
 #[cfg(unix)]
 mod datacenter;
+mod elastic;
 mod enrollment;
 mod features;
 pub(crate) mod health;
@@ -295,6 +296,9 @@ impl Hosted {
         }
         if self.power_enabled() {
             capabilities.push(pilot_link::POWER_CAPABILITY);
+        }
+        if self.types.features().elastic {
+            capabilities.push(pilot_link::ELASTIC_CAPABILITY);
         }
         #[cfg(unix)]
         if self.datacenter && datacenter::managed_address() {
@@ -674,6 +678,25 @@ impl Hosted {
             }
             return self.types.list(&self.runtime, remaining).await;
         }
+        if op == HostedOp::Elastic {
+            if request.signer_set_version.is_some() {
+                return Err((ErrorCode::InvalidParams, false));
+            }
+            return self
+                .execute_elastic(
+                    &params,
+                    Budget::new(
+                        &params["request"]["budget"],
+                        received_ms,
+                        received_at,
+                        elastic::OP_TIMEOUT,
+                    ),
+                    cancelled,
+                    legacy,
+                    audit_dispatch,
+                )
+                .await;
+        }
         if let Some(operation) = power::Operation::from_op(op) {
             if request.signer_set_version.is_some() {
                 return Err((ErrorCode::InvalidParams, false));
@@ -977,6 +1000,7 @@ impl Hosted {
         match op {
             HostedOp::TypePut
             | HostedOp::TypeList
+            | HostedOp::Elastic
             | HostedOp::Place
             | HostedOp::Confirm
             | HostedOp::Supersede
@@ -1119,6 +1143,7 @@ async fn forward(
         HostedOp::InstallSigners => (Method::PUT, "/hosted/v1/signer-set", TrustAdmin),
         HostedOp::TypePut
         | HostedOp::TypeList
+        | HostedOp::Elastic
         | HostedOp::Place
         | HostedOp::Confirm
         | HostedOp::Supersede

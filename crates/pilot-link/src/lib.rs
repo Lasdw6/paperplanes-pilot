@@ -40,7 +40,7 @@ use x509_parser::{extensions::GeneralName, prelude::*};
 mod hosted;
 mod renewal;
 pub use hosted::{
-    BACKUP_CAPABILITY, CAPACITY_CAPABILITY, HEALTH_CAPABILITY, HealthReport,
+    BACKUP_CAPABILITY, CAPACITY_CAPABILITY, ELASTIC_CAPABILITY, HEALTH_CAPABILITY, HealthReport,
     HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome, HostedRequest,
     OPERATIONS_CAPABILITY, PLACEMENT_CAPABILITY, PLACEMENT_CONFIRMATION_CAPABILITY,
     POWER_CAPABILITY, SIGNED_RELEASES_CAPABILITY, SIGNER_FENCE_CAPABILITY,
@@ -1013,7 +1013,7 @@ struct HostedSession {
     reconciliation_nonce: String,
     reconciled: bool,
     signed_watermark: bool,
-    busy: [bool; 7],
+    busy: [bool; 8],
     advertised_capabilities: Vec<&'static str>,
     placement_boot_id: Option<Uuid>,
     placement_receipts: HashSet<String>,
@@ -1049,7 +1049,7 @@ impl HostedSession {
             reconciliation_nonce: nonce,
             reconciled: false,
             signed_watermark: false,
-            busy: [false; 7],
+            busy: [false; 8],
             advertised_capabilities: hello.capabilities.clone(),
             placement_boot_id,
             placement_receipts: HashSet::new(),

@@ -182,6 +182,22 @@ The Console decides which offers it accepts. See
 [Hosted placement and power](placement-power/README.md) for the negotiated
 operations.
 
+## Closing and retiring a server
+
+Pilot offers `hosted.elastic.v1` when the local runtime lists it. A runtime does so only with
+`PP_HOSTED_ELASTIC=1`, so ordinary servers never offer it. The operation is `runtime.hosted.elastic`
+on its own lane, with one of these `params`:
+
+| `action` | `request` | Result |
+| --- | --- | --- |
+| `status` | none | the runtime's status |
+| `open`, `close`, `retire` | `signed_order`, `budget` | `applied` or `refused` |
+| `inventory` | `account_id`, `host_id`, `boot_id`, `epoch`, `nonce`, `budget` | `receipt` |
+
+The shapes are in the [runtime schema](../../vendor/runtime-elastic-v1.schema.json). Pilot checks the
+shape and passes both sides on unchanged. The runtime checks each order's signature, server and boot, and
+signs the receipt. After an uncertain answer send the same order again: the runtime returns its first answer.
+
 ## Sandbox types
 
 Pilot advertises hosted.types.v1 when the local runtime advertises sandbox_types

@@ -7,6 +7,7 @@ pub(crate) const AUTHORITY_CAPABILITY: &str = "hosted.authority_proof.v1";
 pub const BACKUP_CAPABILITY: &str = "hosted.backup.v1";
 pub const PLACEMENT_CAPABILITY: &str = "hosted.placement.v1";
 pub const PLACEMENT_CONFIRMATION_CAPABILITY: &str = "hosted.placement.confirmation.v1";
+pub const ELASTIC_CAPABILITY: &str = "hosted.elastic.v1";
 pub const POWER_CAPABILITY: &str = "hosted.power.v1";
 pub const TYPES_CAPABILITY: &str = "hosted.types.v1";
 pub const TYPE_SLEEP_CAPABILITY: &str = "hosted.types.sleep.v1";
@@ -127,6 +128,8 @@ pub enum HostedOp {
     TypePut,
     #[serde(rename = "runtime.hosted.type_list")]
     TypeList,
+    #[serde(rename = "runtime.hosted.elastic")]
+    Elastic,
 }
 
 impl HostedOp {
@@ -152,6 +155,7 @@ impl HostedOp {
             Self::Wake => "runtime.hosted.wake",
             Self::TypePut => "runtime.hosted.type_put",
             Self::TypeList => "runtime.hosted.type_list",
+            Self::Elastic => "runtime.hosted.elastic",
         }
     }
 
@@ -165,6 +169,7 @@ impl HostedOp {
             Self::Place | Self::Confirm | Self::Supersede => PLACEMENT_CAPABILITY,
             Self::SleepPolicy | Self::Sleep | Self::Wake => POWER_CAPABILITY,
             Self::TypePut | Self::TypeList => TYPES_CAPABILITY,
+            Self::Elastic => ELASTIC_CAPABILITY,
             _ => "hosted.lifecycle.v1",
         }
     }
@@ -189,6 +194,7 @@ impl HostedOp {
             Self::TypePut | Self::SleepPolicy => 4,
             Self::TypeList => 5,
             Self::Sleep | Self::Wake => 6,
+            Self::Elastic => 7,
             _ => 2,
         }
     }

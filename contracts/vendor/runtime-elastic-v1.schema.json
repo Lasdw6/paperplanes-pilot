@@ -1,0 +1,640 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.paperplanes.sh/runtime/hosted-elastic-v1.json",
+  "$defs": {
+    "Identifier": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"
+    },
+    "Nonce": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{22,128}$"
+    },
+    "Timestamp": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "Z$"
+    },
+    "Jws": {
+      "type": "string",
+      "maxLength": 8192,
+      "pattern": "^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]{86}$"
+    },
+    "Budget": {
+      "type": "object",
+      "properties": {
+        "deadline_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "remaining_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 4294967295
+        }
+      },
+      "required": [
+        "deadline_ms",
+        "remaining_ms"
+      ],
+      "additionalProperties": false
+    },
+    "Request": {
+      "type": "object",
+      "properties": {
+        "signed_order": {
+          "$ref": "#/$defs/Jws"
+        },
+        "budget": {
+          "$ref": "#/$defs/Budget"
+        }
+      },
+      "required": [
+        "signed_order",
+        "budget"
+      ],
+      "additionalProperties": false
+    },
+    "OpenClaims": {
+      "type": "object",
+      "properties": {
+        "iss": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aud": {
+          "const": "paperplanes-runtime-elastic"
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "account_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "host_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "order": {
+          "type": "object",
+          "properties": {
+            "operation_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "epoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "operation_id",
+            "epoch"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "iss",
+        "aud",
+        "iat",
+        "exp",
+        "account_id",
+        "host_id",
+        "boot_id",
+        "order"
+      ],
+      "additionalProperties": false
+    },
+    "CloseClaims": {
+      "type": "object",
+      "properties": {
+        "iss": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aud": {
+          "const": "paperplanes-runtime-elastic"
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "account_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "host_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "order": {
+          "type": "object",
+          "properties": {
+            "operation_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "epoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "operation_id",
+            "epoch"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "iss",
+        "aud",
+        "iat",
+        "exp",
+        "account_id",
+        "host_id",
+        "boot_id",
+        "order"
+      ],
+      "additionalProperties": false
+    },
+    "RetireClaims": {
+      "type": "object",
+      "properties": {
+        "iss": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aud": {
+          "const": "paperplanes-runtime-elastic"
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "account_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "host_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "order": {
+          "type": "object",
+          "properties": {
+            "operation_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "epoch": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "receipt": {
+              "type": "object",
+              "properties": {
+                "nonce": {
+                  "$ref": "#/$defs/Nonce"
+                },
+                "sequence": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 9007199254740991
+                }
+              },
+              "required": [
+                "nonce",
+                "sequence"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "operation_id",
+            "epoch",
+            "receipt"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "iss",
+        "aud",
+        "iat",
+        "exp",
+        "account_id",
+        "host_id",
+        "boot_id",
+        "order"
+      ],
+      "additionalProperties": false
+    },
+    "Admission": {
+      "enum": [
+        "verifying",
+        "open",
+        "closed",
+        "retiring"
+      ]
+    },
+    "State": {
+      "type": "object",
+      "properties": {
+        "admission": {
+          "$ref": "#/$defs/Admission"
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "lease_deadline": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Timestamp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "admission",
+        "epoch",
+        "lease_deadline"
+      ],
+      "additionalProperties": false
+    },
+    "PublicJwk": {
+      "type": "object",
+      "properties": {
+        "kty": {
+          "const": "EC"
+        },
+        "crv": {
+          "const": "P-256"
+        },
+        "x": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
+        },
+        "y": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{43}$"
+        }
+      },
+      "required": [
+        "kty",
+        "crv",
+        "x",
+        "y"
+      ],
+      "additionalProperties": false
+    },
+    "Status": {
+      "type": "object",
+      "properties": {
+        "account_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "host_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "runtime_instance": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "state": {
+          "$ref": "#/$defs/State"
+        },
+        "disk_at_lease_end": {
+          "enum": [
+            "deleted",
+            "deleted_after_backup",
+            "kept",
+            "unknown"
+          ]
+        },
+        "receipt_issuer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "receipt_key": {
+          "type": "object",
+          "properties": {
+            "kid": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "public_jwk": {
+              "$ref": "#/$defs/PublicJwk"
+            }
+          },
+          "required": [
+            "kid",
+            "public_jwk"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "account_id",
+        "host_id",
+        "boot_id",
+        "runtime_instance",
+        "state",
+        "disk_at_lease_end",
+        "receipt_issuer",
+        "receipt_key"
+      ],
+      "additionalProperties": false
+    },
+    "BlockReason": {
+      "description": "README.md lists the current reasons. A later runtime can add more, and an unknown one also means not empty.",
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_]{0,63}$"
+    },
+    "Blockers": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "$ref": "#/$defs/BlockReason"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 4294967295
+          }
+        },
+        "required": [
+          "reason",
+          "count"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "Refusal": {
+      "enum": [
+        "operation_conflict",
+        "epoch_changed",
+        "wrong_state",
+        "retiring",
+        "not_ready",
+        "not_empty",
+        "receipt_stale"
+      ]
+    },
+    "Outcome": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "const": "applied"
+            },
+            "operation_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "state": {
+              "$ref": "#/$defs/State"
+            }
+          },
+          "required": [
+            "result",
+            "operation_id",
+            "state"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "result": {
+              "const": "refused"
+            },
+            "operation_id": {
+              "$ref": "#/$defs/Identifier"
+            },
+            "reason": {
+              "$ref": "#/$defs/Refusal"
+            },
+            "blockers": {
+              "$ref": "#/$defs/Blockers"
+            }
+          },
+          "required": [
+            "result",
+            "operation_id",
+            "reason",
+            "blockers"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "InventoryRequest": {
+      "type": "object",
+      "properties": {
+        "account_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "host_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "nonce": {
+          "$ref": "#/$defs/Nonce"
+        },
+        "budget": {
+          "$ref": "#/$defs/Budget"
+        }
+      },
+      "required": [
+        "account_id",
+        "host_id",
+        "boot_id",
+        "epoch",
+        "nonce",
+        "budget"
+      ],
+      "additionalProperties": false
+    },
+    "Inventory": {
+      "type": "object",
+      "properties": {
+        "receipt": {
+          "$ref": "#/$defs/Jws"
+        }
+      },
+      "required": [
+        "receipt"
+      ],
+      "additionalProperties": false
+    },
+    "Receipt": {
+      "type": "object",
+      "properties": {
+        "iss": {
+          "type": "string",
+          "minLength": 1
+        },
+        "aud": {
+          "const": "paperplanes-elastic-receipt"
+        },
+        "iat": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "exp": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "account_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "host_id": {
+          "$ref": "#/$defs/Identifier"
+        },
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "runtime_instance": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "node_instance": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "uuid"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "admission": {
+          "$ref": "#/$defs/Admission"
+        },
+        "epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "nonce": {
+          "$ref": "#/$defs/Nonce"
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "result": {
+          "enum": [
+            "empty",
+            "not_empty"
+          ]
+        },
+        "blockers": {
+          "$ref": "#/$defs/Blockers"
+        }
+      },
+      "required": [
+        "iss",
+        "aud",
+        "iat",
+        "exp",
+        "account_id",
+        "host_id",
+        "boot_id",
+        "runtime_instance",
+        "node_instance",
+        "admission",
+        "epoch",
+        "nonce",
+        "sequence",
+        "result",
+        "blockers"
+      ],
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "result": {
+            "const": "empty"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "blockers": {
+            "maxItems": 0
+          },
+          "node_instance": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "admission": {
+            "enum": [
+              "closed",
+              "retiring"
+            ]
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "blockers": {
+            "minItems": 1
+          }
+        }
+      }
+    }
+  }
+}
