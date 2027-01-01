@@ -2154,6 +2154,37 @@ class GateTests(unittest.TestCase):
             gate.runtime_with_fence_renew.assert_called_once()
             gate.hook.assert_called_once_with("teardown-complete", operation / "teardown-handoff.json")
 
+    def test_a_kind_without_a_removal_check_is_named_and_never_counts_as_empty(self):
+        refused = "No exact inventory check for resource kinds: "
+        for stderr, finding in (
+            (refused + "aws_vpc_endpoint.\n", "This manager version cannot check whether AWS deleted: VPC endpoint."),
+            (refused + "aws_sqs_queue, aws_vpc_endpoint.\n",
+             "This manager version cannot check whether AWS deleted: aws_sqs_queue, VPC endpoint."),
+            # Nothing but resource kinds can reach the owner's page.
+            (refused + "secret-value.\n", "The check that AWS deleted every resource in the plan did not finish."),
+            ("secret\n" + refused + "aws_vpc_endpoint.\n", "The check that AWS deleted every resource in the plan did not finish."),
+        ):
+            with self.subTest(stderr=stderr), tempfile.TemporaryDirectory() as scratch, patch("fleet_gate.time.time", return_value=100):
+                gate = Gate.__new__(Gate)
+                gate.private, gate.group, gate.config = Path(scratch), None, {}
+                gate.progress = gate.private / "progress.json"
+                operation = gate.private / str(uuid.uuid4())
+                operation.mkdir()
+                frame = {"operation_id": operation.name, "revision_sha256": "a" * 64}
+                gate.current = {**frame, "phase": "destroying", "sequence": 1}
+                receipt = operation / "receipt.json"
+                write(receipt, {"instance_id": None})
+                write(operation / "original-teardown.json", encoded({**frame, "receipt_sha256": digest(receipt.read_bytes())}))
+                gate.runtime = Mock(side_effect=subprocess.CalledProcessError(1, ["verify-empty"], stderr=stderr))
+                gate.verify_teardown_inventory, gate.hook = Mock(), Mock()
+
+                self.assertFalse(gate.complete_approved_teardown(frame, operation, {}))
+                retry = read(operation / "verify-empty-retry.json")
+                self.assertEqual((retry["code"], retry["detail"]), ("unverified", finding))
+                self.assertEqual(read(gate.progress)["phase"], "recovery_required")
+                gate.verify_teardown_inventory.assert_not_called()
+                gate.hook.assert_not_called()
+
     def test_inconclusive_aws_verification_keeps_recovery_request_for_completion(self):
         with tempfile.TemporaryDirectory() as scratch:
             wire = (Path(__file__).resolve().parents[2] / "contracts/fleet-operation-requests.ndjson").read_text().splitlines()[1]

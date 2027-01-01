@@ -39,7 +39,7 @@ from delete_provisioner import (
     JOURNAL_SCHEMA_VERSION, cleanup, console_teardown, console_teardown_status, inventory_reads, journal_digest,
     main as delete_provisioner,
 )
-from fleet_gate import LIMIT, Gate, deployment_for, digest, encoded, read as read_file, write
+from fleet_gate import LIMIT, Gate, UncheckedKinds, deployment_for, digest, encoded, read as read_file, write
 from fleet_host import Host
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
@@ -338,8 +338,21 @@ def guided_installation():
     return config, trust
 
 
+# The runtime's own file is not in this repository. This keeps the parts that the render step calls.
+REMOVAL_CHECK_FIXTURE = """import json
+NON_OBJECT_RESOURCES = {"aws_route53_record"}
+aws = current_backend = certificate_exists = deployed_state = None
+
+def verify_empty(args, before):
+    unknown = set(before["ids"]) - {"aws_vpc", "aws_ebs_volume"}
+    if unknown:
+        raise ValueError(f"No exact inventory check for resource kinds: {', '.join(sorted(unknown))}.")
+    print(json.dumps({"empty": True}))
+"""
+
+
 class ProvisionerTests(unittest.TestCase):
-    def rendered_release(self, root, deployment_fields):
+    def rendered_release(self, root, deployment_fields, terraform=""):
         """Render a bundle from a small runtime repository and return its release settings."""
         import render_provisioner
 
@@ -348,7 +361,8 @@ class ProvisionerTests(unittest.TestCase):
             "deploy/terraform/aws/deployment-v1.schema.json": json.dumps({"properties": {"deployment": {
                 "properties": {"guest_egress": {"enum": ["deny"]}} | deployment_fields}}}),
             "deploy/terraform/aws/provisioning_policy.py": "policies = {}\n",
-            "deploy/terraform/aws/compute.tf": '      ], var.deployment.purchase == "spot" ? [\n',
+            "deploy/terraform/aws/compute.tf": '      ], var.deployment.purchase == "spot" ? [\n' + terraform,
+            "deploy/terraform/aws/deployment.py": REMOVAL_CHECK_FIXTURE,
             "deploy/terraform/aws/host/enroll.sh": "    location /data/v1/ {\n",
             "deploy/terraform/aws/host/sandbox-internet.sh": "",
             "profiles/agent.json": json.dumps({"id": "agent", "start": {"mode": "warm", "pool_size": 16}}),
@@ -407,6 +421,18 @@ class ProvisionerTests(unittest.TestCase):
             self.rendered_release(Path(scratch), {})
         self.assertEqual(stopped.exception.code, 2)
         self.assertIn("the runtime module has no sandbox_disk_limits setting; pin runtime alpha.28 or later", errors.getvalue())
+
+    def test_rendering_refuses_a_resource_that_the_removal_check_does_not_know(self):
+        known = 'resource "aws_vpc" "host" {\n}\nresource "aws_route53_record" "host" {\n}\n'
+        with tempfile.TemporaryDirectory() as scratch:
+            self.rendered_release(Path(scratch), {"sandbox_disk_limits": {"type": "boolean"}}, known)
+        errors = io.StringIO()
+        with tempfile.TemporaryDirectory() as scratch, patch.object(sys, "stderr", errors), self.assertRaises(SystemExit) as stopped:
+            self.rendered_release(Path(scratch), {"sandbox_disk_limits": {"type": "boolean"}},
+                                  known + 'resource "aws_vpc_endpoint" "guided_backup" {\n}\n')
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn("a removal of this package could not finish: No exact inventory check for resource kinds: aws_vpc_endpoint.",
+                      errors.getvalue())
 
     def test_guided_limits_follow_the_reviewed_trust_for_both_instance_sizes(self):
         config, trust = guided_installation()
@@ -1836,6 +1862,10 @@ class ProvisionerTests(unittest.TestCase):
                 write(launch / "verify-empty-retry.json", {"attempts": 1, "after": 0, "checked": 0, "code": "remaining",
                                                            "detail": "Still in AWS: vpc-1. Delete vpc-1 on the Your VPCs page."})
                 self.assertRegex(found()[0][1], r"The manager repeats this check by itself\.$")
+                write(launch / "verify-empty-retry.json", {"attempts": 1, "after": 0, "checked": 0, "code": "unverified",
+                                                           "detail": str(UncheckedKinds(["aws_vpc_endpoint"]))})
+                self.assertEqual(found(), [("aws_guard:unverified", "This manager version cannot check whether AWS deleted: "
+                                                                    "VPC endpoint. Contact support.")])
                 gate.current["phase"] = "verified"
                 for until, shown in ((time.time() + 60, 1), (time.time() - 60, 0)):
                     write(base / "private/aws-guard-denial.json", {"code": "busy", "message": "Wait.", "operation_id": operation, "until": until})

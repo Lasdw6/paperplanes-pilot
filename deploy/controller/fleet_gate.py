@@ -95,8 +95,26 @@ def aws_refusal(stderr):
     return f" ({match[1]})" if "nauthorized" in match[1] or "Denied" in match[1] else f" ({match[1]}: {match[2].strip().rstrip('.')[:200]})"
 
 
+class UncheckedKinds(ValueError):
+    """The packaged runtime has no check for a kind of resource. Another try ends the same way."""
+
+    REPORT = re.compile(r"No exact inventory check for resource kinds: ([a-z0-9_]{1,60}(?:, [a-z0-9_]{1,60}){0,30})\.")
+    FINDING = "This manager version cannot check whether AWS deleted: "
+
+    @classmethod
+    def find(cls, stderr):
+        match = cls.REPORT.fullmatch((stderr or "").strip())
+        return match and cls(match[1].split(", "))
+
+    def __init__(self, kinds):
+        names = {"aws_vpc_endpoint": "VPC endpoint"}
+        super().__init__(f"{self.FINDING}{listed(names.get(kind, kind) for kind in kinds)}.")
+
+
 def teardown_finding(error, deleted):
     """Say what a teardown check found, for the diagnostics that Console shows the owner."""
+    if isinstance(error, UncheckedKinds):
+        return "unverified", str(error)
     if not deleted and not isinstance(error, RemainingResources):
         return "unverified", "The check that AWS deleted every resource in the plan did not finish."
     detail = "AWS deleted every resource in the plan." if deleted else "The removal in AWS is not complete."
@@ -2066,6 +2084,8 @@ class Gate:
             if error.returncode == 1:
                 # The pinned Runtime validates the bound receipt before making either of these reports.
                 detail = (error.stderr or "").strip()
+                if unchecked := UncheckedKinds.find(detail):
+                    return inconclusive(unchecked)
                 if detail == "Terraform still tracks resources in this deployment.":
                     retry_path.unlink(missing_ok=True)
                     return None

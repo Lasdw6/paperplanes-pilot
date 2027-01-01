@@ -316,6 +316,45 @@ def replace_module_files(module_tar, changes):
     return result.getvalue()
 
 
+REMOVAL_CHECK = """
+import contextlib, io, json, pathlib, re, sys
+from types import SimpleNamespace
+from unittest.mock import patch
+root = pathlib.Path(sys.argv[1])
+sys.path.insert(0, str(root))
+import deployment as runtime
+kinds = {kind for source in root.rglob("*.tf") for kind in re.findall(r'^resource\\s+"(\\w+)"', source.read_text(encoding="utf-8"), re.M)}
+kinds = kinds - runtime.NON_OBJECT_RESOURCES | {"aws_ebs_volume"}
+receipt = {"schema_version": 2, "backend": {}, "lineage": "package", "serial": 1, "name": "package", "region": "us-east-2",
+           "account_id": "123456789012", "instance_id": None, "records": [], "ids": {kind: ["package"] for kind in kinds}}
+class Nothing(dict):
+    def __missing__(self, key):
+        return []
+def aws(region, service, operation, *args):
+    return {"Account": receipt["account_id"]} if service == "sts" else Nothing()
+with patch.multiple(runtime, aws=aws, current_backend=dict, certificate_exists=lambda *args: False,
+                    deployed_state=lambda: {"lineage": "package", "serial": 2, "resources": []}), \\
+        contextlib.redirect_stdout(io.StringIO()) as output:
+    try:
+        runtime.verify_empty(SimpleNamespace(), receipt)
+    except ValueError as error:
+        sys.exit(str(error))
+if json.loads(output.getvalue())["empty"] is not True:
+    sys.exit("The removal check did not accept an empty account.")
+"""
+
+
+def require_removal_checks(module_tar):
+    """Refuse a package that can create a kind of resource that its own check after a removal does not know."""
+    with tempfile.TemporaryDirectory() as scratch:
+        with tarfile.open(fileobj=io.BytesIO(module_tar)) as module:
+            module.extractall(scratch, filter="data")
+        checked = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", REMOVAL_CHECK, str(Path(scratch) / "deploy/terraform/aws")],
+                                 capture_output=True, text=True, timeout=60)
+    if checked.returncode:
+        raise ValueError("a removal of this package could not finish: " + (checked.stderr.strip().splitlines() or ["no reason"])[-1][:300])
+
+
 def load_policy(module_tar):
     with tarfile.open(fileobj=io.BytesIO(module_tar)) as module:
         source = module.extractfile("deploy/terraform/aws/provisioning_policy.py").read()
@@ -1371,6 +1410,10 @@ def main():
         subprocess.run(["git", "-C", str(args.runtime_tree), "cat-file", "-e",
                         runtime["commit"] + ":docs/state-backup.md"], check=True)
         module = with_guided_backup(module)
+    try:
+        require_removal_checks(module)
+    except ValueError as error:
+        parser.error(str(error))
     cleanup_binary = None
     if pins.pop("backup_cleanup", False) is True:
         tag_commit = subprocess.check_output(["git", "-C", str(args.runtime_tree), "rev-parse", "--verify",
