@@ -1,6 +1,6 @@
 # AWS provisioner controller v2
 
-The deployment stack installs Pilot v0.1.0-alpha.17, Terraform 1.14.3, the pinned
+The deployment stack installs Pilot v0.1.0-alpha.18, Terraform 1.14.3, the pinned
 runtime module and the fleet approval gate. It creates a customer-owned
 SSE-S3 bucket with versioning, public access blocking, a TLS-only policy and
 native S3 state locking. The controller has no inbound access.
@@ -437,7 +437,7 @@ new deployment, so the server tells the runtime what its sandbox volume can do.
 It refuses a runtime module without this setting (before alpha.28). Turning it
 on for an existing deployment replaces the server and deletes its sandbox volume.
 
-For this setup flow, pin Pilot alpha.17 for both the controller and host.
+For this setup flow, pin Pilot alpha.18 for both the controller and host.
 The host installer checks the ceiling Pilot writes and rejects mismatches.
 Publish the updated controller bundle before the Console chooses limits
 that differ from the published defaults. Existing enrolled servers retain
@@ -579,10 +579,20 @@ commit. Compare the runtime's `backup-gc` code before you change it.
 | `--runtime-commit` | The full reviewed runtime module commit containing `deploy/terraform/aws`. Use the selected public runtime tag commit when reviewing the module as shipped. |
 | `--bundle-url` | The publication URL for the exact rendered bundle |
 
-Carry forward the reviewed `runtime_amis`, `profile_ref`, `starter_profile`,
-`deployment.profile_revision` and `deployment.build_digest` when their
-inputs still match the new release. Re-verify any regenerated inputs. The
-renderer derives the bundle's size and SHA-256. Record the published template
+Carry forward the reviewed `runtime_amis`, `profile_ref` and `starter_profile`
+when their inputs still match the new release. Re-verify any regenerated inputs.
+
+`deployment.profile_revision` and `deployment.build_digest` name files of the
+pinned runtime release, and the overlay has the values for it. Nothing on the
+server compares them with those files, so check them for every runtime:
+
+- `build_digest` is the checksum of `rootfs.ext4.zst` in `SHA256SUMS`.
+- `profile_revision` is the SHA-256 of `profiles/agent.json` with
+  `start.pool_size` set to 2, as compact JSON with sorted keys. Set the
+  Console's `PPR_AWS_SETUP_SCALED_CAPACITY_PROFILE_REVISION` to the same value
+  when it gets the new template. Enrollment fails if they differ.
+
+The renderer derives the bundle's size and SHA-256. Record the published template
 key, its object version ID, and the bundle's SHA-256 and object version ID
 after publication.
 

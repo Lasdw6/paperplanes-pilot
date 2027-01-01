@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## v0.1.0-alpha.18
+
+Install fresh. Setups from earlier alphas are not carried over. The runtime stays
+v0.1.0-alpha.28.
 
 - When a sandbox cannot wake or be deleted yet because it is being saved or put to
   sleep, tell the Console that the order was not carried out. The Console can then
