@@ -1,0 +1,220 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "operation_id": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "plan_sha256": {
+      "oneOf": [
+        {
+          "type": "string",
+          "minLength": 64,
+          "maxLength": 64,
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "seq": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "phase": {
+      "enum": [
+        "prepared",
+        "accepted",
+        "staging",
+        "formatting",
+        "mounted",
+        "installing",
+        "verifying",
+        "ready",
+        "stopping",
+        "stopped",
+        "retryable",
+        "operator_recovery",
+        "local_complete",
+        "cancelled",
+        "removing",
+        "removed"
+      ]
+    },
+    "step": {
+      "enum": [
+        "prepare",
+        "accept",
+        "checking_address",
+        "stage_artifacts",
+        "install_packages",
+        "publishing_dns",
+        "issuing_certificate",
+        "checking_https",
+        "check_disk",
+        "format_disk",
+        "mount_disk",
+        "install_runtime",
+        "configure_guard",
+        "configure_https",
+        "run_canary",
+        "enroll_managed",
+        "activate",
+        "drain",
+        "remove_runtime",
+        "hand_back_disk",
+        "complete"
+      ]
+    },
+    "error_code": {
+      "enum": [
+        "host_not_dedicated",
+        "assessment_incomplete",
+        "package_plan_changed",
+        "release_unavailable",
+        "release_mismatch",
+        "disk_ineligible",
+        "disk_changed",
+        "disk_format_uncertain",
+        "disk_mount_failed",
+        "os_space_insufficient",
+        "firewall_conflict",
+        "tls_invalid",
+        "https_unreachable",
+        "enrollment_failed",
+        "canary_failed",
+        "activation_pending",
+        "workloads_active",
+        "footprint_changed",
+        "cleanup_unconfirmed",
+        "local_recovery_required",
+        "address_unreachable",
+        "address_wrong_host",
+        "dns_pending",
+        "dns_conflict",
+        "acme_rate_limited"
+      ]
+    },
+    "footprint_sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "remove_sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "completion_sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "completion_bytes": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 2731,
+      "pattern": "^[A-Za-z0-9_-]+$"
+    },
+    "internet_enabled": {
+      "type": "boolean"
+    },
+    "internet_off_reason": {
+      "enum": [
+        "owner_selected_off",
+        "unproven_uplink",
+        "route_scope_changed",
+        "guard_unverified"
+      ]
+    },
+    "counts": {
+      "type": "object",
+      "properties": {
+        "active_sandboxes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 65535
+        },
+        "installed_packages": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 128
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "retry_at_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "certificate": {
+      "type": "object",
+      "properties": {
+        "not_after_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "trusted": {
+          "type": "boolean"
+        },
+        "renewal_error": {
+          "oneOf": [
+            {
+              "enum": [
+                "acme_rate_limited",
+                "dns_conflict",
+                "address_unreachable",
+                "tls_invalid"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "not_after_ms",
+        "trusted",
+        "renewal_error"
+      ],
+      "additionalProperties": false
+    },
+    "endpoint_revision": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "endpoint_sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "https_proof_sha256": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$"
+    }
+  },
+  "required": [
+    "operation_id",
+    "plan_sha256",
+    "seq",
+    "phase",
+    "step"
+  ],
+  "additionalProperties": false
+}

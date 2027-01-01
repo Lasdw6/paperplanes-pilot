@@ -136,6 +136,10 @@ struct Pending {
     created_wants_dirs: [bool; 2],
     install_started: bool,
     installed: bool,
+    /// A new code is taking this connection away. Saved first, so that a power cut cannot leave
+    /// a connection that is neither whole nor replaceable.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    replacing: bool,
 }
 
 #[derive(Serialize)]
@@ -319,7 +323,12 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
     let code_sha256 = hex::encode(Sha256::digest(code.as_bytes()));
     let previous = install::load_pending()?;
     let previous_state = previous.as_ref().map(json_bytes).transpose()?;
-    let old = pending_for_code(previous, &code_sha256);
+    // A new code replaces the connection of an install that the Console knows is gone.
+    let replaces = match &previous {
+        Some(old) => replaceable(old, &code_sha256, managed_install::finished)?,
+        None => false,
+    };
+    let old = pending_for_code(previous, &code_sha256).filter(|_| !replaces);
     let (mut pending, _lock) = if let Some(mut pending) = old {
         if resume_pending(&mut pending, &code_sha256, &options, ca.as_deref())? {
             install::save_pending(&pending)?;
@@ -330,7 +339,9 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
         }
         (pending, lock)
     } else {
-        install::check_empty()?;
+        if !replaces {
+            install::check_empty()?;
+        }
         drop(lock);
         if !options.yes
             && fs::OpenOptions::new()
@@ -386,7 +397,9 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
                 "y" | "yes"
             )
         {
-            install::check_managed_empty()?;
+            if !replaces {
+                install::check_managed_empty()?;
+            }
             options.install_pin_sha256.clone()
         } else {
             None
@@ -413,19 +426,25 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
             created_wants_dirs: [false; 2],
             install_started: false,
             installed: false,
+            replacing: false,
         };
         let lock = install::lock()?;
-        install::refuse_normal_install()?;
-        install::check_empty()?;
-        if install::load_pending()?
-            .as_ref()
-            .map(json_bytes)
-            .transpose()?
-            != previous_state
-        {
+        let saved = install::load_pending()?;
+        if saved.as_ref().map(json_bytes).transpose()? != previous_state {
             return Err(Error::Message(
                 "Another connect command changed this host. Run the command again.",
             ));
+        }
+        if let Some(mut old) = saved.filter(|_| replaces) {
+            old.replacing = true;
+            install::save_pending(&old)?;
+            remove_connection(&old)?;
+            println!("The finished connection of this server was replaced.");
+        }
+        install::refuse_normal_install()?;
+        install::check_empty()?;
+        if replaces && pending.install_pin_sha256.is_some() {
+            install::check_managed_empty()?;
         }
         install::save_pending(&pending)?;
         (pending, lock)
@@ -485,6 +504,14 @@ pub(crate) async fn connect(mut options: Connect) -> Result<(), Error> {
     install::save_pending(&pending)?;
     show_enrollment(&enrollment);
     Ok(())
+}
+
+fn replaceable(
+    old: &Pending,
+    code: &str,
+    finished: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    Ok(old.replacing || (old.installed && old.code_sha256 != code && finished()?))
 }
 
 fn pending_for_code(old: Option<Pending>, code: &str) -> Option<Pending> {
@@ -832,21 +859,23 @@ pub(crate) async fn run() -> Result<(), Error> {
         .transpose()?;
     let gateway_probe_tls = renewal.server_probe_tls()?;
     let mut capabilities = ALLOWED_OPS.to_vec();
-    let install_enabled = settings.install_pin_sha256.is_some() && managed_install::available();
-    if install_enabled {
+    if settings.install_pin_sha256.is_some() && managed_install::available() {
         capabilities.push(Op::HostInstall);
+        if managed_install::managed_address_available() {
+            capabilities.push(Op::HostInstallManaged);
+        }
     }
     let link = Link {
         url: settings.gateway.clone(),
         tls,
         renewal: Some(renewal),
         identity: settings.identity.clone(),
-        capabilities,
+        capabilities: capabilities.clone(),
         allowed_profiles: Vec::new(),
         pilot_version: VERSION,
     };
     let handler = AssessHandler {
-        install_enabled,
+        allowed: capabilities,
         settings,
         ca_bytes,
         gateway_probe_tls,
@@ -863,14 +892,14 @@ pub(crate) async fn run() -> Result<(), Error> {
 }
 
 struct AssessHandler {
-    install_enabled: bool,
+    allowed: Vec<Op>,
     settings: Settings,
     ca_bytes: Option<String>,
     gateway_probe_tls: rustls::ClientConfig,
     last: Mutex<Option<Instant>>,
 }
 
-fn request(received: Received, install_enabled: bool) -> Result<(Request, Op), Response> {
+fn request(received: Received, allowed: &[Op]) -> Result<(Request, Op), Response> {
     let make_error = |id, code| Response {
         id,
         outcome: Outcome::Error { code },
@@ -880,9 +909,7 @@ fn request(received: Received, install_enabled: bool) -> Result<(Request, Op), R
     if !pilot_proto::valid_identifier(&request.id) {
         return Err(make_error(None, ErrorCode::InvalidRequest));
     }
-    let Some(op) = Op::parse(&request.op)
-        .filter(|op| ALLOWED_OPS.contains(op) || (install_enabled && *op == Op::HostInstall))
-    else {
+    let Some(op) = Op::parse(&request.op).filter(|op| allowed.contains(op)) else {
         return Err(Response {
             id: Some(request.id),
             outcome: DISALLOWED_OPERATION,
@@ -893,7 +920,7 @@ fn request(received: Received, install_enabled: bool) -> Result<(Request, Op), R
     {
         return Err(make_error(Some(request.id), ErrorCode::DeadlineExceeded));
     }
-    let valid = if op == Op::HostInstall {
+    let valid = if matches!(op, Op::HostInstall | Op::HostInstallManaged) {
         pilot::strict_json(received.request.get().as_bytes())
             .and_then(|value| {
                 value.as_object().map(|fields| {
@@ -904,7 +931,7 @@ fn request(received: Received, install_enabled: bool) -> Result<(Request, Op), R
                 })
             })
             .unwrap_or(false)
-            && managed_install::request(request.params.get().as_bytes()).is_ok()
+            && managed_install::accepts(op, request.params.get().as_bytes())
     } else {
         Params::parse(op, &request.params).is_ok()
     };
@@ -918,7 +945,7 @@ fn request(received: Received, install_enabled: bool) -> Result<(Request, Op), R
 impl Handler for AssessHandler {
     async fn handle(&self, received: Received, _: &Cancellation) -> Result<Response, HandlerError> {
         let received_at = received.unix_ms;
-        let (request, op) = match request(received, self.install_enabled) {
+        let (request, op) = match request(received, &self.allowed) {
             Ok(value) => value,
             Err(response) => return Ok(response),
         };
@@ -929,7 +956,14 @@ impl Handler for AssessHandler {
             Op::HostAssess => self.assess(request.deadline_ms, received_at).await,
             Op::HostInstall => managed_install::relay(request.params.get(), request.deadline_ms)
                 .await
-                .map(|result| Outcome::Ok { result }),
+                .map(|result| Outcome::Ok { result })
+                .map_err(|refusal| refusal.code),
+            Op::HostInstallManaged => {
+                managed_install::relay_v2(&request.id, request.params.get(), request.deadline_ms)
+                    .await
+                    .map(|result| Outcome::Ok { result })
+                    .or_else(managed_install::Refusal::outcome)
+            }
             _ => unreachable!("operation was checked against the allowlist"),
         };
         Ok(Response {
@@ -939,7 +973,7 @@ impl Handler for AssessHandler {
     }
 
     fn busy(&self, received: Received) -> Response {
-        match request(received, self.install_enabled) {
+        match request(received, &self.allowed) {
             Ok((request, _)) => Response {
                 id: Some(request.id),
                 outcome: Outcome::Error {
@@ -1046,9 +1080,14 @@ pub(crate) async fn check_disk() -> Result<(), Error> {
     Ok(())
 }
 
-pub(crate) async fn remove_install(plan_sha256: &str) -> Result<(), Error> {
+pub(crate) async fn remove_install(plan_sha256: &str, disk_lost: bool) -> Result<(), Error> {
     install::root()?;
-    managed_install::remove_locally(plan_sha256).await
+    managed_install::remove_locally(plan_sha256, disk_lost).await
+}
+
+/// What the owner should know about a server that Paperplanes installed. Only root can see it.
+pub(crate) fn notice() -> Option<&'static str> {
+    managed_install::notice()
 }
 
 pub(crate) fn disconnect() -> Result<(), Error> {
@@ -1059,6 +1098,13 @@ pub(crate) fn disconnect() -> Result<(), Error> {
             "No data center Pilot installation was found.",
         ));
     };
+    remove_connection(&pending)?;
+    println!("Read-only Pilot removed.");
+    Ok(())
+}
+
+/// The caller holds the install lock.
+fn remove_connection(pending: &Pending) -> Result<(), Error> {
     if pending.install_started && pending.install_pin_sha256.is_some() {
         install::remove_managed()?;
     }
@@ -1066,7 +1112,6 @@ pub(crate) fn disconnect() -> Result<(), Error> {
         install::remove(pending.binary_sha256.as_deref(), pending.created_wants_dirs)?;
     }
     install::discard_pending()?;
-    println!("Read-only Pilot removed.");
     Ok(())
 }
 
@@ -1131,6 +1176,7 @@ mod tests {
             created_wants_dirs: [false; 2],
             install_started: false,
             installed: false,
+            replacing: false,
         }
     }
 
@@ -1185,6 +1231,19 @@ mod tests {
             true,
             br#"{"error":"Connection code was not accepted.","proxy":true}"#
         ));
+    }
+
+    #[test]
+    fn an_interrupted_replacement_goes_on_without_its_journal() {
+        let mut old = pending();
+        assert!(!replaceable(&old, "different", || Ok(true)).unwrap());
+        old.installed = true;
+        assert!(replaceable(&old, "different", || Ok(true)).unwrap());
+        assert!(!replaceable(&old, "same", || Ok(true)).unwrap());
+        assert!(!replaceable(&old, "different", || Ok(false)).unwrap());
+        old.replacing = true;
+        let saved: Pending = serde_json::from_slice(&json_bytes(&old).unwrap()).unwrap();
+        assert!(replaceable(&saved, "different", || Ok(false)).unwrap());
     }
 
     #[test]
@@ -1244,7 +1303,7 @@ mod tests {
     fn assessment_only_link_restricts_gateway_addresses_by_default() {
         let result = enrollment();
         let mut handler = AssessHandler {
-            install_enabled: false,
+            allowed: ALLOWED_OPS.to_vec(),
             settings: Settings {
                 label_key: LabelKey::generate().unwrap(),
                 console: pending().console,
@@ -1359,7 +1418,7 @@ mod tests {
                 instant: Instant::now(),
             };
             assert_eq!(
-                request(received, false).is_ok(),
+                request(received, &ALLOWED_OPS).is_ok(),
                 ALLOWED_OPS.contains(&op),
                 "{op:?}"
             );
@@ -1371,7 +1430,7 @@ mod tests {
             instant: Instant::now(),
         };
         assert!(matches!(
-            request(received, false).unwrap_err().outcome,
+            request(received, &ALLOWED_OPS).unwrap_err().outcome,
             Outcome::Error {
                 code: ErrorCode::InvalidParams
             }

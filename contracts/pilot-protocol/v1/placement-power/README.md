@@ -38,6 +38,19 @@ The runtime owns the durable operation state:
   [alpha.27](https://github.com/Lasdw6/Paperplanes/blob/v0.1.0-alpha.27/crates/pp-server/src/runtime/placement.rs#L382-L498)
   [runtime pin](https://github.com/Lasdw6/Paperplanes/blob/70c703d364d4a2fd4615b1e0c00c351feab61940/crates/pp-server/src/runtime/placement.rs#L382-L498)
 
+A place can fail because of another snapshot of the same sandbox. Its `reason` then
+names that snapshot, exactly as in the runtime's placement contract:
+
+- `newer_snapshot:<snapshot-id>`: a newer committed snapshot exists. Reconcile it, then send
+  a new successor order with the original sources of all generations in between.
+- `unreadable_snapshot:<snapshot-id>`: a snapshot that could be newer cannot be read, so
+  the restore stopped. The runtime's log identifies the object for the operator.
+
+The ID is a lowercase UUID. `PlacementSnapshotFailure` in `schema.json` is the closed
+shape. `runtime.hosted.create_status` gives the same answer for the attempt, but only in a
+session that accepted `hosted.placement.v1`. In any other session, and for every other
+reason that the contract does not list, Pilot reports `creation_failed`.
+
 After a lost response, Pilot may already have dispatched the order. It keeps
 pending confirm and supersede orders beside its hosted state with the digest,
 boot and expiry of the latest envelope. A stale retry retires a matching
@@ -45,6 +58,19 @@ journal entry only when it is the same envelope or the recorded envelope is
 itself stale. Pilot reports the earlier dispatch as uncertain. Reissue the
 same logical order with current authorization to recover its outcome. Pilot
 checks any ready place receipt against the currently running generation.
+
+A confirm can also have nothing left to confirm. Pilot then drops it from its
+journal and answers `not_found`:
+
+- The runtime answers the confirm with its own 404, `code` `not_found` and
+  `message` `sandbox not found`. It has no copy with that exact target. It never
+  existed here, or another generation took its place.
+- The runtime answers 409, and `get` for the same target then says `expired`, or
+  gives that same 404 because the sandbox was deleted.
+
+Any other 404, such as for a missing route, and any other conflict leave the
+confirm pending. A 404 never settles a supersede. `not_found` says nothing about
+other generations, and it is no fence for starting the sandbox elsewhere.
 
 A downgrade to a Pilot that reads the same journal format preserves pending
 orders and readiness checks. A placement-aware Pilot that cannot read the
@@ -59,11 +85,56 @@ Pilot verifies placement JWS with the installed hosted signer set. The issuer
 comes from the enrollment's `bootstrap_issuer` field and defaults to its
 `delete_issuer` when both issuers use the same value.
 
-Pilot policy for cross-host snapshots requires a signed attestation of runtime
-retirement or observed instance termination for every source generation
-named by the order. Empty-server receipts do not identify individual
+Pilot policy for cross-host snapshots requires a signed attestation for every
+source generation named by the order, including each one in `fallback`:
+
+- `runtime_released`: the runtime retired its copy.
+- `instance_terminated`: the server was seen terminated.
+- `instance_stopped`: the server was seen stopped, and before that Console saw
+  `waits_for_confirmation: true` from it for its current boot. The next section
+  describes that answer.
+
+Each needs its `evidence_id`. Pilot refuses `owner_destroyed` and `unreachable`.
+
+**Console must hold that `true` before it signs an order with `instance_stopped`.**
+Pilot on the destination cannot check it, because the stopped server does not
+answer. If that server never reported `true`, it starts its old copy when it is
+started again, next to the new one.
+
+Empty-server receipts do not identify individual
 placements and cannot authorize one. Retained-disk starts remain same-host
 and require the runtime to verify the disk and stopped record.
+
+### Does this server wait for a confirmation?
+
+A runtime from 0.1.0-alpha.28 keeps its sandboxes after a reboot until the
+control plane has sent it a first valid placement order. From then on it waits
+for a signed confirmation after each reboot. Console must see `true` from a
+server before it moves or restores a sandbox away from it.
+
+Pilot offers `hosted.placement.confirmation.v1` together with
+`hosted.placement.v1`. When Console accepts both, each inventory report can
+carry one more field next to `placement_boot_id`, with or without `power`:
+
+```json
+"placement_confirmation": {
+  "boot_id": "00000000-0000-4000-8000-000000000003",
+  "database_id": "00000000-0000-4000-8000-000000000009",
+  "waits_for_confirmation": true
+}
+```
+
+- `boot_id` is always present and equals `placement_boot_id` in the same report.
+- `database_id` names the runtime database that gave the answer. It is left out
+  when the runtime does not send one.
+- `waits_for_confirmation` is `true` only if the runtime said so for this boot.
+  Older runtimes do not say, and Pilot reports `false`.
+- If the field is missing, the last question to the runtime failed or its answer
+  could not be read. Treat that like `false`.
+
+Pilot asks again for every report. The answer belongs to that boot and database
+only, so do not carry a `true` over to another one. To change `false` to `true`,
+send any valid order and wait for a later report with `true`.
 
 ## Power
 
@@ -76,6 +147,29 @@ Use `include_power: true` on `runtime.hosted.list` for the runtime's flat
 per-sandbox power fields. The request can still use `include_disk_released`.
 A runtime can omit the extension for sandboxes without a power state.
 Use the existing list request without `include_power` for legacy inventory.
+
+`hosted.power.v1` only says that power state and wake orders work. Offer sleep
+and sleep policies only with `hosted.power.enabled.v1`, which Pilot sends when
+sleep is on in the server's configuration. A sandbox that is still asleep on a
+server with sleep off stays visible and can be woken.
+
+With `hosted.power.cannot_sleep.v1`, a power list can also ask for
+`include_cannot_sleep: true`. A sandbox that is idle but cannot sleep on this
+server then has `cannot_sleep` with `reason`, a `message` in plain words and
+`since_ms`. Other sandboxes do not have the field. Reasons can be added.
+
+If the server has no room to wake a sandbox, the wake is answered with
+`runtime_capacity_exceeded` and `not_dispatched`. The sandbox was not woken, and
+the same order can be sent again later.
+
+If sleep is off on the server, or not possible for this sandbox, a sleep order
+or a sleep policy is answered with `sleep_unavailable` and `not_dispatched`.
+Nothing was changed.
+
+Errors of `runtime.hosted.sleep_policy`, `runtime.hosted.sleep` and
+`runtime.hosted.wake` have the shape `PowerErrorResponse`. It is the `RpcError`
+of the base protocol for these three operations, with the codes
+`runtime_conflict`, `runtime_capacity_exceeded` and `sleep_unavailable` added.
 
 `runtime.hosted.sleep_policy` carries the enrolled account, host, profile
 and runtime policy. Express idle time and memory retention in seconds

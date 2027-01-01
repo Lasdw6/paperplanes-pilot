@@ -1,0 +1,435 @@
+{
+  "now_ms": 1798646400000,
+  "authority_test_seed": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "passkey_test_seed": "2e8f061bed3f988d4d930d48c254efcf6ca481e386071d9a9ee4b636be0316b9",
+  "caa": [
+    "0 issue \"letsencrypt.org; accounturi=https://acme-staging-v02.api.letsencrypt.org/acme/acct/123456789; validationmethods=tls-alpn-01\"",
+    "0 issuewild \";\""
+  ],
+  "negative_approvals": [
+    {
+      "name": "changed_address",
+      "manifest": "{\"schema\":\"paperplanes.datacenter-install-plan.v2\",\"operation_id\":\"5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01\",\"account_id\":\"fixture-account\",\"assessment_id\":\"fixture-assessment\",\"assessment_spki_sha256\":\"06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9\",\"report_id\":\"18e90f6f-45aa-42eb-88fb-3cf3e89249ce\",\"report_sha256\":\"d34defcce0a3a0d22012dd4824ce58ce17809858c5143526b859725f8b99bcf2\",\"words_sha256\":\"d765320377537b24d8c35ea57ec3f15dfcd95faa7eeb7a3816826adfbe8e79a8\",\"prep_sha256\":\"8bb6a12a6f7c02344129e6d972237b921e9acd6729a739698f829b5a0c57e61e\",\"install_pin_sha256\":\"93d8be87fa2ae6498edbd7060fa40dfcbb34dea81cb5988958f39b5382d5d502\",\"issued_at_ms\":1798646400000,\"accept_by_ms\":1798646640000,\"disk\":{\"id\":\"disk-2222222222222222\",\"model\":\"Fixture direct disk\",\"size_bytes\":\"137438953472\",\"identity_sha256\":\"45f20290f12326ab093905e67e1867cd1ebf2184e6d0fcd4af7ac5ea16da62b3\",\"sample_sha256\":\"e48be8befab2fb9d149152afec1f560f393436723c479b95c02629d269349f74\",\"known_disposable\":true,\"residue_confirmed\":true,\"filesystem_uuid\":\"1f70c848-4dbe-420d-a968-a900d985bf6e\"},\"profiles_sha256\":\"82459f064de1567d53df8600c753614da454fe837c583a9da9e98be087925eef\",\"profiles_off_sha256\":\"a8952279bc5b77e372ad94edc25f056136597fd2a93096d4bfda2a7359a089b4\",\"max_sandboxes\":7,\"runtime_reserve_bytes\":\"1073741824\",\"selected_disk_capacity_bytes\":\"135997161472\",\"catalog_sha256\":\"35594c902a8ac0a1c004a2eb5ba3c0e47ce105e3ec2c870fe0db92c83498dea6\",\"packages\":[{\"name\":\"nginx-light\",\"version\":\"1.24.0-2ubuntu7.5\",\"architecture\":\"amd64\",\"sha256\":\"b645e99e086004b85366143d3f10b5c9f314d8c0abc2d9549125ca423c93aa55\"},{\"name\":\"xfsprogs\",\"version\":\"6.6.0-1ubuntu2.1\",\"architecture\":\"amd64\",\"sha256\":\"ec57886c81d99beb9e9e4eaaf48fbb14b79f0f1b39a8973a036ee4e50df30a0b\"}],\"pilot\":{\"tag\":\"v0.1.0-alpha.14\",\"archive_sha256\":\"b11c9391d77a740bedee83a7d9d1cb6ee6ae3a30846bb42965a458022b5caff7\"},\"runtime\":{\"tag\":\"v0.1.0-alpha.27\",\"installer_sha256\":\"bb43c2e945e913600f618f98b7fd78b997fe3a87a4f342d22b6dcab611e290cb\",\"checksums_sha256\":\"3e30aec787d376716477df02736b484772fd981e02d40c2ed17039fac783a4b4\",\"source_archive_sha256\":\"f5efc7811552759e125c7c2dab6b9ac965d2457f04a1d3402ae926b4d1bcff32\"},\"host_id\":\"fixture-host\",\"managed_pilot_id\":\"fixture-managed-pilot\",\"csr_spki_sha256\":\"6d830ed5f37357f099f1784b145090a2ccc308660955324269347686645baa65\",\"authority_pubkey\":\"03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"hosted_trust_sha256\":\"358254e35d28307eecc0a90a021d6fa9bc8e7a00392b4b337350b3a56f1c03e9\",\"gateway_url\":\"wss://console.example.test/gateway\",\"client_ca_sha256\":\"a0a4d7e687bcab69b3dcbf4a9a05c5d3fa3530c415fa1c71a940e4a862bc81d6\",\"data\":{\"mode\":\"managed_public\",\"hostname\":\"p-0123456789abcdef0123456789abcdef.run.paperplanes.sh\",\"addresses\":[\"149.112.112.112\"],\"acme\":\"tls_alpn_01\",\"ca_directory\":\"https://acme-staging-v02.api.letsencrypt.org/directory\",\"acme_account_spki_sha256\":\"b981bbb7d4dcd3ca735efe3fa4716bc1a245b55158993fb60a3c24d78360890c\",\"reachability_sha256\":\"1bd6099435f0b361eca44268e11080996369037e565e3358c831fe76e49c200d\"},\"internet_enabled\":true,\"guard_sha256\":\"153a70c9cb45f8669f27c9c355738f8d372a9d6ffa440ef81faae0c67d6cbcb0\",\"proxy_sha256\":\"aa71ba9f103f7bc7fefeb1cb78b15e5248d97b5b95a935be5a8e4dd3b43a9eaa\",\"route_scope_sha256\":\"c22f48726916098312a48609aee71ac073646576460df776dfc97061324cf908\",\"backups\":false,\"caddy\":{\"version\":\"2.11.9\",\"archive_sha256\":\"5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb\"},\"endpoint_verifier\":{\"kid\":\"fixture-endpoint-verifier\",\"public_jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"1D5YtQlWSkBQ_rWCmEVfy61kz7rDH1pBl0FMciUJb98\",\"y\":\"2B80TLqBWR7nLPr5HBMiD5KBMuiWrMeczMLwwm1aEds\"}}}",
+      "assertion": {
+        "credential_id": "Zml4dHVyZS1jcmVkZW50aWFsLTAx",
+        "authenticator_data": "o1L2SpwQNK1zqUq99kJ8nEmTFhI1JSGh2BtyJa-_r6UFAAAAAA",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiWVQ3NUUzWElhdlE1NlgzQ2N4NFpEcExXNlBCVDNSbVM3TmdYcnZ1M2lNQSIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5leGFtcGxlLnRlc3QiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "4MZqlnum7g8tMAM9-CjptKKtQAsj7uMV8XIfgJqq2vqSa3JxATCVBjrhnsFgtVcIbzEHSV99EnzCIaWEKNQBAw"
+      }
+    },
+    {
+      "name": "signed_other_address",
+      "manifest": "{\"schema\":\"paperplanes.datacenter-install-plan.v2\",\"operation_id\":\"5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01\",\"account_id\":\"fixture-account\",\"assessment_id\":\"fixture-assessment\",\"assessment_spki_sha256\":\"06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9\",\"report_id\":\"18e90f6f-45aa-42eb-88fb-3cf3e89249ce\",\"report_sha256\":\"d34defcce0a3a0d22012dd4824ce58ce17809858c5143526b859725f8b99bcf2\",\"words_sha256\":\"d765320377537b24d8c35ea57ec3f15dfcd95faa7eeb7a3816826adfbe8e79a8\",\"prep_sha256\":\"8bb6a12a6f7c02344129e6d972237b921e9acd6729a739698f829b5a0c57e61e\",\"install_pin_sha256\":\"93d8be87fa2ae6498edbd7060fa40dfcbb34dea81cb5988958f39b5382d5d502\",\"issued_at_ms\":1798646400000,\"accept_by_ms\":1798646640000,\"disk\":{\"id\":\"disk-2222222222222222\",\"model\":\"Fixture direct disk\",\"size_bytes\":\"137438953472\",\"identity_sha256\":\"45f20290f12326ab093905e67e1867cd1ebf2184e6d0fcd4af7ac5ea16da62b3\",\"sample_sha256\":\"e48be8befab2fb9d149152afec1f560f393436723c479b95c02629d269349f74\",\"known_disposable\":true,\"residue_confirmed\":true,\"filesystem_uuid\":\"1f70c848-4dbe-420d-a968-a900d985bf6e\"},\"profiles_sha256\":\"82459f064de1567d53df8600c753614da454fe837c583a9da9e98be087925eef\",\"profiles_off_sha256\":\"a8952279bc5b77e372ad94edc25f056136597fd2a93096d4bfda2a7359a089b4\",\"max_sandboxes\":7,\"runtime_reserve_bytes\":\"1073741824\",\"selected_disk_capacity_bytes\":\"135997161472\",\"catalog_sha256\":\"35594c902a8ac0a1c004a2eb5ba3c0e47ce105e3ec2c870fe0db92c83498dea6\",\"packages\":[{\"name\":\"nginx-light\",\"version\":\"1.24.0-2ubuntu7.5\",\"architecture\":\"amd64\",\"sha256\":\"b645e99e086004b85366143d3f10b5c9f314d8c0abc2d9549125ca423c93aa55\"},{\"name\":\"xfsprogs\",\"version\":\"6.6.0-1ubuntu2.1\",\"architecture\":\"amd64\",\"sha256\":\"ec57886c81d99beb9e9e4eaaf48fbb14b79f0f1b39a8973a036ee4e50df30a0b\"}],\"pilot\":{\"tag\":\"v0.1.0-alpha.14\",\"archive_sha256\":\"b11c9391d77a740bedee83a7d9d1cb6ee6ae3a30846bb42965a458022b5caff7\"},\"runtime\":{\"tag\":\"v0.1.0-alpha.27\",\"installer_sha256\":\"bb43c2e945e913600f618f98b7fd78b997fe3a87a4f342d22b6dcab611e290cb\",\"checksums_sha256\":\"3e30aec787d376716477df02736b484772fd981e02d40c2ed17039fac783a4b4\",\"source_archive_sha256\":\"f5efc7811552759e125c7c2dab6b9ac965d2457f04a1d3402ae926b4d1bcff32\"},\"host_id\":\"fixture-host\",\"managed_pilot_id\":\"fixture-managed-pilot\",\"csr_spki_sha256\":\"6d830ed5f37357f099f1784b145090a2ccc308660955324269347686645baa65\",\"authority_pubkey\":\"03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"hosted_trust_sha256\":\"358254e35d28307eecc0a90a021d6fa9bc8e7a00392b4b337350b3a56f1c03e9\",\"gateway_url\":\"wss://console.example.test/gateway\",\"client_ca_sha256\":\"a0a4d7e687bcab69b3dcbf4a9a05c5d3fa3530c415fa1c71a940e4a862bc81d6\",\"data\":{\"mode\":\"managed_public\",\"hostname\":\"p-0123456789abcdef0123456789abcdef.run.paperplanes.sh\",\"addresses\":[\"149.112.112.112\"],\"acme\":\"tls_alpn_01\",\"ca_directory\":\"https://acme-staging-v02.api.letsencrypt.org/directory\",\"acme_account_spki_sha256\":\"b981bbb7d4dcd3ca735efe3fa4716bc1a245b55158993fb60a3c24d78360890c\",\"reachability_sha256\":\"1bd6099435f0b361eca44268e11080996369037e565e3358c831fe76e49c200d\"},\"internet_enabled\":true,\"guard_sha256\":\"153a70c9cb45f8669f27c9c355738f8d372a9d6ffa440ef81faae0c67d6cbcb0\",\"proxy_sha256\":\"aa71ba9f103f7bc7fefeb1cb78b15e5248d97b5b95a935be5a8e4dd3b43a9eaa\",\"route_scope_sha256\":\"c22f48726916098312a48609aee71ac073646576460df776dfc97061324cf908\",\"backups\":false,\"caddy\":{\"version\":\"2.11.9\",\"archive_sha256\":\"5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb\"},\"endpoint_verifier\":{\"kid\":\"fixture-endpoint-verifier\",\"public_jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"1D5YtQlWSkBQ_rWCmEVfy61kz7rDH1pBl0FMciUJb98\",\"y\":\"2B80TLqBWR7nLPr5HBMiD5KBMuiWrMeczMLwwm1aEds\"}}}",
+      "assertion": {
+        "credential_id": "Zml4dHVyZS1jcmVkZW50aWFsLTAx",
+        "authenticator_data": "o1L2SpwQNK1zqUq99kJ8nEmTFhI1JSGh2BtyJa-_r6UFAAAAAA",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiaE1RNkZhQnF4Y0oyVjg0Y0xwLTNnRHRvSnk5anFBYkhsRGVFZW5zZFU0OCIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5leGFtcGxlLnRlc3QiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "nY9mPbKh-Ly5HeclewYLzAvwKUz_Hm-8XKGDhVs41zbBnna6au9E05ZqjzVqEmDsifgofwYzZvJ3t6odxjc_DQ"
+      }
+    },
+    {
+      "name": "signed_production_ca",
+      "manifest": "{\"schema\":\"paperplanes.datacenter-install-plan.v2\",\"operation_id\":\"5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01\",\"account_id\":\"fixture-account\",\"assessment_id\":\"fixture-assessment\",\"assessment_spki_sha256\":\"06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9\",\"report_id\":\"18e90f6f-45aa-42eb-88fb-3cf3e89249ce\",\"report_sha256\":\"d34defcce0a3a0d22012dd4824ce58ce17809858c5143526b859725f8b99bcf2\",\"words_sha256\":\"d765320377537b24d8c35ea57ec3f15dfcd95faa7eeb7a3816826adfbe8e79a8\",\"prep_sha256\":\"8bb6a12a6f7c02344129e6d972237b921e9acd6729a739698f829b5a0c57e61e\",\"install_pin_sha256\":\"93d8be87fa2ae6498edbd7060fa40dfcbb34dea81cb5988958f39b5382d5d502\",\"issued_at_ms\":1798646400000,\"accept_by_ms\":1798646640000,\"disk\":{\"id\":\"disk-2222222222222222\",\"model\":\"Fixture direct disk\",\"size_bytes\":\"137438953472\",\"identity_sha256\":\"45f20290f12326ab093905e67e1867cd1ebf2184e6d0fcd4af7ac5ea16da62b3\",\"sample_sha256\":\"e48be8befab2fb9d149152afec1f560f393436723c479b95c02629d269349f74\",\"known_disposable\":true,\"residue_confirmed\":true,\"filesystem_uuid\":\"1f70c848-4dbe-420d-a968-a900d985bf6e\"},\"profiles_sha256\":\"82459f064de1567d53df8600c753614da454fe837c583a9da9e98be087925eef\",\"profiles_off_sha256\":\"a8952279bc5b77e372ad94edc25f056136597fd2a93096d4bfda2a7359a089b4\",\"max_sandboxes\":7,\"runtime_reserve_bytes\":\"1073741824\",\"selected_disk_capacity_bytes\":\"135997161472\",\"catalog_sha256\":\"35594c902a8ac0a1c004a2eb5ba3c0e47ce105e3ec2c870fe0db92c83498dea6\",\"packages\":[{\"name\":\"nginx-light\",\"version\":\"1.24.0-2ubuntu7.5\",\"architecture\":\"amd64\",\"sha256\":\"b645e99e086004b85366143d3f10b5c9f314d8c0abc2d9549125ca423c93aa55\"},{\"name\":\"xfsprogs\",\"version\":\"6.6.0-1ubuntu2.1\",\"architecture\":\"amd64\",\"sha256\":\"ec57886c81d99beb9e9e4eaaf48fbb14b79f0f1b39a8973a036ee4e50df30a0b\"}],\"pilot\":{\"tag\":\"v0.1.0-alpha.14\",\"archive_sha256\":\"b11c9391d77a740bedee83a7d9d1cb6ee6ae3a30846bb42965a458022b5caff7\"},\"runtime\":{\"tag\":\"v0.1.0-alpha.27\",\"installer_sha256\":\"bb43c2e945e913600f618f98b7fd78b997fe3a87a4f342d22b6dcab611e290cb\",\"checksums_sha256\":\"3e30aec787d376716477df02736b484772fd981e02d40c2ed17039fac783a4b4\",\"source_archive_sha256\":\"f5efc7811552759e125c7c2dab6b9ac965d2457f04a1d3402ae926b4d1bcff32\"},\"host_id\":\"fixture-host\",\"managed_pilot_id\":\"fixture-managed-pilot\",\"csr_spki_sha256\":\"6d830ed5f37357f099f1784b145090a2ccc308660955324269347686645baa65\",\"authority_pubkey\":\"03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"hosted_trust_sha256\":\"358254e35d28307eecc0a90a021d6fa9bc8e7a00392b4b337350b3a56f1c03e9\",\"gateway_url\":\"wss://console.example.test/gateway\",\"client_ca_sha256\":\"a0a4d7e687bcab69b3dcbf4a9a05c5d3fa3530c415fa1c71a940e4a862bc81d6\",\"data\":{\"mode\":\"managed_public\",\"hostname\":\"p-0123456789abcdef0123456789abcdef.run.paperplanes.sh\",\"addresses\":[\"9.9.9.9\",\"2620:fe::fe\"],\"acme\":\"tls_alpn_01\",\"ca_directory\":\"https://acme-v02.api.letsencrypt.org/directory\",\"acme_account_spki_sha256\":\"b981bbb7d4dcd3ca735efe3fa4716bc1a245b55158993fb60a3c24d78360890c\",\"reachability_sha256\":\"1bd6099435f0b361eca44268e11080996369037e565e3358c831fe76e49c200d\"},\"internet_enabled\":true,\"guard_sha256\":\"153a70c9cb45f8669f27c9c355738f8d372a9d6ffa440ef81faae0c67d6cbcb0\",\"proxy_sha256\":\"aa71ba9f103f7bc7fefeb1cb78b15e5248d97b5b95a935be5a8e4dd3b43a9eaa\",\"route_scope_sha256\":\"c22f48726916098312a48609aee71ac073646576460df776dfc97061324cf908\",\"backups\":false,\"caddy\":{\"version\":\"2.11.9\",\"archive_sha256\":\"5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb\"},\"endpoint_verifier\":{\"kid\":\"fixture-endpoint-verifier\",\"public_jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"1D5YtQlWSkBQ_rWCmEVfy61kz7rDH1pBl0FMciUJb98\",\"y\":\"2B80TLqBWR7nLPr5HBMiD5KBMuiWrMeczMLwwm1aEds\"}}}",
+      "assertion": {
+        "credential_id": "Zml4dHVyZS1jcmVkZW50aWFsLTAx",
+        "authenticator_data": "o1L2SpwQNK1zqUq99kJ8nEmTFhI1JSGh2BtyJa-_r6UFAAAAAA",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiZTF4Z2REb2dLQ29sa1ZuMC0zcGZiSmVwWkpfR3prYXZrR2g3UHFCREttdyIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5leGFtcGxlLnRlc3QiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "vgF0UzpPZ62Dz8U16LJvRdQvJKUbYvdeDYGqpSabEkGPTPCn6olyqsK3LDXa1hOuldKAV4wm_5FMtnzF52e5BA"
+      }
+    },
+    {
+      "name": "signed_hosted_signer_as_verifier",
+      "manifest": "{\"schema\":\"paperplanes.datacenter-install-plan.v2\",\"operation_id\":\"5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01\",\"account_id\":\"fixture-account\",\"assessment_id\":\"fixture-assessment\",\"assessment_spki_sha256\":\"06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9\",\"report_id\":\"18e90f6f-45aa-42eb-88fb-3cf3e89249ce\",\"report_sha256\":\"d34defcce0a3a0d22012dd4824ce58ce17809858c5143526b859725f8b99bcf2\",\"words_sha256\":\"d765320377537b24d8c35ea57ec3f15dfcd95faa7eeb7a3816826adfbe8e79a8\",\"prep_sha256\":\"8bb6a12a6f7c02344129e6d972237b921e9acd6729a739698f829b5a0c57e61e\",\"install_pin_sha256\":\"93d8be87fa2ae6498edbd7060fa40dfcbb34dea81cb5988958f39b5382d5d502\",\"issued_at_ms\":1798646400000,\"accept_by_ms\":1798646640000,\"disk\":{\"id\":\"disk-2222222222222222\",\"model\":\"Fixture direct disk\",\"size_bytes\":\"137438953472\",\"identity_sha256\":\"45f20290f12326ab093905e67e1867cd1ebf2184e6d0fcd4af7ac5ea16da62b3\",\"sample_sha256\":\"e48be8befab2fb9d149152afec1f560f393436723c479b95c02629d269349f74\",\"known_disposable\":true,\"residue_confirmed\":true,\"filesystem_uuid\":\"1f70c848-4dbe-420d-a968-a900d985bf6e\"},\"profiles_sha256\":\"82459f064de1567d53df8600c753614da454fe837c583a9da9e98be087925eef\",\"profiles_off_sha256\":\"a8952279bc5b77e372ad94edc25f056136597fd2a93096d4bfda2a7359a089b4\",\"max_sandboxes\":7,\"runtime_reserve_bytes\":\"1073741824\",\"selected_disk_capacity_bytes\":\"135997161472\",\"catalog_sha256\":\"35594c902a8ac0a1c004a2eb5ba3c0e47ce105e3ec2c870fe0db92c83498dea6\",\"packages\":[{\"name\":\"nginx-light\",\"version\":\"1.24.0-2ubuntu7.5\",\"architecture\":\"amd64\",\"sha256\":\"b645e99e086004b85366143d3f10b5c9f314d8c0abc2d9549125ca423c93aa55\"},{\"name\":\"xfsprogs\",\"version\":\"6.6.0-1ubuntu2.1\",\"architecture\":\"amd64\",\"sha256\":\"ec57886c81d99beb9e9e4eaaf48fbb14b79f0f1b39a8973a036ee4e50df30a0b\"}],\"pilot\":{\"tag\":\"v0.1.0-alpha.14\",\"archive_sha256\":\"b11c9391d77a740bedee83a7d9d1cb6ee6ae3a30846bb42965a458022b5caff7\"},\"runtime\":{\"tag\":\"v0.1.0-alpha.27\",\"installer_sha256\":\"bb43c2e945e913600f618f98b7fd78b997fe3a87a4f342d22b6dcab611e290cb\",\"checksums_sha256\":\"3e30aec787d376716477df02736b484772fd981e02d40c2ed17039fac783a4b4\",\"source_archive_sha256\":\"f5efc7811552759e125c7c2dab6b9ac965d2457f04a1d3402ae926b4d1bcff32\"},\"host_id\":\"fixture-host\",\"managed_pilot_id\":\"fixture-managed-pilot\",\"csr_spki_sha256\":\"6d830ed5f37357f099f1784b145090a2ccc308660955324269347686645baa65\",\"authority_pubkey\":\"03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"hosted_trust_sha256\":\"358254e35d28307eecc0a90a021d6fa9bc8e7a00392b4b337350b3a56f1c03e9\",\"gateway_url\":\"wss://console.example.test/gateway\",\"client_ca_sha256\":\"a0a4d7e687bcab69b3dcbf4a9a05c5d3fa3530c415fa1c71a940e4a862bc81d6\",\"data\":{\"mode\":\"managed_public\",\"hostname\":\"p-0123456789abcdef0123456789abcdef.run.paperplanes.sh\",\"addresses\":[\"9.9.9.9\",\"2620:fe::fe\"],\"acme\":\"tls_alpn_01\",\"ca_directory\":\"https://acme-staging-v02.api.letsencrypt.org/directory\",\"acme_account_spki_sha256\":\"b981bbb7d4dcd3ca735efe3fa4716bc1a245b55158993fb60a3c24d78360890c\",\"reachability_sha256\":\"1bd6099435f0b361eca44268e11080996369037e565e3358c831fe76e49c200d\"},\"internet_enabled\":true,\"guard_sha256\":\"153a70c9cb45f8669f27c9c355738f8d372a9d6ffa440ef81faae0c67d6cbcb0\",\"proxy_sha256\":\"aa71ba9f103f7bc7fefeb1cb78b15e5248d97b5b95a935be5a8e4dd3b43a9eaa\",\"route_scope_sha256\":\"c22f48726916098312a48609aee71ac073646576460df776dfc97061324cf908\",\"backups\":false,\"caddy\":{\"version\":\"2.11.9\",\"archive_sha256\":\"5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb\"},\"endpoint_verifier\":{\"kid\":\"fixture-endpoint-verifier\",\"public_jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"qLr4RUcoFUehyWLl7sI3etXfaU45Szz5JhEyvF5CPN0\",\"y\":\"Bq_x7pccmHG0NuWZem16hVebfaheYVUJ7n9QsFF6WpY\"}}}",
+      "assertion": {
+        "credential_id": "Zml4dHVyZS1jcmVkZW50aWFsLTAx",
+        "authenticator_data": "o1L2SpwQNK1zqUq99kJ8nEmTFhI1JSGh2BtyJa-_r6UFAAAAAA",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiYzFDN0pUUnU5bjM3dnpvdk94czk5U2FUVEtReWdXbWdoTDI3cDdhbVhXcyIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5leGFtcGxlLnRlc3QiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "p9UdeIRaOu314C_Hk0WsFvc7LsasqFgRx6uYK7Fxb5bY3pfcD7vwJdV59Ba_Lrq6ns_l6EgrA7WKhyaEWKwRCg"
+      }
+    },
+    {
+      "name": "signed_hosted_signer_kid_as_verifier",
+      "manifest": "{\"schema\":\"paperplanes.datacenter-install-plan.v2\",\"operation_id\":\"5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01\",\"account_id\":\"fixture-account\",\"assessment_id\":\"fixture-assessment\",\"assessment_spki_sha256\":\"06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9\",\"report_id\":\"18e90f6f-45aa-42eb-88fb-3cf3e89249ce\",\"report_sha256\":\"d34defcce0a3a0d22012dd4824ce58ce17809858c5143526b859725f8b99bcf2\",\"words_sha256\":\"d765320377537b24d8c35ea57ec3f15dfcd95faa7eeb7a3816826adfbe8e79a8\",\"prep_sha256\":\"8bb6a12a6f7c02344129e6d972237b921e9acd6729a739698f829b5a0c57e61e\",\"install_pin_sha256\":\"93d8be87fa2ae6498edbd7060fa40dfcbb34dea81cb5988958f39b5382d5d502\",\"issued_at_ms\":1798646400000,\"accept_by_ms\":1798646640000,\"disk\":{\"id\":\"disk-2222222222222222\",\"model\":\"Fixture direct disk\",\"size_bytes\":\"137438953472\",\"identity_sha256\":\"45f20290f12326ab093905e67e1867cd1ebf2184e6d0fcd4af7ac5ea16da62b3\",\"sample_sha256\":\"e48be8befab2fb9d149152afec1f560f393436723c479b95c02629d269349f74\",\"known_disposable\":true,\"residue_confirmed\":true,\"filesystem_uuid\":\"1f70c848-4dbe-420d-a968-a900d985bf6e\"},\"profiles_sha256\":\"82459f064de1567d53df8600c753614da454fe837c583a9da9e98be087925eef\",\"profiles_off_sha256\":\"a8952279bc5b77e372ad94edc25f056136597fd2a93096d4bfda2a7359a089b4\",\"max_sandboxes\":7,\"runtime_reserve_bytes\":\"1073741824\",\"selected_disk_capacity_bytes\":\"135997161472\",\"catalog_sha256\":\"35594c902a8ac0a1c004a2eb5ba3c0e47ce105e3ec2c870fe0db92c83498dea6\",\"packages\":[{\"name\":\"nginx-light\",\"version\":\"1.24.0-2ubuntu7.5\",\"architecture\":\"amd64\",\"sha256\":\"b645e99e086004b85366143d3f10b5c9f314d8c0abc2d9549125ca423c93aa55\"},{\"name\":\"xfsprogs\",\"version\":\"6.6.0-1ubuntu2.1\",\"architecture\":\"amd64\",\"sha256\":\"ec57886c81d99beb9e9e4eaaf48fbb14b79f0f1b39a8973a036ee4e50df30a0b\"}],\"pilot\":{\"tag\":\"v0.1.0-alpha.14\",\"archive_sha256\":\"b11c9391d77a740bedee83a7d9d1cb6ee6ae3a30846bb42965a458022b5caff7\"},\"runtime\":{\"tag\":\"v0.1.0-alpha.27\",\"installer_sha256\":\"bb43c2e945e913600f618f98b7fd78b997fe3a87a4f342d22b6dcab611e290cb\",\"checksums_sha256\":\"3e30aec787d376716477df02736b484772fd981e02d40c2ed17039fac783a4b4\",\"source_archive_sha256\":\"f5efc7811552759e125c7c2dab6b9ac965d2457f04a1d3402ae926b4d1bcff32\"},\"host_id\":\"fixture-host\",\"managed_pilot_id\":\"fixture-managed-pilot\",\"csr_spki_sha256\":\"6d830ed5f37357f099f1784b145090a2ccc308660955324269347686645baa65\",\"authority_pubkey\":\"03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"hosted_trust_sha256\":\"358254e35d28307eecc0a90a021d6fa9bc8e7a00392b4b337350b3a56f1c03e9\",\"gateway_url\":\"wss://console.example.test/gateway\",\"client_ca_sha256\":\"a0a4d7e687bcab69b3dcbf4a9a05c5d3fa3530c415fa1c71a940e4a862bc81d6\",\"data\":{\"mode\":\"managed_public\",\"hostname\":\"p-0123456789abcdef0123456789abcdef.run.paperplanes.sh\",\"addresses\":[\"9.9.9.9\",\"2620:fe::fe\"],\"acme\":\"tls_alpn_01\",\"ca_directory\":\"https://acme-staging-v02.api.letsencrypt.org/directory\",\"acme_account_spki_sha256\":\"b981bbb7d4dcd3ca735efe3fa4716bc1a245b55158993fb60a3c24d78360890c\",\"reachability_sha256\":\"1bd6099435f0b361eca44268e11080996369037e565e3358c831fe76e49c200d\"},\"internet_enabled\":true,\"guard_sha256\":\"153a70c9cb45f8669f27c9c355738f8d372a9d6ffa440ef81faae0c67d6cbcb0\",\"proxy_sha256\":\"aa71ba9f103f7bc7fefeb1cb78b15e5248d97b5b95a935be5a8e4dd3b43a9eaa\",\"route_scope_sha256\":\"c22f48726916098312a48609aee71ac073646576460df776dfc97061324cf908\",\"backups\":false,\"caddy\":{\"version\":\"2.11.9\",\"archive_sha256\":\"5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb\"},\"endpoint_verifier\":{\"kid\":\"fixture-signer\",\"public_jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"1D5YtQlWSkBQ_rWCmEVfy61kz7rDH1pBl0FMciUJb98\",\"y\":\"2B80TLqBWR7nLPr5HBMiD5KBMuiWrMeczMLwwm1aEds\"}}}",
+      "assertion": {
+        "credential_id": "Zml4dHVyZS1jcmVkZW50aWFsLTAx",
+        "authenticator_data": "o1L2SpwQNK1zqUq99kJ8nEmTFhI1JSGh2BtyJa-_r6UFAAAAAA",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiY2MzSzNGNFNlUERQNzlya2ZNanBhdnM3cUFPZzZoa1RoS29sZXpDUW9fUSIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5leGFtcGxlLnRlc3QiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "fikS0-Ng3Z6RD-NPC6mkRrMs_28GSjou38Dw8uWQ2PqiHaMrVpGbdTde4J15jjbCbAlCnIRFl4A5PwFJn31NDw"
+      }
+    },
+    {
+      "name": "other_key",
+      "manifest": "{\"schema\":\"paperplanes.datacenter-install-plan.v2\",\"operation_id\":\"5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01\",\"account_id\":\"fixture-account\",\"assessment_id\":\"fixture-assessment\",\"assessment_spki_sha256\":\"06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9\",\"report_id\":\"18e90f6f-45aa-42eb-88fb-3cf3e89249ce\",\"report_sha256\":\"d34defcce0a3a0d22012dd4824ce58ce17809858c5143526b859725f8b99bcf2\",\"words_sha256\":\"d765320377537b24d8c35ea57ec3f15dfcd95faa7eeb7a3816826adfbe8e79a8\",\"prep_sha256\":\"8bb6a12a6f7c02344129e6d972237b921e9acd6729a739698f829b5a0c57e61e\",\"install_pin_sha256\":\"93d8be87fa2ae6498edbd7060fa40dfcbb34dea81cb5988958f39b5382d5d502\",\"issued_at_ms\":1798646400000,\"accept_by_ms\":1798646640000,\"disk\":{\"id\":\"disk-2222222222222222\",\"model\":\"Fixture direct disk\",\"size_bytes\":\"137438953472\",\"identity_sha256\":\"45f20290f12326ab093905e67e1867cd1ebf2184e6d0fcd4af7ac5ea16da62b3\",\"sample_sha256\":\"e48be8befab2fb9d149152afec1f560f393436723c479b95c02629d269349f74\",\"known_disposable\":true,\"residue_confirmed\":true,\"filesystem_uuid\":\"1f70c848-4dbe-420d-a968-a900d985bf6e\"},\"profiles_sha256\":\"82459f064de1567d53df8600c753614da454fe837c583a9da9e98be087925eef\",\"profiles_off_sha256\":\"a8952279bc5b77e372ad94edc25f056136597fd2a93096d4bfda2a7359a089b4\",\"max_sandboxes\":7,\"runtime_reserve_bytes\":\"1073741824\",\"selected_disk_capacity_bytes\":\"135997161472\",\"catalog_sha256\":\"35594c902a8ac0a1c004a2eb5ba3c0e47ce105e3ec2c870fe0db92c83498dea6\",\"packages\":[{\"name\":\"nginx-light\",\"version\":\"1.24.0-2ubuntu7.5\",\"architecture\":\"amd64\",\"sha256\":\"b645e99e086004b85366143d3f10b5c9f314d8c0abc2d9549125ca423c93aa55\"},{\"name\":\"xfsprogs\",\"version\":\"6.6.0-1ubuntu2.1\",\"architecture\":\"amd64\",\"sha256\":\"ec57886c81d99beb9e9e4eaaf48fbb14b79f0f1b39a8973a036ee4e50df30a0b\"}],\"pilot\":{\"tag\":\"v0.1.0-alpha.14\",\"archive_sha256\":\"b11c9391d77a740bedee83a7d9d1cb6ee6ae3a30846bb42965a458022b5caff7\"},\"runtime\":{\"tag\":\"v0.1.0-alpha.27\",\"installer_sha256\":\"bb43c2e945e913600f618f98b7fd78b997fe3a87a4f342d22b6dcab611e290cb\",\"checksums_sha256\":\"3e30aec787d376716477df02736b484772fd981e02d40c2ed17039fac783a4b4\",\"source_archive_sha256\":\"f5efc7811552759e125c7c2dab6b9ac965d2457f04a1d3402ae926b4d1bcff32\"},\"host_id\":\"fixture-host\",\"managed_pilot_id\":\"fixture-managed-pilot\",\"csr_spki_sha256\":\"6d830ed5f37357f099f1784b145090a2ccc308660955324269347686645baa65\",\"authority_pubkey\":\"03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"hosted_trust_sha256\":\"358254e35d28307eecc0a90a021d6fa9bc8e7a00392b4b337350b3a56f1c03e9\",\"gateway_url\":\"wss://console.example.test/gateway\",\"client_ca_sha256\":\"a0a4d7e687bcab69b3dcbf4a9a05c5d3fa3530c415fa1c71a940e4a862bc81d6\",\"data\":{\"mode\":\"managed_public\",\"hostname\":\"p-0123456789abcdef0123456789abcdef.run.paperplanes.sh\",\"addresses\":[\"9.9.9.9\",\"2620:fe::fe\"],\"acme\":\"tls_alpn_01\",\"ca_directory\":\"https://acme-staging-v02.api.letsencrypt.org/directory\",\"acme_account_spki_sha256\":\"b981bbb7d4dcd3ca735efe3fa4716bc1a245b55158993fb60a3c24d78360890c\",\"reachability_sha256\":\"1bd6099435f0b361eca44268e11080996369037e565e3358c831fe76e49c200d\"},\"internet_enabled\":true,\"guard_sha256\":\"153a70c9cb45f8669f27c9c355738f8d372a9d6ffa440ef81faae0c67d6cbcb0\",\"proxy_sha256\":\"aa71ba9f103f7bc7fefeb1cb78b15e5248d97b5b95a935be5a8e4dd3b43a9eaa\",\"route_scope_sha256\":\"c22f48726916098312a48609aee71ac073646576460df776dfc97061324cf908\",\"backups\":false,\"caddy\":{\"version\":\"2.11.9\",\"archive_sha256\":\"5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb\"},\"endpoint_verifier\":{\"kid\":\"fixture-endpoint-verifier\",\"public_jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"1D5YtQlWSkBQ_rWCmEVfy61kz7rDH1pBl0FMciUJb98\",\"y\":\"2B80TLqBWR7nLPr5HBMiD5KBMuiWrMeczMLwwm1aEds\"}}}",
+      "assertion": {
+        "credential_id": "Zml4dHVyZS1jcmVkZW50aWFsLTAx",
+        "authenticator_data": "o1L2SpwQNK1zqUq99kJ8nEmTFhI1JSGh2BtyJa-_r6UFAAAAAA",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiWVQ3NUUzWElhdlE1NlgzQ2N4NFpEcExXNlBCVDNSbVM3TmdYcnZ1M2lNQSIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5leGFtcGxlLnRlc3QiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "1V2laiJHBbelND7vs_PToatKljZJveKT-T3O5aHrsID7xdl3qDluXhgz915sysFCOOsA414e5JEYqgwk8w7KDw"
+      }
+    },
+    {
+      "name": "no_user_verification",
+      "manifest": "{\"schema\":\"paperplanes.datacenter-install-plan.v2\",\"operation_id\":\"5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01\",\"account_id\":\"fixture-account\",\"assessment_id\":\"fixture-assessment\",\"assessment_spki_sha256\":\"06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9\",\"report_id\":\"18e90f6f-45aa-42eb-88fb-3cf3e89249ce\",\"report_sha256\":\"d34defcce0a3a0d22012dd4824ce58ce17809858c5143526b859725f8b99bcf2\",\"words_sha256\":\"d765320377537b24d8c35ea57ec3f15dfcd95faa7eeb7a3816826adfbe8e79a8\",\"prep_sha256\":\"8bb6a12a6f7c02344129e6d972237b921e9acd6729a739698f829b5a0c57e61e\",\"install_pin_sha256\":\"93d8be87fa2ae6498edbd7060fa40dfcbb34dea81cb5988958f39b5382d5d502\",\"issued_at_ms\":1798646400000,\"accept_by_ms\":1798646640000,\"disk\":{\"id\":\"disk-2222222222222222\",\"model\":\"Fixture direct disk\",\"size_bytes\":\"137438953472\",\"identity_sha256\":\"45f20290f12326ab093905e67e1867cd1ebf2184e6d0fcd4af7ac5ea16da62b3\",\"sample_sha256\":\"e48be8befab2fb9d149152afec1f560f393436723c479b95c02629d269349f74\",\"known_disposable\":true,\"residue_confirmed\":true,\"filesystem_uuid\":\"1f70c848-4dbe-420d-a968-a900d985bf6e\"},\"profiles_sha256\":\"82459f064de1567d53df8600c753614da454fe837c583a9da9e98be087925eef\",\"profiles_off_sha256\":\"a8952279bc5b77e372ad94edc25f056136597fd2a93096d4bfda2a7359a089b4\",\"max_sandboxes\":7,\"runtime_reserve_bytes\":\"1073741824\",\"selected_disk_capacity_bytes\":\"135997161472\",\"catalog_sha256\":\"35594c902a8ac0a1c004a2eb5ba3c0e47ce105e3ec2c870fe0db92c83498dea6\",\"packages\":[{\"name\":\"nginx-light\",\"version\":\"1.24.0-2ubuntu7.5\",\"architecture\":\"amd64\",\"sha256\":\"b645e99e086004b85366143d3f10b5c9f314d8c0abc2d9549125ca423c93aa55\"},{\"name\":\"xfsprogs\",\"version\":\"6.6.0-1ubuntu2.1\",\"architecture\":\"amd64\",\"sha256\":\"ec57886c81d99beb9e9e4eaaf48fbb14b79f0f1b39a8973a036ee4e50df30a0b\"}],\"pilot\":{\"tag\":\"v0.1.0-alpha.14\",\"archive_sha256\":\"b11c9391d77a740bedee83a7d9d1cb6ee6ae3a30846bb42965a458022b5caff7\"},\"runtime\":{\"tag\":\"v0.1.0-alpha.27\",\"installer_sha256\":\"bb43c2e945e913600f618f98b7fd78b997fe3a87a4f342d22b6dcab611e290cb\",\"checksums_sha256\":\"3e30aec787d376716477df02736b484772fd981e02d40c2ed17039fac783a4b4\",\"source_archive_sha256\":\"f5efc7811552759e125c7c2dab6b9ac965d2457f04a1d3402ae926b4d1bcff32\"},\"host_id\":\"fixture-host\",\"managed_pilot_id\":\"fixture-managed-pilot\",\"csr_spki_sha256\":\"6d830ed5f37357f099f1784b145090a2ccc308660955324269347686645baa65\",\"authority_pubkey\":\"03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"hosted_trust_sha256\":\"358254e35d28307eecc0a90a021d6fa9bc8e7a00392b4b337350b3a56f1c03e9\",\"gateway_url\":\"wss://console.example.test/gateway\",\"client_ca_sha256\":\"a0a4d7e687bcab69b3dcbf4a9a05c5d3fa3530c415fa1c71a940e4a862bc81d6\",\"data\":{\"mode\":\"managed_public\",\"hostname\":\"p-0123456789abcdef0123456789abcdef.run.paperplanes.sh\",\"addresses\":[\"9.9.9.9\",\"2620:fe::fe\"],\"acme\":\"tls_alpn_01\",\"ca_directory\":\"https://acme-staging-v02.api.letsencrypt.org/directory\",\"acme_account_spki_sha256\":\"b981bbb7d4dcd3ca735efe3fa4716bc1a245b55158993fb60a3c24d78360890c\",\"reachability_sha256\":\"1bd6099435f0b361eca44268e11080996369037e565e3358c831fe76e49c200d\"},\"internet_enabled\":true,\"guard_sha256\":\"153a70c9cb45f8669f27c9c355738f8d372a9d6ffa440ef81faae0c67d6cbcb0\",\"proxy_sha256\":\"aa71ba9f103f7bc7fefeb1cb78b15e5248d97b5b95a935be5a8e4dd3b43a9eaa\",\"route_scope_sha256\":\"c22f48726916098312a48609aee71ac073646576460df776dfc97061324cf908\",\"backups\":false,\"caddy\":{\"version\":\"2.11.9\",\"archive_sha256\":\"5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb\"},\"endpoint_verifier\":{\"kid\":\"fixture-endpoint-verifier\",\"public_jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"1D5YtQlWSkBQ_rWCmEVfy61kz7rDH1pBl0FMciUJb98\",\"y\":\"2B80TLqBWR7nLPr5HBMiD5KBMuiWrMeczMLwwm1aEds\"}}}",
+      "assertion": {
+        "credential_id": "Zml4dHVyZS1jcmVkZW50aWFsLTAx",
+        "authenticator_data": "o1L2SpwQNK1zqUq99kJ8nEmTFhI1JSGh2BtyJa-_r6UBAAAAAA",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiWVQ3NUUzWElhdlE1NlgzQ2N4NFpEcExXNlBCVDNSbVM3TmdYcnZ1M2lNQSIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5leGFtcGxlLnRlc3QiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "QOgzFeNkc-wWiXQZDItvKp54Gkn0mKL-0EkR1u1fpKaDratceXVTWtHnOByquIv-W1M67FDqFyA-6H58kMhKAA"
+      }
+    },
+    {
+      "name": "remove_approval",
+      "manifest": "{\"schema\":\"paperplanes.datacenter-install-plan.v2\",\"operation_id\":\"5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01\",\"account_id\":\"fixture-account\",\"assessment_id\":\"fixture-assessment\",\"assessment_spki_sha256\":\"06e3fd8fda29bb60ab59557de61edb0aecdb231134be30e75b455f8e1b792fa9\",\"report_id\":\"18e90f6f-45aa-42eb-88fb-3cf3e89249ce\",\"report_sha256\":\"d34defcce0a3a0d22012dd4824ce58ce17809858c5143526b859725f8b99bcf2\",\"words_sha256\":\"d765320377537b24d8c35ea57ec3f15dfcd95faa7eeb7a3816826adfbe8e79a8\",\"prep_sha256\":\"8bb6a12a6f7c02344129e6d972237b921e9acd6729a739698f829b5a0c57e61e\",\"install_pin_sha256\":\"93d8be87fa2ae6498edbd7060fa40dfcbb34dea81cb5988958f39b5382d5d502\",\"issued_at_ms\":1798646400000,\"accept_by_ms\":1798646640000,\"disk\":{\"id\":\"disk-2222222222222222\",\"model\":\"Fixture direct disk\",\"size_bytes\":\"137438953472\",\"identity_sha256\":\"45f20290f12326ab093905e67e1867cd1ebf2184e6d0fcd4af7ac5ea16da62b3\",\"sample_sha256\":\"e48be8befab2fb9d149152afec1f560f393436723c479b95c02629d269349f74\",\"known_disposable\":true,\"residue_confirmed\":true,\"filesystem_uuid\":\"1f70c848-4dbe-420d-a968-a900d985bf6e\"},\"profiles_sha256\":\"82459f064de1567d53df8600c753614da454fe837c583a9da9e98be087925eef\",\"profiles_off_sha256\":\"a8952279bc5b77e372ad94edc25f056136597fd2a93096d4bfda2a7359a089b4\",\"max_sandboxes\":7,\"runtime_reserve_bytes\":\"1073741824\",\"selected_disk_capacity_bytes\":\"135997161472\",\"catalog_sha256\":\"35594c902a8ac0a1c004a2eb5ba3c0e47ce105e3ec2c870fe0db92c83498dea6\",\"packages\":[{\"name\":\"nginx-light\",\"version\":\"1.24.0-2ubuntu7.5\",\"architecture\":\"amd64\",\"sha256\":\"b645e99e086004b85366143d3f10b5c9f314d8c0abc2d9549125ca423c93aa55\"},{\"name\":\"xfsprogs\",\"version\":\"6.6.0-1ubuntu2.1\",\"architecture\":\"amd64\",\"sha256\":\"ec57886c81d99beb9e9e4eaaf48fbb14b79f0f1b39a8973a036ee4e50df30a0b\"}],\"pilot\":{\"tag\":\"v0.1.0-alpha.14\",\"archive_sha256\":\"b11c9391d77a740bedee83a7d9d1cb6ee6ae3a30846bb42965a458022b5caff7\"},\"runtime\":{\"tag\":\"v0.1.0-alpha.27\",\"installer_sha256\":\"bb43c2e945e913600f618f98b7fd78b997fe3a87a4f342d22b6dcab611e290cb\",\"checksums_sha256\":\"3e30aec787d376716477df02736b484772fd981e02d40c2ed17039fac783a4b4\",\"source_archive_sha256\":\"f5efc7811552759e125c7c2dab6b9ac965d2457f04a1d3402ae926b4d1bcff32\"},\"host_id\":\"fixture-host\",\"managed_pilot_id\":\"fixture-managed-pilot\",\"csr_spki_sha256\":\"6d830ed5f37357f099f1784b145090a2ccc308660955324269347686645baa65\",\"authority_pubkey\":\"03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8\",\"hosted_trust_sha256\":\"358254e35d28307eecc0a90a021d6fa9bc8e7a00392b4b337350b3a56f1c03e9\",\"gateway_url\":\"wss://console.example.test/gateway\",\"client_ca_sha256\":\"a0a4d7e687bcab69b3dcbf4a9a05c5d3fa3530c415fa1c71a940e4a862bc81d6\",\"data\":{\"mode\":\"managed_public\",\"hostname\":\"p-0123456789abcdef0123456789abcdef.run.paperplanes.sh\",\"addresses\":[\"9.9.9.9\",\"2620:fe::fe\"],\"acme\":\"tls_alpn_01\",\"ca_directory\":\"https://acme-staging-v02.api.letsencrypt.org/directory\",\"acme_account_spki_sha256\":\"b981bbb7d4dcd3ca735efe3fa4716bc1a245b55158993fb60a3c24d78360890c\",\"reachability_sha256\":\"1bd6099435f0b361eca44268e11080996369037e565e3358c831fe76e49c200d\"},\"internet_enabled\":true,\"guard_sha256\":\"153a70c9cb45f8669f27c9c355738f8d372a9d6ffa440ef81faae0c67d6cbcb0\",\"proxy_sha256\":\"aa71ba9f103f7bc7fefeb1cb78b15e5248d97b5b95a935be5a8e4dd3b43a9eaa\",\"route_scope_sha256\":\"c22f48726916098312a48609aee71ac073646576460df776dfc97061324cf908\",\"backups\":false,\"caddy\":{\"version\":\"2.11.9\",\"archive_sha256\":\"5b8cb7faf8726a2028ad96a66e54e6e81e8f361bc6175e5d22bbd997cc5177fb\"},\"endpoint_verifier\":{\"kid\":\"fixture-endpoint-verifier\",\"public_jwk\":{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"1D5YtQlWSkBQ_rWCmEVfy61kz7rDH1pBl0FMciUJb98\",\"y\":\"2B80TLqBWR7nLPr5HBMiD5KBMuiWrMeczMLwwm1aEds\"}}}",
+      "assertion": {
+        "credential_id": "Zml4dHVyZS1jcmVkZW50aWFsLTAx",
+        "authenticator_data": "o1L2SpwQNK1zqUq99kJ8nEmTFhI1JSGh2BtyJa-_r6UFAAAAAA",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoicW9RTWF6X0JJTlhhS1VFVFh5YjBZYm5PaU5TeVNnSzVVaWJReWE2OTNhYyIsIm9yaWdpbiI6Imh0dHBzOi8vY29uc29sZS5leGFtcGxlLnRlc3QiLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "HNjq0_JXbowg0DihKigcKxjA1IGvI_wu981CE-Avi71wDPU10b8bify47D4O-fQKY_iDmW0l7nQIBxwlj7ULCA"
+      }
+    }
+  ],
+  "negative_confirmations": [
+    {
+      "name": "other_proof",
+      "request": {
+        "verb": "endpoint-confirm",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWVuZHBvaW50K2p3dCJ9.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImh0dHBzX3Byb29mX3NoYTI1NiI6IjFmNjAzMTgzNjE0YTU4M2Y5OGRjODNkNzJjM2I1NTJiZjQ4Yjk0MjBjOTcyODYzNGNjYmYxNjliOGM4MWJlOGMiLCJwcm9vZl9yZXF1ZXN0X2lkIjoiOWU2YjFmMGQtM2MyYS00ZDc1LThiMWUtNWE0ZjdjOWQyZTE4IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.vvT8bfBhgNqjObjkonx8cGE2HoaNG4_cf8KcdbilaLitjYRvlP_P6YrsLuBIaVpVuCTETJ33RFHyrtyb-yhWKw"
+      }
+    },
+    {
+      "name": "other_request",
+      "request": {
+        "verb": "endpoint-confirm",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWVuZHBvaW50K2p3dCJ9.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImh0dHBzX3Byb29mX3NoYTI1NiI6Ijc5MzFkMGI4OWJlYzE4MWRmMzRkZmZlYzFhNzhlZTY4YWIyYmY3NjE0MmQwNTEzOGE2N2QzZGFmYzdmOWJjNzEiLCJwcm9vZl9yZXF1ZXN0X2lkIjoiMGQ0YjJjMWUtOGM1NS00YTUzLThmMGUtNmYxZDBmNWY3YTEwIiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.kP4dga8ouypQEihYjVGFsxP07CDsqSQ7D4LzaBazju1U_3-q8pIsGJYb1eNv07sSp3dqLrjjggY7nmhyBjftvw"
+      }
+    },
+    {
+      "name": "other_endpoint",
+      "request": {
+        "verb": "endpoint-confirm",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWVuZHBvaW50K2p3dCJ9.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNzdkZGZiODk4ZDI2MGUzYjEwOTkwZGNjMzc4OWVhOGJkOWE3YWJhMzM2ODA1NDNmNTMxZGM3ZDg0MmY1NWI3OSIsImh0dHBzX3Byb29mX3NoYTI1NiI6Ijc5MzFkMGI4OWJlYzE4MWRmMzRkZmZlYzFhNzhlZTY4YWIyYmY3NjE0MmQwNTEzOGE2N2QzZGFmYzdmOWJjNzEiLCJwcm9vZl9yZXF1ZXN0X2lkIjoiOWU2YjFmMGQtM2MyYS00ZDc1LThiMWUtNWE0ZjdjOWQyZTE4IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9._4ehuFXS77E_ptJPSHJDdBZrVzrF9FfRbesa_qWeFd7x8GM2RYrdLoTXlWQYpBPs5FJDvAYj78hpZzuleh_WpQ"
+      }
+    },
+    {
+      "name": "other_revision",
+      "request": {
+        "verb": "endpoint-confirm",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWVuZHBvaW50K2p3dCJ9.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MiwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImh0dHBzX3Byb29mX3NoYTI1NiI6Ijc5MzFkMGI4OWJlYzE4MWRmMzRkZmZlYzFhNzhlZTY4YWIyYmY3NjE0MmQwNTEzOGE2N2QzZGFmYzdmOWJjNzEiLCJwcm9vZl9yZXF1ZXN0X2lkIjoiOWU2YjFmMGQtM2MyYS00ZDc1LThiMWUtNWE0ZjdjOWQyZTE4IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.b-DxvUvgCgvN0HzjLm7tKWx-a5e5zYqAVRMeYQmOlDSFyTWnljcM0CGPvGKSJ5o-a8kMSgMl0k6UxHTiptW78A"
+      }
+    },
+    {
+      "name": "other_pilot",
+      "request": {
+        "verb": "endpoint-confirm",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWVuZHBvaW50K2p3dCJ9.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJhbm90aGVyLXBpbG90Iiwib3BlcmF0aW9uX2lkIjoiNWIwYzNmMGUtNGQzYS00ZjBjLTliMWUtMmY2YTdjOGQ5ZTAxIiwiZW5kcG9pbnRfcmV2aXNpb24iOjEsImVuZHBvaW50X3NoYTI1NiI6IjYxM2VmOTEzNzVjODZhZjQzOWU5N2RjMjczMWUxOTBlOTJkNmU4ZjA1M2RkMTk5MmVjZDgxN2FlZmJiNzg4YzAiLCJodHRwc19wcm9vZl9zaGEyNTYiOiI3OTMxZDBiODliZWMxODFkZjM0ZGZmZWMxYTc4ZWU2OGFiMmJmNzYxNDJkMDUxMzhhNjdkM2RhZmM3ZjliYzcxIiwicHJvb2ZfcmVxdWVzdF9pZCI6IjllNmIxZjBkLTNjMmEtNGQ3NS04YjFlLTVhNGY3YzlkMmUxOCIsImlhdCI6MTc5ODY0NjQwMCwiZXhwIjoxNzk4NjQ2NDMwfQ.XZ6S8NoxYOmcn_ulAllVMWLifQdzyYqMvwLEiPMii5I76RzlrNNYf8m27rYaOdE4ig5RAI4qUoVH0agZcGWIbQ"
+      }
+    },
+    {
+      "name": "other_host",
+      "request": {
+        "verb": "endpoint-confirm",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWVuZHBvaW50K2p3dCJ9.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImFub3RoZXItaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImh0dHBzX3Byb29mX3NoYTI1NiI6Ijc5MzFkMGI4OWJlYzE4MWRmMzRkZmZlYzFhNzhlZTY4YWIyYmY3NjE0MmQwNTEzOGE2N2QzZGFmYzdmOWJjNzEiLCJwcm9vZl9yZXF1ZXN0X2lkIjoiOWU2YjFmMGQtM2MyYS00ZDc1LThiMWUtNWE0ZjdjOWQyZTE4IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.Cm75ZWtClyWd081gI0UnPaO9QUYl-JgXA8Y2bwrxEkCLVBEGW-URS_WITPqWKCG83-KZom6NGgbBrqriy35byQ"
+      }
+    },
+    {
+      "name": "other_operation",
+      "request": {
+        "verb": "endpoint-confirm",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWVuZHBvaW50K2p3dCJ9.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiJjMWE0ZTBiNy02YjBkLTRjNTgtYTBjOS04ZDJiN2U1ZjRhMTMiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImh0dHBzX3Byb29mX3NoYTI1NiI6Ijc5MzFkMGI4OWJlYzE4MWRmMzRkZmZlYzFhNzhlZTY4YWIyYmY3NjE0MmQwNTEzOGE2N2QzZGFmYzdmOWJjNzEiLCJwcm9vZl9yZXF1ZXN0X2lkIjoiOWU2YjFmMGQtM2MyYS00ZDc1LThiMWUtNWE0ZjdjOWQyZTE4IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.80PFO1Gu9019jAks4AxOQYDbSJ-nsuGpIrhSIaciHqZ8v9IHXrc3kgSkbu45-PGMnHGbY6JEuutTcuJmAqOyaQ"
+      }
+    },
+    {
+      "name": "too_long",
+      "request": {
+        "verb": "endpoint-confirm",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWVuZHBvaW50K2p3dCJ9.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImh0dHBzX3Byb29mX3NoYTI1NiI6Ijc5MzFkMGI4OWJlYzE4MWRmMzRkZmZlYzFhNzhlZTY4YWIyYmY3NjE0MmQwNTEzOGE2N2QzZGFmYzdmOWJjNzEiLCJwcm9vZl9yZXF1ZXN0X2lkIjoiOWU2YjFmMGQtM2MyYS00ZDc1LThiMWUtNWE0ZjdjOWQyZTE4IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzF9._vu2ySC27rATEN-4ZB9PJY8JJkDsgdDih3ecciCCyUd7DjKVqKGJ2Geb5Zg_OZngrO85UeYPlsYI6eIWXUIglA"
+      }
+    },
+    {
+      "name": "activation_type",
+      "request": {
+        "verb": "endpoint-confirm",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWFjdGl2YXRlK2p3dCJ9.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImh0dHBzX3Byb29mX3NoYTI1NiI6Ijc5MzFkMGI4OWJlYzE4MWRmMzRkZmZlYzFhNzhlZTY4YWIyYmY3NjE0MmQwNTEzOGE2N2QzZGFmYzdmOWJjNzEiLCJwcm9vZl9yZXF1ZXN0X2lkIjoiOWU2YjFmMGQtM2MyYS00ZDc1LThiMWUtNWE0ZjdjOWQyZTE4IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.oJg2Ms2Ji-AjsCPw-LkyHfh1rZzSN47pod8poxhvHZnmQAuIj1vjfpOmwMbXd4FEqwP6baXedV2n5MtM8S2lgw"
+      }
+    },
+    {
+      "name": "hosted_signer",
+      "request": {
+        "verb": "endpoint-confirm",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtc2lnbmVyIiwidHlwIjoicHAtZGF0YWNlbnRlci1lbmRwb2ludCtqd3QifQ.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImh0dHBzX3Byb29mX3NoYTI1NiI6Ijc5MzFkMGI4OWJlYzE4MWRmMzRkZmZlYzFhNzhlZTY4YWIyYmY3NjE0MmQwNTEzOGE2N2QzZGFmYzdmOWJjNzEiLCJwcm9vZl9yZXF1ZXN0X2lkIjoiOWU2YjFmMGQtM2MyYS00ZDc1LThiMWUtNWE0ZjdjOWQyZTE4IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.qzUfXGznrwCUzNmaN0Z0_FMHFHDhtovqo1kCIh68Ew2W121wtwq7MMIHdzJVkcv2jvGIEMSeNISTHSMc9JYnRg"
+      }
+    },
+    {
+      "name": "hosted_signer_with_verifier_kid",
+      "request": {
+        "verb": "endpoint-confirm",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWVuZHBvaW50K2p3dCJ9.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImh0dHBzX3Byb29mX3NoYTI1NiI6Ijc5MzFkMGI4OWJlYzE4MWRmMzRkZmZlYzFhNzhlZTY4YWIyYmY3NjE0MmQwNTEzOGE2N2QzZGFmYzdmOWJjNzEiLCJwcm9vZl9yZXF1ZXN0X2lkIjoiOWU2YjFmMGQtM2MyYS00ZDc1LThiMWUtNWE0ZjdjOWQyZTE4IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.wfyZzySzIk-8-y0lW0iPIvcIqUYDQ80FtC4vT1Qr2HZFGPKa3SU_80mtHd65MrH2IPaUa6Whs89jIXxPgd9K2A"
+      }
+    },
+    {
+      "name": "other_kid",
+      "request": {
+        "verb": "endpoint-confirm",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtb3RoZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWVuZHBvaW50K2p3dCJ9.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImh0dHBzX3Byb29mX3NoYTI1NiI6Ijc5MzFkMGI4OWJlYzE4MWRmMzRkZmZlYzFhNzhlZTY4YWIyYmY3NjE0MmQwNTEzOGE2N2QzZGFmYzdmOWJjNzEiLCJwcm9vZl9yZXF1ZXN0X2lkIjoiOWU2YjFmMGQtM2MyYS00ZDc1LThiMWUtNWE0ZjdjOWQyZTE4IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.1i6coA7tcVZmNh9dDfwnsqbdaHgeg-jdEr-vFsfVpknXkU-GX9D7sH70smu_nhgOqBFMD1mvUagsE8Ye_sYOIQ"
+      }
+    },
+    {
+      "name": "other_signer",
+      "request": {
+        "verb": "endpoint-confirm",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWVuZHBvaW50K2p3dCJ9.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImh0dHBzX3Byb29mX3NoYTI1NiI6Ijc5MzFkMGI4OWJlYzE4MWRmMzRkZmZlYzFhNzhlZTY4YWIyYmY3NjE0MmQwNTEzOGE2N2QzZGFmYzdmOWJjNzEiLCJwcm9vZl9yZXF1ZXN0X2lkIjoiOWU2YjFmMGQtM2MyYS00ZDc1LThiMWUtNWE0ZjdjOWQyZTE4IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.arlI4_cyfCHUIPaB9_TChtGbi6QRmo4vgIx_IaGRAD0O9L-IP6i1zsUza1bd-CN-D82VAON1DfMxquzK0I_WSA"
+      }
+    }
+  ],
+  "negative_publications": [
+    {
+      "name": "other_account_url",
+      "request": {
+        "verb": "endpoint-published",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWRucytqd3QifQ.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImhvc3RuYW1lIjoicC0wMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZi5ydW4ucGFwZXJwbGFuZXMuc2giLCJhZGRyZXNzZXMiOlsiOS45LjkuOSIsIjI2MjA6ZmU6OmZlIl0sImFjbWVfYWNjb3VudF91cmwiOiJodHRwczovL2FjbWUtc3RhZ2luZy12MDIuYXBpLmxldHNlbmNyeXB0Lm9yZy9hY21lL2FjY3QvMTIzNDU2Nzg5MCIsImlhdCI6MTc5ODY0NjQwMCwiZXhwIjoxNzk4NjQ2NDMwfQ.ViJJiFAMgwZa6h0mygG34ctGfQ4PCI2KnqQ753IHSKA911gEhyb1vM_OafwDPfOsi3qNGlvjnbVzZQf-2bJyvw"
+      }
+    },
+    {
+      "name": "other_addresses",
+      "request": {
+        "verb": "endpoint-published",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWRucytqd3QifQ.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImhvc3RuYW1lIjoicC0wMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZi5ydW4ucGFwZXJwbGFuZXMuc2giLCJhZGRyZXNzZXMiOlsiMTQ5LjExMi4xMTIuMTEyIl0sImFjbWVfYWNjb3VudF91cmwiOiJodHRwczovL2FjbWUtc3RhZ2luZy12MDIuYXBpLmxldHNlbmNyeXB0Lm9yZy9hY21lL2FjY3QvMTIzNDU2Nzg5IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.Mae5UyG7jh3FIzkNB9LVJtqs0Mrhh1BvvXfmx-PDfo-J8oJ78pfJJ5B53c4iqcElAZ175m5EvzGKJwTl7u3hOw"
+      }
+    },
+    {
+      "name": "other_hostname",
+      "request": {
+        "verb": "endpoint-published",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWRucytqd3QifQ.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImhvc3RuYW1lIjoicC1mZWRjYmE5ODc2NTQzMjEwZmVkY2JhOTg3NjU0MzIxMC5ydW4ucGFwZXJwbGFuZXMuc2giLCJhZGRyZXNzZXMiOlsiOS45LjkuOSIsIjI2MjA6ZmU6OmZlIl0sImFjbWVfYWNjb3VudF91cmwiOiJodHRwczovL2FjbWUtc3RhZ2luZy12MDIuYXBpLmxldHNlbmNyeXB0Lm9yZy9hY21lL2FjY3QvMTIzNDU2Nzg5IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.GMYdAuGtUhcC0JpzeGz_LTm0SLJUKoWfQxCC82ri15eAbEt8T1DuibD_1T_yz9fgIKBR4jlZz4LNPh4xCcfpcA"
+      }
+    },
+    {
+      "name": "other_endpoint",
+      "request": {
+        "verb": "endpoint-published",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWRucytqd3QifQ.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNzdkZGZiODk4ZDI2MGUzYjEwOTkwZGNjMzc4OWVhOGJkOWE3YWJhMzM2ODA1NDNmNTMxZGM3ZDg0MmY1NWI3OSIsImhvc3RuYW1lIjoicC0wMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZi5ydW4ucGFwZXJwbGFuZXMuc2giLCJhZGRyZXNzZXMiOlsiOS45LjkuOSIsIjI2MjA6ZmU6OmZlIl0sImFjbWVfYWNjb3VudF91cmwiOiJodHRwczovL2FjbWUtc3RhZ2luZy12MDIuYXBpLmxldHNlbmNyeXB0Lm9yZy9hY21lL2FjY3QvMTIzNDU2Nzg5IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.dZ_nghWBydnDv6GoUlVW4tE_OKki9yVRbM84q1d150o4Mv8eppMb8tNd0C_69mtLpMDfWDpyVFR0e1RWRCHsNQ"
+      }
+    },
+    {
+      "name": "too_long",
+      "request": {
+        "verb": "endpoint-published",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWRucytqd3QifQ.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImhvc3RuYW1lIjoicC0wMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZi5ydW4ucGFwZXJwbGFuZXMuc2giLCJhZGRyZXNzZXMiOlsiOS45LjkuOSIsIjI2MjA6ZmU6OmZlIl0sImFjbWVfYWNjb3VudF91cmwiOiJodHRwczovL2FjbWUtc3RhZ2luZy12MDIuYXBpLmxldHNlbmNyeXB0Lm9yZy9hY21lL2FjY3QvMTIzNDU2Nzg5IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzF9.nX9PJ-XoDZ946MBMpTGbhuDG-1V0fqjPkO4KGKWsiM6hkXMYqVPJKSR6dn5pmJ3dq5AiO8J6LzWTjmZlHPGEEQ"
+      }
+    },
+    {
+      "name": "outside_check_type",
+      "request": {
+        "verb": "endpoint-published",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtZW5kcG9pbnQtdmVyaWZpZXIiLCJ0eXAiOiJwcC1kYXRhY2VudGVyLWVuZHBvaW50K2p3dCJ9.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImhvc3RuYW1lIjoicC0wMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZi5ydW4ucGFwZXJwbGFuZXMuc2giLCJhZGRyZXNzZXMiOlsiOS45LjkuOSIsIjI2MjA6ZmU6OmZlIl0sImFjbWVfYWNjb3VudF91cmwiOiJodHRwczovL2FjbWUtc3RhZ2luZy12MDIuYXBpLmxldHNlbmNyeXB0Lm9yZy9hY21lL2FjY3QvMTIzNDU2Nzg5IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.ZQnRtjV6GFbswiS6-tsccacpe-Eif7cb-K00C0pRBSRYf7WSkH2D-SjqtEUIORos8wJ2Ebb6znhcTuRh-bJlAg"
+      }
+    },
+    {
+      "name": "hosted_signer",
+      "request": {
+        "verb": "endpoint-published",
+        "operation_id": "5b0c3f0e-4d3a-4f0c-9b1e-2f6a7c8d9e01",
+        "authorization": "eyJhbGciOiJFUzI1NiIsImtpZCI6ImZpeHR1cmUtc2lnbmVyIiwidHlwIjoicHAtZGF0YWNlbnRlci1kbnMrand0In0.eyJhY2NvdW50X2lkIjoiZml4dHVyZS1hY2NvdW50IiwiaG9zdF9pZCI6ImZpeHR1cmUtaG9zdCIsIm1hbmFnZWRfcGlsb3RfaWQiOiJmaXh0dXJlLW1hbmFnZWQtcGlsb3QiLCJvcGVyYXRpb25faWQiOiI1YjBjM2YwZS00ZDNhLTRmMGMtOWIxZS0yZjZhN2M4ZDllMDEiLCJlbmRwb2ludF9yZXZpc2lvbiI6MSwiZW5kcG9pbnRfc2hhMjU2IjoiNjEzZWY5MTM3NWM4NmFmNDM5ZTk3ZGMyNzMxZTE5MGU5MmQ2ZThmMDUzZGQxOTkyZWNkODE3YWVmYmI3ODhjMCIsImhvc3RuYW1lIjoicC0wMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZi5ydW4ucGFwZXJwbGFuZXMuc2giLCJhZGRyZXNzZXMiOlsiOS45LjkuOSIsIjI2MjA6ZmU6OmZlIl0sImFjbWVfYWNjb3VudF91cmwiOiJodHRwczovL2FjbWUtc3RhZ2luZy12MDIuYXBpLmxldHNlbmNyeXB0Lm9yZy9hY21lL2FjY3QvMTIzNDU2Nzg5IiwiaWF0IjoxNzk4NjQ2NDAwLCJleHAiOjE3OTg2NDY0MzB9.MnXYpT32P8cc90Oq4y3j7Pl7ckMtl7SNAaCY4WlXxJytmHSL2qW4KpZVk-uo2xtNIm13FDG_nxo43ATWF3LAWw"
+      }
+    }
+  ],
+  "refused_addresses": [
+    [],
+    [
+      "10.0.0.1"
+    ],
+    [
+      "100.64.0.1"
+    ],
+    [
+      "127.0.0.1"
+    ],
+    [
+      "169.254.1.1"
+    ],
+    [
+      "172.16.0.1"
+    ],
+    [
+      "192.0.0.9"
+    ],
+    [
+      "192.0.2.1"
+    ],
+    [
+      "192.88.99.1"
+    ],
+    [
+      "192.168.0.1"
+    ],
+    [
+      "198.18.0.1"
+    ],
+    [
+      "198.51.100.7"
+    ],
+    [
+      "203.0.113.7"
+    ],
+    [
+      "224.0.0.1"
+    ],
+    [
+      "240.0.0.1"
+    ],
+    [
+      "255.255.255.255"
+    ],
+    [
+      "0.0.0.0"
+    ],
+    [
+      "::"
+    ],
+    [
+      "::1"
+    ],
+    [
+      "::ffff:9.9.9.9"
+    ],
+    [
+      "64:ff9b::909:909"
+    ],
+    [
+      "100::1"
+    ],
+    [
+      "2001:4:112::1"
+    ],
+    [
+      "2001:db8::1"
+    ],
+    [
+      "2002:909:909::1"
+    ],
+    [
+      "3fff::1"
+    ],
+    [
+      "5f00::1"
+    ],
+    [
+      "fc00::1"
+    ],
+    [
+      "fe80::1"
+    ],
+    [
+      "ff02::1"
+    ],
+    [
+      "2620:fe::fe",
+      "9.9.9.9"
+    ],
+    [
+      "9.9.9.9",
+      "9.9.9.10"
+    ],
+    [
+      "2620:fe::fe",
+      "2620:fe::9"
+    ],
+    [
+      "9.9.9.9",
+      "9.9.9.9"
+    ],
+    [
+      "09.9.9.9"
+    ],
+    [
+      "2620:FE::FE"
+    ],
+    [
+      "2620:fe:0::fe"
+    ],
+    [
+      "9.9.9.9:443"
+    ]
+  ],
+  "accepted_addresses": [
+    [
+      "9.9.9.9"
+    ],
+    [
+      "2620:fe::fe"
+    ],
+    [
+      "9.9.9.9",
+      "2620:fe::fe"
+    ]
+  ],
+  "fixture_sha256": {
+    "activation-ack.json": "c29edfcba547e43d46e2cea7534745c9d4a652c008a99969433fdc26c67e2900",
+    "activation-ack-claims.json": "da503051feb1c483b642c301bcbf0c5da104bb4a5588f9885e11815e39fc860a",
+    "activation-evidence.json": "2394d69763bc1382c2a8188f3d93013c30dcbba7a8d07b6a30ed623e9b3667f6",
+    "address-candidates.json": "2bdd233e8d44e049e47c3307598ec80f996a1b9215fd1689242a83f1ad747aa1",
+    "address-candidates-result.json": "d6bc0a61ac7f72ee5110ea47704633d14adb11a4b66cd9aed90f08863f5e1911",
+    "apply.json": "6392f2c42ef21c3f974f719ced627e9ba10e993d74dbd2e20c82062231b50f61",
+    "endpoint-apply.json": "6596ecf1890fd519e7315585fa05e3f81b4ad66e0a4c46e96babf863841c6025",
+    "endpoint-change.json": "4fbfdf40a74eab2516576144ccba8f5bad8ff1da49b6bfddb2f0e704de69679a",
+    "endpoint-confirm.json": "1084196db65f6818168cc11278238ed895636640c9d9c342406daa454331950f",
+    "endpoint-confirm-claims.json": "f8f413dbffb19d6f3bc9fd19544f668a1c09b4e0a42c4989e9f3b9f7b70a43c5",
+    "endpoint-prep.json": "078d4c12a8a908c9d704aa69dad6d57b08b28b1d0201a904c4b67351e5199cfe",
+    "endpoint-prepare.json": "63e61dbe64e22e912662c4bd8c58924734fb9d84177162f34b65281a1eb0e669",
+    "endpoint-prepare-result.json": "80d928e05c21ccbe097797adf0095401c90f47217de3a36a0bf7b63ba2f40245",
+    "endpoint-proof-accepted.json": "85f56f9c94f7274bb24a737cacd74e936b6c76f488c6882f7eff45a41dd159b7",
+    "endpoint-proof-accepted-body.json": "91cc00aadd428588f4ae1ab7441499693825ed9b36a93abab034dce9bcbbe9aa",
+    "endpoint-proof-accepted-result.json": "97a679d461dc1d5f0e676036b464ac1c4081505d4bc0437b4505ff8772377296",
+    "endpoint-proof-active.json": "83d2c626bcb718a2eaf778cd1cea5031d8b80d343478684e951f0b2afee862f6",
+    "endpoint-proof-active-body.json": "877557b2cdc9dfcb34ae5687a17fd51ffb6d9a4477f5b1f4fb2d798cb6d98e9d",
+    "endpoint-proof-active-result.json": "9e503e1b926095fde12173f5792b27180361578e9fa608b6ef85eb387541084e",
+    "endpoint-proof-change.json": "b0397813411c828a2b31de9504e2b389cc3a42048cf4786c2bba631c29cdcbc4",
+    "endpoint-proof-change-body.json": "d63a1e654674b67f8411f1f55244ed46167e4d7ab79c1c880d28bd34f32bbe19",
+    "endpoint-proof-change-result.json": "1a104691edd0a3a7befc0a0650f60aaac26251835382ae9613f1da6dacab0977",
+    "endpoint-proof-issued.json": "680f6f004b729d218843ee2cb03d2369fdf1577121ad7d33336d0939bfa164ff",
+    "endpoint-proof-issued-body.json": "7931d0b89bec181df34dffec1a78ee68ab2bf76142d05138a67d3dafc7f9bc71",
+    "endpoint-proof-issued-result.json": "7fb36a740dbbae5d22bfd8a1b2cae80ffdf50145383d8d2e1dc941a9ea3a31c9",
+    "endpoint-proof-prepared.json": "77587c9aed1a9d3094a49226065a5dbd9ee1febc9a532b623614c62d3b2bde49",
+    "endpoint-proof-prepared-body.json": "1bd6099435f0b361eca44268e11080996369037e565e3358c831fe76e49c200d",
+    "endpoint-proof-prepared-result.json": "84fc415ddd9993f4e26877a60a66d1a83798aaad8fa0c7c94f67158386f49978",
+    "endpoint-published.json": "095a2dd6eb993886aef2edeff08f6ecd93e5f417d3a04cd4a8bd15a5c78bcc07",
+    "endpoint-published-claims.json": "853ca78e2f3fc093c4e480e423e5ba66cf43d821f25b0911cf716ad2abfdbba9",
+    "endpoint-status.json": "3145bcb3f519e0d1bca956bcf721baa9060e9c45825b1cdf7235217523f387cd",
+    "endpoint-status-result.json": "3efaccb01f665f0aa8dc928d012ecaf1ceeacf7bffe643552be5592a1bbf868a",
+    "hosted-endpoint-apply.json": "645d9c297eee22fb1f35d192160071a0d7e2765214430e4bf765d5caaad912eb",
+    "hosted-endpoint-confirm.json": "14b83a0e9ef102e21ec3a2ebeb50d80b80c8e798f08c1e46821b20d36bd0cf4a",
+    "hosted-endpoint-prepare.json": "83b9108937e611db9c357e01b0a8301f7da245f7fd1600ee50e50cdefa4c8331",
+    "hosted-endpoint-proof.json": "8aef6561ae3da30901ded744d0fc8221cc4942601defd1753ef627eee9bececc",
+    "hosted-endpoint-status.json": "49847b4ee974732bd87f27b18fb72f81e4f0284807d6bd9a4ba32d618eecea8b",
+    "hosted-trust.json": "358254e35d28307eecc0a90a021d6fa9bc8e7a00392b4b337350b3a56f1c03e9",
+    "install-plan.json": "613ef91375c86af439e97dc2731e190e92d6e8f053dd1992ecd817aefbb788c0",
+    "local-completion.json": "f65cafbe39d166538a1e5799ebb50804af5f9a615a6422d1798820c9e176d1a2",
+    "pin.json": "93d8be87fa2ae6498edbd7060fa40dfcbb34dea81cb5988958f39b5382d5d502",
+    "prep.json": "8bb6a12a6f7c02344129e6d972237b921e9acd6729a739698f829b5a0c57e61e",
+    "prepare.json": "ee63f304617e2bca7b056cbb7c8c842927a18dfabef173eb3b8163e7d21bf8ac",
+    "prepare-result.json": "da7124b79f95dd0ffe4f8be092a0b1e75e144fb413254748be680d4bf72cb167",
+    "remove.json": "6161c2ddad4b8d6078c3d91197c90e7fc1f19e71a3760d5e05e4c28172465cf1",
+    "remove-manifest.json": "aa840c6b3fc120d5da2941135f26f461b9ce88d4b24a02b95226d0c9aebddda7",
+    "status-confirmed.json": "101c80543085112bc6112127e0e4a6a37bfb9aa53dbc7faaae97af3e2ab261ee",
+    "status-waiting.json": "f1d59515cfe0f3d556bb992c548f218645d18e72de0a3641772ed99b79ece27d"
+  }
+}

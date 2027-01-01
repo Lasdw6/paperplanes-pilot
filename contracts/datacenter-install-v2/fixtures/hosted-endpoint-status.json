@@ -1,0 +1,1 @@
+{"type":"host.operation.request.v2","account_id":"fixture-account","host_id":"fixture-host","session_epoch":1,"command":{"kind":"datacenter_endpoint_status","id":"f5d2b3c4-3e4f-4a5b-8c6d-7e8f9a0b1c17","params":{"operation_id":"c1a4e0b7-6b0d-4c58-a0c9-8d2b7e5f4a13"}}}

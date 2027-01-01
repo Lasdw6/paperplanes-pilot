@@ -78,6 +78,9 @@ enum Command {
         /// Plan digest shown in the Console for this install
         #[arg(long)]
         plan_sha256: String,
+        /// The sandbox disk is broken or gone. Remove everything else and leave the disk alone
+        #[arg(long)]
+        disk_lost: bool,
     },
     /// Start the outbound Pilot link
     Run {
@@ -295,8 +298,11 @@ async fn execute(cli: Cli) -> Result<(), Error> {
         #[cfg(target_os = "linux")]
         Command::DatacenterCheckDiskInternal => datacenter::check_disk().await?,
         #[cfg(target_os = "linux")]
-        Command::DatacenterRemove { plan_sha256 } => {
-            datacenter::remove_install(&plan_sha256).await?;
+        Command::DatacenterRemove {
+            plan_sha256,
+            disk_lost,
+        } => {
+            datacenter::remove_install(&plan_sha256, disk_lost).await?;
         }
         #[cfg(unix)]
         Command::Setup(options) => setup::install(*options)?,
@@ -526,6 +532,10 @@ async fn show_status(path: &Path, #[cfg(unix)] socket: &Path) -> Result<(), Erro
             "unreachable or unhealthy"
         }
     );
+    #[cfg(target_os = "linux")]
+    if let Some(notice) = datacenter::notice() {
+        println!("{notice}");
+    }
     println!("Passkey policy {}", config.policy.attestation_policy.name());
     if let Some(rp) = &config.policy.approval_rp_id {
         println!("Passkey RP {rp}");

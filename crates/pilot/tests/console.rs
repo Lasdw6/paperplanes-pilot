@@ -336,7 +336,9 @@ fn expect_ok(outcome: Outcome) -> Value {
     match outcome {
         Outcome::Ok { result } => result,
         Outcome::ApprovedReport { result } => serde_json::from_str(result.get()).unwrap(),
-        Outcome::Error { code } => panic!("unexpected error: {code}"),
+        Outcome::Error { code } | Outcome::Refused { code, .. } => {
+            panic!("unexpected error: {code}")
+        }
     }
 }
 

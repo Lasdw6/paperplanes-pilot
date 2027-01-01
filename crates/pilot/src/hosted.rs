@@ -1,18 +1,22 @@
 mod authority;
 pub(crate) mod capacity;
+mod create_failure;
 #[cfg(unix)]
 mod datacenter;
+mod elastic;
 mod enrollment;
 mod features;
 pub(crate) mod health;
 pub(crate) mod operations;
 mod placement;
 mod power;
+pub(crate) mod recovery;
 pub(super) mod schema;
 mod state;
 mod state_authorization;
 mod types;
 
+pub use authority::authority_message;
 pub use enrollment::EnrollmentError;
 use enrollment::{Enrollment, verified_claims};
 use pilot_link::{
@@ -24,10 +28,6 @@ use reqwest::{Method, StatusCode};
 use runtime_client::{HostedCredential, HostedHttp, HostedHttpError, Runtime};
 use schema::strict_json;
 use schema::valid;
-
-pub(crate) fn valid_recovery(value: &Value) -> bool {
-    valid("RuntimeRecovery", value)
-}
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use state::StateFile;
@@ -44,6 +44,8 @@ use tokio::sync::Mutex as AsyncMutex;
 const AUTHORIZATION_CLOCK_SKEW: u64 = 5;
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const RESTORE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// Only a data center server with a Paperplanes address offers this.
+const ENDPOINT_CAPABILITY: &str = "datacenter_endpoint_v1";
 const CAPABILITIES: &[&str] = &[
     pilot_link::TYPES_CAPABILITY,
     "hosted.lifecycle.v1",
@@ -128,8 +130,6 @@ pub struct Hosted {
     signer_ack: Mutex<Option<SignerAck>>,
     pub(crate) mutation: AsyncMutex<()>,
     types: types::Types,
-    placement_enabled: bool,
-    power_enabled: bool,
     datacenter: bool,
     activated_epoch: AtomicU64,
 }
@@ -260,8 +260,6 @@ impl Hosted {
             signer_ack: Mutex::new(None),
             mutation: AsyncMutex::new(()),
             types: types::Types::default(),
-            placement_enabled: std::env::var("PILOT_HOSTED_PLACEMENT").as_deref() == Ok("1"),
-            power_enabled: std::env::var("PILOT_HOSTED_POWER").as_deref() == Ok("1"),
             #[cfg(unix)]
             datacenter: datacenter::managed(),
             #[cfg(not(unix))]
@@ -294,9 +292,24 @@ impl Hosted {
         let placement_boot_id = self.placement_boot_id();
         if placement_boot_id.is_some() {
             capabilities.push(pilot_link::PLACEMENT_CAPABILITY);
+            capabilities.push(pilot_link::PLACEMENT_CONFIRMATION_CAPABILITY);
         }
         if self.power_enabled() {
             capabilities.push(pilot_link::POWER_CAPABILITY);
+            let features = self.types.features();
+            if features.sleep_enabled {
+                capabilities.push(pilot_link::POWER_ENABLED_CAPABILITY);
+            }
+            if features.cannot_sleep {
+                capabilities.push(pilot_link::CANNOT_SLEEP_CAPABILITY);
+            }
+        }
+        if self.types.features().elastic {
+            capabilities.push(pilot_link::ELASTIC_CAPABILITY);
+        }
+        #[cfg(unix)]
+        if self.datacenter && datacenter::managed_address() {
+            capabilities.push(ENDPOINT_CAPABILITY);
         }
         if self.types.offers_type_sleep() {
             capabilities.push(pilot_link::TYPE_SLEEP_CAPABILITY);
@@ -672,6 +685,25 @@ impl Hosted {
             }
             return self.types.list(&self.runtime, remaining).await;
         }
+        if op == HostedOp::Elastic {
+            if request.signer_set_version.is_some() {
+                return Err((ErrorCode::InvalidParams, false));
+            }
+            return self
+                .execute_elastic(
+                    &params,
+                    Budget::new(
+                        &params["request"]["budget"],
+                        received_ms,
+                        received_at,
+                        elastic::OP_TIMEOUT,
+                    ),
+                    cancelled,
+                    legacy,
+                    audit_dispatch,
+                )
+                .await;
+        }
         if let Some(operation) = power::Operation::from_op(op) {
             if request.signer_set_version.is_some() {
                 return Err((ErrorCode::InvalidParams, false));
@@ -688,7 +720,9 @@ impl Hosted {
                 .await;
         }
         let power_list = op == HostedOp::List && params.get("include_power").is_some();
-        if power_list && !self.power_enabled() {
+        if power_list && !self.power_enabled()
+            || params.get("include_cannot_sleep").is_some() && !self.types.features().cannot_sleep
+        {
             return Err((ErrorCode::UnsupportedOp, false));
         }
         if op == HostedOp::List
@@ -865,9 +899,13 @@ impl Hosted {
                 self.remember_signer_revocation(&body, false)?;
             }
         }
-        let result = self
+        let mut result = self
             .forward_bounded(op, &mut body, &budget, remaining)
             .await?;
+        if op == HostedOp::CreateStatus && !request.placement {
+            // This Console does not know the snapshot reasons of a placement.
+            create_failure::generalize(&mut result, false);
+        }
         if !self.matches_result(op, &body, &result)
             || serde_json::to_vec(&result).is_ok_and(|bytes| {
                 self.runtime.contains_credential(&bytes) || legacy.contains_credential(&bytes)
@@ -971,6 +1009,7 @@ impl Hosted {
         match op {
             HostedOp::TypePut
             | HostedOp::TypeList
+            | HostedOp::Elastic
             | HostedOp::Place
             | HostedOp::Confirm
             | HostedOp::Supersede
@@ -1113,6 +1152,7 @@ async fn forward(
         HostedOp::InstallSigners => (Method::PUT, "/hosted/v1/signer-set", TrustAdmin),
         HostedOp::TypePut
         | HostedOp::TypeList
+        | HostedOp::Elastic
         | HostedOp::Place
         | HostedOp::Confirm
         | HostedOp::Supersede
@@ -1122,6 +1162,7 @@ async fn forward(
     };
     let extended = op == HostedOp::List && body["include_disk_released"] == true;
     let powered = op == HostedOp::List && body["include_power"] == true;
+    let reasons = powered && body["include_cannot_sleep"] == true;
     let mut runtime_body;
     let (path, body) = if extended || powered {
         runtime_body = body.clone();
@@ -1130,8 +1171,13 @@ async fn forward(
             .expect("validated list request");
         params.remove("include_power");
         params.remove("include_disk_released");
+        params.remove("include_cannot_sleep");
         let path = match (extended, powered) {
+            (true, true) if reasons => {
+                "/hosted/v1/sandboxes/list?power=1&cannot_sleep=1&disk_released=1"
+            }
             (true, true) => "/hosted/v1/sandboxes/list?power=1&disk_released=1",
+            (false, true) if reasons => "/hosted/v1/sandboxes/list?power=1&cannot_sleep=1",
             (false, true) => "/hosted/v1/sandboxes/list?power=1",
             _ => "/hosted/v1/sandboxes/list?disk_released=1",
         };
@@ -1139,11 +1185,11 @@ async fn forward(
     } else {
         (path, body)
     };
-    let result = runtime
+    let mut result = runtime
         .send(method, path, credential, body, timeout)
         .await
         .map_err(|error| match error {
-            HostedHttpError::Status(StatusCode::NOT_FOUND)
+            HostedHttpError::Status(StatusCode::NOT_FOUND) | HostedHttpError::SandboxNotFound
                 if matches!(op, HostedOp::Get | HostedOp::SnapshotGet) =>
             {
                 (ErrorCode::NotFound, false)
@@ -1154,9 +1200,21 @@ async fn forward(
             HostedHttpError::Status(StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED) => {
                 (ErrorCode::Forbidden, false)
             }
+            // The delete was not accepted, so the Console may order it again.
+            HostedHttpError::SandboxBusy => (ErrorCode::Busy, false),
             HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
             _ => (ErrorCode::RuntimeUnavailable, true),
         })?;
+    if op == HostedOp::SnapshotGet {
+        recovery::fit_backup(&mut result);
+    }
+    if matches!(
+        op,
+        HostedOp::Create | HostedOp::CreateStatus | HostedOp::SnapshotRestore
+    ) {
+        // A create or restore-as-copy never places a sandbox. A status can be about a placement.
+        create_failure::generalize(&mut result, op == HostedOp::CreateStatus);
+    }
     let mut reply = json!({
         "type": "hosted.response", "session_epoch": 1, "id": "reply",
         "op": op.as_str(), "status": "ok", "result": result,
@@ -1180,7 +1238,12 @@ async fn forward(
     let disk_size_mismatch = (op == HostedOp::CreateStatus
         || (op == HostedOp::SnapshotRestore && body["source"].get("profile_revision").is_some()))
         && valid("RestoreDiskSizeMismatchOutcome", &reply["result"]);
-    if !disk_size_mismatch && !valid(&format!("{}.response", op.as_str()), &reply) {
+    let snapshot_failure =
+        op == HostedOp::CreateStatus && valid("PlacementSnapshotFailure", &reply["result"]);
+    if !disk_size_mismatch
+        && !snapshot_failure
+        && !valid(&format!("{}.response", op.as_str()), &reply)
+    {
         return Err((ErrorCode::ResultUnavailable, true));
     }
     Ok(result)
@@ -1201,6 +1264,10 @@ fn mutation_failure(error: HostedHttpError) -> (ErrorCode, bool) {
             (ErrorCode::Forbidden, false)
         }
         HostedHttpError::Status(StatusCode::CONFLICT) => (ErrorCode::RuntimeConflict, true),
+        // The order was not carried out, so the Console may send it again.
+        HostedHttpError::SandboxBusy => (ErrorCode::Busy, false),
+        HostedHttpError::NoRoomToWake => (ErrorCode::RuntimeCapacityExceeded, false),
+        HostedHttpError::SleepUnavailable => (ErrorCode::SleepUnavailable, false),
         HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
         _ => (ErrorCode::RuntimeUnavailable, true),
     }
@@ -1240,6 +1307,8 @@ impl Budget {
     }
 }
 
+#[cfg(test)]
+mod recorded_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1337,7 +1406,7 @@ mod tests {
 
     #[test]
     fn accepts_the_backup_coordination_report_without_storage_credentials() {
-        let recovery = json!({
+        let report = json!({
             "degraded": true,
             "reconciliation": {"status": "ok", "degraded": false, "consecutive_failures": 0},
             "backup": {
@@ -1348,15 +1417,67 @@ mod tests {
                 "settings": {"interval_seconds": 300, "on_pause": true, "on_stop": true, "retention_days": 7}
             }
         });
-        assert!(valid_recovery(&recovery));
-        let mut unconfirmed = recovery.clone();
+        assert_eq!(recovery::report(&report).as_ref(), Some(&report));
+        let mut unconfirmed = report.clone();
         unconfirmed["backup"]["coordination"]["gc_unconfirmed_write"] = json!(true);
-        assert!(valid_recovery(&unconfirmed));
+        assert_eq!(recovery::report(&unconfirmed).as_ref(), Some(&report));
         unconfirmed["backup"]["coordination"]["gc_unconfirmed_write"] = json!("true");
-        assert!(!valid_recovery(&unconfirmed));
-        let mut unexpected = recovery;
+        assert_eq!(recovery::report(&unconfirmed), None);
+        let mut unexpected = report.clone();
         unexpected["backup"]["credentials"] = json!("unexpected");
-        assert!(!valid_recovery(&unexpected));
+        assert_eq!(recovery::report(&unexpected), Some(report));
+    }
+
+    #[tokio::test]
+    async fn backup_details_pass_without_fields_the_console_does_not_know() {
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let runtime = HostedHttp::new(
+            origin.parse().unwrap(),
+            "test-lifecycle",
+            "test-delete",
+            "test-trust",
+        )
+        .unwrap();
+        let (id, source) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let known = json!({
+            "id": id, "status": "complete", "captured_at_ms": 1, "uploaded_bytes": 2,
+            "source": {"id": source, "profile_id": "agent", "template_id": "agent", "node_id": "node",
+                "state": "running", "labels": {"any.name": "kept"}, "created_at_ms": 1}
+        });
+        let changed = |path: &str, value: Value| {
+            let mut backup = known.clone();
+            let (parent, name) = path.rsplit_once('/').unwrap();
+            backup.pointer_mut(parent).unwrap()[name] = value;
+            backup
+        };
+        let rejected = Err((ErrorCode::ResultUnavailable, true));
+        let cases = [
+            (known.clone(), Ok(known.clone())),
+            (changed("/checked_at_ms", json!(3)), Ok(known.clone())),
+            (
+                changed("/source/new_field", json!({"a": 1})),
+                Ok(known.clone()),
+            ),
+            // An unknown value can change the meaning, so it is never left out.
+            (changed("/status", json!("new_status")), rejected.clone()),
+            (changed("/error", json!("new_error")), rejected.clone()),
+            (changed("/source/state", json!("new_state")), rejected),
+        ];
+        let replies = cases
+            .iter()
+            .map(|(reply, _)| ("POST", "/hosted/v1/snapshots/get", 200, reply.clone()))
+            .collect();
+        let fake = tokio::spawn(types::tests::fake_runtime_requests(listener, replies));
+        let query =
+            json!({"account_id": "a", "host_id": "h", "sandbox_id": source, "snapshot_id": id});
+        for (reply, expected) in cases {
+            let result = forward(&runtime, HostedOp::SnapshotGet, &query, RPC_TIMEOUT).await;
+            assert_eq!(result, expected, "{reply}");
+        }
+        fake.await.unwrap();
     }
 
     #[tokio::test]
@@ -1372,7 +1493,7 @@ mod tests {
         let health = runtime_client::HttpRuntime::probe_health(&legacy_origin)
             .await
             .unwrap();
-        assert!(valid_recovery(&health.recovery.expect("recovery health")));
+        assert!(recovery::report(&health.recovery.expect("recovery health")).is_some());
         let runtime = HostedHttp::new(
             management,
             &variable("PP_TEST_LIFECYCLE_TOKEN"),

@@ -1,6 +1,6 @@
 # AWS provisioner controller v2
 
-The deployment stack installs Pilot v0.1.0-alpha.16, Terraform 1.14.3, the pinned
+The deployment stack installs Pilot v0.1.0-alpha.18, Terraform 1.14.3, the pinned
 runtime module and the fleet approval gate. It creates a customer-owned
 SSE-S3 bucket with versioning, public access blocking, a TLS-only policy and
 native S3 state locking. The controller has no inbound access.
@@ -432,9 +432,12 @@ limit create concurrency. The runtime retains disk commitments after
 sandbox retirement until authorized deletion. The node's default disk
 bandwidth policy sizes each sandbox's share for four active sandboxes.
 At higher density, provisioned EBS bandwidth and IOPS still bound
-aggregate performance.
+aggregate performance. The renderer turns on `sandbox_disk_limits` for every
+new deployment, so the server tells the runtime what its sandbox volume can do.
+It refuses a runtime module without this setting (before alpha.28). Turning it
+on for an existing deployment replaces the server and deletes its sandbox volume.
 
-For this setup flow, pin Pilot alpha.16 for both the controller and host.
+For this setup flow, pin Pilot alpha.18 for both the controller and host.
 The host installer checks the ceiling Pilot writes and rejects mismatches.
 Publish the updated controller bundle before the Console chooses limits
 that differ from the published defaults. Existing enrolled servers retain
@@ -557,11 +560,24 @@ an overlay for the last reviewed release pins. Its Pilot archive fields are
 filled after publishing the archive. Use its verified public byte count and
 SHA-256, and set the Terraform module commit to the pinned runtime tag commit.
 
-For the alpha.27 Ohio qualification, copy the `qualified` array from the
-[AWS receipts](runtime-capacity.alpha27-ohio.json) into
-`runtime_capacity_acceptance` in the release pins. Use the instance types
-listed in the overlay and the Ohio AMI from those receipts. The diagnostic
-and failed attempts are retained for review.
+The overlay names runtime alpha.28. Copy `qualified` from the
+[alpha.28 receipts](runtime-capacity.alpha28-ohio.json) into
+`runtime_capacity_acceptance` in the release pins, copy `accepted_slowdown` into
+`runtime_capacity_accepted_slowdown`, and use the Ohio AMI from those receipts.
+The [alpha.27 receipts](runtime-capacity.alpha27-ohio.json)
+only serve as the comparison, and the renderer refuses them for alpha.28.
+
+The overlay also sets `sandbox_backups` and `backup_cleanup`. They put the two
+options into the package and switch nothing on. The stack's `SandboxBackups`
+parameter stays `off`, and then the stack has no backup bucket, cleanup role or
+permission for them. With backups on, only the manager can take the
+`BackupCleanupRole`, and only that role can delete backup objects. The sandbox
+server never can. Before the Console offers a template with backups, it must know
+this runtime commit as one with a cleanup manager. Otherwise the manager refuses
+the plan, because the reviewed backup storage differs from its own.
+
+`CLEANUP_RUNTIME_COMMIT` in `guided_backup.py` must name the same runtime
+commit. Compare the runtime's `backup-gc` code before you change it.
 
 | Field | Source |
 | --- | --- |
@@ -572,10 +588,22 @@ and failed attempts are retained for review.
 | `--runtime-commit` | The full reviewed runtime module commit containing `deploy/terraform/aws`. Use the selected public runtime tag commit when reviewing the module as shipped. |
 | `--bundle-url` | The publication URL for the exact rendered bundle |
 
-Carry forward the reviewed `runtime_amis`, `profile_ref`, `starter_profile`,
-`deployment.profile_revision` and `deployment.build_digest` when their
-inputs still match the new release. Re-verify any regenerated inputs. The
-renderer derives the bundle's size and SHA-256. Record the published template
+Carry forward the reviewed `runtime_amis`, `profile_ref` and `starter_profile`
+when their inputs still match the new release. Re-verify any regenerated inputs.
+
+`deployment.profile_revision` and `deployment.build_digest` name files of the
+pinned runtime release, and the overlay has the values for it. Nothing on the
+server compares them with those files, so check them for every runtime:
+
+- `build_digest` is the checksum of `rootfs.ext4.zst` in `SHA256SUMS`.
+- `profile_revision` is the SHA-256 of `profiles/agent.json` with
+  `start.pool_size` set to 2, as compact JSON with sorted keys. Set the
+  Console's `PPR_AWS_SETUP_SCALED_CAPACITY_PROFILE_REVISION` to the same value
+  in the same step as the new template. Enrollment fails if they differ. To
+  check, compare the setting with `deployment.profile_revision` in the
+  `release.json` of the published bundle.
+
+The renderer derives the bundle's size and SHA-256. Record the published template
 key, its object version ID, and the bundle's SHA-256 and object version ID
 after publication.
 
@@ -601,6 +629,24 @@ Pass `--release-signing-key` once per trusted P-256 DER public key, including
 both keys during a planned signing key rotation. Use a reviewed
 `deployment.runtime.installer_commit` containing the upgraded executor and
 Spot interlock if the pinned runtime tag predates the installer changes.
+
+Before uploading, plan every server that the new package offers:
+
+```sh
+python3 deploy/controller/check_release_plans.py dist/aws-provisioner/pilot-controller-v2.tar.gz \
+  --prices console-prices.json --output release-plans
+```
+
+It takes each region, size, address type and setting, with sandbox internet and
+backups on and off. For each one it runs the package's own prepare step with the
+pinned Terraform and AWS provider, then the guard's check of the saved plan. It
+uses no credentials and creates nothing, so it doesn't show that AWS accepts a
+plan. It needs Linux, Python 3.12 and a download of Terraform and its providers.
+`--prices` is a file with the highest monthly price the Console shows for each
+size: `{"us-east-2 c8i.4xlarge": {"off": 624, "on": 694.12}}`, with backups off
+and on. The manager refuses a plan that costs more. The check fails for any
+refused plan and lists sizes with less than 1% left to that price.
+Use `--only us-east-2 --only backups-on` for a part of the list.
 
 Upload the exact bundle to the HTTPS URL. Run the same command again with
 `--publish-template s3://BUCKET/KEY` to publish the template. The publish step
@@ -649,8 +695,39 @@ python deploy/controller/capacity_acceptance.py --sweep `
   --runtime-tag $RuntimeTag --runtime-commit $RuntimeCommit `
   --runtime-checksums-sha256 $RuntimeChecksumsSha256 `
   --terraform-module-commit $TerraformModuleCommit `
-  --purchase spot --parallel 3 --budget-usd 8 --evidence ohio-capacity
+  --sandbox-disk-limits --earlier deploy/controller/runtime-capacity.alpha27-ohio.json `
+  --purchase spot --parallel 3 --budget-usd 10 --evidence ohio-capacity
 ```
+
+`--sandbox-disk-limits` writes the same disk settings on the server as the
+Terraform module does for `sandbox_disk_limits`, and stops if the module has
+another rule. The server checks that the running node process and the kernel
+have these limits. After the qualification it repeats the timed creates without
+the limits and then with them again, so the setting can be judged apart from
+the release. Both rounds start when the node has prepared its warm template.
+They also report how long that took and how many sandboxes had to start cold.
+
+`--earlier` compares each size with the results of an earlier release. The
+timings for it come from the qualification, which does not wait for the warm
+template. `template_ready` in the result says whether it was ready before the
+burst and before the warm creates. If not, the comparison with the earlier
+release is unfair.
+
+The first size runs alone. A failure there, or any size that is slower
+than the margins in `capacity_acceptance.py`, stops the sweep from starting
+more servers. So does a result that comes less than four minutes before the
+server ends itself, a cold start p95 above 3 seconds, or a server that
+launched and did not pass every check. `--continue-when-slower "DECISION"`
+starts the next sizes although one is slower. It changes no margin, and the
+other reasons still stop the sweep. Each result keeps its `slower` lines and
+records the text, so write down who decided it and why. At the end the sweep prints a line for each size with every
+purchase option it tried and the seconds from boot to the result.
+
+Every server also compares the running program, the kernel, the guest image and
+the `pp-guest` inside it with the release's `SHA256SUMS`, and fails on a
+difference. AWS calls run one at a time under the shared lock, with three
+seconds between them, and status is read every 30 seconds. At the end the sweep
+checks that no resource with a `ppr-capacity-` tag and no test stack is left.
 
 For one candidate, replace `--sweep` with the instance type and `--both`,
 omit `--parallel`, and pass a new JSON file to `--evidence`. To rerun part of the sweep, supply
@@ -668,7 +745,8 @@ including refusal of one request beyond the limit. The instance
 terminates itself after 18 minutes. The runner deletes the stack on exit and
 uses AWS describe calls to check for remaining resources. The cost estimate
 includes the bounded compute, gp3 and IPv4 charges and an allowance for data.
-The runner records workload failures and continues with the other sizes.
+If the first size fails, the sweep starts no others. After a later failure it
+records the failure and continues with the other sizes.
 If Spot capacity is unavailable, it tries other zones and then On-Demand
 when the remaining budget covers another attempt. Use the receipts to
 check teardown and the accompanying guest logs to diagnose failed workloads.
@@ -683,7 +761,19 @@ hardware-scaled release pins and a passing qualification receipt. Put each
 receipt in the release pins' `runtime_capacity_acceptance` array and list the
 size and virtualization mode in `instance_types`. The renderer checks both
 workloads, excess-request refusal, cleanup, XFS with reflink, and the matching
-region, AMI, runtime commit, checksum, Terraform module commit and disk settings.
+region, AMI, runtime commit, checksum and Terraform module commit. When the
+deployment in the pins has `sandbox_disk_limits`, it also requires the checked
+release files, the disk settings of that size, complete timings with and
+without the limits, and the list of `slower` timings, which may be empty.
+
+The renderer refuses a receipt with `slower` timings until someone accepts them.
+Put each decision in the release pins' `runtime_capacity_accepted_slowdown`
+list: `accepted_at`, `accepted_by`, `reason`, the runtime's commit and checksum
+as `runtime_commit` and `runtime_checksums_sha256`, and under `slower` the exact
+lines for each size. It counts for that runtime release and those timings only.
+Write a separate decision for timings that were accepted for another reason.
+`--continue-when-slower` does not replace it, because that option only lets the
+sweep measure the next sizes.
 IAM conditions and the manager's guarded transport
 continue to use the one instance type chosen in the stack. The template pins
 the exact slot limit and gp3 size, IOPS and throughput for that choice.

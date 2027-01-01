@@ -162,6 +162,9 @@
           "type": "string",
           "format": "uuid"
         },
+        "placement_confirmation": {
+          "$ref": "#/$defs/PlacementConfirmation"
+        },
         "active_signer_set": {
           "type": "string",
           "maxLength": 8192,
@@ -388,6 +391,9 @@
           "type": "string",
           "format": "uuid"
         },
+        "placement_confirmation": {
+          "$ref": "#/$defs/PlacementConfirmation"
+        },
         "power": {
           "$ref": "#/$defs/PowerCapacity"
         },
@@ -445,6 +451,33 @@
       },
       "additionalProperties": false
     },
+    "CannotSleep": {
+      "type": "object",
+      "required": [
+        "reason",
+        "message",
+        "since_ms"
+      ],
+      "properties": {
+        "reason": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9_]*$"
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1024
+        },
+        "since_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false
+    },
     "SandboxPower": {
       "type": "object",
       "required": [
@@ -495,6 +528,9 @@
         },
         "waiting_for_boot_confirmation": {
           "type": "boolean"
+        },
+        "cannot_sleep": {
+          "$ref": "#/$defs/CannotSleep"
         }
       },
       "additionalProperties": false
@@ -681,6 +717,9 @@
         },
         "disk_released": {
           "const": true
+        },
+        "cannot_sleep": {
+          "$ref": "#/$defs/CannotSleep"
         }
       },
       "additionalProperties": false
@@ -954,7 +993,42 @@
           "const": "ok"
         },
         "result": {
-          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/CreateOutcome"
+          "oneOf": [
+            {
+              "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/CreateOutcome"
+            },
+            {
+              "$ref": "#/$defs/PlacementSnapshotFailure"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "PlacementSnapshotFailure": {
+      "description": "A placement that the runtime stopped because of another snapshot of the sandbox. Returned by place, and by create_status for the same attempt.",
+      "type": "object",
+      "required": [
+        "state",
+        "attempt",
+        "reason"
+      ],
+      "properties": {
+        "state": {
+          "const": "failed"
+        },
+        "attempt": {
+          "$ref": "https://schemas.paperplanes.sh/runtime/hosted-v1.json#/$defs/Attempt"
+        },
+        "reason": {
+          "type": "string",
+          "maxLength": 56,
+          "pattern": "^(newer_snapshot|unreadable_snapshot):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "released_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
         }
       },
       "additionalProperties": false
@@ -1161,6 +1235,9 @@
               "const": true
             },
             "include_power": {
+              "const": true
+            },
+            "include_cannot_sleep": {
               "const": true
             }
           },
@@ -1412,6 +1489,137 @@
         },
         "result": {
           "$ref": "#/$defs/WakeResult"
+        }
+      },
+      "additionalProperties": false
+    },
+    "PowerErrorResponse": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "status",
+        "code",
+        "dispatch"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.response"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "type": "string",
+          "enum": [
+            "runtime.hosted.sleep_policy",
+            "runtime.hosted.sleep",
+            "runtime.hosted.wake"
+          ]
+        },
+        "status": {
+          "const": "error"
+        },
+        "code": {
+          "type": "string",
+          "enum": [
+            "invalid_request",
+            "unsupported_op",
+            "invalid_params",
+            "forbidden",
+            "rate_limited",
+            "not_found",
+            "busy",
+            "runtime_unavailable",
+            "result_unavailable",
+            "deadline_exceeded",
+            "cancelled",
+            "internal",
+            "runtime_conflict",
+            "runtime_capacity_exceeded",
+            "sleep_unavailable"
+          ]
+        },
+        "dispatch": {
+          "type": "string",
+          "enum": [
+            "not_dispatched",
+            "outcome_unknown"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "runtime_capacity_exceeded"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "op": {
+                "const": "runtime.hosted.wake"
+              },
+              "dispatch": {
+                "const": "not_dispatched"
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "sleep_unavailable"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "op": {
+                "enum": [
+                  "runtime.hosted.sleep_policy",
+                  "runtime.hosted.sleep"
+                ]
+              },
+              "dispatch": {
+                "const": "not_dispatched"
+              }
+            }
+          }
+        }
+      ]
+    },
+    "PlacementConfirmation": {
+      "type": "object",
+      "required": [
+        "boot_id",
+        "waits_for_confirmation"
+      ],
+      "properties": {
+        "boot_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "database_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "waits_for_confirmation": {
+          "type": "boolean"
         }
       },
       "additionalProperties": false

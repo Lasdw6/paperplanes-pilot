@@ -2,8 +2,8 @@
 //! Every step can run again after an interruption. Formatting is the exception:
 //! once its handoff is recorded, the disk is only ever checked, never written.
 
-use super::worker::{Operation, Phase, Step, current, update};
-use super::{Preparation, disk, prepare, sha256, text};
+use super::worker::{Operation, Phase, Step, current, still_ready, update};
+use super::{Preparation, Wire, certificate, disk, prepare, sha256, text};
 use crate::datacenter::{Pending, install, invalid};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pilot_proto::{ErrorCode, unix_ms};
@@ -32,6 +32,7 @@ const PLAN_AGE_MS: u64 = 24 * 60 * 60 * 1000;
 const PATH_ENV: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// The staged release, its unpacked image and the installed copies on the OS disk.
 const OS_HEADROOM: u64 = 12 * 1024 * 1024 * 1024;
+const SANDBOXES: &str = "/var/lib/paperplanes-sandboxes";
 const UNITS: [&str; 5] = [
     "var-lib-paperplanes\\x2dsandboxes.mount",
     "paperplanes-datacenter-guard.service",
@@ -45,34 +46,39 @@ pub(super) struct Failure {
     pub(super) code: &'static str,
     /// Needs a person on the server. Resume must not repeat this step.
     pub(super) recovery: bool,
-    detail: String,
+    /// Waits for something outside this server. The step runs again by itself at this time.
+    pub(super) retry_at_ms: Option<u64>,
+    pub(super) detail: String,
 }
 
-fn fail(code: &'static str) -> impl FnOnce(io::Error) -> Failure {
+pub(super) fn fail(code: &'static str) -> impl FnOnce(io::Error) -> Failure {
     move |error| Failure {
         code,
         recovery: false,
+        retry_at_ms: None,
         detail: error.to_string(),
     }
 }
 
-fn refused(code: &'static str) -> impl FnOnce(ErrorCode) -> Failure {
+pub(super) fn refused(code: &'static str) -> impl FnOnce(ErrorCode) -> Failure {
     move |error| Failure {
         code,
         recovery: false,
+        retry_at_ms: None,
         detail: format!("{error:?}"),
     }
 }
 
-fn denied(code: &'static str, detail: &str) -> Failure {
+pub(super) fn denied(code: &'static str, detail: &str) -> Failure {
     Failure {
         code,
         recovery: false,
+        retry_at_ms: None,
         detail: detail.into(),
     }
 }
 
-fn staged(name: &str) -> PathBuf {
+pub(super) fn staged(name: &str) -> PathBuf {
     Path::new(STAGE).join(name)
 }
 
@@ -91,7 +97,7 @@ fn command(program: &str) -> Command {
 }
 
 /// Output goes to the worker's own system journal, never to the Console.
-async fn run(program: &str, args: &[&str], limit: Duration) -> io::Result<()> {
+pub(super) async fn run(program: &str, args: &[&str], limit: Duration) -> io::Result<()> {
     let status = timeout(limit, command(program).args(args).status())
         .await
         .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
@@ -101,7 +107,7 @@ async fn run(program: &str, args: &[&str], limit: Duration) -> io::Result<()> {
     Ok(())
 }
 
-async fn output(program: &str, args: &[&str]) -> io::Result<Vec<u8>> {
+pub(super) async fn output(program: &str, args: &[&str]) -> io::Result<Vec<u8>> {
     let output = timeout(
         Duration::from_secs(30),
         command(program).args(args).output(),
@@ -162,7 +168,7 @@ fn file_sha256(path: &Path) -> io::Result<String> {
 }
 
 /// Replace a worker input. The content is private until a step publishes it.
-fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn put(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let parent = path.parent().ok_or_else(invalid)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
     temp.write_all(bytes)?;
@@ -198,14 +204,14 @@ fn secret(name: &str) -> io::Result<String> {
     Ok(value.to_owned())
 }
 
-fn plan(operation: &Operation) -> Result<&Value, Failure> {
+pub(super) fn plan(operation: &Operation) -> Result<&Value, Failure> {
     operation
         .plan
         .as_ref()
         .ok_or_else(|| denied("local_recovery_required", "missing plan"))
 }
 
-fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str, Failure> {
+pub(super) fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str, Failure> {
     value[name]
         .as_str()
         .ok_or_else(|| denied("local_recovery_required", name))
@@ -241,6 +247,7 @@ pub(super) async fn step(
         .map_err(fail("disk_mount_failed"))?;
     }
     Ok(match operation.step {
+        Step::Accept if operation.wire() == Wire::V2 => (Phase::Staging, Step::CheckingAddress),
         Step::Accept => {
             // Checked again right before the disk step. Failing here, not in the
             // approval request, shows the owner the reason and lets them resume.
@@ -249,13 +256,52 @@ pub(super) async fn step(
                 .map_err(refused("tls_invalid"))?;
             (Phase::Staging, Step::StageArtifacts)
         }
+        Step::CheckingAddress => {
+            certificate::register(operation).await?;
+            (Phase::Staging, Step::StageArtifacts)
+        }
         Step::StageArtifacts => {
             stage_artifacts(plan).await?;
+            if operation.wire() == Wire::V2 {
+                certificate::download(plan).await?;
+                // A release that cannot use this proxy stops here, long before the disk.
+                host(&["managed-address"])
+                    .await
+                    .map_err(fail("release_mismatch"))?;
+            }
             (Phase::Staging, Step::InstallPackages)
         }
         Step::InstallPackages => {
             install_packages(operation, plan).await?;
-            (Phase::Staging, Step::CheckDisk)
+            let next = match operation.wire() {
+                Wire::V1 => Step::CheckDisk,
+                Wire::V2 => Step::PublishingDns,
+            };
+            (Phase::Staging, next)
+        }
+        Step::PublishingDns => {
+            certificate::seen_everywhere(operation)?;
+            certificate::published(operation, &plan["data"]).await?;
+            (Phase::Staging, Step::IssuingCertificate)
+        }
+        Step::IssuingCertificate => {
+            certificate::issue(operation).await?;
+            (Phase::Staging, Step::CheckingHttps)
+        }
+        Step::CheckingHttps => {
+            let done = certificate::confirmed(operation).await?;
+            let next = if done {
+                Step::CheckDisk
+            } else {
+                Step::CheckingHttps
+            };
+            (Phase::Staging, next)
+        }
+        // Another key than the confirmed one needs a new outside check first.
+        Step::CheckDisk
+            if operation.wire() == Wire::V2 && !certificate::confirmed(operation).await? =>
+        {
+            (Phase::Staging, Step::CheckingHttps)
         }
         Step::CheckDisk => {
             check_disk(operation, plan, pending).await?;
@@ -311,7 +357,7 @@ fn too_old(plan: &Value, now: u64) -> bool {
         .is_none_or(|issued| now.saturating_sub(issued) > PLAN_AGE_MS)
 }
 
-async fn download(url: &str, path: &Path, digest: &str) -> Result<(), Failure> {
+pub(super) async fn download(url: &str, path: &Path, digest: &str) -> Result<(), Failure> {
     // A file with the approved digest is good wherever it came from, so a
     // server without a route to the release host can be given the files.
     if path.try_exists().map_err(fail("release_unavailable"))? {
@@ -465,9 +511,12 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
     let packages = plan["packages"]
         .as_array()
         .ok_or_else(|| denied("package_plan_changed", "missing packages"))?;
+    // Files that a package wrote while it was set up can be torn by a power cut, and dpkg still
+    // calls it installed. So a repeat installs every approved package again.
+    let repeated = operation.packages_started;
     let mut missing = Vec::new();
     for package in packages {
-        if !installed(package).await {
+        if repeated || !installed(package).await {
             missing.push(package);
         }
     }
@@ -476,9 +525,9 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
     }
     // Once the approved transaction started, the simulation naturally differs.
     // Only the exact approved files may finish it.
-    if !operation.packages_started
+    if !repeated
         && Value::Array(
-            prepare::package_plan()
+            prepare::package_plan(operation.wire())
                 .await
                 .map_err(refused("package_plan_changed"))?,
         ) != plan["packages"]
@@ -511,10 +560,16 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
             let Some(fetched) = fetched.filter(|_| done.success()) else {
                 return Err(denied("package_plan_changed", &request));
             };
-            fs::rename(fetched, &path).map_err(fail("package_plan_changed"))?;
+            File::open(&fetched)
+                .and_then(|file| file.sync_all())
+                .and_then(|()| fs::rename(fetched, &path))
+                .map_err(fail("package_plan_changed"))?;
         }
         files.push(path);
     }
+    File::open(&directory)
+        .and_then(|folder| folder.sync_all())
+        .map_err(fail("package_plan_changed"))?;
     check_formatter(&directory)
         .await
         .map_err(fail("package_plan_changed"))?;
@@ -542,6 +597,7 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
         "-o",
         "Dpkg::Options::=--force-confold",
     ])
+    .args(repeated.then_some("--reinstall"))
     .args(&files);
     // The worker's private umask must not leak into packaged files.
     unsafe {
@@ -551,7 +607,7 @@ async fn install_packages(operation: &Operation, plan: &Value) -> Result<(), Fai
         });
     }
     // Only repair a transaction this install started.
-    let configured = if operation.packages_started {
+    let configured = if repeated {
         run(
             "/usr/bin/dpkg",
             &["--configure", "--pending"],
@@ -636,22 +692,28 @@ async fn finish_packages(packages: &[Value]) -> Result<(), Failure> {
 }
 
 fn report(operation: &Operation) -> Result<Value, Failure> {
-    let prep =
-        Preparation::from_response(&operation.prep).map_err(refused("local_recovery_required"))?;
+    let prep = Preparation::from_response(operation.wire(), &operation.prep)
+        .map_err(refused("local_recovery_required"))?;
     super::report_json(&prep.report)
         .ok_or_else(|| denied("local_recovery_required", "saved report"))
 }
 
 async fn check_disk(operation: &Operation, plan: &Value, pending: &Pending) -> Result<(), Failure> {
-    prepare::verify_certificate(field(&plan["data"], "hostname")?)
-        .await
-        .map_err(refused("tls_invalid"))?;
+    if operation.wire() == Wire::V1 {
+        prepare::verify_certificate(field(&plan["data"], "hostname")?)
+            .await
+            .map_err(refused("tls_invalid"))?;
+    }
     #[cfg(target_arch = "x86_64")]
     super::formatter::qualified().map_err(fail("package_plan_changed"))?;
     let selected = &plan["disk"];
     let observed = disk::eligible(&report(operation)?, &pending.label_key)
         .await
-        .map_err(fail("disk_ineligible"))?;
+        .or_else(|refusal| match refusal.code {
+            // The approved disk is no longer among the empty ones.
+            ErrorCode::RuntimeConflict => Ok(Vec::new()),
+            _ => Err(denied("disk_ineligible", "a disk could not be read")),
+        })?;
     if !observed.iter().any(|disk| disk::same(disk, selected)) {
         return Err(denied("disk_changed", "no disk matches the approved one"));
     }
@@ -666,6 +728,7 @@ async fn format_disk(
     let uncertain = |error: io::Error| Failure {
         code: "disk_format_uncertain",
         recovery: true,
+        retry_at_ms: None,
         detail: error.to_string(),
     };
     let key = pending.label_key.clone();
@@ -746,7 +809,8 @@ async fn install_runtime(
             enabled
         }
     };
-    let prep = Preparation::from_response(&operation.prep).map_err(refused(bad))?;
+    let prep =
+        Preparation::from_response(operation.wire(), &operation.prep).map_err(refused(bad))?;
     let (name, digest) = if internet {
         ("profiles_bytes", "profiles_sha256")
     } else {
@@ -787,13 +851,16 @@ async fn install_runtime(
     put(&inputs.join("hosted-trust.json"), &trust).map_err(fail(bad))?;
     let plan_sha256 = operation.plan_sha256.as_deref().unwrap_or_default();
     let probe_token = field(&prep.value, "probe_token")?;
-    let stage = json!({
+    let mut stage = json!({
         "filesystem_uuid": plan["disk"]["filesystem_uuid"],
         "hosted_trust_sha256": plan["hosted_trust_sha256"],
         "console_origin": pending.console.origin().ascii_serialization(),
         "probe_token": probe_token,
         "probe_digest": probe_digest(probe_token, plan_sha256),
     });
+    if operation.wire() == Wire::V2 {
+        stage["managed_address"] = true.into();
+    }
     let stage_file = inputs.join("stage.json");
     put(&stage_file, stage.to_string().as_bytes()).map_err(fail(bad))?;
     let reserve = field(plan, "runtime_reserve_bytes")?
@@ -829,7 +896,7 @@ async fn install_runtime(
     .map_err(fail(bad))
 }
 
-fn probe_digest(token: &str, plan_sha256: &str) -> String {
+pub(super) fn probe_digest(token: &str, plan_sha256: &str) -> String {
     sha256(format!(
         "paperplanes.datacenter-install-probe.v1\n{token}\n{plan_sha256}"
     ))
@@ -938,6 +1005,11 @@ pub(super) async fn renew_guard(operation: &Operation) -> Result<bool, Failure> 
 
 /// Serve a certificate the owner renewed. The old one stays in use while the new files are not valid.
 pub(super) async fn renew_certificate(operation: &Operation) -> Result<(), Failure> {
+    if operation.wire() == Wire::V2 {
+        certificate::load(operation, !operation.cutover_done).await?;
+        // The proxy renews by itself. This only looks at the result.
+        return certificate::observe(operation).await.map(drop);
+    }
     if !Path::new(PROXY_STATE).exists() {
         return Ok(());
     }
@@ -980,36 +1052,41 @@ fn never_mounted(state: &[u8]) -> bool {
 
 async fn configure_https(operation: &Operation, plan: &Value) -> Result<(), Failure> {
     let hostname = field(&plan["data"], "hostname")?;
-    prepare::verify_certificate(hostname)
-        .await
-        .map_err(refused("tls_invalid"))?;
+    match operation.wire() {
+        Wire::V1 => prepare::verify_certificate(hostname)
+            .await
+            .map_err(refused("tls_invalid"))?,
+        Wire::V2 => certificate::check_started(operation).await.map(drop)?,
+    }
     host(&["start"]).await.map_err(fail("https_unreachable"))?;
-    let prep =
-        Preparation::from_response(&operation.prep).map_err(refused("local_recovery_required"))?;
+    let prep = Preparation::from_response(operation.wire(), &operation.prep)
+        .map_err(refused("local_recovery_required"))?;
     let token = field(&prep.value, "probe_token")?;
     let expected = probe_digest(token, operation.plan_sha256.as_deref().unwrap_or_default());
     let resolve = format!("{hostname}:443:127.0.0.1");
     let url = format!("https://{hostname}/.well-known/paperplanes-install/{token}");
-    let body = output(
-        "/usr/bin/curl",
-        &[
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--noproxy",
-            "*",
-            "--max-time",
-            "20",
-            "--retry",
-            "5",
-            "--retry-connrefused",
-            "--resolve",
-            &resolve,
-            &url,
-        ],
-    )
-    .await
-    .map_err(fail("https_unreachable"))?;
+    let mut args = vec![
+        "--fail",
+        "--silent",
+        "--show-error",
+        "--noproxy",
+        "*",
+        "--max-time",
+        "20",
+        "--retry",
+        "5",
+        "--retry-connrefused",
+        "--resolve",
+        &resolve,
+    ];
+    let roots = certificate::roots();
+    if operation.wire() == Wire::V2 {
+        args.extend(["--cacert", roots.to_str().unwrap_or_default()]);
+    }
+    args.push(&url);
+    let body = output("/usr/bin/curl", &args)
+        .await
+        .map_err(fail("https_unreachable"))?;
     if body != expected.as_bytes() {
         return Err(denied("https_unreachable", "unexpected probe answer"));
     }
@@ -1203,8 +1280,8 @@ async fn canary_checks(
     }
     let internet = operation.internet_profile == Some(true);
     let origin = pending.console.origin().ascii_serialization();
-    let fetch = async |url: &str| {
-        let argv = [
+    let fetch = async |target: &[&str]| {
+        let mut argv = vec![
             "curl",
             "-ksS",
             "-o",
@@ -1213,29 +1290,49 @@ async fn canary_checks(
             "10",
             "--noproxy",
             "*",
-            url,
         ];
+        argv.extend(target);
         Ok::<_, io::Error>(api.exec(id, &argv).await?["exit_code"] == 0)
     };
     // The proxy on this server answers on 443, so a blocked call proves the guard.
     let local = route_scope()
         .await
-        .map(|scope| format!("https://{}/", scope.address));
+        .map(|scope| own_https(operation, &scope.address))
+        .transpose()?;
     if let Some(local) = &local
-        && fetch(local).await?
+        && fetch(&local.iter().map(String::as_str).collect::<Vec<_>>()).await?
     {
         if internet {
             return Ok(false);
         }
         return Err(io::Error::other("the guest reached this server"));
     }
-    let reached = fetch(&origin).await?;
+    let reached = fetch(&[&origin]).await?;
     if reached && !internet {
         return Err(io::Error::other(
             "the guest reached the internet while it is off",
         ));
     }
     Ok(!internet || (reached && local.is_some()))
+}
+
+/// What a sandbox asks curl for to reach the proxy of this server.
+fn own_https(operation: &Operation, address: &str) -> io::Result<Vec<String>> {
+    if operation.wire() == Wire::V1 {
+        return Ok(vec![format!("https://{address}/")]);
+    }
+    // This proxy refuses everyone who does not know its name, so a call without the name
+    // would fail even with an open guard.
+    let name = operation
+        .plan
+        .as_ref()
+        .and_then(|plan| plan["data"]["hostname"].as_str())
+        .ok_or_else(invalid)?;
+    Ok(vec![
+        "--resolve".into(),
+        format!("{name}:443:{address}"),
+        format!("https://{name}/"),
+    ])
 }
 
 async fn enroll(operation: &Operation, plan: &Value, pending: &Pending) -> Result<(), Failure> {
@@ -1368,7 +1465,19 @@ pub(super) async fn open_admission(operation: &Operation) -> Result<bool, Failur
         };
         return Err(denied(code, unit));
     }
+    if operation.wire() == Wire::V2
+        && let Err(error) = certificate::check(operation).await
+    {
+        // Running sandboxes go on. Only new ones wait for a good certificate.
+        close_admission();
+        return Err(error);
+    }
     if fs::read(READY).ok().as_deref() != Some(operation.operation_id.as_bytes()) {
+        // A removal may have been accepted while these checks ran. Then creates stay closed.
+        let _lock = install::lock().map_err(fail("activation_pending"))?;
+        if !still_ready(operation).map_err(fail("activation_pending"))? {
+            return Err(denied("activation_pending", "the install is being removed"));
+        }
         let write = || -> io::Result<()> {
             let mut temp = tempfile::NamedTempFile::new_in("/run")?;
             temp.write_all(operation.operation_id.as_bytes())?;
@@ -1388,10 +1497,13 @@ pub(super) fn close_admission() {
 }
 
 /// Work that follows activation and does not have to finish before the first create.
-pub(super) async fn finish_cutover() -> Result<(), Failure> {
-    host(&["retire-probe"])
-        .await
-        .map_err(fail("activation_pending"))?;
+pub(super) async fn finish_cutover(operation: &Operation) -> Result<(), Failure> {
+    match operation.wire() {
+        Wire::V1 => host(&["retire-probe"])
+            .await
+            .map_err(fail("activation_pending"))?,
+        Wire::V2 => certificate::retire_probe(operation).await?,
+    }
     run(
         "/usr/bin/systemctl",
         &["disable", "--now", "pilot-assess.service"],
@@ -1432,6 +1544,86 @@ pub(super) fn footprint(operation: &Operation) -> io::Result<String> {
     Ok(sha256(record))
 }
 
+fn connected(uuid: &str) -> io::Result<bool> {
+    Path::new("/dev/disk/by-uuid").join(uuid).try_exists()
+}
+
+/// A quick look. The full check can wait for the disk for more than a minute.
+pub(super) fn disk_is_missing(operation: &Operation) -> bool {
+    let uuid = operation
+        .plan
+        .as_ref()
+        .and_then(|plan| plan["disk"]["filesystem_uuid"].as_str());
+    uuid.is_some_and(|uuid| connected(uuid).is_ok_and(|connected| !connected))
+}
+
+/// A busy disk can need a minute for one flush. That is slow, not lost.
+const DISK_ANSWERS: Duration = Duration::from_secs(300);
+
+/// Whether the approved disk is missing, cannot be mounted, or fails to save a file.
+pub(super) async fn disk_is_lost(operation: &Operation) -> io::Result<bool> {
+    let uuid = operation
+        .plan
+        .as_ref()
+        .and_then(|plan| plan["disk"]["filesystem_uuid"].as_str())
+        .ok_or_else(invalid)?;
+    if !disk::mounted_as_approved(uuid).await? {
+        if !connected(uuid)? {
+            return Ok(true);
+        }
+        let start = ["start", UNITS[0]];
+        let _ = run("/usr/bin/systemctl", &start, DISK_ANSWERS).await;
+        if !disk::mounted_as_approved(uuid).await? {
+            return Ok(true);
+        }
+    }
+    let save = r#"file="$(mktemp -p "$1" .check.XXXXXX)" && sync "$file" && rm -f "$file""#;
+    let args = ["-c", save, "check", SANDBOXES];
+    Ok(run("/usr/bin/bash", &args, DISK_ANSWERS).await.is_err())
+}
+
+/// What the drain does, without looking at the disk.
+async fn stop_without_disk() -> Result<(), Failure> {
+    let unconfirmed = "cleanup_unconfirmed";
+    for unit in UNITS.iter().skip(2).rev() {
+        // A unit that setup never reached cannot be stopped, and does not have to be.
+        let _ = output("/usr/bin/systemctl", &["stop", unit]).await;
+        if output("/usr/bin/systemctl", &["is-active", unit])
+            .await
+            .is_ok()
+        {
+            return Err(denied(unconfirmed, unit));
+        }
+    }
+    for _ in 0..20 {
+        match fs::read_to_string("/sys/fs/cgroup/paperplanes-vms/cgroup.events") {
+            Ok(events) if events.lines().any(|line| line == "populated 0") => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            _ => tokio::time::sleep(Duration::from_millis(500)).await,
+        }
+    }
+    Err(denied(unconfirmed, "a virtual machine is still running"))
+}
+
+/// Sandbox folders whose own record cannot be read. The runtime never deletes these.
+pub(super) fn damaged_sandboxes() -> Vec<PathBuf> {
+    let list = |folder: PathBuf| {
+        let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+        entries.map(|entry| entry.path()).collect::<Vec<_>>()
+    };
+    [SANDBOXES, "/var/lib/paperplanes/node"]
+        .into_iter()
+        .flat_map(|root| list(Path::new(root).join("jails")))
+        .flat_map(list)
+        .filter(|jail| {
+            fs::read(jail.join("vm.json"))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<Value>(&raw).ok())
+                .is_none_or(|record| !record["owner"].is_string())
+        })
+        .collect()
+}
+
 pub(super) async fn removal_step(operation: &Operation) -> Result<(Phase, Step), Failure> {
     let unconfirmed = "cleanup_unconfirmed";
     let unpacked = staged("source").try_exists().map_err(fail(unconfirmed))?
@@ -1441,6 +1633,14 @@ pub(super) async fn removal_step(operation: &Operation) -> Result<(Phase, Step),
     Ok(match operation.step {
         Step::Drain => {
             close_admission();
+            if unpacked
+                && operation.disk_lost
+                && disk_is_lost(operation).await.map_err(fail(unconfirmed))?
+            {
+                stop_without_disk().await?;
+                // Nothing on the disk is touched, so its files are still there if it comes back.
+                return Ok((Phase::Removing, Step::RemoveRuntime));
+            }
             if unpacked {
                 let uuid = field(&plan(operation)?["disk"], "filesystem_uuid")?;
                 let (code, _) = host_answer(&["drain", uuid])
@@ -1454,7 +1654,10 @@ pub(super) async fn removal_step(operation: &Operation) -> Result<(Phase, Step),
                     update(|saved| saved.active_sandboxes = Some(count))
                         .map_err(fail(unconfirmed))?;
                     // Without a record it is a leftover, which the restarted runtime clears itself.
-                    let code = if count > 0 {
+                    let code = if count > 0 && disk_is_lost(operation).await.unwrap_or(false) {
+                        // Nobody can delete a sandbox whose disk is gone.
+                        "disk_mount_failed"
+                    } else if count > 0 {
                         "workloads_active"
                     } else {
                         unconfirmed
@@ -1481,6 +1684,10 @@ pub(super) async fn removal_step(operation: &Operation) -> Result<(Phase, Step),
                     .await
                     .map_err(fail(unconfirmed))?;
             }
+            if operation.wire() == Wire::V2 {
+                let kept = certificate::remove(operation).await;
+                kept.and_then(remember_kept).map_err(fail(unconfirmed))?;
+            }
             (Phase::Removing, Step::HandBackDisk)
         }
         Step::HandBackDisk => {
@@ -1506,15 +1713,20 @@ pub(super) async fn removal_step(operation: &Operation) -> Result<(Phase, Step),
 
 /// Remove the connection that setup created, once it is no longer needed for reporting.
 pub(super) async fn remove_managed_pilot(operation: &Operation) -> Result<(), Failure> {
-    let failed = "cleanup_unconfirmed";
+    delete_managed_pilot(operation)
+        .and_then(remember_kept)
+        .map_err(fail("cleanup_unconfirmed"))
+}
+
+/// Returns the files that stay. Doing it again after an interruption is safe.
+pub(super) fn delete_managed_pilot(operation: &Operation) -> io::Result<Vec<String>> {
     let owner = operation
         .plan
         .as_ref()
         .and_then(|plan| plan["managed_pilot_id"].as_str())
         .unwrap_or_default();
     let settings = operation.pilot_settings_sha256.as_deref();
-    let kept = install::remove_managed_pilot(owner, settings, &operation.kept);
-    kept.and_then(remember_kept).map_err(fail(failed))
+    install::remove_managed_pilot(owner, settings, &operation.kept)
 }
 
 pub(super) fn log(failure: &Failure, step: &Value) {

@@ -1,4 +1,9 @@
-use super::{PREP_BYTES, Preparation, REPORT_BYTES, disk, sha256};
+use super::{
+    PREP_BYTES, Preparation, REPORT_BYTES, Wire, disk,
+    endpoint::{self, Managed},
+    sha256,
+    worker::Refusal,
+};
 use crate::{
     assessment,
     datacenter::{Enrollment, Pending, install, invalid, is_fresh_report, unprivileged_probe},
@@ -11,12 +16,14 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
     signature::{Ed25519KeyPair, KeyPair as _},
 };
+use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{fs, os::unix::fs::MetadataExt, path::Path, time::Duration};
 use tokio::{io::AsyncReadExt, net::UnixStream, time::timeout};
 use uuid::Uuid;
 
+const FIREWALL_RULES: &str = "firewall_rules";
 const CATALOGS: &str = "/etc/paperplanes/datacenter-install-catalogs";
 const UBUNTU_SOURCES: &str = "/etc/apt/sources.list.d/ubuntu.sources";
 pub(super) const APT_OPTIONS: &[&str] = &[
@@ -50,6 +57,58 @@ struct Catalog {
     runtime_reserve_bytes: String,
     guard_sha256: String,
     proxy_sha256: String,
+    /// Only a catalog with this section can give a server a Paperplanes address.
+    #[serde(default)]
+    managed_address: Option<ManagedAddress>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManagedAddress {
+    caddy: Value,
+    ca_directory: String,
+    /// The roots that certificates of this CA lead to.
+    ca_root_pem: String,
+}
+
+const PUBLIC_CA: &str = "https://acme-v02.api.letsencrypt.org/directory";
+const STAGING_CA: &str = "https://acme-staging-v02.api.letsencrypt.org/directory";
+/// ISRG Root X1 and X2, the SHA-256 of each whole certificate.
+const PUBLIC_ROOTS: [&str; 2] = [
+    "96bcec06264976f37460779acf28c5a7cfe8a3c0aae11a8ffcee05c0bddf08c6",
+    "69729b8e15a86efc177a57afb7171dfc64add28c2fca8cf1507e34453ccb1470",
+];
+
+impl ManagedAddress {
+    /// Let's Encrypt, its staging system or a private test CA, each with the right roots. Wrong
+    /// roots would only show after an order, which counts against the limits of the CA.
+    fn allowed(&self) -> bool {
+        let Ok(roots) = CertificateDer::pem_slice_iter(self.ca_root_pem.as_bytes())
+            .map(|root| root.map(|root| sha256(root.as_ref())))
+            .collect::<Result<Vec<_>, _>>()
+        else {
+            return false;
+        };
+        let public = |root: &String| PUBLIC_ROOTS.contains(&root.as_str());
+        match self.ca_directory.as_str() {
+            PUBLIC_CA => {
+                roots.iter().any(|root| root == PUBLIC_ROOTS[0]) && roots.iter().all(public)
+            }
+            // Its own address has a public certificate. Those that it issues have test roots.
+            STAGING_CA => {
+                roots.iter().any(|root| root == PUBLIC_ROOTS[0]) && !roots.iter().all(public)
+            }
+            other => {
+                !roots.is_empty()
+                    && url::Url::parse(other).is_ok_and(|url| {
+                        url.scheme() == "https"
+                            && url.host_str().is_some_and(|host| {
+                                !host.trim_end_matches('.').ends_with("letsencrypt.org")
+                            })
+                    })
+            }
+        }
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -60,15 +119,26 @@ pub(super) struct Keys {
 }
 
 pub(super) async fn collect(
+    wire: Wire,
     input: &Value,
     pending: &Pending,
     enrollment: &Enrollment,
     assessment_spki: &[u8],
-) -> Result<(Value, Keys), ErrorCode> {
+) -> Result<(Value, Keys, Option<Managed>), Refusal> {
     let digest = input["catalog_sha256"]
         .as_str()
         .ok_or(ErrorCode::InvalidParams)?;
     let catalog = read_catalog(digest)?;
+    let address = match wire {
+        Wire::V1 => None,
+        Wire::V2 => Some(
+            catalog
+                .managed_address
+                .as_ref()
+                .filter(|address| address.allowed())
+                .ok_or(ErrorCode::UnsupportedOp)?,
+        ),
+    };
     let collector = timeout(Duration::from_secs(63), local_report())
         .await
         .map_err(|_| ErrorCode::DeadlineExceeded)?
@@ -77,16 +147,28 @@ pub(super) async fn collect(
         .await
         .map_err(stopped("network check", ErrorCode::ResultUnavailable))?;
     if raw.get().len() > REPORT_BYTES {
-        return Err(ErrorCode::ResultUnavailable);
+        return Err(ErrorCode::ResultUnavailable.into());
     }
     let report = super::report_json(raw.get().as_bytes()).ok_or(ErrorCode::ResultUnavailable)?;
     let same = |stage| move |code: ErrorCode| stopped(stage, code)(code);
-    verify_host(&report).map_err(same("host"))?;
+    if let Err(code) = verify_host(&report) {
+        // Without an empty disk this check already fails. The disks may tell the owner more.
+        if only_disks_refused(&report) {
+            disk::explain(&report, &pending.label_key).await?;
+        }
+        if only_firewall_refused(&report) {
+            return Err(Refusal::new(same("firewall")(code), FIREWALL_RULES));
+        }
+        return Err(same("host")(code).into());
+    }
     verify_reserved_paths(Path::new("/")).map_err(same("existing paths and ports"))?;
-    verify_tls_paths().map_err(same("certificate files"))?;
-    let mut disks = disk::eligible(&report, &pending.label_key)
-        .await
-        .map_err(stopped("disks", ErrorCode::ResultUnavailable))?;
+    if wire == Wire::V2 && !super::certificate::paths_are_free() {
+        return Err(ErrorCode::RuntimeConflict.into());
+    }
+    if wire == Wire::V1 {
+        verify_tls_paths().map_err(same("certificate files"))?;
+    }
+    let mut disks = disk::eligible(&report, &pending.label_key).await?;
     let hardware_cap = report["capacity"]["agent"]["fits"]
         .as_u64()
         .filter(|count| *count > 0)
@@ -99,16 +181,16 @@ pub(super) async fn collect(
         .map_err(|_| ErrorCode::InvalidParams)?;
     disk_limits(&mut disks, hardware_cap, reserve)?;
     if disks.is_empty() {
-        return Err(same("no usable disk")(ErrorCode::RuntimeConflict));
+        return Err(same("no usable disk")(ErrorCode::RuntimeConflict).into());
     }
-    let packages = package_plan().await.map_err(same("package plan"))?;
+    let packages = package_plan(wire).await.map_err(same("package plan"))?;
     let (keys, csr, authority, managed_spki) = pending_keys()?;
     let report_id = Uuid::new_v4().to_string();
     let mut probe = [0; 32];
     SystemRandom::new()
         .fill(&mut probe)
         .map_err(|_| ErrorCode::Internal)?;
-    let prep = json!({
+    let mut prep = json!({
         "schema": "paperplanes.datacenter-install-prep.v1",
         "operation_id": input["operation_id"],
         "account_id": enrollment.account_id,
@@ -127,7 +209,6 @@ pub(super) async fn collect(
         "profiles_off_sha256": catalog.profiles_off_sha256,
         "profiles_bytes": catalog.profiles_bytes,
         "profiles_off_bytes": catalog.profiles_off_bytes,
-        "certificate_files_ready": true,
         "max_sandboxes": hardware_cap,
         "runtime_reserve_bytes": catalog.runtime_reserve_bytes,
         "csr_spki_sha256": managed_spki,
@@ -137,9 +218,23 @@ pub(super) async fn collect(
         "route_scope_sha256": super::executor::route_scope().await.map(|scope| scope.digest()),
         "probe_token": hex::encode(probe),
     });
+    let managed = if let Some(address) = address {
+        let (keys, proof_spki, account_spki) = endpoint::Keys::generate()?;
+        prep["schema"] = json!("paperplanes.datacenter-install-prep.v2");
+        prep["hostname"] = input["hostname"].clone();
+        prep["addresses"] = input["addresses"].clone();
+        prep["ca_directory"] = json!(address.ca_directory);
+        prep["caddy"] = address.caddy.clone();
+        prep["tls_proof_spki_sha256"] = json!(proof_spki);
+        prep["acme_account_spki_sha256"] = json!(account_spki);
+        Some(Managed::new(keys, address.ca_root_pem.clone()))
+    } else {
+        prep["certificate_files_ready"] = json!(true);
+        None
+    };
     let bytes = serde_json::to_vec(&prep).map_err(|_| ErrorCode::Internal)?;
     if bytes.len() > PREP_BYTES {
-        return Err(ErrorCode::ResultUnavailable);
+        return Err(ErrorCode::ResultUnavailable.into());
     }
     let response = json!({
         "phase": "prepared",
@@ -149,8 +244,8 @@ pub(super) async fn collect(
         "csr_pem": csr,
         "authority_pubkey": authority,
     });
-    Preparation::from_response(&response)?;
-    Ok((response, keys))
+    Preparation::from_response(wire, &response)?;
+    Ok((response, keys, managed))
 }
 
 /// The Console gets a short code. The reason stays in this server's journal.
@@ -167,6 +262,17 @@ fn stopped<E: std::fmt::Debug>(
 /// Fetch current indexes. APT checks them against the pinned Ubuntu keyring.
 async fn update_indexes() -> std::io::Result<()> {
     let private = Path::new("/var/lib/pilot-assess-install/apt");
+    // APT never flushes its indexes, and does not fetch one again that has the right name and
+    // date. After a power cut they can be empty for good, so each boot starts with new ones.
+    let boot = fs::read_to_string("/proc/sys/kernel/random/boot_id")?;
+    let owner = private.join("boot_id");
+    if fs::read_to_string(&owner).ok().as_deref() != Some(&boot) {
+        if private.try_exists()? {
+            fs::remove_dir_all(private)?;
+        }
+        fs::create_dir_all(private)?;
+        fs::write(&owner, &boot)?;
+    }
     for name in ["lists/partial", "cache/archives/partial"] {
         fs::create_dir_all(private.join(name))?;
     }
@@ -245,8 +351,33 @@ fn read_catalog(digest: &str) -> Result<Catalog, ErrorCode> {
     if sha256(&raw) != digest {
         return Err(ErrorCode::ApprovalInvalid);
     }
+    parse_catalog(&raw)
+}
+
+fn parse_catalog(raw: &str) -> Result<Catalog, ErrorCode> {
     let value = strict_json(raw.as_bytes()).ok_or(ErrorCode::InvalidParams)?;
-    serde_json::from_value(value).map_err(|_| ErrorCode::InvalidParams)
+    let catalog: Catalog = serde_json::from_value(value).map_err(|_| ErrorCode::InvalidParams)?;
+    // A catalog belongs to one Pilot release. For any other Pilot there is none.
+    if catalog.pilot["tag"] != concat!("v", env!("CARGO_PKG_VERSION")) {
+        tracing::warn!(tag = %catalog.pilot["tag"], "the install catalog is for another Pilot release");
+        return Err(ErrorCode::RuntimeUnavailable);
+    }
+    Ok(catalog)
+}
+
+/// Whether a release catalog on this server offers a Paperplanes address. None does yet.
+pub(in crate::datacenter) fn managed_address_available() -> bool {
+    let Ok(entries) = fs::read_dir(CATALOGS) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let name = entry.file_name();
+        name.to_str()
+            .and_then(|name| name.strip_suffix(".json"))
+            .and_then(|digest| read_catalog(digest).ok())
+            .and_then(|catalog| catalog.managed_address)
+            .is_some_and(|address| address.allowed())
+    })
 }
 
 const CERT_CHAIN: &str = "/etc/paperplanes/datacenter-tls/fullchain.pem";
@@ -446,6 +577,35 @@ fn verify_host(report: &Value) -> Result<(), ErrorCode> {
     Ok(())
 }
 
+/// Whether this server could be set up if it had no firewall of its own.
+fn only_firewall_refused(report: &Value) -> bool {
+    let mut open = report.clone();
+    open["network"]["firewall"] = json!("none");
+    let found = report["network"]["firewall"].as_str();
+    found.is_some_and(|firewall| firewall != "none") && verify_host(&open).is_ok()
+}
+
+/// Whether the check of this server found nothing wrong except that it has no usable disk.
+fn only_disks_refused(report: &Value) -> bool {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let refused: Vec<_> = list(&report["checks"])
+        .iter()
+        .filter(|check| check["result"] == "block" || check["result"] == "unknown")
+        .map(|check| check["id"].clone())
+        .collect();
+    // Without a disk the capacity is unknown as well.
+    refused.contains(&json!("sandbox_disk"))
+        && refused
+            .iter()
+            .all(|id| id == "sandbox_disk" || id == "hardware_capacity")
+        && list(&report["errors"])
+            .iter()
+            .all(|error| error["area"] == "disk")
+        && report["existing"].as_array().is_some_and(Vec::is_empty)
+        && report["network"]["firewall"] == "none"
+        && report["network"]["ip_forward"] == false
+}
+
 fn pending_keys() -> Result<(Keys, String, String, String), ErrorCode> {
     let key = KeyPair::generate_for(&PKCS_ED25519).map_err(|_| ErrorCode::Internal)?;
     let csr = CertificateParams::new(Vec::<String>::new())
@@ -519,7 +679,7 @@ fn verify_pending_keys(keys: &Keys, plan: &Value) -> Result<(), ErrorCode> {
     Ok(())
 }
 
-pub(super) async fn package_plan() -> Result<Vec<Value>, ErrorCode> {
+pub(super) async fn package_plan(wire: Wire) -> Result<Vec<Value>, ErrorCode> {
     let metadata = fs::symlink_metadata(UBUNTU_SOURCES).map_err(|_| ErrorCode::RuntimeConflict)?;
     if !metadata.is_file() || metadata.uid() != 0 || metadata.mode() & 0o022 != 0 {
         return Err(ErrorCode::RuntimeConflict);
@@ -555,6 +715,10 @@ pub(super) async fn package_plan() -> Result<Vec<Value>, ErrorCode> {
         "xfsprogs",
         "zstd",
     ]);
+    // A Paperplanes address has its own pinned proxy.
+    if wire == Wire::V2 {
+        args.retain(|name| *name != "nginx-light");
+    }
     let (success, output) = assessment::tool("/usr/bin/apt-get", &args)
         .await
         .map_err(|_| ErrorCode::ResultUnavailable)?;
@@ -699,6 +863,122 @@ fn package_record(name: &str, version: &str, data: &[u8]) -> Result<Value, Error
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_firewall_is_named_only_when_nothing_else_is_wrong() {
+        let report = json!({
+            "verdict": {"result": "ready"}, "complete": true, "inventory_partial": false, "existing": [],
+            "network": {"firewall": "nftables", "ip_forward": false, "transit_range_conflict": false},
+        });
+        assert!(only_firewall_refused(&report));
+        for (path, value) in [
+            ("/network/firewall", json!("none")),
+            ("/network/firewall", json!(null)),
+            ("/network/ip_forward", json!(true)),
+            ("/existing", json!([{"kind": "docker"}])),
+            ("/verdict/result", json!("needs_changes")),
+        ] {
+            let mut other = report.clone();
+            *other.pointer_mut(path).unwrap() = value;
+            assert!(!only_firewall_refused(&other), "{path}");
+        }
+    }
+
+    #[test]
+    fn the_disks_are_explained_only_when_nothing_else_is_wrong() {
+        let check = |id: &str, result: &str| json!({"id": id, "result": result});
+        let report = json!({
+            "checks": [check("dns", "pass"), check("sandbox_disk", "block"),
+                check("hardware_capacity", "unknown"), check("disk_speed", "warn")],
+            "errors": [], "existing": [],
+            "network": {"firewall": "none", "ip_forward": false},
+        });
+        assert!(only_disks_refused(&report));
+        for (path, value) in [
+            ("/checks/0/result", json!("block")),
+            ("/checks/1/result", json!("pass")),
+            ("/errors", json!([{"area": "network"}])),
+            ("/existing", json!([{"kind": "docker"}])),
+            ("/network/firewall", json!("nftables")),
+            ("/network/ip_forward", json!(true)),
+        ] {
+            let mut other = report.clone();
+            *other.pointer_mut(path).unwrap() = value;
+            assert!(!only_disks_refused(&other), "{path}");
+        }
+        let mut unread = report;
+        unread["errors"] = json!([{"area": "disk"}]);
+        assert!(only_disks_refused(&unread));
+    }
+
+    #[test]
+    fn a_catalog_works_only_with_its_own_pilot() {
+        let catalog = |pilot: Value| {
+            let raw = json!({
+                "pilot": pilot, "runtime": {}, "profiles_sha256": "", "profiles_off_sha256": "",
+                "profiles_bytes": "", "profiles_off_bytes": "", "runtime_reserve_bytes": "0",
+                "guard_sha256": "", "proxy_sha256": "",
+            });
+            parse_catalog(&raw.to_string()).map(|_| ())
+        };
+        let own = env!("CARGO_PKG_VERSION");
+        assert_eq!(catalog(json!({"tag": format!("v{own}")})), Ok(()));
+        for other in [
+            json!({"tag": own}),
+            json!({"tag": format!("v{own}0")}),
+            json!({"tag": "v0.1.0-alpha.14"}),
+            json!({"tag": null}),
+            json!({}),
+            json!("text"),
+        ] {
+            let refused = Err(ErrorCode::RuntimeUnavailable);
+            assert_eq!(catalog(other.clone()), refused, "{other}");
+        }
+    }
+
+    #[test]
+    fn each_ca_needs_its_own_roots() {
+        let allowed = |directory: &str, roots: &str| {
+            let address = ManagedAddress {
+                caddy: json!({}),
+                ca_directory: directory.into(),
+                ca_root_pem: roots.into(),
+            };
+            address.allowed()
+        };
+        let public = include_str!("../../../tests/fixtures/isrg-roots.pem");
+        let second = &public[public.rfind("-----BEGIN").unwrap()..];
+        let key = KeyPair::generate_for(&PKCS_ED25519).unwrap();
+        let other = rcgen::CertificateParams::default()
+            .self_signed(&key)
+            .unwrap()
+            .pem();
+        let both = format!("{public}{other}");
+        assert!(allowed(PUBLIC_CA, public));
+        assert!(allowed(STAGING_CA, &both));
+        assert!(allowed("https://ca.example.test/dir", &other));
+        for (directory, roots) in [
+            (PUBLIC_CA, both.as_str()),
+            (PUBLIC_CA, &other),
+            (PUBLIC_CA, second),
+            (STAGING_CA, public),
+            (STAGING_CA, &other),
+        ] {
+            assert!(!allowed(directory, roots), "{directory}");
+        }
+        for directory in [
+            "https://ACME-V02.api.letsencrypt.org/directory",
+            "https://acme-v02.api.letsencrypt.org./directory",
+            "https://acme-v02.api.letsencrypt.org:443/directory",
+            "http://ca.example.test/dir",
+            "not a directory",
+        ] {
+            assert!(!allowed(directory, public), "{directory}");
+        }
+        for directory in [PUBLIC_CA, STAGING_CA, "https://ca.example.test/dir"] {
+            assert!(!allowed(directory, ""));
+        }
+    }
 
     #[test]
     fn only_listening_sockets_hold_a_reserved_port() {

@@ -7,7 +7,16 @@ const TYPES: &str = "https://schemas.paperplanes.sh/pilot/v1/hosted-types.schema
 const EXTENSIONS: &str =
     "https://schemas.paperplanes.sh/pilot/v1/hosted-placement-power.schema.json";
 const PLACEMENT: &str = "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json";
+const ELASTIC_DEFS: [&str; 5] = [
+    "Status",
+    "Request",
+    "Outcome",
+    "InventoryRequest",
+    "Inventory",
+];
 const RUNTIME: &str = "https://schemas.paperplanes.sh/runtime/hosted-v1.json";
+
+const ELASTIC: &str = "https://schemas.paperplanes.sh/runtime/hosted-elastic-v1.json";
 
 static VALIDATORS: LazyLock<HashMap<String, Validator>> = LazyLock::new(|| {
     let mut pilot: Value = serde_json::from_str(include_str!(
@@ -52,6 +61,10 @@ static VALIDATORS: LazyLock<HashMap<String, Validator>> = LazyLock::new(|| {
         .keys()
         .cloned()
         .collect();
+    let elastic: Value = serde_json::from_str(include_str!(
+        "../../../../contracts/vendor/runtime-elastic-v1.schema.json"
+    ))
+    .expect("vendored runtime elastic schema");
     let registry = Registry::new()
         .draft(jsonschema::Draft::Draft202012)
         .add(PILOT, pilot)
@@ -64,6 +77,8 @@ static VALIDATORS: LazyLock<HashMap<String, Validator>> = LazyLock::new(|| {
         .expect("Pilot placement and power schema URI")
         .add(PLACEMENT, placement)
         .expect("runtime placement schema URI")
+        .add(ELASTIC, elastic)
+        .expect("runtime elastic schema URI")
         .prepare()
         .expect("local hosted schema registry");
     pilot_defs
@@ -92,6 +107,7 @@ static VALIDATORS: LazyLock<HashMap<String, Validator>> = LazyLock::new(|| {
                 .map(|name| (PLACEMENT, name)),
         )
         .chain(type_defs.into_iter().map(|name| (TYPES, name)))
+        .chain(ELASTIC_DEFS.map(|name| (ELASTIC, name.to_owned())))
         .map(|(base, name)| {
             let validator = jsonschema::draft202012::options()
                 .offline()
@@ -99,7 +115,9 @@ static VALIDATORS: LazyLock<HashMap<String, Validator>> = LazyLock::new(|| {
                 .should_validate_formats(true)
                 .build(&json!({"$ref": format!("{base}#/$defs/{name}")}))
                 .expect("valid vendored hosted schema");
-            (name, validator)
+            // The elastic contract has short names that other contracts may use too.
+            let prefix = if base == ELASTIC { "Elastic" } else { "" };
+            (format!("{prefix}{name}"), validator)
         })
         .collect()
 });

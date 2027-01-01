@@ -58,6 +58,9 @@ def select(config, candidate):
         raise ValueError("the endpoint is outside the reviewed configuration")
     if public["mode"] == "public" and len(zones) < 2:
         raise CandidateError("instance_type_unavailable", "A public runtime endpoint requires two supported zones.")
+    # An extra server gets a public address of its own, with "extra." in front. A certificate allows 64 characters.
+    if public["mode"] != "public" or len(domain) > 58:
+        base = {key: value for key, value in base.items() if key != "extra_server"}
     return base | {key: row[key] for key in CAPACITY} | {
         "instance_type": kind, "virtualization": row["virtualization"], "purchase": purchase,
         "availability_zones": zones, "endpoint": public, "pin_agent_capacity": True,

@@ -7,6 +7,7 @@ from pathlib import Path
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 from threading import Thread
 import unittest
@@ -23,6 +24,32 @@ from fleet_gate import LIMIT, PILOT, Gate, deployment_for, digest, encoded, read
 from fleet_host import Host
 import fleet_host_remote
 from provisioner_terraform import TF_SHA256, TF_URL
+
+
+# The parts of the runtime's deployment.py that price a saved plan. A resource it does not know has no price.
+RUNTIME_PRICES = """
+import json, subprocess, sys
+from decimal import Decimal
+PRICES = {"regions": {"us-east-2": {"instances": {}}}, "sources": {}}
+
+def costs(plan):
+    region = plan["variables"]["deployment"]["value"]["region"]
+    total, resources = Decimal(0), []
+    for row in plan["resource_changes"]:
+        after = row["change"]["after"]
+        if row["type"] == "aws_instance":
+            price = 730 * PRICES["regions"][region]["instances"][after["instance_type"]]["on_demand"]
+        else:
+            price = {"aws_nat_gateway": Decimal("32.85")}.get(row["type"])
+        total = None if total is None or price is None else total + price
+        resources.append({"address": row["address"], "monthly_usd": {"on_demand": price and float(price)}})
+    return {"monthly_base_estimate_usd": {"on_demand": None if total is None else float(round(total, 2))}, "resources": resources}
+
+def main():
+    plan = json.loads(subprocess.check_output(["terraform", "show", "-json", sys.argv[-1]]))
+    print(json.dumps(costs(plan) | {"plan_sha256": "b" * 64, "deployment_sha256": "c" * 64, "delete_targets": [],
+        "account_id": "123456789012", "region": "us-east-2", "deployment": "fixture", "data_origin": "https://fixture.example"}))
+"""
 
 
 class GateTests(unittest.TestCase):
@@ -1503,6 +1530,7 @@ class GateTests(unittest.TestCase):
             operation = Path(scratch) / str(uuid.uuid4())
             operation.mkdir()
             gate = Gate.__new__(Gate)
+            gate.config = {}
             gate.environment, gate.emit, gate.hook = Mock(), Mock(), Mock()
             gate.verify_execute_approvals = Mock(return_value=True)
             gate.state_version = Mock(return_value=('lineage', 1))
@@ -1973,6 +2001,72 @@ class GateTests(unittest.TestCase):
         refused = self.prepare_guarded("apply", high=40)
         self.assertEqual(refused["code"], "estimate")
         self.assertIn("higher than the price you reviewed", refused["message"])
+
+    def prepare_priced(self, *endpoints):
+        """Run the whole prepare step for a plan with these endpoints, with the real price script in its own process."""
+        host = {"instance_type": "c8i.4xlarge", "root_block_device": [{"volume_size": 24}],
+                "ebs_block_device": [{"volume_size": 161, "iops": 3000, "throughput": 134}]}
+        rows = [("aws_instance", host), ("aws_nat_gateway", {}), *(("aws_vpc_endpoint", endpoint) for endpoint in endpoints)]
+        plan = {"variables": {"deployment": {"value": {
+                    "contract_version": 1, "name": "fixture", "account_id": "123456789012", "region": "us-east-2",
+                    "endpoint": {"mode": "private", "hostname": "fixture.example"}}}},
+                "resource_changes": [{"mode": "managed", "type": kind, "address": f"module.host.{kind}.fixture[{index}]",
+                                      "change": {"actions": ["create"], "before": None, "after": after}}
+                                     for index, (kind, after) in enumerate(rows)]}
+        with tempfile.TemporaryDirectory() as scratch:
+            base = Path(scratch)
+            for directory in ("private", "inbox", "bin", "module/root"):
+                (base / directory).mkdir(parents=True)
+            runtime = os.environ.get("PPR_TEST_RUNTIME_MODULE")  # deploy/terraform/aws of a real runtime checkout
+            if runtime:
+                for name in ("deployment.py", "provisioning_policy.py", "prices.json"):
+                    shutil.copyfile(Path(runtime) / name, base / "module" / name)
+            else:
+                (base / "module/deployment.py").write_text(RUNTIME_PRICES)
+            (base / "plan.json").write_text(encoded(plan))
+            (base / "bin/terraform").write_text(f"#!/bin/sh\nexec cat '{base}/plan.json'\n")
+            (base / "bin/terraform").chmod(0o755)
+            config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40, "host_id": "host",
+                      "stack_arn": "stack", "deployment": {"region": "us-east-2"}, "aws_guard": {"on": 1}, "aws_transport": {"on": 1},
+                      "python": sys.executable}
+            gate = Gate(config, base, verify_paths=False)
+            gate.root = base / "module/root"
+            for name in ("pin_module", "hook", "init_backend", "clear_terraform_lock", "verify_relaunch"):
+                setattr(gate, name, Mock())
+            gate.environment, gate.state_version = Mock(return_value={"AWS_PROFILE": "plan"}), Mock(return_value=(None, 0))
+
+            def command(env, *args, **options):
+                if args[:2] == ("terraform", "plan"):
+                    Path(args[-1].removeprefix("-out=")).write_bytes(b"saved plan")
+                    return ""
+                return run(*map(str, args), cwd=gate.root, env={"PATH": f"{base}/bin:/usr/bin:/bin"}, **options)
+
+            gate.run_terraform_command = command
+            summary = gate.runtime
+            gate.runtime = lambda env, *args: summary(env, *args) if args[0] == "summary" else "{}"
+            revision = encoded({"estimates": {"selected": {"high": 694.12}}})
+            with patch("fleet_gate.deployment_for", return_value={"deployment": {"purchase": "on-demand"}}):
+                gate.step({"operation_id": str(uuid.uuid4()), "revision_sha256": digest(revision), "account_id": "tenant",
+                           "pilot_id": config["pilot_id"], "command": {"kind": "prepare", "action": "apply", "revision": 1,
+                                                                       "revision_json": revision}})
+            if gate.current["phase"] == "prepared":
+                return json.loads(gate.current["manifest"])["estimated_monthly_cents"]
+            return read(gate.private / "aws-guard-denial.json")["code"]
+
+    @unittest.skipUnless(os.name == "posix", "runs the price script as the manager does")
+    def test_a_plan_with_sandbox_backups_has_a_price_and_can_be_approved(self):
+        s3 = {"vpc_endpoint_type": "Gateway", "service_name": "com.amazonaws.us-east-2.s3"}
+        without = self.prepare_priced()
+        self.assertIsInstance(without, int)
+        self.assertGreater(without, 50_000)
+        self.assertEqual(self.prepare_priced(s3), without)
+        # Only the free S3 gateway of this region has a known price. Anything else stays unknown and is refused.
+        for other in (s3 | {"vpc_endpoint_type": "Interface"}, s3 | {"service_name": "com.amazonaws.us-east-2.dynamodb"},
+                      s3 | {"service_name": "com.amazonaws.us-west-2.s3"}, {"service_name": s3["service_name"]},
+                      {"vpc_endpoint_type": "Gateway"}, {"vpc_endpoint_type": None, "service_name": None}):
+            with self.subTest(other=other):
+                self.assertEqual(self.prepare_priced(other), "estimate")
+                self.assertEqual(self.prepare_priced(s3, other), "estimate")
 
     def test_recovery_retries_revocation_after_terraform_finished_without_preparing_an_empty_plan(self):
         with tempfile.TemporaryDirectory() as scratch:

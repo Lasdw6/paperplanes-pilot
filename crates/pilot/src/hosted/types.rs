@@ -224,11 +224,14 @@ fn public_profile(profile: &Value) -> Value {
     })
 }
 
-fn runtime_supports_types(features: &Value) -> bool {
+pub(super) fn runtime_supports_types(features: &Value) -> bool {
     valid("RuntimeTypeFeatures", features)
 }
 
-async fn fetch_catalog(runtime: &HostedHttp, timeout: Duration) -> Result<Value, HostedHttpError> {
+pub(super) async fn fetch_catalog(
+    runtime: &HostedHttp,
+    timeout: Duration,
+) -> Result<Value, HostedHttpError> {
     let catalog = runtime
         .send(
             Method::GET,
@@ -601,7 +604,7 @@ pub(super) mod tests {
             .as_array_mut()
             .unwrap()
             .push(json!("sandbox_type_sleep.next"));
-        let feature_path = "/hosted/v1/features";
+        let feature_path = "/hosted/v1/features?placement=1";
 
         let replies = [
             (current.clone(), true, true),
@@ -678,7 +681,7 @@ pub(super) mod tests {
         body["spec"] = current["catalog"]["types"][1]["spec"].clone();
         assert!(valid("PilotPutParams", &body));
 
-        let feature_path = "/hosted/v1/features";
+        let feature_path = "/hosted/v1/features?placement=1";
         let fake = tokio::spawn(fake_runtime_requests(
             listener,
             vec![
@@ -753,6 +756,11 @@ pub(super) mod tests {
             let mut line = String::new();
             socket.read_line(&mut line).await.unwrap();
             assert_eq!(line.trim_end(), format!("{method} {path} HTTP/1.1"));
+            let credential = match path {
+                "/hosted/v1/sandboxes/delete" => "authorization: Bearer test-delete",
+                "/hosted/v1/signer-set" => "authorization: Bearer test-trust",
+                _ => "authorization: Bearer test-lifecycle",
+            };
             let mut authorized = false;
             loop {
                 line.clear();
@@ -760,7 +768,7 @@ pub(super) mod tests {
                 if line.trim_end().is_empty() {
                     break;
                 }
-                authorized |= line.trim_end() == "authorization: Bearer test-lifecycle";
+                authorized |= line.trim_end() == credential;
             }
             assert!(authorized);
             let body = body.to_string();
@@ -842,7 +850,7 @@ pub(super) mod tests {
                 .unwrap();
             let runtime =
                 HostedHttp::new(origin, "test-lifecycle", "test-delete", "test-trust").unwrap();
-            let feature_path = "/hosted/v1/features";
+            let feature_path = "/hosted/v1/features?placement=1";
             let features = if supported {
                 fixtures["features"]["complete"].clone()
             } else {
@@ -882,7 +890,7 @@ pub(super) mod tests {
             .unwrap();
         let runtime =
             HostedHttp::new(origin, "test-lifecycle", "test-delete", "test-trust").unwrap();
-        let features = "/hosted/v1/features";
+        let features = "/hosted/v1/features?placement=1";
         let legacy = || (features, 200, fixture["features"]["before_types"].clone());
         let current = || (features, 200, fixture["features"]["complete"].clone());
         let replies = vec![
@@ -949,7 +957,7 @@ pub(super) mod tests {
         held.read_line(&mut line).await.unwrap();
         assert_eq!(line.trim_end(), "PUT /hosted/v1/types HTTP/1.1");
 
-        let features = "/hosted/v1/features";
+        let features = "/hosted/v1/features?placement=1";
         let server = tokio::spawn(fake_runtime(
             listener,
             vec![
@@ -987,7 +995,7 @@ pub(super) mod tests {
             .parse()
             .unwrap();
         let runtime = HostedHttp::new(url, "test-lifecycle", "test-delete", "test-trust").unwrap();
-        let features = "/hosted/v1/features";
+        let features = "/hosted/v1/features?placement=1";
         let current = fixture["features"]["complete"].clone();
         let server = tokio::spawn(fake_runtime(
             server,
@@ -1044,7 +1052,7 @@ pub(super) mod tests {
                 ),
                 (
                     "GET",
-                    "/hosted/v1/features",
+                    "/hosted/v1/features?placement=1",
                     200,
                     fixture["features"]["before_types"].clone(),
                 ),

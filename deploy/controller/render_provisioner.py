@@ -18,7 +18,7 @@ from zipfile import ZipFile
 
 from aws_guard import supported_instance
 from bootstrap import request
-from cleanup_inventory import CONTROLLER_STACK_TAG
+from cleanup_inventory import CONTROL_DEFAULTS, CONTROLLER_STACK_TAG
 from guided_backup import BUCKET_NAME, CLEANUP_RUNTIME_COMMIT, CREATE_BUCKET, PREFIX, RETENTION_DAYS
 from provisioner_artifact import ARCHIVE, ReleaseRedirects, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
@@ -65,6 +65,9 @@ FILES = (
     "early_stack.py", "fleet_gate.py", "fleet_diagnostics.py", "fleet_host.py",
     "fleet_host_remote.py", "fleet_host_bootstrap.sh", "provisioner_summary.py", "ssm_transport.py", "managed_dns.py", "pilot-controller-imds.service",
     "pilot-fleet-gate.service", "pilot-fleet-diagnostics.service",
+    "automatic_capacity.py", "automatic_capacity_plan.py", "automatic_capacity_worker.py", "automatic_capacity_aws.py",
+    "automatic_capacity_enroll.py", "automatic_capacity_setup.py", "automatic_capacity_service.py", "elastic_receipt.py",
+    "pilot-automatic-capacity.service",
     "backup_cleanup.py", "backup_cleanup_review.py", "pilot-backup-cleanup.service", "pilot-backup-cleanup.timer",
     "pilot-backup-cleanup-review.service", "pilot-backup-cleanup-review.timer",
 )
@@ -228,6 +231,15 @@ def supports_sandbox_internet(module_tar, runtime_tree, runtime_commit):
     return "internet" in profile_schema["$defs"]["EgressMode"].get("enum", [])
 
 
+def with_disk_limits(deployment, module_tar):
+    """A new server always tells the runtime what its sandbox volume can do."""
+    with tarfile.open(fileobj=io.BytesIO(module_tar)) as supplied:
+        schema = json.load(supplied.extractfile("deploy/terraform/aws/deployment-v1.schema.json"))
+    if "sandbox_disk_limits" not in schema["properties"]["deployment"]["properties"]:
+        raise ValueError("the runtime module has no sandbox_disk_limits setting; pin runtime alpha.28 or later")
+    return deployment | {"sandbox_disk_limits": True}
+
+
 def with_small_profile(module_tar, default_profile):
     profile = json.loads(default_profile)
     if profile["id"] != "agent" or profile["start"]["mode"] != "warm":
@@ -379,6 +391,8 @@ def role_policies(runtime_policies, pins):
         "endpoint": ({"mode": "private", "hostname": HOST, "certificate_mode": "customer-tls"} if private else
                      {"mode": "public", "hostname": HOST, "certificate_mode": "acm-dns", "public_zone_id": ZONE}),
         "state": {"bucket": BUCKET, "key": f"installations/{NAME}/terraform.tfstate", "region": REGION, "use_lockfile": True},
+        # The apply role also prepares the slot: a second address, certificate and network interface.
+        **({"extra_server": {"types": {}}} if pins.get("extra_server") is True else {}),
     }
 
     def substitute(value):
@@ -522,7 +536,7 @@ def role_policies(runtime_policies, pins):
         allow(["cloudformation:DescribeStacks", "cloudformation:ListStackResources"], STACK),
         allow("s3:ListBucketVersions", f"arn:aws:s3:::{BUCKET}", {"StringEquals": {"s3:prefix": state_prefix}}),
         allow("s3:GetObjectVersion", [state_arn, *(f"arn:aws:s3:::{BUCKET}/{state_prefix}controller-{ledger}.json"
-                                                 for ledger in (("launch", "certificate", "zone") if early else ("launch", "certificate")))]),
+                                                 for ledger in (*CONTROL_DEFAULTS, *(("zone",) if early else ())))]),
         allow("acm:ListCertificates", "*", regional_reads),
         allow("acm:DescribeCertificate", f"arn:aws:acm:{REGION}:{ACCOUNT}:certificate/*", regional_reads),
     ]
@@ -557,9 +571,47 @@ def role_policies(runtime_policies, pins):
             apply.append(allow("ec2:RunInstances", instance_arn, {"StringEquals": {
                 **tags, "aws:RequestTag/ppr.owner": OWNER, "aws:RequestTag/Name": NAME,
                 "aws:RequestedRegion": REGION, "ec2:InstanceType": INSTANCE_TYPE}}))
-    return {"Plan": list(compact(plan)), "Bootstrap": list(compact(bootstrap)), "Apply": list(compact(apply)),
+    extra = {"Extra": list(compact(extra_server_access(regional_reads, sorted(
+        kind for kind, mode in offered_instance_types(pins).items() if mode == "nested"))))} if pins.get("extra_server") is True else {}
+    return {**extra, "Plan": list(compact(plan)), "Bootstrap": list(compact(bootstrap)), "Apply": list(compact(apply)),
             "Teardown": list(compact(teardown)), "Host": list(compact(host_access)),
             "Boundary": substitute(rendered["runtime_boundary"])}
+
+
+def extra_server_access(regional_reads, types):
+    """Start and end one more server through the slot that Terraform prepared, and nothing else.
+
+    A server always needs one of the slot's launch templates and its one network interface. AWS lets one server at a
+    time use that interface.
+    """
+    def arn(kind):
+        return f"arn:aws:ec2:{REGION}:{ACCOUNT}:{kind}/*"
+
+    slot = {"PaperplanesDeployment": NAME, "PaperplanesElasticSlot": NAME}
+    existing = {f"aws:ResourceTag/{key}": value for key, value in slot.items()}
+    created = {f"aws:RequestTag/{key}": value for key, value in slot.items()}
+    region = {"aws:RequestedRegion": REGION}
+    return [
+        allow(["ec2:DescribeInstances", "ec2:DescribeVolumes"], "*", regional_reads),
+        allow("pricing:GetProducts", "*"),
+        allow("ec2:RunInstances", [arn("launch-template"), arn("network-interface")], {"StringEquals": existing | region}),
+        allow("ec2:RunInstances", arn("instance"), {
+            "StringEquals": created | region | {"ec2:InstanceMarketType": "on-demand", "ec2:InstanceType": types},
+            "Null": {"aws:RequestTag/PaperplanesElasticAttempt": "false", "aws:RequestTag/PaperplanesStopAt": "false"}}),
+        allow("ec2:RunInstances", arn("volume"), {"StringEquals": created | region, "Bool": {"ec2:Encrypted": "true"}}),
+        # The image and the key can only come from the template.
+        allow("ec2:RunInstances", [f"arn:aws:ec2:{REGION}::image/*", arn("key-pair")],
+              {"StringEquals": region, "Bool": {"ec2:IsLaunchTemplateResource": "true"}}),
+        # The template names only the interface, so AWS does not count the interface's own subnet and security group as
+        # part of it. They must be this setup's. Their IDs are not known yet when the stack creates this role.
+        allow("ec2:RunInstances", [arn("subnet"), arn("security-group")],
+              {"StringEquals": region | {"aws:ResourceTag/PaperplanesDeployment": NAME}}),
+        allow("ec2:CreateTags", [arn("instance"), arn("volume")],
+              {"StringEquals": created | region | {"ec2:CreateAction": "RunInstances"}}),
+        allow("ec2:TerminateInstances", arn("instance"), {"StringEquals": existing | region}),
+        allow("iam:PassRole", f"arn:aws:iam::{ACCOUNT}:role/{NAME}-runtime",
+              {"StringEquals": {"iam:PassedToService": "ec2.amazonaws.com"}}),
+    ]
 
 
 def backup_endpoint_policies(installation):
@@ -687,13 +739,29 @@ def offered_instance_types(pins):
     return pins.get("instance_types", defaults)
 
 
+def unaccepted_slowdown(record, decisions, runtime):
+    """List the slower timings that no decision accepts for exactly this runtime release."""
+    accepted = {
+        line for decision in decisions
+        if all(isinstance(decision.get(field), str) and decision[field].strip() for field in ("accepted_at", "accepted_by", "reason"))
+        and all(decision.get("runtime_" + field) == runtime[field] for field in ("commit", "checksums_sha256"))
+        for line in decision.get("slower", {}).get(record["instance_type"], [])
+    }
+    return [line for line in record.get("slower") or [] if line not in accepted]
+
+
 def qualified_capacity(pins):
     """Bind every offered size to completed AWS qualification for these pins."""
+    from capacity_acceptance import comparison_complete, disk_limits
+
     selected = offered_instance_types(pins)
     candidates = json.loads((HERE / "runtime-capacity-candidates.json").read_bytes())
     results = pins.pop("runtime_capacity_acceptance", [])
     if not isinstance(results, list) or any(not isinstance(result, dict) for result in results):
         raise ValueError("runtime_capacity_acceptance must contain completed test reports")
+    decisions = pins.pop("runtime_capacity_accepted_slowdown", [])
+    if not isinstance(decisions, list) or any(not isinstance(decision, dict) for decision in decisions):
+        raise ValueError("runtime_capacity_accepted_slowdown must be a list of decisions")
     regions = {}
     for kind in sorted(selected):
         candidate = candidates.get(kind)
@@ -702,13 +770,17 @@ def qualified_capacity(pins):
         capacity = {field: candidate[field] for field in CAPACITY_FIELDS.values()}
         if kind in pins["hardware_capacity"] and pins["hardware_capacity"][kind] != capacity:
             raise ValueError(f"{kind} differs from the capacity pinned by the runtime module")
+        limited = pins["deployment"].get("sandbox_disk_limits") is True
+        limits = {"release_files_verified": True, "sandbox_disk_limits": True,
+                  "node_disk_settings": disk_limits(capacity)} if limited else {}
         hardware_amis = ({"us-east-2": pins["hardware_test_ami"]}
                          if pins.get("early_stack") else pins["runtime_amis"])
-        approved = [
-            region for region, ami in hardware_amis.items()
-            if any(record.get("purchase") in ("spot", "on-demand")
+        passed = [
+            (region, record) for region, ami in hardware_amis.items() for record in results
+            if (record.get("purchase") in ("spot", "on-demand")
+                   and (not limited or comparison_complete(record) and isinstance(record.get("slower"), list))
                    and all(record.get(field) == value for field, value in {
-                **capacity, "instance_type": kind, "virtualization": selected[kind], "region": region, "ami_id": ami,
+                **capacity, **limits, "instance_type": kind, "virtualization": selected[kind], "region": region, "ami_id": ami,
                 "sandbox_creation": "sequential_and_burst", "over_limit_refused": True,
                 "sandboxes_verified": capacity["max_sandboxes"],
                 "sequential_sandboxes_verified": capacity["max_sandboxes"],
@@ -716,10 +788,15 @@ def qualified_capacity(pins):
                 "filesystem": "xfs", "filesystem_reflink": True, "terraform_module_commit": pins["module_commit"],
                 "runtime_commit": pins["deployment"]["runtime"]["commit"],
                 "runtime_checksums_sha256": pins["deployment"]["runtime"]["checksums_sha256"], "cleanup_verified": True,
-            }.items()) for record in results)
+            }.items()))
         ]
-        if not approved:
+        if not passed:
             raise ValueError(f"{kind} requires a passing AWS capacity test for the pinned region, AMI, runtime and Terraform module")
+        open_lines = [(region, unaccepted_slowdown(record, decisions, pins["deployment"]["runtime"])) for region, record in passed]
+        approved = list(dict.fromkeys(region for region, lines in open_lines if not lines))
+        if not approved:
+            raise ValueError(f"{kind} is slower than the margins, and runtime_capacity_accepted_slowdown does not accept "
+                             "that for this runtime release: " + "; ".join(open_lines[0][1]))
         pins["hardware_capacity"][kind] = capacity
         regions[kind] = approved
     return regions
@@ -1004,7 +1081,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             logical = phase + "Policy" + str(index)
             resources[logical] = resource("IAM::ManagedPolicy", PolicyDocument=document)
             managed.append(ref(logical))
-        needs_dns_tags = early and not private and phase != "Bootstrap"
+        needs_dns_tags = early and not private and phase not in ("Bootstrap", "Extra")
         trust = allow_trust(getatt("ControllerRole", "Arn"), needs_dns_tags)
         if needs_dns_tags:
             tagged_role_arns.append(getatt(role, "Arn"))
@@ -1012,7 +1089,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
         resources[role] = resource("IAM::Role", ManagedPolicyArns=managed, AssumeRolePolicyDocument=policy([trust]))
     # Attach after role creation to avoid a cycle in the trust dependency graph.
     records = [{"Fn::Sub": [f"${{StateBucket.Arn}}/installations/${{Installation}}/controller-{name}.json",
-                           {"Installation": installation}]} for name in (("launch", "certificate", "zone") if early else ("launch", "certificate"))]
+                           {"Installation": installation}]} for name in (*CONTROL_DEFAULTS, *(("zone",) if early else ()))]
     assume = [allow("sts:AssumeRole", role_arns)]
     if tagged_role_arns:
         assume.append(allow("sts:TagSession", tagged_role_arns, {"ForAllValues:StringEquals": {"aws:TagKeys": list(DNS_TAGS)}}))
@@ -1059,6 +1136,8 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
             del config[key]
         substitutions["RuntimePublicZoneId"] = ref("ManagedRuntimeZone")
         del substitutions["RuntimeVirtualization"]
+    if pins.get("extra_server") is True:
+        config["extra_role"] = "${ExtraRole.Arn}"
     if pins.get("sandbox_backups") is True:
         attach_backups(result, config, substitutions, cleanup_enabled="backup_cleanup_binary_sha256" in pins,
                        cleanup_runtime_tag=pins["deployment"].get("runtime", {}).get("tag"))
@@ -1245,6 +1324,10 @@ def main():
         parser.error("the runtime release requires a full commit pin")
     profile = subprocess.check_output(["git", "-C", str(args.runtime_tree), "show", runtime["commit"] + ":profiles/agent.json"])
     pins["sandbox_internet"] = supports_sandbox_internet(module, args.runtime_tree, runtime["commit"])
+    try:
+        pins["deployment"] = with_disk_limits(pins["deployment"], module)
+    except ValueError as error:
+        parser.error(str(error))
     with tarfile.open(fileobj=io.BytesIO(module)) as archive:
         control_path = "deploy/terraform/aws/host/sandbox-internet.sh"
         pins["sandbox_internet_toggle"] = (pins["sandbox_internet"] and control_path in archive.getnames()

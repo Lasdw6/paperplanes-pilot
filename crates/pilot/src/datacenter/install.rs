@@ -7,6 +7,7 @@ use pilot_proto::Identity;
 use rustls::ClientConfig;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     fs::{self, File},
     io::{self, Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, chown},
@@ -72,8 +73,21 @@ pub(super) struct InstallLock {
     file: File,
 }
 
+thread_local! {
+    static HELD: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run async work from a blocking thread. The install worker takes the install lock on its few
+/// async threads too, so waiting here with the lock held can stop all of them for good. Save
+/// first, drop the lock, wait, and then read the record again under a new lock.
+pub(super) fn wait<T>(work: impl Future<Output = T>) -> T {
+    assert!(!HELD.get(), "waiting with the install lock held");
+    tokio::runtime::Handle::current().block_on(work)
+}
+
 impl Drop for InstallLock {
     fn drop(&mut self) {
+        HELD.set(false);
         if lock_is_current(&self.file).unwrap_or(false) {
             let _ = fs::remove_file(LOCK);
         }
@@ -109,6 +123,7 @@ pub(super) fn lock() -> io::Result<InstallLock> {
         // A waiter may still hold the inode of the lock a previous process
         // removed. It must acquire the current entry before changing anything.
         if lock_is_current(&file)? {
+            HELD.set(true);
             return Ok(InstallLock { file });
         }
     }
@@ -816,10 +831,19 @@ pub(super) fn remove_managed_pilot(
 }
 
 pub(super) fn remove_managed() -> Result<(), Error> {
+    let kept = super::managed_install::end_receipt_wait()?;
+    if !kept.is_empty() {
+        println!("Kept because they were changed or hold other files:");
+        for item in kept {
+            println!("  {item}");
+        }
+    }
     if !super::managed_install::can_unpair()? {
-        return Err(Error::Message(
-            "Finish the approved data center cleanup before disconnecting this Pilot.",
-        ));
+        return Err(Error::Message(if super::managed_install::cleaning()? {
+            "Cleanup is still running. Wait a minute and try again."
+        } else {
+            "Finish the approved data center cleanup before disconnecting this Pilot."
+        }));
     }
     for (name, contents) in WORKER_UNITS {
         let path = unit(name);
@@ -886,6 +910,9 @@ pub(super) fn remove(binary_sha256: Option<&str>, created_wants_dirs: [bool; 2])
                 account_command("/usr/sbin/groupdel", &["pilot"])?;
             }
         }
+    } else if !normal_present && local_group()?.is_some() {
+        // The power failed after the user was deleted and before its group was.
+        account_command("/usr/sbin/groupdel", &["pilot"])?;
     }
     if normal_present && exists(Path::new(BIN))? {
         eprintln!(
@@ -1284,6 +1311,7 @@ mod tests {
             created_wants_dirs: absent_wants_dirs().unwrap(),
             install_started: true,
             installed: false,
+            replacing: false,
         };
         super::save_pending(&pending).unwrap();
         let test = (|| -> Result<(), Error> {

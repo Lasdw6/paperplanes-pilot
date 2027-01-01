@@ -4,9 +4,11 @@ import base64
 from contextlib import nullcontext
 from fnmatch import fnmatchcase
 from functools import partial
+import gzip
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 import io
+import itertools
 import json
 import os
 from pathlib import Path
@@ -116,6 +118,7 @@ class CleanupAws:
     state_key = f"installations/{name}/terraform.tfstate"
     launch_key = f"installations/{name}/controller-launch.json"
     cert_key = f"installations/{name}/controller-certificate.json"
+    extra_cert_key = f"installations/{name}/controller-extra-certificate.json"
 
     def __init__(self, mode="byo"):
         self.hostname = f"p-{'d' * 32}.run.paperplanes.sh" if mode == "managed" else "runtime.example"
@@ -136,7 +139,7 @@ class CleanupAws:
             self.parameters["PublicZoneId"] = "ZFIXTURE"
         self.status = "CREATE_COMPLETE"
         self.snapshots = {self.state_key: {"1": ""}, self.launch_key: {"1": {"active": None}},
-                          self.cert_key: {"1": {"arn": None}}}
+                          self.cert_key: {"1": {"arn": None}}, self.extra_cert_key: {"1": {"arn": None}}}
         self.marker = False
         self.old_markers = set()
         self.network = {}
@@ -314,30 +317,105 @@ class CleanupAws:
         return [event[1] for event in self.events]
 
 
+def guided_installation():
+    """The settings and host trust of one guided setup, without its size."""
+    config = {key: "fixture" for key in (
+        "aws_account", "console_account", "attempt", "state_bucket", "runtime_boundary", "zone_id",
+        "stack_arn", "host_document", "ami_owners", "audit_log",
+    )}
+    config.update(region="us-east-2", name="fixture-host", virtualization="nested",
+                  vpc_cidr="10.50.0.0/16", zones="us-east-2a,us-east-2b", hostname="sandbox.example",
+                  endpoint_mode="byo", applies_per_hour="2", mutations_per_minute="10",
+                  origin="https://console.example")
+    config.update({phase + "_role": "role/fixture" for phase in ("plan", "bootstrap", "apply", "teardown", "host")})
+    config["approval_passkey"] = base64.b64encode(json.dumps({
+        "format": "paperplanes.passkey-registration.v1", "credential_id": "fixture",
+        "public_key_cose": "fixture", "rp_id": "fixture", "origin": "https://console.example",
+    }).encode()).decode()
+    trust = {"account_id": config["console_account"], "host_id": config["name"],
+             "data_origin": "https://sandbox.example", "placement": {"region": config["region"], "zone": "us-east-2a"},
+             "profiles": [{"profile_revision": "sha256-" + "b" * 64}]}
+    return config, trust
+
+
 class ProvisionerTests(unittest.TestCase):
+    def rendered_release(self, root, deployment_fields):
+        """Render a bundle from a small runtime repository and return its release settings."""
+        import render_provisioner
+
+        runtime = root / "runtime"
+        files = {
+            "deploy/terraform/aws/deployment-v1.schema.json": json.dumps({"properties": {"deployment": {
+                "properties": {"guest_egress": {"enum": ["deny"]}} | deployment_fields}}}),
+            "deploy/terraform/aws/provisioning_policy.py": "policies = {}\n",
+            "deploy/terraform/aws/compute.tf": '      ], var.deployment.purchase == "spot" ? [\n',
+            "deploy/terraform/aws/host/enroll.sh": "    location /data/v1/ {\n",
+            "deploy/terraform/aws/host/sandbox-internet.sh": "",
+            "profiles/agent.json": json.dumps({"id": "agent", "start": {"mode": "warm", "pool_size": 16}}),
+        }
+        for name, content in files.items():
+            (runtime / name).parent.mkdir(parents=True, exist_ok=True)
+            (runtime / name).write_text(content, newline="\n")
+        git = ["git", "-C", str(runtime), "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false"]
+        for command in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "runtime"]):
+            subprocess.run(git + command, check=True)
+        commit = subprocess.check_output(git + ["rev-parse", "HEAD"], text=True).strip()
+        archive = b"pilot archive"
+        pins = PINS | {
+            "profile_ref": "agent@1", "pilot_artifact": {"version": f"v{PILOT_VERSION}", "bytes": len(archive), "sha256": digest(archive)},
+            "starter_profile": {"profile_id": "agent", "resources": {
+                "slots": 1, "cpu_millis": 1000, "memory_bytes": 1024 ** 3, "disk_bytes": 4 * 1024 ** 3}},
+            "deployment": PINS["deployment"] | {
+                "runtime": {"tag": "v0.1.0-alpha.28", "commit": commit, "checksums_sha256": "c" * 64},
+                "pilot": {"tag": f"v{PILOT_VERSION}", "archive_sha256": digest(archive)}, "sandbox_volume_gib": 128, "host_count": 1,
+                "build_digest": "sha256:" + "a" * 64, "profile_revision": "sha256:" + "b" * 64}}
+        (root / "pins.json").write_text(json.dumps(pins))
+        (root / "plugin.rpm").write_bytes(b"plugin")
+        arguments = ["render_provisioner.py", "--runtime-tree", str(runtime), "--runtime-commit", commit,
+                     "--release-pins", str(root / "pins.json"), "--release-signing-key", "unused",
+                     "--session-plugin-rpm", str(root / "plugin.rpm"), "--bundle-url", "https://example.com/bundle",
+                     "--output-dir", str(root / "output")]
+        # Only downloads, the capacity receipts and the CloudFormation part are replaced.
+        with patch.object(sys, "argv", arguments), patch.multiple(
+            render_provisioner, download=Mock(return_value=archive), vendor_python=Mock(return_value={}),
+            release_signing_keys=Mock(return_value=["key"]), qualified_capacity=Mock(return_value={}),
+            role_policies=Mock(return_value={}), transport_operations=Mock(return_value={}), template=Mock(return_value={}),
+        ):
+            render_provisioner.main()
+        with tarfile.open(root / "output" / (REVISION + ".tar.gz")) as bundle:
+            return json.load(bundle.extractfile("release.json"))
+
+    def test_a_new_server_always_gets_disk_limits(self):
+        config, trust = guided_installation()
+        config.update(instance_type="c8i.2xlarge")
+        raw_trust = json.dumps(trust | {"max_sandboxes": 7}).encode()
+        config.update(host_trust=base64.b64encode(raw_trust).decode(), host_trust_sha256=digest(raw_trust))
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            release = self.rendered_release(root, {"sandbox_disk_limits": {"type": "boolean"}})
+            with patch.object(provisioner_bootstrap, "CONF", root), \
+                    patch.object(provisioner_bootstrap, "run", return_value=b"fixture-public-key"), \
+                    patch.object(provisioner_bootstrap.os, "fchown", create=True), \
+                    patch.object(provisioner_bootstrap.os, "chown", create=True):
+                document, _, manifest = provisioner_bootstrap.configure_installation(config, root, release, root)
+            self.assertIs(json.loads(manifest.read_text())["deployment"]["sandbox_disk_limits"], True)
+            self.assertIs(document["deployment"]["sandbox_disk_limits"], True)
+
+    def test_rendering_refuses_a_runtime_module_without_disk_limits(self):
+        errors = io.StringIO()
+        with tempfile.TemporaryDirectory() as scratch, patch.object(sys, "stderr", errors), self.assertRaises(SystemExit) as stopped:
+            self.rendered_release(Path(scratch), {})
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn("the runtime module has no sandbox_disk_limits setting; pin runtime alpha.28 or later", errors.getvalue())
+
     def test_guided_limits_follow_the_reviewed_trust_for_both_instance_sizes(self):
-        config = {key: "fixture" for key in (
-            "aws_account", "console_account", "attempt", "state_bucket", "runtime_boundary", "zone_id",
-            "stack_arn", "host_document", "ami_owners", "audit_log",
-        )}
-        config.update(region="us-east-2", name="fixture-host", virtualization="nested",
-                      vpc_cidr="10.50.0.0/16", zones="us-east-2a,us-east-2b", hostname="sandbox.example",
-                      endpoint_mode="byo", applies_per_hour="2", mutations_per_minute="10",
-                      origin="https://console.example")
-        config.update({phase + "_role": "role/fixture" for phase in ("plan", "bootstrap", "apply", "teardown", "host")})
-        config["approval_passkey"] = base64.b64encode(json.dumps({
-            "format": "paperplanes.passkey-registration.v1", "credential_id": "fixture",
-            "public_key_cose": "fixture", "rp_id": "fixture", "origin": "https://console.example",
-        }).encode()).decode()
+        config, trust = guided_installation()
         pins = PINS | {"profile_ref": "agent@1", "starter_profile": None,
                        "module_commit": "a" * 40, "aws_transport": {}}
         pins["deployment"] = pins["deployment"] | {
             "max_sandboxes": 3, "sandbox_volume_gib": 128, "host_count": 1,
             "build_digest": "sha256:" + "a" * 64, "profile_revision": "sha256:" + "b" * 64,
         }
-        trust = {"account_id": config["console_account"], "host_id": config["name"],
-                 "data_origin": "https://sandbox.example", "placement": {"region": config["region"], "zone": "us-east-2a"},
-                 "profiles": [{"profile_revision": "sha256-" + "b" * 64}]}
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             for instance, slots in (("c8i.2xlarge", 7), ("c8i.4xlarge", 16), ("c7i.metal-24xl", 96)):
@@ -1127,6 +1205,7 @@ class ProvisionerTests(unittest.TestCase):
                       {"filesystem": "ext4"}, {"filesystem_reflink": False}, {"terraform_module_commit": "d" * 40}):
             with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
                 qualified_capacity(pins | {"runtime_capacity_acceptance": [*evidence[:-1], evidence[-1] | wrong]})
+        self.disk_limits_need_a_full_receipt(pins | {"deployment": pins["deployment"] | {"sandbox_disk_limits": True}}, evidence)
         regions = qualified_capacity(pins | {"runtime_capacity_acceptance": evidence})
         self.assertEqual(regions, {kind: ["us-east-2"] for kind in sizes})
         document = template(policy_fixture, pins, "https://example.test/release", "a" * 64, 12345,
@@ -1134,6 +1213,131 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual(document["Rules"]["QualifiedRuntimeRegion0"]["Assertions"][0]["Assert"],
                          {"Fn::Contains": [["us-east-2"], {"Ref": "AWS::Region"}]})
         self.assertEqual(document["Mappings"]["RuntimeTypes"]["c8i.xlarge"]["RuntimeMaxSandboxes"], "3")
+
+    def disk_limits_need_a_full_receipt(self, pins, old):
+        from capacity_acceptance import disk_limits
+
+        def qualify(rows):
+            return qualified_capacity(pins | {"runtime_capacity_acceptance": rows})
+
+        side = {"burst_ms": 200, "warm_create": {"median_ms": 100, "p95_ms": 110}, "cold_create": {"median_ms": 1300, "p95_ms": 1310}}
+        rows = [row | {"release_files_verified": True, "sandbox_disk_limits": True, "node_disk_settings": disk_limits(row),
+                       "comparison": {"with_limits": side, "without_limits": side}, "slower": []} for row in old]
+        with self.subTest("receipts from before the disk limits"), self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
+            qualify(old)
+        self.assertEqual(qualify(rows), {row["instance_type"]: ["us-east-2"] for row in rows})
+        other = rows[-1]["node_disk_settings"] | {"PP_NODE_DISK_WRITE_IOPS": "3000"}
+        for wrong in ({"release_files_verified": False}, {"sandbox_disk_limits": False}, {"node_disk_settings": {}},
+                      {"node_disk_settings": other}, {"slower": None}, {"comparison": None}, {"comparison": {"with_limits": side}},
+                      {"comparison": {"with_limits": side, "without_limits": side | {"cold_create": {}}}}):
+            with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
+                qualify([*rows[:-1], rows[-1] | wrong])
+        self.a_slowdown_needs_a_decision(pins, rows)
+
+    def a_slowdown_needs_a_decision(self, pins, rows):
+        kind, line = rows[-1]["instance_type"], "than the earlier release: warm_create median_ms 120 against 100"
+        other = "than without disk limits: warm_create median_ms 120 against 110"
+        # The sweep's own option only lets the next sizes start.
+        rows = [*rows[:-1], rows[-1] | {"slower": [line, other], "continue_when_slower": "Owner: measure every size"}]
+        accepted = {"runtime_commit": "a" * 40, "runtime_checksums_sha256": "b" * 64, "accepted_at": "2027-01-01",
+                    "accepted_by": "Owner", "reason": "it stops a data loss", "slower": {kind: [line]}}
+        limits = accepted | {"reason": "disk limits protect other sandboxes", "slower": {kind: [other]}}
+
+        def qualify(*decisions):
+            return qualified_capacity(pins | {"runtime_capacity_acceptance": rows, "runtime_capacity_accepted_slowdown": list(decisions)})
+
+        for refused in ({"runtime_commit": "d" * 40}, {"runtime_checksums_sha256": "d" * 64}, {"reason": " "}, {"reason": None},
+                        {"accepted_by": ""}, {"accepted_at": ""}, {"slower": {}}, {"slower": {"c8i.2xlarge": [line]}}, {"slower": {kind: [line.replace("120", "119")]}}):
+            with self.subTest(refused=refused), self.assertRaisesRegex(ValueError, f"{kind} is slower .* this runtime release: {line}$"):
+                qualify(accepted | refused, limits)
+        # Each slower timing needs a decision of its own.
+        with self.assertRaisesRegex(ValueError, f"this runtime release: {line}; {other}$"):
+            qualify()
+        with self.assertRaisesRegex(ValueError, f"this runtime release: {other}$"):
+            qualify(accepted)
+        with self.assertRaisesRegex(ValueError, "must be a list of decisions"):
+            qualified_capacity(pins | {"runtime_capacity_acceptance": rows, "runtime_capacity_accepted_slowdown": accepted})
+        self.assertEqual(qualify(accepted, limits)[kind], ["us-east-2"])
+
+    def test_published_slowdowns_are_accepted_for_their_release(self):
+        from render_provisioner import HERE, unaccepted_slowdown
+
+        receipts = json.loads((HERE / "runtime-capacity.alpha28-ohio.json").read_bytes())
+        measured = {(row["instance_type"], line) for row in receipts["qualified"] for line in row["slower"]}
+        accepted = [(kind, line) for decision in receipts["accepted_slowdown"] for kind, lines in decision["slower"].items() for line in lines]
+        self.assertEqual(sorted(accepted), sorted(measured))
+        for row in receipts["qualified"]:
+            self.assertEqual(unaccepted_slowdown(row, receipts["accepted_slowdown"], receipts["runtime"]), [])
+            self.assertEqual(unaccepted_slowdown(row, [], receipts["runtime"]), row["slower"])
+
+    def test_published_slowdowns_match_the_published_timings(self):
+        from capacity_acceptance import LIMITS_MARGIN, RELEASE_MARGIN, slower_results
+        from render_provisioner import HERE
+
+        read = lambda name: json.loads((HERE / f"runtime-capacity.{name}-ohio.json").read_bytes())["qualified"]
+        earlier = {row["instance_type"]: row for row in read("alpha27")}
+        for row in read("alpha28"):
+            sides = row["comparison"]
+            slower = [f"than the earlier release: {line}" for line in slower_results(row, earlier[row["instance_type"]], RELEASE_MARGIN)]
+            slower += [f"than without disk limits: {line}" for line in slower_results(
+                sides["with_limits"], sides["without_limits"], LIMITS_MARGIN)]
+            self.assertEqual(row["slower"], slower, row["instance_type"])
+
+    def test_capacity_summary_names_every_purchase_and_unfair_timings(self):
+        from capacity_acceptance import summary
+
+        spot, demand = {"purchase": "spot", "zone": "us-east-2a"}, {"purchase": "on-demand", "zone": "us-east-2b"}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "c8i.2xlarge.json"
+            self.assertEqual(summary("c8i.2xlarge", path), "c8i.2xlarge: not started")
+            for record, expected in (
+                ({"slower": [], "attempts": [spot, demand], "seconds_since_boot": 480,
+                  "template_ready": {"burst": False, "warm_create": True}},
+                 "passed, spot in us-east-2a, then on-demand in us-east-2b, result 480 s after boot, "
+                 "the server ends itself after 1080 s, measured before the prepared image was ready: burst"),
+                ({"slower": ["x"], "attempts": [spot], "template_ready": {"burst": True}}, "slower, spot in us-east-2a"),
+                ({"failed": "no capacity", "attempts": [spot]}, "failed, spot in us-east-2a: no capacity"),
+                ({"attempts": [spot]}, "unfinished"),
+            ):
+                path.write_text(json.dumps(record))
+                self.assertEqual(summary("c8i.2xlarge", path), "c8i.2xlarge: " + expected)
+
+    def test_capacity_sweep_proves_the_cleanup_with_unfinished_records(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        from capacity_acceptance import finish
+
+        lines = ["c8i.2xlarge: unfinished", "c8i.4xlarge: unfinished", "c8i.8xlarge: not started"]
+        for left in (None, RuntimeError("test stacks remain")):
+            with self.subTest(left=left), tempfile.TemporaryDirectory() as folder, patch(
+                "capacity_acceptance.attest_sweep_cleanup", side_effect=[left or {"Stacks": 0}],
+            ) as proof, redirect_stdout(io.StringIO()) as printed:
+                folder = Path(folder)
+                (folder / "c8i.2xlarge.json").write_text("")
+                (folder / "c8i.4xlarge.json").write_text('{"run": "ppr-cap')
+                args = Namespace(sweep=True, evidence=folder)
+                with self.assertRaisesRegex(RuntimeError, "stacks remain") if left else nullcontext():
+                    finish(args, None, ("c8i.2xlarge", "c8i.4xlarge", "c8i.8xlarge"))
+                proof.assert_called_once()
+                self.assertEqual((folder / "cleanup.json").exists(), not left)
+                self.assertEqual(printed.getvalue().splitlines()[-3:], lines)
+
+    def test_capacity_sweep_stops_when_little_time_is_left(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        from decimal import Decimal
+        from threading import Event
+        from capacity_acceptance import run_candidate
+
+        offers = {"InstanceTypeOfferings": [{"Location": "us-east-2a"}]}
+        for seconds, late in ((840, False), (841, True)):
+            args, stop = Namespace(sweep=True, zone=None, purchase="on-demand", instance_type="c8i.2xlarge", earlier={},
+                                   continue_when_slower=None), Event()
+            with self.subTest(seconds=seconds), tempfile.TemporaryDirectory() as folder, patch(
+                "capacity_acceptance.qualify", return_value={"seconds_since_boot": seconds},
+            ), redirect_stdout(io.StringIO()):
+                passed = run_candidate(args, Mock(return_value=offers), Path(folder) / "result.json", {}, Decimal(1), Mock(), Mock(), stop)
+                self.assertEqual((passed, stop.is_set()), (not late, late))
 
     def test_capacity_burst_submits_the_full_limit_before_any_create_finishes(self):
         import capacity_workload
@@ -1209,6 +1413,155 @@ class ProvisionerTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Missing observations"):
             workload_result(serial.splitlines()[-1])
 
+    def test_capacity_server_gets_the_disk_limits_of_the_terraform_module(self):
+        from argparse import Namespace
+        from capacity_acceptance import CATALOG, disk_limits, userdata
+
+        self.assertEqual(disk_limits(CATALOG["c8i.8xlarge"]), {
+            "PP_NODE_DISK_READ_MIB_PER_SEC": "267", "PP_NODE_DISK_WRITE_MIB_PER_SEC": "213", "PP_NODE_DISK_WRITE_IOPS": "2560"})
+        args = Namespace(runtime_tag="v0.1.0-alpha.28", runtime_commit="a" * 40, terraform_module_commit="b" * 40,
+                         runtime_checksums_sha256="c" * 64, mode="sequential_and_burst", sandbox_disk_limits=True)
+        for enabled, expected in (True, "DISK_LIMITS='PP_NODE_DISK_READ_MIB_PER_SEC=125 PP_NODE_DISK_WRITE_MIB_PER_SEC=100 "
+                                        "PP_NODE_DISK_WRITE_IOPS=2400'\n"), (False, "DISK_LIMITS=''\n"):
+            args.sandbox_disk_limits = enabled
+            packed = userdata(args, CATALOG["c8i.2xlarge"])
+            self.assertLess(len(packed), 16 * 1024)
+            script = gzip.decompress(packed).decode()
+            self.assertTrue(script.startswith("#!/bin/bash\nshutdown -P +18\n"))
+            self.assertIn(expected, script)
+
+    def test_capacity_aws_calls_leave_the_shared_lock_free_between_calls(self):
+        from contextlib import contextmanager
+        from capacity_acceptance import Aws
+
+        steps = []
+
+        @contextmanager
+        def lock(_path):
+            steps.append("lock")
+            yield
+            steps.append("unlock")
+
+        aws = Aws("123456789012")
+        answers = {"sts": {"Account": "123456789012"}, "ec2": {}}
+        with patch("capacity_acceptance.locked", lock), patch(
+            "capacity_acceptance.time.sleep", side_effect=lambda seconds: steps.append(seconds),
+        ), patch.object(aws, "invoke", side_effect=lambda *args: steps.append(args[0]) or answers[args[0]]):
+            aws("ec2", "describe-vpcs")
+            aws("ec2", "delete-vpc", change=True)
+            self.assertEqual(steps, ["lock", "ec2", "unlock", 3, "lock", "sts", "unlock", 3, "lock", "ec2", "unlock", 3])
+            answers["sts"] = {"Account": "210987654321"}
+            steps.clear()
+            with self.assertRaisesRegex(ValueError, "approved test account"):
+                aws("ec2", "delete-vpc", change=True)
+            self.assertNotIn("ec2", steps)
+
+    def test_capacity_sweep_stops_when_a_size_is_slower(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        from decimal import Decimal
+        from threading import Event
+
+        from capacity_acceptance import run_candidate
+
+        def timings(warm, cold, burst):
+            return {"warm_create": {"median_ms": warm, "p95_ms": warm}, "cold_create": {"median_ms": cold, "p95_ms": cold},
+                    "burst_ms": burst}
+
+        earlier = timings(100, 1000, 200)
+        cases = (
+            (timings(109, 1099, 249), timings(104, 1049, 219), timings(100, 1000, 200), []),
+            (timings(111, 1000, 200), earlier, earlier, ["than the earlier release: warm_create median_ms 111 against 100"]),
+            (timings(100, 1000, 251), earlier, earlier, ["than the earlier release: burst_ms 251 against 200"]),
+            (earlier, timings(100, 1060, 200), earlier, ["than without disk limits: cold_create median_ms 1060 against 1000"]),
+        )
+        for (result, limited, unlimited, slower), decision in itertools.product(cases, (None, "Owner: measure every size")):
+            args = Namespace(sweep=True, zone=None, purchase="on-demand", instance_type="c8i.2xlarge",
+                             earlier={"c8i.2xlarge": earlier}, continue_when_slower=decision)
+            offers = {"InstanceTypeOfferings": [{"Location": "us-east-2a"}]}
+            stop = Event()
+            measured = {**result, "comparison": {"with_limits": limited, "without_limits": unlimited}}
+            with self.subTest(slower=slower, decision=decision), tempfile.TemporaryDirectory() as folder, patch(
+                "capacity_acceptance.qualify", return_value=measured,
+            ), redirect_stdout(io.StringIO()):
+                report = Path(folder) / "qualification.json"
+                passed = run_candidate(args, Mock(return_value=offers), report, {}, Decimal(1), Mock(), Mock(), stop)
+                goes_on = not slower or bool(decision)
+                self.assertEqual((passed, stop.is_set()), (goes_on, not goes_on))
+                record = json.loads(report.read_text())
+                self.assertEqual((record["slower"], record.get("continue_when_slower")), (slower, decision))
+
+    def test_capacity_sweep_always_stops_for_a_failed_server_or_a_slow_cold_start(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        from decimal import Decimal
+        from threading import Event
+
+        from capacity_acceptance import CleanupFailed, run_candidate
+
+        def cold(p95, other=1000):
+            return {"cold_create": {"median_ms": 1000, "p95_ms": p95}, "warm_create": {"median_ms": 100, "p95_ms": 100}, "burst_ms": 200,
+                    "comparison": {side: {"cold_create": {"median_ms": 1000, "p95_ms": value}, "warm_create": {"median_ms": 100, "p95_ms": 100},
+                                          "burst_ms": 200} for side, value in (("with_limits", 1000), ("without_limits", other))}}
+
+        # The outcome, whether its server had started, and whether the sweep has to stop.
+        for outcome, launched, stops in ((cold(3000), True, False), (cold(3001), True, True), (cold(1000, 3001), True, True),
+                                         (RuntimeError("guest failed"), True, True), (ValueError("wrong count"), True, True),
+                                         (RuntimeError("launch failed"), False, False), (CleanupFailed("left"), False, True)):
+            def attempt(_args, _aws, _capacity, _cost, receipt, _log):
+                if launched:
+                    receipt["instance_launched"] = True
+                if isinstance(outcome, Exception):
+                    raise outcome
+                return outcome
+
+            args = Namespace(sweep=True, zone=None, purchase="on-demand", instance_type="c8i.2xlarge", earlier={},
+                             continue_when_slower="Owner: measure every size")
+            offers, stop = {"InstanceTypeOfferings": [{"Location": "us-east-2a"}]}, Event()
+            with self.subTest(outcome=str(outcome)[:60]), tempfile.TemporaryDirectory() as folder, patch(
+                "capacity_acceptance.qualify", side_effect=attempt,
+            ), redirect_stdout(io.StringIO()):
+                passed = run_candidate(args, Mock(return_value=offers), Path(folder) / "result.json", {}, Decimal(1), Mock(), Mock(), stop)
+                self.assertEqual((passed, stop.is_set()), (not stops and not isinstance(outcome, Exception), stops))
+
+    def test_capacity_sweep_sees_spot_servers_of_other_tests(self):
+        from capacity_acceptance import spot_in_use
+
+        servers = [{"Instances": [{"InstanceId": "i-1", "InstanceType": "m8i.large"}]}]
+        for reservations, requests, expected in (([], [], []), (servers, [], ["i-1 m8i.large"]),
+                                                 ([], [{"SpotInstanceRequestId": "sir-1"}], ["sir-1"])):
+            aws = Mock(side_effect=[{"Reservations": reservations}, {"SpotInstanceRequests": requests}])
+            self.assertEqual(spot_in_use(aws), expected)
+
+    def test_capacity_comparison_must_arrive_complete(self):
+        from capacity_acceptance import workload_result
+
+        creates = {field: {"median_ms": 100, "p95_ms": 110} for field in ("warm_create", "cold_create")}
+        rest = json.dumps(creates)[1:]
+        lines = ['PAPERPLANES_CAPACITY_COMPARISON without_limits {"burst_ms":2[2026-12-31T17:49:15.184525]1,' + rest,
+                 'PAPERPLANES_CAPACITY_COMPARISON with_limits {"burst_ms":22,' + rest, 'PAPERPLANES_CAPACITY_RESULT {"compared":true}']
+        self.assertEqual(workload_result("\n".join(lines))["comparison"],
+                         {"without_limits": {"burst_ms": 21} | creates, "with_limits": {"burst_ms": 22} | creates})
+        for incomplete in (lines[1:], [lines[0].replace("p95_ms", "other"), *lines[1:]]):
+            with self.assertRaisesRegex(ValueError, "Missing the comparison"):
+                workload_result("\n".join(incomplete))
+
+    def test_capacity_checks_the_settings_of_the_running_node_and_kernel(self):
+        import capacity_workload
+
+        limits = {"PP_NODE_DISK_READ_MIB_PER_SEC": "125", "PP_NODE_DISK_WRITE_MIB_PER_SEC": "100", "PP_NODE_DISK_WRITE_IOPS": "2400"}
+        environment = b"PATH=/bin\0" + b"\0".join(f"{key}={value}".encode() for key, value in limits.items()) + b"\0"
+        kernel = "259:1 rbps=131072000 wbps=104857600 riops=max wiops=2400\n"
+        with patch.object(capacity_workload.subprocess, "check_output", return_value="42\n"), patch.object(
+            capacity_workload.Path, "read_bytes", return_value=environment,
+        ), patch.object(capacity_workload.Path, "read_text", return_value=kernel) as limit:
+            self.assertEqual(capacity_workload.verify_disk_settings(limits)["wiops"], "2400")
+            with self.assertRaisesRegex(RuntimeError, "running node has disk settings"):
+                capacity_workload.verify_disk_settings({})
+            limit.return_value = kernel.replace("104857600", "524288000")
+            with self.assertRaisesRegex(RuntimeError, "kernel limits sandboxes"):
+                capacity_workload.verify_disk_settings(limits)
+
     def test_capacity_sweep_tries_other_spot_zones_before_on_demand(self):
         from argparse import Namespace
         from contextlib import redirect_stdout
@@ -1218,7 +1571,7 @@ class ProvisionerTests(unittest.TestCase):
         from capacity_acceptance import SpotUnavailable, run_candidate
 
         attempts = [("spot", "us-east-2b"), ("spot", "us-east-2c"), ("on-demand", "us-east-2b")]
-        args = Namespace(sweep=True, zone="us-east-2b", purchase="spot", instance_type="r8i.4xlarge")
+        args = Namespace(sweep=True, zone="us-east-2b", purchase="spot", instance_type="r8i.4xlarge", earlier={}, continue_when_slower=None)
         offers = {"InstanceTypeOfferings": [{"Location": zone} for zone in ("us-east-2b", "us-east-2c")]}
         reserve, refund = Mock(return_value=True), Mock()
         cost = Decimal("0.64")
@@ -1755,7 +2108,7 @@ class ProvisionerTests(unittest.TestCase):
             self.assertIn("OOMScoreAdjust=-500", (units / "pilot-fleet-gate.service").read_text().splitlines())
 
             subprocess.run([sys.executable, "-I", "-B", "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
-                            "import fleet_diagnostics, aws_transport, ssm_transport", str(library)],
+                            "import fleet_diagnostics, aws_transport, ssm_transport, automatic_capacity_service", str(library)],
                            cwd=root, check=True, timeout=10)
 
     def test_enables_cleanup_timer_only_when_the_verified_binary_is_enabled(self):
@@ -1851,6 +2204,62 @@ class ProvisionerTests(unittest.TestCase):
         self.assertTrue({"ec2:TerminateInstances", "ec2:ReleaseAddress", "acm:DeleteCertificate"}
                         .isdisjoint(iam["Plan"] | iam["Apply"] | iam["Host"] | iam["Bootstrap"]))
         self.assertNotIn("ec2:RunInstances", iam["Teardown"])
+
+    def test_the_extra_server_role_exists_only_when_pinned_and_reaches_only_its_slot(self):
+        artifact = "https://release.example/v2.tar.gz", "a" * 64, 12345
+        default = template(policy_fixture, PINS, *artifact)
+        enabled = template(policy_fixture, PINS | {"extra_server": True}, *artifact)
+        self.assertNotIn("ExtraRole", default["Resources"])
+        self.assertNotIn("extra_role", json.dumps(default))
+        self.assertEqual({name for name in enabled["Resources"] if name not in default["Resources"]},
+                         {"ExtraRole", "ExtraPolicy0"})
+        self.assertIn('extra_role', json.dumps(enabled["Resources"]["ControllerLaunch"]))
+        role = enabled["Resources"]["ExtraRole"]["Properties"]
+        self.assertEqual(role["ManagedPolicyArns"], [{"Ref": "ExtraPolicy0"}])
+        trust, = role["AssumeRolePolicyDocument"]["Statement"]
+        self.assertEqual((trust["Principal"], trust["Action"]),
+                         ({"AWS": {"Fn::GetAtt": ["ControllerRole", "Arn"]}}, "sts:AssumeRole"))
+        statements = enabled["Resources"]["ExtraPolicy0"]["Properties"]["PolicyDocument"]["Statement"]
+
+        def values(item):
+            return item if isinstance(item, list) else [item]
+
+        self.assertEqual({action for statement in statements for action in values(statement["Action"])}, {
+            "ec2:DescribeInstances", "ec2:DescribeVolumes", "ec2:RunInstances", "ec2:CreateTags",
+            "ec2:TerminateInstances", "pricing:GetProducts", "iam:PassRole"})
+        for statement in statements:
+            condition = json.dumps(statement.get("Condition", {}))
+            if statement["Action"] in ("ec2:TerminateInstances", "ec2:CreateTags"):
+                self.assertIn("PaperplanesElasticSlot", condition)
+                self.assertIn("PaperplanesDeployment", condition)
+            if statement["Action"] == "ec2:CreateTags":
+                self.assertEqual(statement["Condition"]["StringEquals"]["ec2:CreateAction"], "RunInstances")
+            if statement["Action"] == "ec2:RunInstances":
+                self.assertRegex(condition, "PaperplanesElasticSlot|IsLaunchTemplateResource|PaperplanesDeployment")
+        installation = statements[2]["Condition"]["StringEquals"]["aws:ResourceTag/PaperplanesDeployment"]
+        self.assertIn("SetupAttemptId", json.dumps(installation))
+
+        def launch_allowed(kind, tag=None, from_template=False):
+            """One part of a launch, as AWS describes it to the role."""
+            facts = {"aws:RequestedRegion": {"Fn::Sub": "${AWS::Region}"}, "aws:ResourceTag/PaperplanesDeployment": tag,
+                     "ec2:IsLaunchTemplateResource": str(from_template).lower()}
+            return any(
+                f":{kind}/*" in json.dumps(arn)
+                for statement in statements if statement["Action"] == "ec2:RunInstances"
+                and all(facts.get(key) == value for test in statement["Condition"].values() for key, value in test.items())
+                for arn in values(statement["Resource"]))
+
+        instance, = (statement for statement in statements if "ec2:InstanceType" in json.dumps(statement))
+        self.assertEqual(instance["Condition"]["StringEquals"]["ec2:InstanceType"], ["c8i.2xlarge", "c8i.4xlarge"])
+        # AWS describes the subnet and group of the slot's interface as not from the template.
+        for kind in ("subnet", "security-group"):
+            self.assertTrue(launch_allowed(kind, installation), kind)
+            self.assertFalse(launch_allowed(kind, "another-setup"), kind)
+            self.assertFalse(launch_allowed(kind), kind)
+            self.assertFalse(launch_allowed(kind, from_template=True), kind)
+        for kind in ("image", "key-pair"):
+            self.assertTrue(launch_allowed(kind, from_template=True), kind)
+            self.assertFalse(launch_allowed(kind, installation), kind)
 
     def test_cleanup_delete_access_is_confined_to_the_manager_maintenance_role(self):
         args = policy_fixture, PINS | {"sandbox_backups": True}
@@ -1982,7 +2391,8 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("s3:prefix", history_list["Condition"]["StringEquals"])
         history_read, = permits("Teardown", "s3:GetObjectVersion")
         resources = json.dumps(history_read["Resource"])
-        for key in ("terraform.tfstate", "controller-launch.json", "controller-certificate.json"):
+        for key in ("terraform.tfstate", "controller-launch.json", "controller-certificate.json",
+                    "controller-extra-certificate.json"):
             self.assertIn(key, resources)
         self.assertNotIn(".tflock", resources)
         for role in ("Plan", "Apply", "Bootstrap", "Host"):
@@ -2890,7 +3300,7 @@ except KeyboardInterrupt:
             def check_before_stop():
                 saved = json.loads(journal.read_bytes())
                 self.assertFalse(saved["backend_purge_started"])
-                self.assertEqual(len(saved["purge_versions"]["Versions"]), 3503)
+                self.assertEqual(len(saved["purge_versions"]["Versions"]), 3504)
                 self.assertGreater(journal.stat().st_size, LIMIT)
 
             fixture.after["stop-instances"] = check_before_stop
@@ -3484,7 +3894,8 @@ except KeyboardInterrupt:
 
     def test_only_the_exact_lock_marker_is_allowed_and_only_with_marker_free_state(self):
         for extra_key in ("terraform.tfstate", "terraform.tfstate.tflock.bak", "other.tflock",
-                          "nested/terraform.tfstate.tflock", "controller-launch.json", "controller-certificate.json"):
+                          "nested/terraform.tfstate.tflock", "controller-launch.json", "controller-certificate.json",
+                          "controller-extra-certificate.json"):
             with self.subTest(key=extra_key), tempfile.TemporaryDirectory() as scratch:
                 fixture = CleanupAws()
                 fixture.old_markers.add(fixture.state_key + ".tflock")

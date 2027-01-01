@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "properties": {
+    "request_id": {
+      "type": "string",
+      "minLength": 36,
+      "maxLength": 36,
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "issued_at": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "body": {
+      "type": "string",
+      "minLength": 2,
+      "maxLength": 4096
+    },
+    "signature": {
+      "type": "string",
+      "minLength": 86,
+      "pattern": "^[A-Za-z0-9_-]+$",
+      "maxLength": 86
+    }
+  },
+  "required": [
+    "request_id",
+    "issued_at",
+    "body",
+    "signature"
+  ],
+  "additionalProperties": false
+}

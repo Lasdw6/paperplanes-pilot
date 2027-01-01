@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "$ref": "address-candidates.schema.json"
+    },
+    {
+      "$ref": "prepare.schema.json"
+    },
+    {
+      "$ref": "endpoint-proof.schema.json"
+    },
+    {
+      "$ref": "endpoint-published.schema.json"
+    },
+    {
+      "$ref": "endpoint-confirm.schema.json"
+    },
+    {
+      "$ref": "apply.schema.json"
+    },
+    {
+      "$ref": "status.schema.json"
+    },
+    {
+      "$ref": "stop.schema.json"
+    },
+    {
+      "$ref": "resume.schema.json"
+    },
+    {
+      "$ref": "cancel.schema.json"
+    },
+    {
+      "$ref": "remove.schema.json"
+    }
+  ]
+}

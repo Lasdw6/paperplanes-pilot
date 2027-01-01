@@ -83,14 +83,18 @@ pub enum Op {
     HostAssess,
     #[serde(rename = "pilot.host.install")]
     HostInstall,
+    #[serde(rename = "pilot.host.install.v2")]
+    HostInstallManaged,
     #[serde(rename = "fleet.capabilities.v1")]
     FleetCapabilities,
     #[serde(rename = "fleet.preflight.v1")]
     FleetPreflight,
+    #[serde(rename = "automatic.capacity.v1")]
+    AutomaticCapacity,
 }
 
 impl Op {
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 18] = [
         Self::Health,
         Self::SandboxesList,
         Self::SandboxesGet,
@@ -105,8 +109,10 @@ impl Op {
         Self::PilotInfo,
         Self::HostAssess,
         Self::HostInstall,
+        Self::HostInstallManaged,
         Self::FleetCapabilities,
         Self::FleetPreflight,
+        Self::AutomaticCapacity,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -125,8 +131,10 @@ impl Op {
             Self::PilotInfo => "pilot.info",
             Self::HostAssess => "pilot.host.assess",
             Self::HostInstall => "pilot.host.install",
+            Self::HostInstallManaged => "pilot.host.install.v2",
             Self::FleetCapabilities => "fleet.capabilities.v1",
             Self::FleetPreflight => "fleet.preflight.v1",
+            Self::AutomaticCapacity => "automatic.capacity.v1",
         }
     }
 
@@ -253,6 +261,7 @@ pub enum Params {
     FileRead(FileRead),
     FileWrite(FileWrite),
     FleetCandidate(FleetCandidate),
+    AutomaticCapacity(serde_json::Value),
 }
 
 fn decode<T: serde::de::DeserializeOwned>(value: &RawValue) -> Result<T, ErrorCode> {
@@ -336,7 +345,11 @@ impl Params {
                 }
                 Ok(Self::FleetCandidate(candidate))
             }
-            Op::HostInstall => Err(ErrorCode::UnsupportedOp),
+            Op::AutomaticCapacity if value.get().len() <= 48 * 1024 => {
+                Ok(Self::AutomaticCapacity(decode(value)?))
+            }
+            Op::AutomaticCapacity => Err(ErrorCode::InvalidParams),
+            Op::HostInstall | Op::HostInstallManaged => Err(ErrorCode::UnsupportedOp),
             _ => Ok(Self::Empty(decode(value)?)),
         }
     }
@@ -471,6 +484,8 @@ pub enum ErrorCode {
     TypeLimitExceeded,
     #[error("sleep settings are not supported by this server version")]
     TypeSleepUnavailable,
+    #[error("this sandbox cannot sleep on this server")]
+    SleepUnavailable,
     #[error("sandbox type catalog is full")]
     TypeTooMany,
     #[error("server internet is off")]
@@ -507,6 +522,14 @@ pub enum Outcome {
     },
     Error {
         code: ErrorCode,
+    },
+    /// An error that also says why. A Console that does not know these fields ignores them.
+    #[serde(rename = "error", skip_deserializing)]
+    Refused {
+        code: ErrorCode,
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        filesystem_uuid: Option<String>,
     },
 }
 
@@ -626,6 +649,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reason_only_adds_fields_to_an_error() {
+        let refused = |filesystem_uuid| Response {
+            id: Some("one".into()),
+            outcome: Outcome::Refused {
+                code: ErrorCode::RuntimeConflict,
+                reason: "disk_used_before".into(),
+                filesystem_uuid,
+            },
+        };
+        let whole = serde_json::to_value(refused(Some("uuid".into()))).unwrap();
+        assert_eq!(
+            whole,
+            serde_json::json!({"id": "one", "status": "error", "code": "runtime_conflict",
+                "reason": "disk_used_before", "filesystem_uuid": "uuid"})
+        );
+        // Whoever does not know the fields reads the same error as before.
+        let known: Response = serde_json::from_value(whole).unwrap();
+        assert!(matches!(
+            known.outcome,
+            Outcome::Error {
+                code: ErrorCode::RuntimeConflict
+            }
+        ));
+        let short = serde_json::to_string(&refused(None)).unwrap();
+        assert!(!short.contains("filesystem_uuid"), "{short}");
+    }
+
+    #[test]
     fn delete_parameter_hash_matches_v0_canonical_json() {
         let json: Box<RawValue> =
             serde_json::from_str(r#"{ "sandbox_id": "00000000-0000-0000-0000-000000000001" }"#)
@@ -645,6 +696,22 @@ mod tests {
         .unwrap();
         assert!(matches!(
             Params::parse(Op::SandboxesDelete, &json),
+            Err(ErrorCode::InvalidParams)
+        ));
+    }
+
+    #[test]
+    fn automatic_capacity_requests_have_a_size_limit() {
+        let request = |padding: usize| -> Box<RawValue> {
+            let value = serde_json::json!({ "action": "status", "x": "y".repeat(padding) });
+            serde_json::from_str(&value.to_string()).unwrap()
+        };
+        assert!(matches!(
+            Params::parse(Op::AutomaticCapacity, &request(1024)),
+            Ok(Params::AutomaticCapacity(_))
+        ));
+        assert!(matches!(
+            Params::parse(Op::AutomaticCapacity, &request(48 * 1024)),
             Err(ErrorCode::InvalidParams)
         ));
     }

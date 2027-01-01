@@ -25,7 +25,7 @@ mod fleet;
 mod hosted;
 #[doc(hidden)]
 pub use hosted::schema::strict_json;
-pub use hosted::{EnrollmentError as HostedEnrollmentError, Hosted};
+pub use hosted::{EnrollmentError as HostedEnrollmentError, Hosted, authority_message};
 
 pub struct Pilot<R> {
     identity: Identity,
@@ -175,6 +175,19 @@ impl<R: Runtime> Pilot<R> {
             .authorize_op(op, &params)
             .inspect_err(|_| call.guard = GuardDecision::Denied)?;
         call.guard = GuardDecision::Allowed;
+
+        if let Params::AutomaticCapacity(command) = &params {
+            if !self.fleet_operations() {
+                return Err(ErrorCode::Forbidden);
+            }
+            drop(guard);
+            return fleet::controller_socket(
+                "automatic-capacity.sock",
+                command,
+                request.deadline_ms,
+            )
+            .await;
+        }
 
         if matches!(op, Op::FleetCapabilities | Op::FleetPreflight) {
             if !self.fleet_operations() {
@@ -385,7 +398,9 @@ impl<R: Runtime> Pilot<R> {
                 json!({ "profiles": profiles })
             }
             (Op::PilotInfo, Params::Empty(_)) => json!({ "version": env!("CARGO_PKG_VERSION") }),
-            (Op::HostAssess | Op::HostInstall, _) => return Err(ErrorCode::UnsupportedOp),
+            (Op::HostAssess | Op::HostInstall | Op::HostInstallManaged, _) => {
+                return Err(ErrorCode::UnsupportedOp);
+            }
             _ => return Err(ErrorCode::Internal),
         };
         Ok(result)
@@ -584,6 +599,10 @@ impl<R: Runtime> Handler for Pilot<R> {
         self.hosted.as_ref()?.active_signer_set()
     }
 
+    fn hosted_placement_confirmation(&self) -> Option<Value> {
+        self.hosted.as_ref()?.placement_confirmation()
+    }
+
     async fn hosted_report(
         &self,
         epoch: u64,
@@ -623,7 +642,7 @@ impl<R: Runtime> Handler for Pilot<R> {
             report["telemetry"] = hosted::health::report(health, runtime_health.is_ok(), active);
             if health.recovery
                 && let Some(recovery) = runtime_health.ok().and_then(|health| health.recovery)
-                && hosted::valid_recovery(&recovery)
+                && let Some(recovery) = hosted::recovery::report(&recovery)
             {
                 report["telemetry"]["recovery"] = recovery;
             }

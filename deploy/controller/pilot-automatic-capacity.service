@@ -1,0 +1,21 @@
+[Unit]
+Description=Paperplanes automatic extra server
+ConditionPathExists=/etc/pilot/automatic-capacity.json
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3.12 /usr/local/lib/pilot/automatic_capacity_service.py
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/paperplanes-fleet-ops
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

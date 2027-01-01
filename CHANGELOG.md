@@ -1,5 +1,70 @@
 # Changelog
 
+## Unreleased
+
+- Tell the Console whether sleep is on at a server. It can then offer sleep only there.
+  Sandboxes that are still asleep stay visible and can be woken everywhere.
+- Report why an idle sandbox cannot sleep, when the runtime says so.
+- When a server is too full to wake a sandbox, or cannot put one to sleep, say clearly
+  that the order was not carried out. Before, the outcome was reported as unknown.
+- Price a setup with sandbox backups on. The manager did not know that the S3 network
+  endpoint is free, so it refused every such plan. Setups with backups off did not have this problem.
+
+## v0.1.0-alpha.18
+
+Install fresh. Setups from earlier alphas are not carried over. The runtime stays
+v0.1.0-alpha.28.
+
+- When a sandbox cannot wake or be deleted yet because it is being saved or put to
+  sleep, tell the Console that the order was not carried out. The Console can then
+  order it again. A delete that the server accepted stays final.
+- Open and restore automatic backups from the Console again. Runtime v0.1.0-alpha.24
+  and later send a new field with a backup's details, and Pilot refused the whole answer.
+- Offer sleep, wake and moves between servers to the Console as soon as the runtime
+  supports them. The Console decides whether it uses them. The settings
+  `PILOT_HOSTED_PLACEMENT` and `PILOT_HOSTED_POWER` are gone.
+- Waking a sandbox no longer makes Pilot reconnect. A reconnect kept new sandboxes
+  from starting on that server for about 20 seconds.
+- The setup package can now keep sandbox backups in an S3 bucket in the customer's
+  AWS account and clean up old ones from the manager. Both are off in every setup.
+  The package is about 15 MB larger, also with backups off.
+  - Backups off: the same AWS resources and permissions as without this change.
+  - Backups on adds six resources: an encrypted private bucket, its policy that
+    refuses unencrypted connections, a cleanup role, and three policies that let the
+    setup create, change and remove one S3 network endpoint. The bucket stays when the
+    stack is deleted.
+  - Only the manager can use the cleanup role. The role can delete only backups, their
+    data and its own work files in this bucket. The sandbox server can list, read and
+    add backups but never delete them.
+  - Cleanup stops before it deletes more than half of the stored backups without a
+    normal reason. Backups of deleted sandboxes, and older backups of a sandbox that
+    keeps a newer one, are normal.
+
+Not offered yet:
+
+- Backups in guided setup, and cleanup of old backups. Until cleanup is switched on,
+  every backup is kept.
+
+## v0.1.0-alpha.17
+
+Install fresh. Setups from earlier alphas are not carried over.
+
+- Pair the guided setup with runtime v0.1.0-alpha.28. A new server tells the
+  runtime what its sandbox volume can do, so saving one sandbox's memory leaves
+  room for the others.
+- Show backup problems and stuck cleanup from newer servers. Earlier versions
+  dropped the whole health report when it had a field they did not know.
+- Report a failed sandbox create as failed when the server gives a reason that
+  Pilot does not know. Before, the result was missing.
+- Support sleep settings per sandbox type, and show whether a server waits for a
+  confirmation after a reboot. Both need runtime v0.1.0-alpha.28 or later.
+
+Not offered yet:
+
+- Moving sandboxes between servers, and sleep and wake from the Console.
+- `pilot datacenter-remove --disk-lost`, which removes a data center server
+  whose sandbox disk is broken or gone. It leaves the disk alone.
+
 ## v0.1.0-alpha.16
 
 - Prepare a server plan on managers that reach AWS slowly. The manager sends

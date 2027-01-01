@@ -26,6 +26,8 @@ from cleanup_inventory import (
 
 STATE = Path("/var/lib/paperplanes-fleet-ops")
 CONFIG = Path("/etc/pilot/fleet-gate.json")
+EXTRA_CONFIG = Path("/etc/pilot/automatic-capacity.json")
+EXTRA_JOURNAL, EXTRA_SLOT = "automatic-capacity.sqlite3", "extra-server.json"
 PILOT = "/usr/local/bin/pilot"
 LIMIT = 256 * 1024
 FORMAT = "paperplanes.fleet.execution.v1"
@@ -455,6 +457,7 @@ class Gate:
             # The following progress write syncs the checkpoint's final name too.
             publish_progress_attachment(self.base / "preparing.json", progress, self.group)
         self.remember_verified_apply(progress)
+        self.remember_extra_slot(progress)
         if prior and prior["operation_id"] != frame["operation_id"] and (self.private / prior["operation_id"]).is_dir():
             write(self.private / prior["operation_id"] / "superseded.json", frame["operation_id"])
         self.save_progress(progress)
@@ -1388,6 +1391,7 @@ class Gate:
                          "-var-file=" + str(tfvars),
                          "-out=" + str(saved)]
             if action == "teardown":
+                self.check_extra_server()
                 plan_receipt = operation / "plan-receipt.json" if original else receipt
                 if interrupted:
                     prior_receipt = read(receipt) if original else None
@@ -1711,6 +1715,8 @@ class Gate:
             if guarded:
                 env = {**env, "PPR_TF_LOCK_OWNER": operation.name}
             if action == "teardown":
+                # Nothing can start between the approval and the removal.
+                self.check_extra_server(switch_off=True)
                 if not started and not host_gone:
                     self.hook("teardown-fence-begin", fence_state)
                 return self.finish_teardown(frame, operation, manifest, env, host_gone)
@@ -2123,6 +2129,35 @@ class Gate:
         if self.config.get("sandbox_internet_toggle") is True:
             self.stop_internet_recovery()
         return True
+
+    def remember_extra_slot(self, progress):
+        """The extra server's slot, once the setup that has it was checked. Without this file nothing can start."""
+        if not self.config.get("extra_server"):
+            return
+        path = self.private / EXTRA_SLOT
+        if progress["phase"] == "empty":
+            path.unlink(missing_ok=True)
+        handoff = self.private / progress["operation_id"] / "handoff.json"
+        if progress["phase"] == "verified" and handoff.is_file():
+            checked = read(handoff)
+            if checked.get("extra_server"):
+                write(path, {"slot": checked["extra_server"], "network": checked["network"],
+                             "main_instance_id": checked["host"]["instance_id"]})
+
+    def check_extra_server(self, *, switch_off=False):
+        """An extra server uses this setup's network. It has to end the normal way before the setup can go."""
+        if not self.config.get("extra_server"):
+            return
+        from automatic_capacity import Ledger
+        from automatic_capacity_plan import MAX_VALUE
+
+        ledger = Ledger(self.private / EXTRA_JOURNAL, read(EXTRA_CONFIG)["scope"])
+        status = ledger.disable(MAX_VALUE) if switch_off else ledger.status()
+        if status["state"] != "off" or status["server"] or status["unknown_servers"]:
+            from aws_guard import GuardDenied
+
+            raise GuardDenied("teardown_drain", "Automatic extra servers are still on, or an extra server is still there. "
+                              "Turn them off and wait until the extra server has ended. Then prepare the server removal again.")
 
     def remember_verified_apply(self, progress):
         if not self.config.get("sandbox_backup") or progress["phase"] != "verified":

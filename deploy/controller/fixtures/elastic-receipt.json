@@ -1,0 +1,9 @@
+{
+  "source": "Paperplanes contracts/runtime-api/hosted-elastic-v1/fixtures.json, signed example 'empty receipt'",
+  "key": {
+    "kid": "local-session",
+    "x": "Ak2hj2bXg7VjTwtneVYtCCmPPloj8vLtB5zT_zFm-dc",
+    "y": "ja4ueLzQ9SAlmYhbu6sa5Z_TCAg-UkwUvQWaK94wqK4"
+  },
+  "token": "eyJhbGciOiJFUzI1NiIsInR5cCI6InBwLWVsYXN0aWMtaW52ZW50b3J5K2p3dCIsImtpZCI6ImxvY2FsLXNlc3Npb24ifQ.eyJpc3MiOiJodHRwczovL2gxLnNhbmRib3hlcy5leGFtcGxlLm5ldCIsImF1ZCI6InBhcGVycGxhbmVzLWVsYXN0aWMtcmVjZWlwdCIsImlhdCI6MTc5NjMyMDgwMCwiZXhwIjoxNzk2MzIwODYwLCJhY2NvdW50X2lkIjoiYWNjb3VudC0xIiwiaG9zdF9pZCI6Imhvc3QtMSIsImJvb3RfaWQiOiIwMDAwMDAwMC0wMDAwLTQwMDAtODAwMC0wMDAwMDAwMDAwMDEiLCJydW50aW1lX2luc3RhbmNlIjoiMDAwMDAwMDAtMDAwMC00MDAwLTgwMDAtMDAwMDAwMDAwMDAyIiwibm9kZV9pbnN0YW5jZSI6IjAwMDAwMDAwLTAwMDAtNDAwMC04MDAwLTAwMDAwMDAwMDAwMyIsImFkbWlzc2lvbiI6ImNsb3NlZCIsImVwb2NoIjozLCJub25jZSI6ImJtOXVZMlV0Wm5KdmJTMTBhR1V0WTJGc2JHVnkiLCJzZXF1ZW5jZSI6OCwicmVzdWx0IjoiZW1wdHkiLCJibG9ja2VycyI6W119.3qyvHayF3YdQYNMrqn_PBasudg9OLj4mVUssgSDL6fHwil_LK8WRUhtGXM0mocEvgduHIDWLhNzXidF_tDGH0g"
+}

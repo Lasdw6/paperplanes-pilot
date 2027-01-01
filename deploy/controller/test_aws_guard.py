@@ -66,6 +66,20 @@ class AwsGuardTests(unittest.TestCase):
                     guard.admit_apply({}, self.plan)
                 self.assertEqual(limited.exception.code, "rate_limit")
 
+    def test_the_extra_server_does_not_use_up_the_main_servers_place(self):
+        config = {"deployment": self.deployment, "aws_guard": self.limits | {"applies_per_hour": 9}}
+        images = {"Images": [{"ImageId": self.deployment["ami_id"], "OwnerId": "099720109477", "State": "available"}]}
+        tags = [{"Key": "PaperplanesDeployment", "Value": "fixture"}]
+        extra = {"Instances": [{"Tags": [*tags, {"Key": "PaperplanesElasticSlot", "Value": "fixture"}]}]}
+        with tempfile.TemporaryDirectory() as folder:
+            guard = AwsGuard(config, Path(folder), "console-operation")
+            with patch.object(guard, "audit"), patch.object(guard, "ec2", side_effect=[
+                    images, {"Reservations": [extra]}, images, {"Reservations": [extra, {"Instances": [{"Tags": tags}]}]}]):
+                guard.admit_apply({}, self.plan)
+                with self.assertRaises(GuardDenied) as denied:
+                    guard.admit_apply({}, self.plan)
+        self.assertEqual(denied.exception.code, "host_count")
+
     def test_writes_only_the_sanitized_event_to_the_fixed_audit_stream(self):
         config = {"deployment": self.deployment, "aws_guard": self.limits}
         guard = AwsGuard(config, Path("."), "console-operation")

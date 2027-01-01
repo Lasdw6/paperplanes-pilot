@@ -29,11 +29,21 @@ Choose **Disconnect** in the Console and run `sudo pilot disconnect --remove` on
 
 **Internet access.** With internet access on, sandboxes cannot reach this server's private, local or metadata addresses, or any network the server reaches without its default gateway. They can reach your own public addresses that go through the default gateway. Turn internet access off, or block those addresses on your network, if that matters.
 
+Setup needs a server without a firewall of its own. If you turn on ufw afterwards, it blocks sandbox internet access and new connections to this server. Allow both with `sudo ufw allow 443/tcp` and `sudo ufw route allow in on ppv+`. The second rule does not open private, local or metadata addresses, or other sandboxes. Pilot never changes your firewall.
+
+Software that adds a network to this server after setup, such as Docker, also turns sandbox internet access off, because the new network was not part of your approval. To get it back, remove that software and its network, and restart the server if needed. `sudo pilot status` shows the reason.
+
 **Stopped installs.** An approval can start formatting for 24 hours. After that, remove the install and approve a new plan.
 
 **Removal.** Delete the sandboxes first. Then choose **Remove server** in the Console, or run `sudo pilot datacenter-remove --plan-sha256 <digest>` on the server. The disk is emptied and unmounted. Ubuntu packages, your certificate files and any file you changed stay, and the command lists the changed ones. An edited Pilot service or settings file also stays, but the service is stopped and its keys are deleted. IPv4 forwarding is turned off again unless other software on the server uses it or may use it.
 
-If removal keeps reporting `drain cleanup_unconfirmed`, a virtual machine may still be running that the runtime cannot end. Restart the server. Removal then continues by itself.
+If removal keeps reporting `drain cleanup_unconfirmed`, a virtual machine may still be running that the runtime cannot end. Restart the server. Removal then continues by itself. If a sandbox folder is damaged, the command also shows its path. After the restart, move that folder to another disk or delete it.
+
+If the sandbox disk is broken or gone, removal waits with `disk_mount_failed`. Connect the disk again, or run `sudo pilot datacenter-remove --plan-sha256 <digest> --disk-lost`. This removes everything else, including the records of sandboxes that were on the disk. It never writes to the disk, and it refuses while the disk still works.
+
+After a removal the server stays connected until the Console has saved the result, for up to 24 hours that it is on. No sandbox service is left for that connection to control, and its keys are deleted when the wait ends. `sudo pilot status` says when it is still waiting. To end it earlier, run `sudo pilot disconnect --remove`. The Console may then still show the server as being removed.
+
+To set the same server up again, run the new command from the Console. It replaces the old connection once the Console has saved the removal. If the power fails while it runs, run the same command again. Until then, disconnect the server first.
 
 Before you install again or disconnect the server, move or delete the files that stayed, including everything in `/etc/pilot`. Setup refuses to start while they are there, before it touches the disk. `sudo journalctl -u pilot-datacenter-install` names them. To use the same disk again, also clear its empty filesystem.
 

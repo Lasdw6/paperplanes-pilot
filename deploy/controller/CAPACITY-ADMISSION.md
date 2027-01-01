@@ -1,5 +1,41 @@
 # Host admission under concurrent creates
 
+## Runtime alpha.28 on Ohio Spot, with disk limits
+
+Every offered size reached its full sandbox count one after another and in one burst, and refused one sandbox more. All 216 cold starts worked. The slowest cold start p95 was 1408 ms.
+
+| Size | Sandboxes | Cold median / p95 (ms) | Prepared median / p95 (ms) | Burst (ms) | Zone |
+| --- | ---: | ---: | ---: | ---: | --- |
+| `c8i.2xlarge` | 7 | 1375.5 / 1390.7 | 127.4 / 131.7 (n=23) | 263.6 | `us-east-2b` |
+| `c8i.4xlarge` | 16 | 1350.4 / 1378.3 | 131.6 / 133.6 (n=24) | 405.2 | `us-east-2b` |
+| `c8i.8xlarge` | 32 | 1395.3 / 1405.2 | 142.2 / 149.6 (n=24) | 820.4 | `us-east-2a` |
+| `m8i.2xlarge` | 8 | 1394.8 / 1407.7 | 130.7 / 133.4 (n=23) | 293.9 | `us-east-2b` |
+| `m8i.4xlarge` | 16 | 1384.4 / 1398.0 | 132.1 / 135.7 (n=24) | 379.2 | `us-east-2b` |
+| `m8i.8xlarge` | 32 | 1367.4 / 1394.2 | 141.7 / 148.5 (n=24) | 885.7 | `us-east-2b` |
+| `r8i.2xlarge` | 8 | 1379.6 / 1389.6 | 113.7 / 119.7 (n=23) | 264.7 | `us-east-2b` |
+| `r8i.4xlarge` | 16 | 1385.6 / 1402.1 | 132.5 / 136.5 (n=24) | 427.6 | `us-east-2b` |
+| `r8i.8xlarge` | 32 | 1399.2 / 1408.2 | 141.1 / 145.4 (n=24) | 798.2 | `us-east-2b` |
+
+Change against alpha.27. Allowed are 10 % for a median, 15 % for a p95 and 25 % for a burst. Bold is over the margin.
+
+| Size | Cold median | Cold p95 | Prepared median | Prepared p95 | Burst |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `c8i.2xlarge` | +6.0 % | +6.6 % | **+19.7 %** | **+19.8 %** | +10.4 % |
+| `c8i.4xlarge` | +3.6 % | +4.8 % | +9.7 % | +5.9 % | +5.5 % |
+| `c8i.8xlarge` | +6.7 % | +7.1 % | **+13.3 %** | +13.6 % | +1.8 % |
+| `m8i.2xlarge` | +7.1 % | +6.5 % | **+17.7 %** | **+15.2 %** | +8.2 % |
+| `m8i.4xlarge` | +5.4 % | +4.9 % | +4.7 % | +4.9 % | -5.3 % |
+| `m8i.8xlarge` | +4.0 % | +4.0 % | +8.3 % | +7.2 % | +8.5 % |
+| `r8i.2xlarge` | +7.2 % | +6.8 % | **+10.2 %** | +13.9 % | -7.0 % |
+| `r8i.4xlarge` | +6.5 % | +7.2 % | **+10.3 %** | +6.5 % | +9.7 % |
+| `r8i.8xlarge` | +6.2 % | +6.3 % | +8.5 % | +7.4 % | -5.2 % |
+
+Prepared starts are slower on every size, and over the margin on five of them. `r8i.4xlarge` is also over the margin for disk limits: 138.3 ms with them against 130.9 ms without. On the other sizes they stayed within the margins. The cause of the slower starts is not proven here, because each release ran on its own server. No margin was changed, and the `slower` lines are in the receipts.
+
+The slower starts were accepted after the run, on January 1, 2027, because alpha.28 stops a data loss. The slower prepared start of `r8i.4xlarge` with disk limits was accepted the same day as its own decision, because the limits protect other sandboxes on the same server. The receipts file records both decisions in `accepted_slowdown`, and the renderer needs them. `c8i.2xlarge` ran first, before the sweep had `--continue-when-slower`, and stopped that sweep. The other eight sizes ran in a second sweep with the option. So the first receipt has no `continue_when_slower` and no `slow_cold_starts`. Its cold start p95 was 1390.7 ms, below the 3 second stop.
+
+Two Spot placements failed before EC2 allocated a server, and the next zone worked. All 11 attempts left nothing behind. [Receipts](runtime-capacity.alpha28-ohio.json)
+
 ## Runtime alpha.27 on Ohio Spot
 
 Every offered size reached its full sandbox count both sequentially and in one burst on XFS with reflink. The first excess create returned the capacity error. The c8i.xlarge diagnostic reached three sandboxes and remains outside the offered list.
