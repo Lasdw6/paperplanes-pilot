@@ -21,7 +21,8 @@ pub use enrollment::EnrollmentError;
 use enrollment::{Enrollment, verified_claims};
 use pilot_link::{
     BACKUP_CAPABILITY, CAPACITY_CAPABILITY, HEALTH_CAPABILITY, HostAuthorityChallenge, HostedHello,
-    HostedOp, HostedOutcome, HostedRequest, OPERATIONS_CAPABILITY, SIGNED_RELEASES_CAPABILITY,
+    HostedOp, HostedOutcome, HostedRequest, IMAGE_CHECK_CAPABILITY, OPERATIONS_CAPABILITY,
+    SIGNED_RELEASES_CAPABILITY,
 };
 use pilot_proto::{ErrorCode, Identity, MAX_SAFE_JSON_INTEGER, Op, Params, unix_ms};
 use reqwest::{Method, StatusCode};
@@ -60,6 +61,7 @@ const CAPABILITIES: &[&str] = &[
     HEALTH_CAPABILITY,
     BACKUP_CAPABILITY,
     CAPACITY_CAPABILITY,
+    IMAGE_CHECK_CAPABILITY,
     OPERATIONS_CAPABILITY,
     SIGNED_RELEASES_CAPABILITY,
 ];
@@ -132,6 +134,7 @@ pub struct Hosted {
     types: types::Types,
     datacenter: bool,
     activated_epoch: AtomicU64,
+    capacity: capacity::Reader,
 }
 
 impl Hosted {
@@ -265,6 +268,7 @@ impl Hosted {
             #[cfg(not(unix))]
             datacenter: false,
             activated_epoch: AtomicU64::new(0),
+            capacity: capacity::Reader::default(),
         })
     }
 
@@ -481,7 +485,20 @@ impl Hosted {
             _ => self.profile("default")?,
         };
         let resources = serde_json::from_value(profile.get("resources")?.clone()).ok()?;
-        capacity::read(&self.runtime, resources, power && self.power_enabled()).await
+        self.capacity
+            .read(&self.runtime, resources, power && self.power_enabled())
+            .await
+    }
+
+    pub(crate) fn image_check(&self) -> Option<&'static str> {
+        self.capacity.image_check()
+    }
+
+    pub(crate) async fn image_check_ended(&self) {
+        while self.image_check() == Some("checking") {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            self.capacity(false).await;
+        }
     }
 
     pub(crate) fn active_signer_set(&self) -> Option<String> {

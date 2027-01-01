@@ -15,6 +15,8 @@ pub const TYPES_CAPABILITY: &str = "hosted.types.v1";
 pub const TYPE_SLEEP_CAPABILITY: &str = "hosted.types.sleep.v1";
 pub const CAPACITY_CAPABILITY: &str = "hosted.capacity.v1";
 pub const HEALTH_CAPABILITY: &str = "hosted.health.v1";
+/// Needs `CAPACITY_CAPABILITY` too, because the runtime answers both together.
+pub const IMAGE_CHECK_CAPABILITY: &str = "hosted.image-check.v1";
 pub const OPERATIONS_CAPABILITY: &str = "hosted.operations.v2";
 pub const SIGNED_RELEASES_CAPABILITY: &str = "hosted.operations.signed-releases.v1";
 pub const SIGNER_FENCE_CAPABILITY: &str = "hosted.signer-fence.v1";

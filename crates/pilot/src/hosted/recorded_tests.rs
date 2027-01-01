@@ -78,11 +78,17 @@ async fn refused(line: &Value) -> Option<String> {
         .parse()
         .unwrap();
     let runtime = HostedHttp::new(origin, "test-lifecycle", "test-delete", "test-trust").unwrap();
+    // Pilot also asks for the image, which a runtime that does not know it ignores.
+    let asked = match (route, query) {
+        ("/hosted/v1/capacity", "") => format!("{route}?image=1"),
+        ("/hosted/v1/capacity", "power=1") => format!("{path}&image=1"),
+        _ => path.clone(),
+    };
     let server = tokio::spawn(types::tests::fake_runtime_requests(
         listener,
         vec![(
             Box::leak(method.into_boxed_str()),
-            Box::leak(path.clone().into_boxed_str()),
+            Box::leak(asked.into_boxed_str()),
             status,
             answer.clone(),
         )],
@@ -101,7 +107,8 @@ async fn refused(line: &Value) -> Option<String> {
                 "slots": 1, "cpu_millis": 1000, "memory_bytes": 1 << 29, "disk_bytes": 1_u64 << 32,
             }))
             .unwrap();
-            capacity::read(&runtime, profile, query == "power=1")
+            capacity::Reader::default()
+                .read(&runtime, profile, query.contains("power=1"))
                 .await
                 .is_none()
                 .then(|| "capacity not accepted".into())

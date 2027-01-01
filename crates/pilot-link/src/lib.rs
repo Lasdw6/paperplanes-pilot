@@ -42,9 +42,10 @@ mod renewal;
 pub use hosted::{
     BACKUP_CAPABILITY, CANNOT_SLEEP_CAPABILITY, CAPACITY_CAPABILITY, ELASTIC_CAPABILITY,
     HEALTH_CAPABILITY, HealthReport, HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome,
-    HostedRequest, OPERATIONS_CAPABILITY, PLACEMENT_CAPABILITY, PLACEMENT_CONFIRMATION_CAPABILITY,
-    POWER_CAPABILITY, POWER_ENABLED_CAPABILITY, SIGNED_RELEASES_CAPABILITY,
-    SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY, TYPE_SLEEP_CAPABILITY, TYPES_CAPABILITY,
+    HostedRequest, IMAGE_CHECK_CAPABILITY, OPERATIONS_CAPABILITY, PLACEMENT_CAPABILITY,
+    PLACEMENT_CONFIRMATION_CAPABILITY, POWER_CAPABILITY, POWER_ENABLED_CAPABILITY,
+    SIGNED_RELEASES_CAPABILITY, SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY,
+    TYPE_SLEEP_CAPABILITY, TYPES_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -428,6 +429,17 @@ pub trait Handler: Sync {
     /// `boot_id` that the answer is about. `None` while that is unknown.
     fn hosted_placement_confirmation(&self) -> Option<Value> {
         None
+    }
+
+    /// The sandbox image, while the server takes no new sandboxes because of it:
+    /// `checking` after a start, or `failed` or `timed_out`.
+    fn hosted_image_check(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Ends as soon as the image is no longer being checked.
+    async fn hosted_image_check_ended(&self) {
+        std::future::pending().await
     }
 
     async fn hosted_report(
@@ -1078,6 +1090,10 @@ impl HostedSession {
                 && self.placement_boot_id != hello.placement_boot_id)
     }
 
+    fn reports_image_check(&self) -> bool {
+        self.has_capability(IMAGE_CHECK_CAPABILITY) && self.has_capability(CAPACITY_CAPABILITY)
+    }
+
     fn add_placement(&self, snapshot: &mut Value, confirmation: Option<Value>) {
         let Some(boot) = self.placement_boot_id else {
             return;
@@ -1400,6 +1416,8 @@ async fn session<'a>(
         .as_ref()
         .filter(|session| session.supports(HostedOp::List))
         .map(|session| handler.hosted_report(session.epoch, 1, health, capacity, power));
+    // Runs while the newest report says that the image is being checked.
+    let mut image_check = None;
     let mut feature_probe = hosted
         .as_ref()
         .filter(|session| !session.supports(HostedOp::List))
@@ -1553,6 +1571,11 @@ async fn session<'a>(
                 let session = hosted.as_mut().expect("hosted request");
                 session.busy[lane] = false;
                 let type_put = response["op"] == HostedOp::TypePut.as_str() && response["status"] == "ok";
+                // A runtime that restarted may refuse creates before the next report is due.
+                let create_refused = response["op"] == HostedOp::Create.as_str()
+                    && response["status"] == "error"
+                    && session.reports_image_check()
+                    && report.is_none();
                 if matches!(response["op"].as_str(), Some("runtime.hosted.confirm" | "runtime.hosted.supersede")) {
                     if session.reconciled && !handler.hosted_placement_ready() {
                         session.reconciled = false;
@@ -1566,7 +1589,7 @@ async fn session<'a>(
                     }
                 }
                 send_value(socket, &response).await?;
-                if type_put && session.supports(HostedOp::List) {
+                if (type_put || create_refused) && session.supports(HostedOp::List) {
                     report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity, power));
                 }
             }
@@ -1576,6 +1599,11 @@ async fn session<'a>(
                 if handler.hosted_hello().is_some_and(|hello| session.needs_new_hello(&hello)) {
                     return Err(ConnectionError::HostedCapabilitiesChanged);
                 }
+            }
+            _ = async { image_check.as_mut().expect("pending image check").await }, if image_check.is_some() && report.is_none() => {
+                image_check = None;
+                let session = hosted.as_ref().expect("hosted image check");
+                report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity, power));
             }
             message = async { report.as_mut().expect("pending report").await }, if report.is_some() => {
                 report = None;
@@ -1589,6 +1617,16 @@ async fn session<'a>(
                     && let Some(active) = handler.hosted_signer_set()
                 {
                     snapshot["active_signer_set"] = json!(active);
+                }
+                let image = handler.hosted_image_check().filter(|_| session.reports_image_check());
+                if let Some(image) = image {
+                    snapshot["image_check"] = json!(image);
+                }
+                match image {
+                    Some("checking") => {
+                        image_check.get_or_insert_with(|| handler.hosted_image_check_ended());
+                    }
+                    _ => image_check = None,
                 }
                 send_value(socket, &snapshot).await?;
                 session.inventory_sequence += 1;
@@ -2312,6 +2350,153 @@ mod tests {
                 expected,
                 "{offers:?}"
             );
+        }
+    }
+
+    /// A server that checks its sandbox image says so, and says at once when the
+    /// check ends or when it refused a create.
+    #[tokio::test]
+    async fn the_image_check_is_reported_without_waiting_for_the_next_heartbeat() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::{net::TcpListener, sync::Notify};
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        #[derive(Default)]
+        struct Checking {
+            checking: AtomicBool,
+            ended: Notify,
+        }
+
+        #[async_trait]
+        impl Handler for Checking {
+            async fn handle(
+                &self,
+                _: Received,
+                _: &Cancellation,
+            ) -> Result<Response, HandlerError> {
+                panic!("unexpected request")
+            }
+
+            fn busy(&self, _: Received) -> Response {
+                panic!("unexpected busy response")
+            }
+
+            fn ingress(&self, _: IngressCounts, _: bool) -> Result<(), HandlerError> {
+                Ok(())
+            }
+
+            fn hosted_image_check(&self) -> Option<&'static str> {
+                self.checking.load(Ordering::SeqCst).then_some("checking")
+            }
+
+            async fn hosted_image_check_ended(&self) {
+                self.ended.notified().await;
+            }
+
+            async fn hosted_report(
+                &self,
+                _: u64,
+                sequence: u64,
+                _: Option<HealthReport>,
+                _: bool,
+                _: bool,
+            ) -> Result<Value, HandlerError> {
+                Ok(json!({"type": "host.inventory.report", "sequence": sequence}))
+            }
+        }
+
+        let capabilities = vec![
+            hosted::AUTHORITY_CAPABILITY,
+            "hosted.inventory.v1",
+            CAPACITY_CAPABILITY,
+            IMAGE_CHECK_CAPABILITY,
+        ];
+        let hello = HostedHello {
+            host_id: "host",
+            runtime_revision: "revision",
+            capabilities: capabilities.clone(),
+            ..HostedHello::default()
+        };
+        for supported in [true, false] {
+            let accepted = &capabilities[1..if supported { 4 } else { 3 }];
+            let ack = serde_json::from_value(json!({
+                "type": "hello_ack", "version": "v1", "session_epoch": 1,
+                "capabilities": accepted, "create_credit": 1, "usage_event_credit": 32,
+            }))
+            .unwrap();
+            let hosted = HostedSession::negotiated(&hello, ack, "nonce".into()).unwrap();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+            let (pilot, (console, _)) = tokio::try_join!(
+                TcpStream::connect(listener.local_addr().unwrap()),
+                listener.accept(),
+            )
+            .unwrap();
+            let pilot = MaybeTlsStream::Plain(pilot);
+            let mut pilot = WebSocketStream::from_raw_socket(pilot, Role::Client, None).await;
+            let mut console = WebSocketStream::from_raw_socket(console, Role::Server, None).await;
+            let handler = Checking::default();
+            handler.checking.store(true, Ordering::SeqCst);
+            let (_shutdown, mut shutdown) = watch::channel(false);
+            let (_disconnect, disconnected) = watch::channel(());
+            let cancellation = Cancellation {
+                disconnected,
+                shutdown: shutdown.clone(),
+            };
+            // A create that the runtime refused. Its answer arrives first.
+            let mut pending = PendingRequests::default();
+            pending.hosted.push(Box::pin(async {
+                (
+                    0,
+                    json!({"type": "hosted.response", "op": "runtime.hosted.create", "status": "error"}),
+                )
+            }));
+            let (_renew, mut requests) = mpsc::channel(1);
+            let (mut ingress, mut heartbeat) = (Ingress::default(), FleetHeartbeat::default());
+            let status = watch::channel(LinkStatus::default()).0;
+            let mut forced = None;
+            let session = session(
+                &mut pilot,
+                &handler,
+                &mut pending,
+                &mut shutdown,
+                &cancellation,
+                &mut ingress,
+                &mut heartbeat,
+                &status,
+                Some(hosted),
+                false,
+                None,
+                SessionRenewal {
+                    session: None,
+                    requests: &mut requests,
+                    forced: &mut forced,
+                },
+            );
+            let console = async {
+                let mut report = async || loop {
+                    let message = console.next().await.unwrap().unwrap().into_text().unwrap();
+                    let frame: Value = serde_json::from_str(&message).unwrap();
+                    if frame["type"] == "host.inventory.report" {
+                        break frame;
+                    }
+                };
+                let first = report().await;
+                assert_eq!(first["sequence"], 1);
+                let state = supported.then(|| json!("checking"));
+                assert_eq!(first.get("image_check"), state.as_ref());
+                handler.checking.store(false, Ordering::SeqCst);
+                handler.ended.notify_one();
+                let next = timeout(HEARTBEAT_INTERVAL / 2, report()).await;
+                assert_eq!(next.is_ok(), supported, "{next:?}");
+                if let Ok(next) = next {
+                    assert_eq!(next["sequence"], 2);
+                    assert_eq!(next.get("image_check"), None);
+                }
+            };
+            tokio::select! {
+                result = session => panic!("the session ended: {:?}", result.err()),
+                () = console => {}
+            }
         }
     }
 
