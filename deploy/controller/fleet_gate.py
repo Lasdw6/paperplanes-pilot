@@ -20,7 +20,7 @@ import time
 import uuid
 
 from cleanup_inventory import (
-    INVENTORY_ERRORS, STACK_READY, RemainingResources, assert_inventory_empty, backend_versions, inspect_backend,
+    INVENTORY_ERRORS, STACK_READY, RemainingResources, assert_inventory_empty, backend_versions, in_aws, inspect_backend,
     only_failed_stack_resource, resource_ids, stack_resources,
 )
 
@@ -1131,7 +1131,7 @@ class Gate:
     def managed_state(self, env):
         raw = self.terraform(env, "state", "pull").strip()
         state = json.loads(raw) if raw else {"lineage": None, "serial": 0, "resources": []}
-        return state, any(row["mode"] == "managed" and row["instances"] for row in state["resources"])
+        return state, any(in_aws(row) and row["instances"] for row in state["resources"])
 
     def recovery_receipt(self, env, tfvars, version, source, original):
         from interrupted_launch import attachments, discover, enrollment_may_have_started, launch_limits
@@ -1436,9 +1436,9 @@ class Gate:
             saved_plan = json.loads(self.terraform(env, "show", "-json", str(saved)))
             changes = [{"address": row["address"], "action": row["change"]["actions"][0]}
                        for row in saved_plan.get("resource_changes", [])
-                       if row["mode"] == "managed" and row["change"]["actions"] in (["create"], ["update"])]
+                       if in_aws(row) and row["change"]["actions"] in (["create"], ["update"])]
             if (action == "teardown" and original and not targets and not changes and self.config.get("aws_transport")
-                    and self.managed_state(env)[1]):
+                    and any(row["mode"] == "managed" and row["instances"] for row in self.managed_state(env)[0]["resources"])):
                 # Everything the approved removal tracked is gone, for example because the customer deleted it by hand.
                 # This saved plan deletes nothing. Applying it only records that in the state.
                 self.terraform({**self.environment("teardown"), "PPR_TF_LOCK_OWNER": operation.name},
@@ -1793,7 +1793,7 @@ class Gate:
         if state["serial"] <= manifest["state_serial"]:
             return "state_serial"
         # A failed launch leaves empty entries for resources that Terraform never created.
-        resources = [(item["type"], instance) for item in state["resources"] if item["mode"] == "managed" for instance in item["instances"]]
+        resources = [(item["type"], instance) for item in state["resources"] if in_aws(item) for instance in item["instances"]]
         if not resources:
             return None
         allocations = [instance["attributes"]["id"] for kind, instance in resources if kind == "aws_eip"]

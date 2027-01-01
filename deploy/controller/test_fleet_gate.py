@@ -1186,6 +1186,7 @@ class GateTests(unittest.TestCase):
         # Terraform keeps these after a launch that failed, for resources with a count of zero.
         empty = [{"mode": "managed", "type": "aws_route53_record", "instances": []}, {"mode": "data", "type": "aws_vpc", "instances": []}]
         vpc = {"mode": "managed", "type": "aws_vpc", "instances": [{"attributes": {"id": "vpc-1"}}]}
+        note = {"mode": "managed", "type": "terraform_data", "instances": [{"attributes": {"id": "note"}}]}
         free, held = {"Tags": ours}, {"Tags": ours, "AssociationId": "eipassoc-1"}
 
         def attempt(resources=(eip,), described=(free, None), serial=2, lineage="fleet-lineage", after=2, target=address,
@@ -1219,6 +1220,9 @@ class GateTests(unittest.TestCase):
         self.assertEqual(attempt([eip, *empty]), (1, 1))
         self.assertEqual(attempt(empty), (0, 0))
         self.assertEqual(attempt(described=[held, held, free, None]), (1, 1))
+        # Nothing in AWS belongs to this entry, so the address is still the last thing there.
+        self.assertEqual(attempt([note, eip], described=[held, held, free, None]), (1, 1))
+        self.assertEqual(attempt([note]), (0, 0))
         self.assertEqual(attempt(described=[None, None]), (0, 1))
         self.assertEqual(attempt([eip, vpc]), (1, 1, "other_resources_left"))
         for options, reason in (
@@ -1915,7 +1919,7 @@ class GateTests(unittest.TestCase):
                 gate.emit({"operation_id": operation, "revision_sha256": "b" * 64}, "recovery_required")
             self.assertEqual([gate.superseded(gate.private / operation) for operation in (first, second)], [True, False])
 
-    def prepare_guarded(self, action, *, lineage="l", orphan=None, high=100):
+    def prepare_guarded(self, action, *, lineage="l", orphan=None, high=100, planned=()):
         """The manifest or the customer's message for one plan on a guarded stack."""
         with tempfile.TemporaryDirectory() as scratch:
             base = Path(scratch)
@@ -1931,7 +1935,7 @@ class GateTests(unittest.TestCase):
             gate.recovery_receipt = Mock(return_value={"instance_id": "i-0123456789abcdef0", "interrupted_launch": {
                 "approval": "e" * 64,
                 "instance_id": "i-0123456789abcdef0", "orphan": orphan, "drain_required": False, "attachments": {}}})
-            gate.terraform = Mock(return_value="{}")
+            gate.terraform = Mock(return_value=encoded({"resource_changes": list(planned)}))
             gate.runtime = Mock(return_value=encoded({
                 "delete_targets": [], "monthly_base_estimate_usd": {"on_demand": 50}, "account_id": "123456789012",
                 "region": "us-east-1", "deployment": "fixture", "plan_sha256": "b" * 64, "deployment_sha256": "c" * 64,
@@ -1952,8 +1956,10 @@ class GateTests(unittest.TestCase):
         self.assertIn("did not find a reviewable removal plan", self.prepare_guarded("teardown", lineage=None)["message"])
 
     def test_an_approved_removal_whose_resources_are_all_gone_updates_the_state_and_checks_again(self):
-        for tracked, applied in ((True, 1), (False, 0)):
-            with self.subTest(tracked=tracked), tempfile.TemporaryDirectory() as scratch:
+        # Terraform's own last entry keeps the state from being empty too, although AWS has nothing for it.
+        for kind, in_aws in (("aws_vpc", True), ("terraform_data", False), (None, False)):
+            tracked, applied = kind is not None, int(kind is not None)
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as scratch:
                 base = Path(scratch)
                 operation = base / "private" / str(uuid.uuid4())
                 operation.mkdir(parents=True)
@@ -1967,7 +1973,9 @@ class GateTests(unittest.TestCase):
                 gate.interrupted_launch = Mock(return_value=None)
                 gate.ordinary_receipt = Mock(return_value={"instance_id": "i-0123456789abcdef0"})
                 gate.controller_instance_gone = Mock(return_value=True)
-                gate.managed_state = Mock(return_value=({}, tracked))
+                gate.managed_state = Mock(return_value=({"resources": [
+                    {"mode": "data", "type": "aws_ami", "instances": [{}]}, {"mode": "managed", "type": "aws_eip", "instances": []},
+                    *([{"mode": "managed", "type": kind, "instances": [{}]}] if kind else [])]}, in_aws))
                 gate.complete_approved_teardown = Mock(return_value=True)
                 gate.finish_detached_address = Mock(return_value=False)
                 gate.runtime = Mock(return_value=encoded({"delete_targets": []}))
@@ -1996,8 +2004,20 @@ class GateTests(unittest.TestCase):
                     gate.prepare_plan(frame, operation)
                 gate.finish_detached_address.assert_not_called()
 
+    def test_only_resources_in_aws_count_as_a_server_that_may_be_running(self):
+        gate = Gate.__new__(Gate)
+        for kind, counts in (("terraform_data", False), ("aws_vpc", True)):
+            state = {"lineage": "l", "serial": 2, "resources": [{"mode": "managed", "type": kind, "instances": [{}]}]}
+            gate.terraform = Mock(return_value=encoded(state))
+            self.assertEqual(gate.managed_state({}), (state, counts))
+
     def test_a_launch_above_the_reviewed_price_says_so(self):
         self.assertEqual(self.prepare_guarded("apply")["action"], "apply")
+        # The owner approves changes in AWS. Terraform's own entry is none.
+        planned = [{"mode": "managed", "type": kind, "address": f"module.host.{kind}.new", "change": {"actions": ["create"]}}
+                   for kind in ("terraform_data", "aws_vpc")]
+        self.assertEqual(self.prepare_guarded("apply", planned=planned)["changes"],
+                         [{"address": "module.host.aws_vpc.new", "action": "create"}])
         refused = self.prepare_guarded("apply", high=40)
         self.assertEqual(refused["code"], "estimate")
         self.assertIn("higher than the price you reviewed", refused["message"])

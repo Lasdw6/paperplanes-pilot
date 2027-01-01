@@ -340,7 +340,7 @@ def guided_installation():
 
 # The runtime's own file is not in this repository. This keeps the parts that the render step calls.
 REMOVAL_CHECK_FIXTURE = """import json
-NON_OBJECT_RESOURCES = {"aws_route53_record"}
+NON_OBJECT_RESOURCES = {"aws_route53_record", "aws_sns_topic", "terraform_data"}
 aws = current_backend = certificate_exists = deployed_state = None
 
 def verify_empty(args, before):
@@ -423,16 +423,63 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("the runtime module has no sandbox_disk_limits setting; pin runtime alpha.28 or later", errors.getvalue())
 
     def test_rendering_refuses_a_resource_that_the_removal_check_does_not_know(self):
-        known = 'resource "aws_vpc" "host" {\n}\nresource "aws_route53_record" "host" {\n}\n'
+        known = ('resource "aws_vpc" "host" {\n}\nresource "aws_route53_record" "host" {\n}\n'
+                 'resource "terraform_data" "boot" {\n}\n')
         with tempfile.TemporaryDirectory() as scratch:
             self.rendered_release(Path(scratch), {"sandbox_disk_limits": {"type": "boolean"}}, known)
-        errors = io.StringIO()
-        with tempfile.TemporaryDirectory() as scratch, patch.object(sys, "stderr", errors), self.assertRaises(SystemExit) as stopped:
-            self.rendered_release(Path(scratch), {"sandbox_disk_limits": {"type": "boolean"}},
-                                  known + 'resource "aws_vpc_endpoint" "guided_backup" {\n}\n')
-        self.assertEqual(stopped.exception.code, 2)
-        self.assertIn("a removal of this package could not finish: No exact inventory check for resource kinds: aws_vpc_endpoint.",
-                      errors.getvalue())
+        for kind, reason in (
+            ("aws_vpc_endpoint", "No exact inventory check for resource kinds: aws_vpc_endpoint."),
+            # The runtime knows this kind, but the manager could not read a saved state with it.
+            ("aws_sns_topic", "Cannot verify recorded runtime resource type aws_sns_topic."),
+        ):
+            errors = io.StringIO()
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as scratch, patch.object(sys, "stderr", errors), \
+                    self.assertRaises(SystemExit) as stopped:
+                self.rendered_release(Path(scratch), {"sandbox_disk_limits": {"type": "boolean"}},
+                                      known + f'resource "{kind}" "other" {{\n}}\n')
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertIn("a removal of this package could not finish: " + reason, errors.getvalue())
+
+    def test_a_saved_state_names_listener_certificates_and_skips_what_only_terraform_keeps(self):
+        from cleanup_inventory import resource_exists, state_identities
+
+        listener, certificate = "arn:aws:elasticloadbalancing:listener", "arn:aws:acm:certificate"
+        rows = [{"mode": "managed", "type": kind, "instances": [{"attributes": attributes}]} for kind, attributes in (
+            ("terraform_data", {"id": "note"}), ("aws_acm_certificate_validation", {"id": "wait"}),
+            ("aws_lb_listener_certificate", {"id": "both", "listener_arn": listener, "certificate_arn": certificate}))]
+        saved = ("aws_lb_listener_certificate", listener, certificate)
+        self.assertEqual(list(state_identities({"version": 4, "resources": rows})), [saved])
+        gone = subprocess.CalledProcessError(254, "aws", stderr="An error occurred (ListenerNotFound) when calling the "
+                                             "DescribeListenerCertificates operation: gone")
+        for answer, exists in (({"Certificates": [{"CertificateArn": "other"}, {"CertificateArn": certificate}]}, True),
+                               ({"Certificates": [{"CertificateArn": "other"}]}, False), (gone, False)):
+            call = Mock(side_effect=[answer])
+            self.assertIs(resource_exists(call, *saved), exists)
+            call.assert_called_once_with("elbv2", "describe-listener-certificates", "--listener-arn", listener)
+        denied = subprocess.CalledProcessError(254, "aws", stderr="An error occurred (AccessDenied) when calling the "
+                                               "DescribeListenerCertificates operation: no")
+        with self.assertRaises(subprocess.CalledProcessError):
+            resource_exists(Mock(side_effect=denied), *saved)
+
+    def test_the_private_test_endpoint_fits_both_forms_of_the_first_boot_command(self):
+        from render_provisioner import with_private_test_endpoint
+
+        start = '["/usr/local/sbin/paperplanes-bootstrap"]'
+        files = {
+            "endpoint.tf": "count = !local.public && var.deployment.endpoint.private_zone_id == null ? 1 : 0\ncount   = local.public ? 0 : 1",
+            "outputs.tf": "aws_route53_record.private[0].zone_id", "network.tf": "{ PaperplanesDeployment = local.name }",
+            "deployment.py": 'for zone in aws(region, "route53", "list-hosted-zones")["HostedZones"]}',
+        }
+        for form in ("runcmd = [{}]", "runcmd = concat(\n      server.extra ? [[\"extra\"]] : [],\n      [{}],\n    )"):
+            source = io.BytesIO()
+            with tarfile.open(fileobj=source, mode="w") as module:
+                for name, text in (files | {"compute.tf": form.format(start)}).items():
+                    entry = tarfile.TarInfo("deploy/terraform/aws/" + name)
+                    entry.size = len(text)
+                    module.addfile(entry, io.BytesIO(text.encode()))
+            with tarfile.open(fileobj=io.BytesIO(with_private_test_endpoint(source.getvalue(), "ppr-accept-0d0d0d0d"))) as module:
+                changed = module.extractfile("deploy/terraform/aws/compute.tf").read().decode()
+            self.assertEqual(changed, form.format('["sh", "-c", "echo 127.0.0.1 ${local.hostname} >> /etc/hosts"], ' + start))
 
     def test_guided_limits_follow_the_reviewed_trust_for_both_instance_sizes(self):
         config, trust = guided_installation()

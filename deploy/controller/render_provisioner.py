@@ -18,7 +18,7 @@ from zipfile import ZipFile
 
 from aws_guard import supported_instance
 from bootstrap import request
-from cleanup_inventory import CONTROL_DEFAULTS, CONTROLLER_STACK_TAG
+from cleanup_inventory import CONTROL_DEFAULTS, CONTROLLER_STACK_TAG, state_identities
 from guided_backup import BUCKET_NAME, CLEANUP_RUNTIME_COMMIT, CREATE_BUCKET, PREFIX, RETENTION_DAYS
 from provisioner_artifact import ARCHIVE, ReleaseRedirects, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
@@ -284,8 +284,8 @@ def with_private_test_endpoint(module_tar, run):
             (b'{ PaperplanesDeployment = local.name }', b'{ PaperplanesDeployment = local.name, "ppr.test" = "' + run.encode() + b'" }'),
         ],
         "compute.tf": [
-            (b'runcmd = [["/usr/local/sbin/paperplanes-bootstrap"]]',
-             b'runcmd = [["sh", "-c", "echo 127.0.0.1 ${local.hostname} >> /etc/hosts"], ["/usr/local/sbin/paperplanes-bootstrap"]]'),
+            (b'[["/usr/local/sbin/paperplanes-bootstrap"]]',
+             b'[["sh", "-c", "echo 127.0.0.1 ${local.hostname} >> /etc/hosts"], ["/usr/local/sbin/paperplanes-bootstrap"]]'),
         ],
         "deployment.py": [
             (b'for zone in aws(region, "route53", "list-hosted-zones")["HostedZones"]}',
@@ -317,14 +317,12 @@ def replace_module_files(module_tar, changes):
 
 
 REMOVAL_CHECK = """
-import contextlib, io, json, pathlib, re, sys
+import contextlib, io, json, sys
 from types import SimpleNamespace
 from unittest.mock import patch
-root = pathlib.Path(sys.argv[1])
-sys.path.insert(0, str(root))
+sys.path.insert(0, sys.argv[1])
 import deployment as runtime
-kinds = {kind for source in root.rglob("*.tf") for kind in re.findall(r'^resource\\s+"(\\w+)"', source.read_text(encoding="utf-8"), re.M)}
-kinds = kinds - runtime.NON_OBJECT_RESOURCES | {"aws_ebs_volume"}
+kinds = set(sys.argv[2:]) - runtime.NON_OBJECT_RESOURCES | {"aws_ebs_volume"}
 receipt = {"schema_version": 2, "backend": {}, "lineage": "package", "serial": 1, "name": "package", "region": "us-east-2",
            "account_id": "123456789012", "instance_id": None, "records": [], "ids": {kind: ["package"] for kind in kinds}}
 class Nothing(dict):
@@ -345,12 +343,20 @@ if json.loads(output.getvalue())["empty"] is not True:
 
 
 def require_removal_checks(module_tar):
-    """Refuse a package that can create a kind of resource that its own check after a removal does not know."""
+    """Refuse a package that can create a kind of resource that the runtime or the manager cannot check after a removal."""
     with tempfile.TemporaryDirectory() as scratch:
         with tarfile.open(fileobj=io.BytesIO(module_tar)) as module:
             module.extractall(scratch, filter="data")
-        checked = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", REMOVAL_CHECK, str(Path(scratch) / "deploy/terraform/aws")],
-                                 capture_output=True, text=True, timeout=60)
+        kinds = sorted({kind for source in Path(scratch).rglob("*.tf")
+                        for kind in re.findall(r'^resource\s+"(\w+)"', source.read_text(encoding="utf-8"), re.M)})
+        # The manager reads every saved state with its own list of kinds.
+        try:
+            for kind in kinds:
+                list(state_identities({"version": 4, "resources": [{"mode": "managed", "type": kind, "instances": []}]}))
+        except ValueError as error:
+            raise ValueError(f"a removal of this package could not finish: {error}") from error
+        checked = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", REMOVAL_CHECK,
+                                  str(Path(scratch) / "deploy/terraform/aws"), *kinds], capture_output=True, text=True, timeout=60)
     if checked.returncode:
         raise ValueError("a removal of this package could not finish: " + (checked.stderr.strip().splitlines() or ["no reason"])[-1][:300])
 

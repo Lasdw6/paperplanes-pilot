@@ -501,7 +501,7 @@ class InterruptedLaunchTests(unittest.TestCase):
             "NetworkInterfaces": [{"NetworkInterfaceId": "eni-0123456789abcdef0", "Attachment": {"DeleteOnTermination": True}}]}
         gate.aws = Mock()
         self.inventory(gate, *([host] if live else []))
-        rows = [{"mode": "managed", "instances": [{}]}] if tracked else []
+        rows = [{"mode": "managed", "type": "aws_vpc", "instances": [{}]}] if tracked else []
         gate.terraform = Mock(return_value=json.dumps({"lineage": "l", "serial": 3, "resources": rows,
                                                        "outputs": {key: {} for key in outputs}}))
         gate.runtime = Mock(return_value=json.dumps({"instance_id": tracked, "ids": {}}))
