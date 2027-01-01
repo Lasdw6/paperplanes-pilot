@@ -364,7 +364,7 @@ pub(super) async fn advance(operation: &Operation) -> io::Result<()> {
         }
         Phase::Applying if !waits => {
             async {
-                certificate::published(operation, &change.data).await?;
+                certificate::moved(operation, &change.data).await?;
                 certificate::trusted(&change.data, managed).await.map(drop)
             }
             .await

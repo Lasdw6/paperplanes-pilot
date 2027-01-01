@@ -283,6 +283,25 @@ pub(super) fn seen_everywhere(operation: &Operation) -> Result<(), Failure> {
 
 /// Wait until this server's own resolver sees exactly the approved records.
 pub(super) async fn published(operation: &Operation, data: &Value) -> Result<(), Failure> {
+    seen_here(operation, data, |found, approved| found == approved).await
+}
+
+/// The same for new addresses of a server that already has its certificate.
+pub(super) async fn moved(operation: &Operation, data: &Value) -> Result<(), Failure> {
+    seen_here(operation, data, only_approved).await
+}
+
+/// A resolver can say for half an hour that the name has no IPv6 address after it got one. That
+/// answer hides no address of somebody else, and the Console asks every name server of the zone.
+fn only_approved(found: &[IpAddr], approved: &[IpAddr]) -> bool {
+    !found.is_empty() && found.iter().all(|address| approved.contains(address))
+}
+
+async fn seen_here(
+    operation: &Operation,
+    data: &Value,
+    enough: fn(&[IpAddr], &[IpAddr]) -> bool,
+) -> Result<(), Failure> {
     let hostname = field(data, "hostname")?;
     let approved = endpoint::addresses(&data["addresses"])
         .map_err(executor::refused("local_recovery_required"))?;
@@ -318,7 +337,7 @@ pub(super) async fn published(operation: &Operation, data: &Value) -> Result<(),
     let mut expected = caa(url);
     expected.sort_unstable();
     found[2].sort_unstable();
-    if addresses != approved || found[2] != expected {
+    if !enough(&addresses, &approved) || found[2] != expected {
         return Err(waits(
             "dns_conflict",
             &format!("found {addresses:?} and {:?}", found[2]),
@@ -899,6 +918,25 @@ mod tests {
         assert_eq!(records(answer, "A"), ["9.9.9.9", "9.9.9.10"]);
         assert!(records(answer, "AAAA").is_empty());
         assert_eq!(records(answer, "CAA"), caa("https://ca.example.test/1"));
+    }
+
+    #[test]
+    fn a_missing_address_is_an_old_answer_and_another_one_is_not() {
+        let list = |addresses: &[&str]| -> Vec<IpAddr> {
+            addresses.iter().map(|one| one.parse().unwrap()).collect()
+        };
+        let approved = list(&["203.0.113.20", "2001:db8::20"]);
+        for (found, enough) in [
+            (vec!["203.0.113.20", "2001:db8::20"], true),
+            (vec!["203.0.113.20"], true),
+            (vec!["2001:db8::20"], true),
+            (vec![], false),
+            (vec!["203.0.113.10"], false),
+            (vec!["203.0.113.10", "2001:db8::20"], false),
+            (vec!["203.0.113.10", "203.0.113.20"], false),
+        ] {
+            assert_eq!(only_approved(&list(&found), &approved), enough, "{found:?}");
+        }
     }
 
     #[test]
