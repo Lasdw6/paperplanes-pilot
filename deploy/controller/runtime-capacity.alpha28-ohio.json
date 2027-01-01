@@ -1,0 +1,2206 @@
+{
+  "runtime": {
+    "tag": "v0.1.0-alpha.28",
+    "commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+    "checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c"
+  },
+  "terraform_module_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+  "region": "us-east-2",
+  "ami": "ami-064e9f551eeaee19a",
+  "maximum_estimated_usd": "5.57",
+  "accepted_slowdown": [
+    {
+      "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
+      "accepted_at": "2027-01-01",
+      "accepted_by": "Release coordinator, after the run",
+      "reason": "alpha.28 stops a data loss; prepared starts slower than alpha.27",
+      "slower": {
+        "c8i.2xlarge": [
+          "than the earlier release: warm_create median_ms 127.425 against 106.472",
+          "than the earlier release: warm_create p95_ms 131.731 against 109.986"
+        ],
+        "c8i.8xlarge": [
+          "than the earlier release: warm_create median_ms 142.209 against 125.535"
+        ],
+        "m8i.2xlarge": [
+          "than the earlier release: warm_create median_ms 130.679 against 111.063",
+          "than the earlier release: warm_create p95_ms 133.368 against 115.732"
+        ],
+        "r8i.2xlarge": [
+          "than the earlier release: warm_create median_ms 113.665 against 103.112"
+        ],
+        "r8i.4xlarge": [
+          "than the earlier release: warm_create median_ms 132.486 against 120.149"
+        ]
+      }
+    },
+    {
+      "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
+      "accepted_at": "2027-01-01",
+      "accepted_by": "Release coordinator, after the run",
+      "reason": "disk limits protect other sandboxes on the same server; about 6 % slower prepared start",
+      "slower": {
+        "r8i.4xlarge": [
+          "than without disk limits: warm_create median_ms 138.334 against 130.868"
+        ]
+      }
+    }
+  ],
+  "qualified": [
+    {
+      "run": "ppr-capacity-6c8716053398",
+      "completed_at": "2027-01-01 00:30:19.580965+00:00",
+      "region": "us-east-2",
+      "zone": "us-east-2b",
+      "instance_type": "c8i.2xlarge",
+      "ami_id": "ami-064e9f551eeaee19a",
+      "purchase": "spot",
+      "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
+      "virtualization": "nested",
+      "vcpu": 8,
+      "memory_gib": 16,
+      "max_sandboxes": 7,
+      "sandbox_volume_gib": 89,
+      "sandbox_volume_iops": 3000,
+      "sandbox_volume_throughput": 125,
+      "ohio_on_demand": "0.37484",
+      "sandbox_creation": "sequential_and_burst",
+      "filesystem": "xfs",
+      "filesystem_reflink": true,
+      "terraform_module_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "sandbox_disk_limits": true,
+      "node_disk_settings": {
+        "PP_NODE_DISK_READ_MIB_PER_SEC": "125",
+        "PP_NODE_DISK_WRITE_MIB_PER_SEC": "100",
+        "PP_NODE_DISK_WRITE_IOPS": "2400"
+      },
+      "kernel_disk_limits": {
+        "rbps": "131072000",
+        "wbps": "104857600",
+        "riops": "max",
+        "wiops": "2400"
+      },
+      "sequential_sandboxes_verified": 7,
+      "template_ready": {
+        "burst": true,
+        "warm_create": true
+      },
+      "burst_ms": 263.612,
+      "burst_sandboxes_verified": 7,
+      "warm_create": {
+        "samples": 23,
+        "attempts": 24,
+        "phase": "warm_pool_adopt",
+        "median_ms": 127.425,
+        "p95_ms": 131.731,
+        "observations_ms": [
+          123.889,
+          124.247,
+          124.355,
+          124.54,
+          124.958,
+          125.339,
+          125.436,
+          125.748,
+          125.891,
+          126.97,
+          126.993,
+          127.425,
+          127.546,
+          128.336,
+          128.668,
+          128.696,
+          129.004,
+          129.417,
+          129.77,
+          131.596,
+          131.678,
+          131.731,
+          132.206
+        ]
+      },
+      "cold_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "firecracker_boot",
+        "median_ms": 1375.4560000000001,
+        "p95_ms": 1390.717,
+        "observations_ms": [
+          1290.387,
+          1293.48,
+          1300.18,
+          1301.049,
+          1301.439,
+          1301.465,
+          1301.883,
+          1354.894,
+          1358.206,
+          1358.445,
+          1366.064,
+          1373.592,
+          1377.32,
+          1379.006,
+          1382.1,
+          1382.401,
+          1383.22,
+          1383.68,
+          1386.492,
+          1387.114,
+          1389.171,
+          1389.581,
+          1390.717,
+          1392.594
+        ]
+      },
+      "compared": true,
+      "release_files_verified": true,
+      "sandboxes_verified": 7,
+      "over_limit_refused": true,
+      "seconds_since_boot": 347,
+      "comparison": {
+        "without_limits": {
+          "kernel": {
+            "rbps": "524288000",
+            "wbps": "524288000",
+            "riops": "max",
+            "wiops": "max"
+          },
+          "template_prepared_s": 14.2,
+          "burst_ms": 264.101,
+          "bursts_ms": [
+            246.392,
+            264.101,
+            269.791
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 131.2285,
+            "p95_ms": 135.528
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1365.7424999999998,
+            "p95_ms": 1390.114
+          },
+          "cold_fallbacks": 0
+        },
+        "with_limits": {
+          "kernel": {
+            "rbps": "131072000",
+            "wbps": "104857600",
+            "riops": "max",
+            "wiops": "2400"
+          },
+          "template_prepared_s": 21.3,
+          "burst_ms": 237.297,
+          "bursts_ms": [
+            242.588,
+            213.48,
+            237.297
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 115.0705,
+            "p95_ms": 120.112
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1363.585,
+            "p95_ms": 1384.207
+          },
+          "cold_fallbacks": 0
+        }
+      },
+      "cleanup_verified": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      },
+      "maximum_estimated_usd": "0.3197735890410958904109589042",
+      "elapsed_seconds": 644,
+      "attempts": [
+        {
+          "maximum_estimated_usd": "0",
+          "run": "ppr-capacity-5280d639d314",
+          "purchase": "spot",
+          "zone": "us-east-2a",
+          "instance_never_launched": true,
+          "cleanup_inventory": {
+            "Reservations": 0,
+            "Volumes": 0,
+            "NetworkInterfaces": 0,
+            "Vpcs": 0,
+            "Subnets": 0,
+            "SecurityGroups": 0,
+            "InternetGateways": 0,
+            "RouteTables": 0,
+            "LaunchTemplates": 0,
+            "SpotInstanceRequests": 0
+          },
+          "failed": "ppr-capacity-5280d639d314 launch failed with ROLLBACK_IN_PROGRESS Resource handler returned message: \"There is no Spot capacity available that matches your request. (Service: Ec2, Status Code: 500, Request ID: 4b09d417-5828-48a5-9f8d-2d4175b7ccd1) (SDK Attempt Count: 5)\" (RequestToken: 0791bc8b-6d6f-cc8f-c3f7-4e76bbdabe0c, HandlerErrorCode: GeneralServiceException"
+        },
+        {
+          "maximum_estimated_usd": "0.3197735890410958904109589042",
+          "run": "ppr-capacity-6c8716053398",
+          "purchase": "spot",
+          "zone": "us-east-2b",
+          "cleanup_inventory": {
+            "Reservations": 0,
+            "Volumes": 0,
+            "NetworkInterfaces": 0,
+            "Vpcs": 0,
+            "Subnets": 0,
+            "SecurityGroups": 0,
+            "InternetGateways": 0,
+            "RouteTables": 0,
+            "LaunchTemplates": 0,
+            "SpotInstanceRequests": 0
+          }
+        }
+      ],
+      "slower": [
+        "than the earlier release: warm_create median_ms 127.425 against 106.472",
+        "than the earlier release: warm_create p95_ms 131.731 against 109.986"
+      ]
+    },
+    {
+      "run": "ppr-capacity-695f3c984b54",
+      "completed_at": "2027-01-01 00:46:28.004723+00:00",
+      "region": "us-east-2",
+      "zone": "us-east-2b",
+      "instance_type": "c8i.4xlarge",
+      "ami_id": "ami-064e9f551eeaee19a",
+      "purchase": "spot",
+      "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
+      "virtualization": "nested",
+      "vcpu": 16,
+      "memory_gib": 32,
+      "max_sandboxes": 16,
+      "sandbox_volume_gib": 161,
+      "sandbox_volume_iops": 3000,
+      "sandbox_volume_throughput": 134,
+      "ohio_on_demand": "0.74968",
+      "sandbox_creation": "sequential_and_burst",
+      "filesystem": "xfs",
+      "filesystem_reflink": true,
+      "terraform_module_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "sandbox_disk_limits": true,
+      "node_disk_settings": {
+        "PP_NODE_DISK_READ_MIB_PER_SEC": "134",
+        "PP_NODE_DISK_WRITE_MIB_PER_SEC": "107",
+        "PP_NODE_DISK_WRITE_IOPS": "2400"
+      },
+      "kernel_disk_limits": {
+        "rbps": "140509184",
+        "wbps": "112197632",
+        "riops": "max",
+        "wiops": "2400"
+      },
+      "sequential_sandboxes_verified": 16,
+      "template_ready": {
+        "burst": true,
+        "warm_create": true
+      },
+      "burst_ms": 405.236,
+      "burst_sandboxes_verified": 16,
+      "warm_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "warm_pool_adopt",
+        "median_ms": 131.5505,
+        "p95_ms": 133.614,
+        "observations_ms": [
+          125.507,
+          125.684,
+          127.294,
+          127.756,
+          128.907,
+          129.358,
+          130.117,
+          130.129,
+          130.273,
+          130.851,
+          131.237,
+          131.431,
+          131.67,
+          131.884,
+          131.933,
+          132.239,
+          132.435,
+          132.655,
+          132.983,
+          133.181,
+          133.241,
+          133.386,
+          133.614,
+          136.094
+        ]
+      },
+      "cold_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "firecracker_boot",
+        "median_ms": 1350.444,
+        "p95_ms": 1378.255,
+        "observations_ms": [
+          1288.297,
+          1296.113,
+          1341.054,
+          1342.211,
+          1345.281,
+          1346.091,
+          1346.425,
+          1347.613,
+          1348.745,
+          1349.086,
+          1350.325,
+          1350.436,
+          1350.452,
+          1351.42,
+          1351.483,
+          1351.842,
+          1352.894,
+          1353.606,
+          1353.813,
+          1354.317,
+          1356.177,
+          1357.091,
+          1378.255,
+          1380.629
+        ]
+      },
+      "compared": true,
+      "release_files_verified": true,
+      "sandboxes_verified": 16,
+      "over_limit_refused": true,
+      "seconds_since_boot": 333,
+      "comparison": {
+        "without_limits": {
+          "kernel": {
+            "rbps": "524288000",
+            "wbps": "524288000",
+            "riops": "max",
+            "wiops": "max"
+          },
+          "template_prepared_s": 13.7,
+          "burst_ms": 309.695,
+          "bursts_ms": [
+            310.752,
+            309.695,
+            307.111
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 126.637,
+            "p95_ms": 129.859
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1351.7765,
+            "p95_ms": 1378.676
+          },
+          "cold_fallbacks": 0
+        },
+        "with_limits": {
+          "kernel": {
+            "rbps": "140509184",
+            "wbps": "112197632",
+            "riops": "max",
+            "wiops": "2400"
+          },
+          "template_prepared_s": 20.2,
+          "burst_ms": 312.36,
+          "bursts_ms": [
+            313.601,
+            312.36,
+            310.363
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 123.12049999999999,
+            "p95_ms": 130.034
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1352.768,
+            "p95_ms": 1385.721
+          },
+          "cold_fallbacks": 0
+        }
+      },
+      "cleanup_verified": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      },
+      "maximum_estimated_usd": "0.485837132420091324200913242",
+      "elapsed_seconds": 650,
+      "attempts": [
+        {
+          "maximum_estimated_usd": "0.485837132420091324200913242",
+          "run": "ppr-capacity-695f3c984b54",
+          "purchase": "spot",
+          "zone": "us-east-2b",
+          "instance_launched": true,
+          "cleanup_inventory": {
+            "Reservations": 0,
+            "Volumes": 0,
+            "NetworkInterfaces": 0,
+            "Vpcs": 0,
+            "Subnets": 0,
+            "SecurityGroups": 0,
+            "InternetGateways": 0,
+            "RouteTables": 0,
+            "LaunchTemplates": 0,
+            "SpotInstanceRequests": 0
+          }
+        }
+      ],
+      "slower": [],
+      "slow_cold_starts": [],
+      "continue_when_slower": "Release coordinator, 2027-01-01: measure every size with alpha.28. It fixes a data loss and ships although prepared starts are slower than with alpha.27. No margin was changed."
+    },
+    {
+      "run": "ppr-capacity-b66b4c82ab55",
+      "completed_at": "2027-01-01 01:05:10.174711+00:00",
+      "region": "us-east-2",
+      "zone": "us-east-2a",
+      "instance_type": "c8i.8xlarge",
+      "ami_id": "ami-064e9f551eeaee19a",
+      "purchase": "spot",
+      "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
+      "virtualization": "nested",
+      "vcpu": 32,
+      "memory_gib": 64,
+      "max_sandboxes": 32,
+      "sandbox_volume_gib": 289,
+      "sandbox_volume_iops": 3200,
+      "sandbox_volume_throughput": 267,
+      "ohio_on_demand": "1.49936",
+      "sandbox_creation": "sequential_and_burst",
+      "filesystem": "xfs",
+      "filesystem_reflink": true,
+      "terraform_module_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "sandbox_disk_limits": true,
+      "node_disk_settings": {
+        "PP_NODE_DISK_READ_MIB_PER_SEC": "267",
+        "PP_NODE_DISK_WRITE_MIB_PER_SEC": "213",
+        "PP_NODE_DISK_WRITE_IOPS": "2560"
+      },
+      "kernel_disk_limits": {
+        "rbps": "279969792",
+        "wbps": "223346688",
+        "riops": "max",
+        "wiops": "2560"
+      },
+      "sequential_sandboxes_verified": 32,
+      "template_ready": {
+        "burst": true,
+        "warm_create": true
+      },
+      "burst_ms": 820.354,
+      "burst_sandboxes_verified": 32,
+      "warm_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "warm_pool_adopt",
+        "median_ms": 142.20850000000002,
+        "p95_ms": 149.63,
+        "observations_ms": [
+          131.026,
+          134.904,
+          137.42,
+          137.434,
+          139.726,
+          140.272,
+          140.426,
+          140.85,
+          141.304,
+          141.414,
+          141.416,
+          142.12,
+          142.297,
+          142.658,
+          142.922,
+          143.009,
+          144.398,
+          144.432,
+          145.973,
+          146.101,
+          146.2,
+          146.526,
+          149.63,
+          150.555
+        ]
+      },
+      "cold_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "firecracker_boot",
+        "median_ms": 1395.3245000000002,
+        "p95_ms": 1405.222,
+        "observations_ms": [
+          1361.787,
+          1361.913,
+          1363.741,
+          1365.219,
+          1365.43,
+          1366.587,
+          1367.596,
+          1369.202,
+          1372.145,
+          1372.392,
+          1377.018,
+          1394.256,
+          1396.393,
+          1396.783,
+          1398.872,
+          1399.079,
+          1399.4,
+          1399.904,
+          1402.059,
+          1402.401,
+          1402.818,
+          1404.645,
+          1405.222,
+          1412.731
+        ]
+      },
+      "compared": true,
+      "release_files_verified": true,
+      "sandboxes_verified": 32,
+      "over_limit_refused": true,
+      "seconds_since_boot": 324,
+      "comparison": {
+        "without_limits": {
+          "kernel": {
+            "rbps": "524288000",
+            "wbps": "524288000",
+            "riops": "max",
+            "wiops": "max"
+          },
+          "template_prepared_s": 10.2,
+          "burst_ms": 610.498,
+          "bursts_ms": [
+            563.636,
+            610.498,
+            634.692
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 146.942,
+            "p95_ms": 151.995
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1380.617,
+            "p95_ms": 1406.599
+          },
+          "cold_fallbacks": 0
+        },
+        "with_limits": {
+          "kernel": {
+            "rbps": "279969792",
+            "wbps": "223346688",
+            "riops": "max",
+            "wiops": "2560"
+          },
+          "template_prepared_s": 12.2,
+          "burst_ms": 623.156,
+          "bursts_ms": [
+            641.418,
+            623.156,
+            606.774
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 139.353,
+            "p95_ms": 145.198
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1397.8670000000002,
+            "p95_ms": 1411.097
+          },
+          "cold_fallbacks": 0
+        }
+      },
+      "cleanup_verified": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      },
+      "maximum_estimated_usd": "0.820528602739726027397260274",
+      "elapsed_seconds": 655,
+      "attempts": [
+        {
+          "maximum_estimated_usd": "0",
+          "run": "ppr-capacity-a4732a8887f6",
+          "purchase": "spot",
+          "zone": "us-east-2b",
+          "instance_never_launched": true,
+          "cleanup_inventory": {
+            "Reservations": 0,
+            "Volumes": 0,
+            "NetworkInterfaces": 0,
+            "Vpcs": 0,
+            "Subnets": 0,
+            "SecurityGroups": 0,
+            "InternetGateways": 0,
+            "RouteTables": 0,
+            "LaunchTemplates": 0,
+            "SpotInstanceRequests": 0
+          },
+          "failed": "ppr-capacity-a4732a8887f6 launch failed with ROLLBACK_IN_PROGRESS Resource handler returned message: \"We currently do not have sufficient c8i.8xlarge capacity in the Availability Zone you requested (us-east-2b). Our system will be working on provisioning additional capacity. You can currently get c8i.8xlarge capacity by not specifying an Availability Zone in your"
+        },
+        {
+          "maximum_estimated_usd": "0.820528602739726027397260274",
+          "run": "ppr-capacity-b66b4c82ab55",
+          "purchase": "spot",
+          "zone": "us-east-2a",
+          "instance_launched": true,
+          "cleanup_inventory": {
+            "Reservations": 0,
+            "Volumes": 0,
+            "NetworkInterfaces": 0,
+            "Vpcs": 0,
+            "Subnets": 0,
+            "SecurityGroups": 0,
+            "InternetGateways": 0,
+            "RouteTables": 0,
+            "LaunchTemplates": 0,
+            "SpotInstanceRequests": 0
+          }
+        }
+      ],
+      "slower": [
+        "than the earlier release: warm_create median_ms 142.209 against 125.535"
+      ],
+      "slow_cold_starts": [],
+      "continue_when_slower": "Release coordinator, 2027-01-01: measure every size with alpha.28. It fixes a data loss and ships although prepared starts are slower than with alpha.27. No margin was changed."
+    },
+    {
+      "run": "ppr-capacity-473761ece1d3",
+      "completed_at": "2027-01-01 01:00:42.075526+00:00",
+      "region": "us-east-2",
+      "zone": "us-east-2b",
+      "instance_type": "m8i.2xlarge",
+      "ami_id": "ami-064e9f551eeaee19a",
+      "purchase": "spot",
+      "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
+      "virtualization": "nested",
+      "vcpu": 8,
+      "memory_gib": 32,
+      "max_sandboxes": 8,
+      "sandbox_volume_gib": 97,
+      "sandbox_volume_iops": 3000,
+      "sandbox_volume_throughput": 125,
+      "ohio_on_demand": "0.42336",
+      "sandbox_creation": "sequential_and_burst",
+      "filesystem": "xfs",
+      "filesystem_reflink": true,
+      "terraform_module_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "sandbox_disk_limits": true,
+      "node_disk_settings": {
+        "PP_NODE_DISK_READ_MIB_PER_SEC": "125",
+        "PP_NODE_DISK_WRITE_MIB_PER_SEC": "100",
+        "PP_NODE_DISK_WRITE_IOPS": "2400"
+      },
+      "kernel_disk_limits": {
+        "rbps": "131072000",
+        "wbps": "104857600",
+        "riops": "max",
+        "wiops": "2400"
+      },
+      "sequential_sandboxes_verified": 8,
+      "template_ready": {
+        "burst": true,
+        "warm_create": true
+      },
+      "burst_ms": 293.937,
+      "burst_sandboxes_verified": 8,
+      "warm_create": {
+        "samples": 23,
+        "attempts": 24,
+        "phase": "warm_pool_adopt",
+        "median_ms": 130.679,
+        "p95_ms": 133.368,
+        "observations_ms": [
+          125.997,
+          126.073,
+          126.66,
+          126.953,
+          127.103,
+          127.249,
+          128.238,
+          128.862,
+          129.438,
+          129.664,
+          129.957,
+          130.679,
+          130.756,
+          130.833,
+          131.667,
+          131.923,
+          132.337,
+          132.434,
+          132.477,
+          133.02,
+          133.188,
+          133.368,
+          137.183
+        ]
+      },
+      "cold_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "firecracker_boot",
+        "median_ms": 1394.7655,
+        "p95_ms": 1407.746,
+        "observations_ms": [
+          1313.082,
+          1313.118,
+          1313.283,
+          1317.226,
+          1317.647,
+          1320.738,
+          1322.311,
+          1322.8,
+          1389.335,
+          1390.643,
+          1393.373,
+          1394.401,
+          1395.13,
+          1395.384,
+          1396.958,
+          1397.278,
+          1399.266,
+          1399.578,
+          1400.603,
+          1401.285,
+          1402.535,
+          1406.681,
+          1407.746,
+          1408.208
+        ]
+      },
+      "compared": true,
+      "release_files_verified": true,
+      "sandboxes_verified": 8,
+      "over_limit_refused": true,
+      "seconds_since_boot": 338,
+      "comparison": {
+        "without_limits": {
+          "kernel": {
+            "rbps": "524288000",
+            "wbps": "524288000",
+            "riops": "max",
+            "wiops": "max"
+          },
+          "template_prepared_s": 14.3,
+          "burst_ms": 263.324,
+          "bursts_ms": [
+            263.324,
+            282.947,
+            239.282
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 131.325,
+            "p95_ms": 139.212
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1398.8935000000001,
+            "p95_ms": 1410.124
+          },
+          "cold_fallbacks": 0
+        },
+        "with_limits": {
+          "kernel": {
+            "rbps": "131072000",
+            "wbps": "104857600",
+            "riops": "max",
+            "wiops": "2400"
+          },
+          "template_prepared_s": 21.4,
+          "burst_ms": 255.035,
+          "bursts_ms": [
+            255.035,
+            252.864,
+            260.158
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 128.9835,
+            "p95_ms": 135.512
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1407.348,
+            "p95_ms": 1417.925
+          },
+          "cold_fallbacks": 0
+        }
+      },
+      "cleanup_verified": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      },
+      "maximum_estimated_usd": "0.341178831050228310502283105",
+      "elapsed_seconds": 745,
+      "attempts": [
+        {
+          "maximum_estimated_usd": "0.341178831050228310502283105",
+          "run": "ppr-capacity-473761ece1d3",
+          "purchase": "spot",
+          "zone": "us-east-2b",
+          "instance_launched": true,
+          "cleanup_inventory": {
+            "Reservations": 0,
+            "Volumes": 0,
+            "NetworkInterfaces": 0,
+            "Vpcs": 0,
+            "Subnets": 0,
+            "SecurityGroups": 0,
+            "InternetGateways": 0,
+            "RouteTables": 0,
+            "LaunchTemplates": 0,
+            "SpotInstanceRequests": 0
+          }
+        }
+      ],
+      "slower": [
+        "than the earlier release: warm_create median_ms 130.679 against 111.063",
+        "than the earlier release: warm_create p95_ms 133.368 against 115.732"
+      ],
+      "slow_cold_starts": [],
+      "continue_when_slower": "Release coordinator, 2027-01-01: measure every size with alpha.28. It fixes a data loss and ships although prepared starts are slower than with alpha.27. No margin was changed."
+    },
+    {
+      "run": "ppr-capacity-37da8ad39f56",
+      "completed_at": "2027-01-01 00:58:18.908241+00:00",
+      "region": "us-east-2",
+      "zone": "us-east-2b",
+      "instance_type": "m8i.4xlarge",
+      "ami_id": "ami-064e9f551eeaee19a",
+      "purchase": "spot",
+      "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
+      "virtualization": "nested",
+      "vcpu": 16,
+      "memory_gib": 64,
+      "max_sandboxes": 16,
+      "sandbox_volume_gib": 161,
+      "sandbox_volume_iops": 3000,
+      "sandbox_volume_throughput": 134,
+      "ohio_on_demand": "0.84672",
+      "sandbox_creation": "sequential_and_burst",
+      "filesystem": "xfs",
+      "filesystem_reflink": true,
+      "terraform_module_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "sandbox_disk_limits": true,
+      "node_disk_settings": {
+        "PP_NODE_DISK_READ_MIB_PER_SEC": "134",
+        "PP_NODE_DISK_WRITE_MIB_PER_SEC": "107",
+        "PP_NODE_DISK_WRITE_IOPS": "2400"
+      },
+      "kernel_disk_limits": {
+        "rbps": "140509184",
+        "wbps": "112197632",
+        "riops": "max",
+        "wiops": "2400"
+      },
+      "sequential_sandboxes_verified": 16,
+      "template_ready": {
+        "burst": true,
+        "warm_create": true
+      },
+      "burst_ms": 379.179,
+      "burst_sandboxes_verified": 16,
+      "warm_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "warm_pool_adopt",
+        "median_ms": 132.145,
+        "p95_ms": 135.748,
+        "observations_ms": [
+          122.346,
+          125.205,
+          126.891,
+          128.288,
+          128.473,
+          130.735,
+          131.035,
+          131.212,
+          131.325,
+          131.751,
+          131.897,
+          131.984,
+          132.306,
+          132.906,
+          133.146,
+          133.22,
+          133.385,
+          133.535,
+          133.543,
+          134.138,
+          134.248,
+          134.566,
+          135.748,
+          139.376
+        ]
+      },
+      "cold_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "firecracker_boot",
+        "median_ms": 1384.3645000000001,
+        "p95_ms": 1398.04,
+        "observations_ms": [
+          1298.238,
+          1309.997,
+          1354.606,
+          1356.328,
+          1356.629,
+          1356.799,
+          1357.266,
+          1359.978,
+          1360.19,
+          1366.527,
+          1368.219,
+          1384.351,
+          1384.378,
+          1385.453,
+          1387.144,
+          1387.501,
+          1388.68,
+          1389.293,
+          1389.994,
+          1391.001,
+          1392.913,
+          1394.787,
+          1398.04,
+          1399.937
+        ]
+      },
+      "compared": true,
+      "release_files_verified": true,
+      "sandboxes_verified": 16,
+      "over_limit_refused": true,
+      "seconds_since_boot": 325,
+      "comparison": {
+        "without_limits": {
+          "kernel": {
+            "rbps": "524288000",
+            "wbps": "524288000",
+            "riops": "max",
+            "wiops": "max"
+          },
+          "template_prepared_s": 13.7,
+          "burst_ms": 316.015,
+          "bursts_ms": [
+            318.582,
+            316.015,
+            302.515
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 130.5875,
+            "p95_ms": 134.544
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1365.688,
+            "p95_ms": 1394.91
+          },
+          "cold_fallbacks": 0
+        },
+        "with_limits": {
+          "kernel": {
+            "rbps": "140509184",
+            "wbps": "112197632",
+            "riops": "max",
+            "wiops": "2400"
+          },
+          "template_prepared_s": 20.3,
+          "burst_ms": 317.516,
+          "bursts_ms": [
+            324.058,
+            314.848,
+            317.516
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 135.3135,
+            "p95_ms": 138.846
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1363.078,
+            "p95_ms": 1392.799
+          },
+          "cold_fallbacks": 0
+        }
+      },
+      "cleanup_verified": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      },
+      "maximum_estimated_usd": "0.5278877990867579908675799087",
+      "elapsed_seconds": 635,
+      "attempts": [
+        {
+          "maximum_estimated_usd": "0.5278877990867579908675799087",
+          "run": "ppr-capacity-37da8ad39f56",
+          "purchase": "spot",
+          "zone": "us-east-2b",
+          "instance_launched": true,
+          "cleanup_inventory": {
+            "Reservations": 0,
+            "Volumes": 0,
+            "NetworkInterfaces": 0,
+            "Vpcs": 0,
+            "Subnets": 0,
+            "SecurityGroups": 0,
+            "InternetGateways": 0,
+            "RouteTables": 0,
+            "LaunchTemplates": 0,
+            "SpotInstanceRequests": 0
+          }
+        }
+      ],
+      "slower": [],
+      "slow_cold_starts": [],
+      "continue_when_slower": "Release coordinator, 2027-01-01: measure every size with alpha.28. It fixes a data loss and ships although prepared starts are slower than with alpha.27. No margin was changed."
+    },
+    {
+      "run": "ppr-capacity-8e349719778e",
+      "completed_at": "2027-01-01 01:10:56.751249+00:00",
+      "region": "us-east-2",
+      "zone": "us-east-2b",
+      "instance_type": "m8i.8xlarge",
+      "ami_id": "ami-064e9f551eeaee19a",
+      "purchase": "spot",
+      "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
+      "virtualization": "nested",
+      "vcpu": 32,
+      "memory_gib": 128,
+      "max_sandboxes": 32,
+      "sandbox_volume_gib": 289,
+      "sandbox_volume_iops": 3200,
+      "sandbox_volume_throughput": 267,
+      "ohio_on_demand": "1.69344",
+      "sandbox_creation": "sequential_and_burst",
+      "filesystem": "xfs",
+      "filesystem_reflink": true,
+      "terraform_module_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "sandbox_disk_limits": true,
+      "node_disk_settings": {
+        "PP_NODE_DISK_READ_MIB_PER_SEC": "267",
+        "PP_NODE_DISK_WRITE_MIB_PER_SEC": "213",
+        "PP_NODE_DISK_WRITE_IOPS": "2560"
+      },
+      "kernel_disk_limits": {
+        "rbps": "279969792",
+        "wbps": "223346688",
+        "riops": "max",
+        "wiops": "2560"
+      },
+      "sequential_sandboxes_verified": 32,
+      "template_ready": {
+        "burst": true,
+        "warm_create": true
+      },
+      "burst_ms": 885.679,
+      "burst_sandboxes_verified": 32,
+      "warm_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "warm_pool_adopt",
+        "median_ms": 141.73000000000002,
+        "p95_ms": 148.503,
+        "observations_ms": [
+          135.922,
+          136.111,
+          136.283,
+          137.116,
+          139.073,
+          139.433,
+          139.552,
+          139.852,
+          140.824,
+          140.854,
+          141.293,
+          141.624,
+          141.836,
+          142.317,
+          142.55,
+          142.923,
+          143.632,
+          143.972,
+          144.893,
+          145.296,
+          145.795,
+          146.216,
+          148.503,
+          149.749
+        ]
+      },
+      "cold_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "firecracker_boot",
+        "median_ms": 1367.4355,
+        "p95_ms": 1394.161,
+        "observations_ms": [
+          1301.682,
+          1307.064,
+          1312.703,
+          1359.769,
+          1360.142,
+          1363.117,
+          1364.14,
+          1364.904,
+          1365.423,
+          1365.699,
+          1365.892,
+          1367.225,
+          1367.646,
+          1368.315,
+          1369.263,
+          1371.207,
+          1372.098,
+          1372.456,
+          1387.92,
+          1389.019,
+          1389.925,
+          1393.807,
+          1394.161,
+          1394.967
+        ]
+      },
+      "compared": true,
+      "release_files_verified": true,
+      "sandboxes_verified": 32,
+      "over_limit_refused": true,
+      "seconds_since_boot": 320,
+      "comparison": {
+        "without_limits": {
+          "kernel": {
+            "rbps": "524288000",
+            "wbps": "524288000",
+            "riops": "max",
+            "wiops": "max"
+          },
+          "template_prepared_s": 10.1,
+          "burst_ms": 552.65,
+          "bursts_ms": [
+            552.65,
+            551.586,
+            566.925
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 140.89749999999998,
+            "p95_ms": 147.636
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1372.3555000000001,
+            "p95_ms": 1405.79
+          },
+          "cold_fallbacks": 0
+        },
+        "with_limits": {
+          "kernel": {
+            "rbps": "279969792",
+            "wbps": "223346688",
+            "riops": "max",
+            "wiops": "2560"
+          },
+          "template_prepared_s": 12.2,
+          "burst_ms": 576.715,
+          "bursts_ms": [
+            534.271,
+            576.715,
+            599.15
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 137.2265,
+            "p95_ms": 142.505
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1370.1950000000002,
+            "p95_ms": 1405.011
+          },
+          "cold_fallbacks": 0
+        }
+      },
+      "cleanup_verified": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      },
+      "maximum_estimated_usd": "0.9046299360730593607305936073",
+      "elapsed_seconds": 701,
+      "attempts": [
+        {
+          "maximum_estimated_usd": "0.9046299360730593607305936073",
+          "run": "ppr-capacity-8e349719778e",
+          "purchase": "spot",
+          "zone": "us-east-2b",
+          "instance_launched": true,
+          "cleanup_inventory": {
+            "Reservations": 0,
+            "Volumes": 0,
+            "NetworkInterfaces": 0,
+            "Vpcs": 0,
+            "Subnets": 0,
+            "SecurityGroups": 0,
+            "InternetGateways": 0,
+            "RouteTables": 0,
+            "LaunchTemplates": 0,
+            "SpotInstanceRequests": 0
+          }
+        }
+      ],
+      "slower": [],
+      "slow_cold_starts": [],
+      "continue_when_slower": "Release coordinator, 2027-01-01: measure every size with alpha.28. It fixes a data loss and ships although prepared starts are slower than with alpha.27. No margin was changed."
+    },
+    {
+      "run": "ppr-capacity-63d6f0d4492c",
+      "completed_at": "2027-01-01 01:14:16.647356+00:00",
+      "region": "us-east-2",
+      "zone": "us-east-2b",
+      "instance_type": "r8i.2xlarge",
+      "ami_id": "ami-064e9f551eeaee19a",
+      "purchase": "spot",
+      "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
+      "virtualization": "nested",
+      "vcpu": 8,
+      "memory_gib": 64,
+      "max_sandboxes": 8,
+      "sandbox_volume_gib": 97,
+      "sandbox_volume_iops": 3000,
+      "sandbox_volume_throughput": 125,
+      "ohio_on_demand": "0.55568",
+      "sandbox_creation": "sequential_and_burst",
+      "filesystem": "xfs",
+      "filesystem_reflink": true,
+      "terraform_module_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "sandbox_disk_limits": true,
+      "node_disk_settings": {
+        "PP_NODE_DISK_READ_MIB_PER_SEC": "125",
+        "PP_NODE_DISK_WRITE_MIB_PER_SEC": "100",
+        "PP_NODE_DISK_WRITE_IOPS": "2400"
+      },
+      "kernel_disk_limits": {
+        "rbps": "131072000",
+        "wbps": "104857600",
+        "riops": "max",
+        "wiops": "2400"
+      },
+      "sequential_sandboxes_verified": 8,
+      "template_ready": {
+        "burst": true,
+        "warm_create": true
+      },
+      "burst_ms": 264.741,
+      "burst_sandboxes_verified": 8,
+      "warm_create": {
+        "samples": 23,
+        "attempts": 24,
+        "phase": "warm_pool_adopt",
+        "median_ms": 113.665,
+        "p95_ms": 119.701,
+        "observations_ms": [
+          109.306,
+          110.507,
+          110.558,
+          110.899,
+          110.978,
+          111.648,
+          111.707,
+          111.778,
+          112.217,
+          112.85,
+          113.252,
+          113.665,
+          113.692,
+          113.788,
+          114.038,
+          114.158,
+          114.186,
+          115.086,
+          115.898,
+          116.284,
+          117.403,
+          119.701,
+          123.189
+        ]
+      },
+      "cold_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "firecracker_boot",
+        "median_ms": 1379.627,
+        "p95_ms": 1389.557,
+        "observations_ms": [
+          1298.069,
+          1300.874,
+          1301.285,
+          1301.798,
+          1352.003,
+          1358.588,
+          1370.529,
+          1374.006,
+          1375.244,
+          1375.409,
+          1378.386,
+          1379.571,
+          1379.683,
+          1380.621,
+          1380.892,
+          1381.983,
+          1383.665,
+          1385.398,
+          1386.236,
+          1386.391,
+          1386.815,
+          1387.193,
+          1389.557,
+          1391.146
+        ]
+      },
+      "compared": true,
+      "release_files_verified": true,
+      "sandboxes_verified": 8,
+      "over_limit_refused": true,
+      "seconds_since_boot": 326,
+      "comparison": {
+        "without_limits": {
+          "kernel": {
+            "rbps": "524288000",
+            "wbps": "524288000",
+            "riops": "max",
+            "wiops": "max"
+          },
+          "template_prepared_s": 14.2,
+          "burst_ms": 238.347,
+          "bursts_ms": [
+            254.824,
+            238.347,
+            237.49
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 116.9865,
+            "p95_ms": 129.64
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1385.8455,
+            "p95_ms": 1395.386
+          },
+          "cold_fallbacks": 0
+        },
+        "with_limits": {
+          "kernel": {
+            "rbps": "131072000",
+            "wbps": "104857600",
+            "riops": "max",
+            "wiops": "2400"
+          },
+          "template_prepared_s": 21.9,
+          "burst_ms": 239.039,
+          "bursts_ms": [
+            230.971,
+            239.039,
+            240.913
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 119.538,
+            "p95_ms": 122.817
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1384.48,
+            "p95_ms": 1397.199
+          },
+          "cold_fallbacks": 0
+        }
+      },
+      "cleanup_verified": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      },
+      "maximum_estimated_usd": "0.3985174977168949771689497717",
+      "elapsed_seconds": 762,
+      "attempts": [
+        {
+          "maximum_estimated_usd": "0.3985174977168949771689497717",
+          "run": "ppr-capacity-63d6f0d4492c",
+          "purchase": "spot",
+          "zone": "us-east-2b",
+          "instance_launched": true,
+          "cleanup_inventory": {
+            "Reservations": 0,
+            "Volumes": 0,
+            "NetworkInterfaces": 0,
+            "Vpcs": 0,
+            "Subnets": 0,
+            "SecurityGroups": 0,
+            "InternetGateways": 0,
+            "RouteTables": 0,
+            "LaunchTemplates": 0,
+            "SpotInstanceRequests": 0
+          }
+        }
+      ],
+      "slower": [
+        "than the earlier release: warm_create median_ms 113.665 against 103.112"
+      ],
+      "slow_cold_starts": [],
+      "continue_when_slower": "Release coordinator, 2027-01-01: measure every size with alpha.28. It fixes a data loss and ships although prepared starts are slower than with alpha.27. No margin was changed."
+    },
+    {
+      "run": "ppr-capacity-9f04a79c4d91",
+      "completed_at": "2027-01-01 01:16:46.270835+00:00",
+      "region": "us-east-2",
+      "zone": "us-east-2b",
+      "instance_type": "r8i.4xlarge",
+      "ami_id": "ami-064e9f551eeaee19a",
+      "purchase": "spot",
+      "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
+      "virtualization": "nested",
+      "vcpu": 16,
+      "memory_gib": 128,
+      "max_sandboxes": 16,
+      "sandbox_volume_gib": 161,
+      "sandbox_volume_iops": 3000,
+      "sandbox_volume_throughput": 134,
+      "ohio_on_demand": "1.11136",
+      "sandbox_creation": "sequential_and_burst",
+      "filesystem": "xfs",
+      "filesystem_reflink": true,
+      "terraform_module_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "sandbox_disk_limits": true,
+      "node_disk_settings": {
+        "PP_NODE_DISK_READ_MIB_PER_SEC": "134",
+        "PP_NODE_DISK_WRITE_MIB_PER_SEC": "107",
+        "PP_NODE_DISK_WRITE_IOPS": "2400"
+      },
+      "kernel_disk_limits": {
+        "rbps": "140509184",
+        "wbps": "112197632",
+        "riops": "max",
+        "wiops": "2400"
+      },
+      "sequential_sandboxes_verified": 16,
+      "template_ready": {
+        "burst": true,
+        "warm_create": true
+      },
+      "burst_ms": 427.578,
+      "burst_sandboxes_verified": 16,
+      "warm_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "warm_pool_adopt",
+        "median_ms": 132.486,
+        "p95_ms": 136.513,
+        "observations_ms": [
+          123.537,
+          126.625,
+          126.651,
+          128.077,
+          128.464,
+          128.71,
+          129.033,
+          129.794,
+          131.184,
+          132.022,
+          132.236,
+          132.394,
+          132.578,
+          133.184,
+          133.275,
+          134.161,
+          134.306,
+          134.356,
+          135.344,
+          135.535,
+          135.849,
+          136.272,
+          136.513,
+          138.494
+        ]
+      },
+      "cold_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "firecracker_boot",
+        "median_ms": 1385.616,
+        "p95_ms": 1402.066,
+        "observations_ms": [
+          1304.265,
+          1316.971,
+          1356.428,
+          1356.438,
+          1362.768,
+          1367.416,
+          1367.463,
+          1368.361,
+          1376.849,
+          1380.926,
+          1384.124,
+          1385.504,
+          1385.728,
+          1388.752,
+          1391.7,
+          1391.734,
+          1393.006,
+          1394.834,
+          1394.952,
+          1395.479,
+          1397.536,
+          1401.033,
+          1402.066,
+          1403.409
+        ]
+      },
+      "compared": true,
+      "release_files_verified": true,
+      "sandboxes_verified": 16,
+      "over_limit_refused": true,
+      "seconds_since_boot": 329,
+      "comparison": {
+        "without_limits": {
+          "kernel": {
+            "rbps": "524288000",
+            "wbps": "524288000",
+            "riops": "max",
+            "wiops": "max"
+          },
+          "template_prepared_s": 13.7,
+          "burst_ms": 319.075,
+          "bursts_ms": [
+            324.118,
+            311.767,
+            319.075
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 130.8675,
+            "p95_ms": 135.15
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1382.77,
+            "p95_ms": 1400.346
+          },
+          "cold_fallbacks": 0
+        },
+        "with_limits": {
+          "kernel": {
+            "rbps": "140509184",
+            "wbps": "112197632",
+            "riops": "max",
+            "wiops": "2400"
+          },
+          "template_prepared_s": 20.3,
+          "burst_ms": 324.531,
+          "bursts_ms": [
+            324.531,
+            326.633,
+            324.4
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 138.334,
+            "p95_ms": 142.514
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1384.2645,
+            "p95_ms": 1397.614
+          },
+          "cold_fallbacks": 0
+        }
+      },
+      "cleanup_verified": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      },
+      "maximum_estimated_usd": "0.6425651324200913242009132418",
+      "elapsed_seconds": 643,
+      "attempts": [
+        {
+          "maximum_estimated_usd": "0.6425651324200913242009132418",
+          "run": "ppr-capacity-9f04a79c4d91",
+          "purchase": "spot",
+          "zone": "us-east-2b",
+          "instance_launched": true,
+          "cleanup_inventory": {
+            "Reservations": 0,
+            "Volumes": 0,
+            "NetworkInterfaces": 0,
+            "Vpcs": 0,
+            "Subnets": 0,
+            "SecurityGroups": 0,
+            "InternetGateways": 0,
+            "RouteTables": 0,
+            "LaunchTemplates": 0,
+            "SpotInstanceRequests": 0
+          }
+        }
+      ],
+      "slower": [
+        "than the earlier release: warm_create median_ms 132.486 against 120.149",
+        "than without disk limits: warm_create median_ms 138.334 against 130.868"
+      ],
+      "slow_cold_starts": [],
+      "continue_when_slower": "Release coordinator, 2027-01-01: measure every size with alpha.28. It fixes a data loss and ships although prepared starts are slower than with alpha.27. No margin was changed."
+    },
+    {
+      "run": "ppr-capacity-61c4af7e7ef2",
+      "completed_at": "2027-01-01 01:22:34.400382+00:00",
+      "region": "us-east-2",
+      "zone": "us-east-2b",
+      "instance_type": "r8i.8xlarge",
+      "ami_id": "ami-064e9f551eeaee19a",
+      "purchase": "spot",
+      "runtime_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "runtime_checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c",
+      "virtualization": "nested",
+      "vcpu": 32,
+      "memory_gib": 256,
+      "max_sandboxes": 32,
+      "sandbox_volume_gib": 289,
+      "sandbox_volume_iops": 3200,
+      "sandbox_volume_throughput": 267,
+      "ohio_on_demand": "2.22272",
+      "sandbox_creation": "sequential_and_burst",
+      "filesystem": "xfs",
+      "filesystem_reflink": true,
+      "terraform_module_commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
+      "sandbox_disk_limits": true,
+      "node_disk_settings": {
+        "PP_NODE_DISK_READ_MIB_PER_SEC": "267",
+        "PP_NODE_DISK_WRITE_MIB_PER_SEC": "213",
+        "PP_NODE_DISK_WRITE_IOPS": "2560"
+      },
+      "kernel_disk_limits": {
+        "rbps": "279969792",
+        "wbps": "223346688",
+        "riops": "max",
+        "wiops": "2560"
+      },
+      "sequential_sandboxes_verified": 32,
+      "template_ready": {
+        "burst": true,
+        "warm_create": true
+      },
+      "burst_ms": 798.167,
+      "burst_sandboxes_verified": 32,
+      "warm_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "warm_pool_adopt",
+        "median_ms": 141.128,
+        "p95_ms": 145.399,
+        "observations_ms": [
+          125.882,
+          129.743,
+          137.322,
+          137.494,
+          138.25,
+          138.54,
+          138.856,
+          139.863,
+          140.471,
+          140.714,
+          140.768,
+          141.06,
+          141.196,
+          141.874,
+          142.001,
+          142.213,
+          142.325,
+          142.4,
+          142.495,
+          143.208,
+          143.965,
+          144.168,
+          145.399,
+          146.503
+        ]
+      },
+      "cold_create": {
+        "samples": 24,
+        "attempts": 24,
+        "phase": "firecracker_boot",
+        "median_ms": 1399.249,
+        "p95_ms": 1408.237,
+        "observations_ms": [
+          1317.485,
+          1319.405,
+          1368.763,
+          1370.378,
+          1374.671,
+          1391.477,
+          1396.455,
+          1397.198,
+          1397.28,
+          1397.473,
+          1398.679,
+          1398.757,
+          1399.741,
+          1399.907,
+          1400.299,
+          1400.634,
+          1401.273,
+          1403.019,
+          1404.177,
+          1404.303,
+          1406.175,
+          1406.897,
+          1408.237,
+          1409.72
+        ]
+      },
+      "compared": true,
+      "release_files_verified": true,
+      "sandboxes_verified": 32,
+      "over_limit_refused": true,
+      "seconds_since_boot": 323,
+      "comparison": {
+        "without_limits": {
+          "kernel": {
+            "rbps": "524288000",
+            "wbps": "524288000",
+            "riops": "max",
+            "wiops": "max"
+          },
+          "template_prepared_s": 10.2,
+          "burst_ms": 553.765,
+          "bursts_ms": [
+            553.765,
+            554.631,
+            550.373
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 144.61700000000002,
+            "p95_ms": 150.353
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1406.708,
+            "p95_ms": 1413.983
+          },
+          "cold_fallbacks": 0
+        },
+        "with_limits": {
+          "kernel": {
+            "rbps": "279969792",
+            "wbps": "223346688",
+            "riops": "max",
+            "wiops": "2560"
+          },
+          "template_prepared_s": 12.7,
+          "burst_ms": 590.595,
+          "bursts_ms": [
+            596.095,
+            590.595,
+            590.204
+          ],
+          "warm_create": {
+            "samples": 24,
+            "median_ms": 148.868,
+            "p95_ms": 153.503
+          },
+          "cold_create": {
+            "samples": 24,
+            "median_ms": 1407.0610000000001,
+            "p95_ms": 1415.329
+          },
+          "cold_fallbacks": 0
+        }
+      },
+      "cleanup_verified": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      },
+      "maximum_estimated_usd": "1.133984602739726027397260274",
+      "elapsed_seconds": 633,
+      "attempts": [
+        {
+          "maximum_estimated_usd": "1.133984602739726027397260274",
+          "run": "ppr-capacity-61c4af7e7ef2",
+          "purchase": "spot",
+          "zone": "us-east-2b",
+          "instance_launched": true,
+          "cleanup_inventory": {
+            "Reservations": 0,
+            "Volumes": 0,
+            "NetworkInterfaces": 0,
+            "Vpcs": 0,
+            "Subnets": 0,
+            "SecurityGroups": 0,
+            "InternetGateways": 0,
+            "RouteTables": 0,
+            "LaunchTemplates": 0,
+            "SpotInstanceRequests": 0
+          }
+        }
+      ],
+      "slower": [],
+      "slow_cold_starts": [],
+      "continue_when_slower": "Release coordinator, 2027-01-01: measure every size with alpha.28. It fixes a data loss and ships although prepared starts are slower than with alpha.27. No margin was changed."
+    }
+  ],
+  "failed": [],
+  "attempts": [
+    {
+      "instance_type": "c8i.2xlarge",
+      "maximum_estimated_usd": "0",
+      "run": "ppr-capacity-5280d639d314",
+      "purchase": "spot",
+      "zone": "us-east-2a",
+      "instance_never_launched": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      },
+      "failed": "ppr-capacity-5280d639d314 launch failed with ROLLBACK_IN_PROGRESS Resource handler returned message: \"There is no Spot capacity available that matches your request. (Service: Ec2, Status Code: 500, Request ID: 4b09d417-5828-48a5-9f8d-2d4175b7ccd1) (SDK Attempt Count: 5)\" (RequestToken: 0791bc8b-6d6f-cc8f-c3f7-4e76bbdabe0c, HandlerErrorCode: GeneralServiceException"
+    },
+    {
+      "instance_type": "c8i.2xlarge",
+      "maximum_estimated_usd": "0.3197735890410958904109589042",
+      "run": "ppr-capacity-6c8716053398",
+      "purchase": "spot",
+      "zone": "us-east-2b",
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      }
+    },
+    {
+      "instance_type": "c8i.4xlarge",
+      "maximum_estimated_usd": "0.485837132420091324200913242",
+      "run": "ppr-capacity-695f3c984b54",
+      "purchase": "spot",
+      "zone": "us-east-2b",
+      "instance_launched": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      }
+    },
+    {
+      "instance_type": "c8i.8xlarge",
+      "maximum_estimated_usd": "0",
+      "run": "ppr-capacity-a4732a8887f6",
+      "purchase": "spot",
+      "zone": "us-east-2b",
+      "instance_never_launched": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      },
+      "failed": "ppr-capacity-a4732a8887f6 launch failed with ROLLBACK_IN_PROGRESS Resource handler returned message: \"We currently do not have sufficient c8i.8xlarge capacity in the Availability Zone you requested (us-east-2b). Our system will be working on provisioning additional capacity. You can currently get c8i.8xlarge capacity by not specifying an Availability Zone in your"
+    },
+    {
+      "instance_type": "c8i.8xlarge",
+      "maximum_estimated_usd": "0.820528602739726027397260274",
+      "run": "ppr-capacity-b66b4c82ab55",
+      "purchase": "spot",
+      "zone": "us-east-2a",
+      "instance_launched": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      }
+    },
+    {
+      "instance_type": "m8i.2xlarge",
+      "maximum_estimated_usd": "0.341178831050228310502283105",
+      "run": "ppr-capacity-473761ece1d3",
+      "purchase": "spot",
+      "zone": "us-east-2b",
+      "instance_launched": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      }
+    },
+    {
+      "instance_type": "m8i.4xlarge",
+      "maximum_estimated_usd": "0.5278877990867579908675799087",
+      "run": "ppr-capacity-37da8ad39f56",
+      "purchase": "spot",
+      "zone": "us-east-2b",
+      "instance_launched": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      }
+    },
+    {
+      "instance_type": "m8i.8xlarge",
+      "maximum_estimated_usd": "0.9046299360730593607305936073",
+      "run": "ppr-capacity-8e349719778e",
+      "purchase": "spot",
+      "zone": "us-east-2b",
+      "instance_launched": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      }
+    },
+    {
+      "instance_type": "r8i.2xlarge",
+      "maximum_estimated_usd": "0.3985174977168949771689497717",
+      "run": "ppr-capacity-63d6f0d4492c",
+      "purchase": "spot",
+      "zone": "us-east-2b",
+      "instance_launched": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      }
+    },
+    {
+      "instance_type": "r8i.4xlarge",
+      "maximum_estimated_usd": "0.6425651324200913242009132418",
+      "run": "ppr-capacity-9f04a79c4d91",
+      "purchase": "spot",
+      "zone": "us-east-2b",
+      "instance_launched": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      }
+    },
+    {
+      "instance_type": "r8i.8xlarge",
+      "maximum_estimated_usd": "1.133984602739726027397260274",
+      "run": "ppr-capacity-61c4af7e7ef2",
+      "purchase": "spot",
+      "zone": "us-east-2b",
+      "instance_launched": true,
+      "cleanup_inventory": {
+        "Reservations": 0,
+        "Volumes": 0,
+        "NetworkInterfaces": 0,
+        "Vpcs": 0,
+        "Subnets": 0,
+        "SecurityGroups": 0,
+        "InternetGateways": 0,
+        "RouteTables": 0,
+        "LaunchTemplates": 0,
+        "SpotInstanceRequests": 0
+      }
+    }
+  ],
+  "final_inventory": [
+    {
+      "Reservations": 0,
+      "Volumes": 0,
+      "NetworkInterfaces": 0,
+      "Vpcs": 0,
+      "Subnets": 0,
+      "SecurityGroups": 0,
+      "InternetGateways": 0,
+      "RouteTables": 0,
+      "LaunchTemplates": 0,
+      "SpotInstanceRequests": 0,
+      "Stacks": 0
+    },
+    {
+      "Reservations": 0,
+      "Volumes": 0,
+      "NetworkInterfaces": 0,
+      "Vpcs": 0,
+      "Subnets": 0,
+      "SecurityGroups": 0,
+      "InternetGateways": 0,
+      "RouteTables": 0,
+      "LaunchTemplates": 0,
+      "SpotInstanceRequests": 0,
+      "Stacks": 0
+    }
+  ]
+}

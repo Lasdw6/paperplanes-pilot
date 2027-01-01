@@ -696,6 +696,17 @@ def offered_instance_types(pins):
     return pins.get("instance_types", defaults)
 
 
+def unaccepted_slowdown(record, decisions, runtime):
+    """List the slower timings that no decision accepts for exactly this runtime release."""
+    accepted = {
+        line for decision in decisions
+        if all(isinstance(decision.get(field), str) and decision[field].strip() for field in ("accepted_at", "accepted_by", "reason"))
+        and all(decision.get("runtime_" + field) == runtime[field] for field in ("commit", "checksums_sha256"))
+        for line in decision.get("slower", {}).get(record["instance_type"], [])
+    }
+    return [line for line in record.get("slower") or [] if line not in accepted]
+
+
 def qualified_capacity(pins):
     """Bind every offered size to completed AWS qualification for these pins."""
     from capacity_acceptance import comparison_complete, disk_limits
@@ -705,6 +716,9 @@ def qualified_capacity(pins):
     results = pins.pop("runtime_capacity_acceptance", [])
     if not isinstance(results, list) or any(not isinstance(result, dict) for result in results):
         raise ValueError("runtime_capacity_acceptance must contain completed test reports")
+    decisions = pins.pop("runtime_capacity_accepted_slowdown", [])
+    if not isinstance(decisions, list) or any(not isinstance(decision, dict) for decision in decisions):
+        raise ValueError("runtime_capacity_accepted_slowdown must be a list of decisions")
     regions = {}
     for kind in sorted(selected):
         candidate = candidates.get(kind)
@@ -718,9 +732,10 @@ def qualified_capacity(pins):
                   "node_disk_settings": disk_limits(capacity)} if limited else {}
         hardware_amis = ({"us-east-2": pins["hardware_test_ami"]}
                          if pins.get("early_stack") else pins["runtime_amis"])
-        approved = [
-            region for region, ami in hardware_amis.items()
-            if any(record.get("purchase") in ("spot", "on-demand") and (not limited or comparison_complete(record))
+        passed = [
+            (region, record) for region, ami in hardware_amis.items() for record in results
+            if (record.get("purchase") in ("spot", "on-demand")
+                   and (not limited or comparison_complete(record) and isinstance(record.get("slower"), list))
                    and all(record.get(field) == value for field, value in {
                 **capacity, **limits, "instance_type": kind, "virtualization": selected[kind], "region": region, "ami_id": ami,
                 "sandbox_creation": "sequential_and_burst", "over_limit_refused": True,
@@ -730,10 +745,15 @@ def qualified_capacity(pins):
                 "filesystem": "xfs", "filesystem_reflink": True, "terraform_module_commit": pins["module_commit"],
                 "runtime_commit": pins["deployment"]["runtime"]["commit"],
                 "runtime_checksums_sha256": pins["deployment"]["runtime"]["checksums_sha256"], "cleanup_verified": True,
-            }.items()) for record in results)
+            }.items()))
         ]
-        if not approved:
+        if not passed:
             raise ValueError(f"{kind} requires a passing AWS capacity test for the pinned region, AMI, runtime and Terraform module")
+        open_lines = [(region, unaccepted_slowdown(record, decisions, pins["deployment"]["runtime"])) for region, record in passed]
+        approved = list(dict.fromkeys(region for region, lines in open_lines if not lines))
+        if not approved:
+            raise ValueError(f"{kind} is slower than the margins, and runtime_capacity_accepted_slowdown does not accept "
+                             "that for this runtime release: " + "; ".join(open_lines[0][1]))
         pins["hardware_capacity"][kind] = capacity
         regions[kind] = approved
     return regions

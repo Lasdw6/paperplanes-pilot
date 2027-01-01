@@ -560,12 +560,12 @@ an overlay for the last reviewed release pins. Its Pilot archive fields are
 filled after publishing the archive. Use its verified public byte count and
 SHA-256, and set the Terraform module commit to the pinned runtime tag commit.
 
-The overlay names runtime alpha.28. Its sizes still need an AWS qualification
-run, and the renderer refuses them until then. Copy the `qualified` results of
-that run into `runtime_capacity_acceptance` in the release pins, and use the
-Ohio AMI from those receipts. The
-[alpha.27 receipts](runtime-capacity.alpha27-ohio.json) only serve as the
-comparison for that run.
+The overlay names runtime alpha.28. Copy `qualified` from the
+[alpha.28 receipts](runtime-capacity.alpha28-ohio.json) into
+`runtime_capacity_acceptance` in the release pins, copy `accepted_slowdown` into
+`runtime_capacity_accepted_slowdown`, and use the Ohio AMI from those receipts.
+The [alpha.27 receipts](runtime-capacity.alpha27-ohio.json)
+only serve as the comparison, and the renderer refuses them for alpha.28.
 
 `CLEANUP_RUNTIME_COMMIT` in `guided_backup.py` must name the same runtime
 commit. Compare the runtime's `backup-gc` code before you change it.
@@ -677,7 +677,11 @@ release is unfair.
 The first size runs alone. A failure there, or any size that is slower
 than the margins in `capacity_acceptance.py`, stops the sweep from starting
 more servers. So does a result that comes less than four minutes before the
-server ends itself. At the end the sweep prints a line for each size with every
+server ends itself, a cold start p95 above 3 seconds, or a server that
+launched and did not pass every check. `--continue-when-slower "DECISION"`
+starts the next sizes although one is slower. It changes no margin, and the
+other reasons still stop the sweep. Each result keeps its `slower` lines and
+records the text, so write down who decided it and why. At the end the sweep prints a line for each size with every
 purchase option it tried and the seconds from boot to the result.
 
 Every server also compares the running program, the kernel, the guest image and
@@ -720,8 +724,17 @@ size and virtualization mode in `instance_types`. The renderer checks both
 workloads, excess-request refusal, cleanup, XFS with reflink, and the matching
 region, AMI, runtime commit, checksum and Terraform module commit. When the
 deployment in the pins has `sandbox_disk_limits`, it also requires the checked
-release files, the disk settings of that size and complete timings with and
-without the limits.
+release files, the disk settings of that size, complete timings with and
+without the limits, and the list of `slower` timings, which may be empty.
+
+The renderer refuses a receipt with `slower` timings until someone accepts them.
+Put each decision in the release pins' `runtime_capacity_accepted_slowdown`
+list: `accepted_at`, `accepted_by`, `reason`, the runtime's commit and checksum
+as `runtime_commit` and `runtime_checksums_sha256`, and under `slower` the exact
+lines for each size. It counts for that runtime release and those timings only.
+Write a separate decision for timings that were accepted for another reason.
+`--continue-when-slower` does not replace it, because that option only lets the
+sweep measure the next sizes.
 IAM conditions and the manager's guarded transport
 continue to use the one instance type chosen in the stack. The template pins
 the exact slot limit and gp3 size, IOPS and throughput for that choice.
