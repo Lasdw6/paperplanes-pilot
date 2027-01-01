@@ -46,10 +46,36 @@ def add_regional_prices(prices, snapshot):
     prices["sources"].update(snapshot["sources"])
 
 
+def free_s3_endpoint(resource, region):
+    """AWS charges nothing for a Gateway endpoint to S3. Any other endpoint can cost money."""
+    after = resource["change"]["after"]
+    return after.get("vpc_endpoint_type") == "Gateway" and after.get("service_name") == f"com.amazonaws.{region}.s3"
+
+
+def with_free_s3_endpoint(deployment):
+    """Price the endpoint that sandbox backups add. Without this, the whole plan has no known price."""
+    price = deployment.costs
+
+    def costs(plan):
+        region = plan["variables"]["deployment"]["value"]["region"]
+        free = [row for row in plan.get("resource_changes", [])
+                if row["mode"] == "managed" and row["type"] == "aws_vpc_endpoint"
+                and row["change"].get("after") is not None and free_s3_endpoint(row, region)]
+        report = price(plan | {"resource_changes": [row for row in plan.get("resource_changes", []) if row not in free]})
+        for row in free:
+            report["resources"].append({"address": row["address"], "type": row["type"], "actions": row["change"]["actions"],
+                                        "monthly_usd": {"on_demand": 0.0, "spot": 0.0}})
+        report["resources"].sort(key=lambda row: row["address"])
+        return report
+
+    deployment.costs = costs
+
+
 def main():
     sys.path.insert(0, str(Path.cwd().parent))
     import deployment
 
+    with_free_s3_endpoint(deployment)
     add_guided_prices(deployment.PRICES)
     snapshot = Path(__file__).with_name("early-stack-prices.json")
     if snapshot.is_file():
