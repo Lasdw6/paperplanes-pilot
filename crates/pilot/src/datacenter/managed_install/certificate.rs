@@ -698,7 +698,7 @@ fn problem(line: &str) -> Option<(&'static str, String)> {
 
 pub(super) struct Found {
     pub(super) spki: String,
-    not_before_ms: u64,
+    pub(super) not_before_ms: u64,
     pub(super) not_after_ms: u64,
     pub(super) trusted: bool,
 }

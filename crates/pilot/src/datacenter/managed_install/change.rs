@@ -83,13 +83,6 @@ impl Change {
         )
     }
 
-    fn unfinished(&self) -> bool {
-        matches!(
-            self.phase,
-            Phase::Accepted | Phase::Applying | Phase::Restoring
-        )
-    }
-
     fn go(&mut self, phase: Phase) {
         self.phase = phase;
         self.seq += 1;
@@ -185,17 +178,17 @@ pub(super) fn prepare(
             .all(|field| input[field] == change.data[field])
     };
     let managed = operation.managed.as_ref().ok_or(ErrorCode::NotFound)?;
-    if let Some(change) = &managed.change {
-        if change.operation_id == id {
-            return if same(change) {
-                Ok(change.prepared())
-            } else {
-                Err(ErrorCode::RuntimeConflict)
-            };
-        }
-        if change.unfinished() {
-            return Err(ErrorCode::Busy);
-        }
+    // The Console asks for another change only after it ended this one, for example because the new
+    // address stopped answering. The old address is still the current one then, and a late
+    // confirmation no longer finds the change that it names.
+    if let Some(change) = &managed.change
+        && change.operation_id == id
+    {
+        return if same(change) {
+            Ok(change.prepared())
+        } else {
+            Err(ErrorCode::RuntimeConflict)
+        };
     }
     // An address with the owner's own certificate is another kind of change.
     if input["data_mode"] != current.data["mode"] || input["hostname"] != current.data["hostname"] {
@@ -547,6 +540,45 @@ mod tests {
         assert_eq!(
             apply(&mut installed(), &unsigned, &pin(), now()),
             Err(ErrorCode::ApprovalInvalid)
+        );
+    }
+
+    #[test]
+    fn another_change_replaces_one_that_did_not_finish() {
+        let approval = read(wire_v2!("fixtures/endpoint-apply.json"));
+        let mut again = read(wire_v2!("fixtures/endpoint-prepare.json"));
+        again["operation_id"] = json!("6f1d2c3b-4a59-4687-9786-a5b4c3d2e1f0");
+        for phase in [Phase::Accepted, Phase::Applying, Phase::Restoring] {
+            let mut operation = installed();
+            again["base_sha256"] = json!(operation.endpoint().unwrap().sha256);
+            apply(&mut operation, &approval, &pin(), now()).unwrap();
+            change(&mut operation).phase = phase;
+            let served = certificate::Found {
+                spki: "a".repeat(64),
+                not_before_ms: 0,
+                not_after_ms: now(),
+                trusted: true,
+            };
+            prepare(&mut operation, &again, Ok(served)).unwrap();
+            let saved = change(&mut operation);
+            assert_eq!(saved.phase, Phase::Prepared);
+            assert_eq!(json!(saved.operation_id), again["operation_id"]);
+            assert_eq!((saved.revision, &saved.manifest_sha256), (2, &None));
+            assert_eq!(operation.endpoint().unwrap().revision, 1);
+            // Neither the earlier approval nor its confirmation can bring the first change back.
+            assert_eq!(
+                apply(&mut operation, &approval, &pin(), now()),
+                Err(ErrorCode::NotFound)
+            );
+        }
+        // A confirmed change is in use. Only a change that starts from it may follow.
+        let mut operation = installed();
+        apply(&mut operation, &approval, &pin(), now()).unwrap();
+        let current = change(&mut operation).commit();
+        operation.managed.as_mut().unwrap().current = current;
+        assert_eq!(
+            prepare(&mut operation, &again, Err(ErrorCode::Internal)),
+            Err(ErrorCode::RuntimeConflict)
         );
     }
 
