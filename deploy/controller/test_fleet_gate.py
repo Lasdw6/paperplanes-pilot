@@ -1971,14 +1971,20 @@ class GateTests(unittest.TestCase):
                     setattr(gate, name, Mock())
                 gate.environment, gate.state_version = Mock(return_value={}), Mock(return_value=("l", 3))
                 gate.interrupted_launch = Mock(return_value=None)
-                gate.ordinary_receipt = Mock(return_value={"instance_id": "i-0123456789abcdef0"})
                 gate.controller_instance_gone = Mock(return_value=True)
                 gate.managed_state = Mock(return_value=({"resources": [
                     {"mode": "data", "type": "aws_ami", "instances": [{}]}, {"mode": "managed", "type": "aws_eip", "instances": []},
                     *([{"mode": "managed", "type": kind, "instances": [{}]}] if kind else [])]}, in_aws))
                 gate.complete_approved_teardown = Mock(return_value=True)
                 gate.finish_detached_address = Mock(return_value=False)
-                gate.runtime = Mock(return_value=encoded({"delete_targets": []}))
+
+                def runtime(_env, command, *_args):
+                    # The real runtime looks for the owner's tags on AWS resources, and refuses a state without any.
+                    if command == "receipt" and not in_aws:
+                        raise subprocess.CalledProcessError(1, ["receipt"])
+                    return encoded({"instance_id": "i-0123456789abcdef0", "delete_targets": []})
+
+                gate.runtime = Mock(side_effect=runtime)
                 gate.terraform = Mock(return_value="{}")
                 revision = encoded({"estimates": {}})
                 frame = {"operation_id": operation.name, "revision_sha256": digest(revision), "command": {

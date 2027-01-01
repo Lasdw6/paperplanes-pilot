@@ -1081,8 +1081,12 @@ class Gate:
         finally:
             self.config = selected
 
-    def ordinary_receipt(self, env, tfvars, original):
-        if not original and self.config.get("aws_transport") and not self.managed_state(env)[1]:
+    def ordinary_receipt(self, env, tfvars, approved):
+        """The receipt for this plan. `approved` is the receipt file of a removal that the owner already approved."""
+        if self.config.get("aws_transport") and not self.managed_state(env)[1]:
+            if approved:
+                # The runtime can't describe a state without AWS resources. The approved receipt still names them all.
+                return read(approved)
             self.report_empty()  # For example, the manager stopped between the approval and Terraform.
         return json.loads(self.runtime(env, "receipt", tfvars))
 
@@ -1417,7 +1421,7 @@ class Gate:
                     write(plan_receipt, reviewed_receipt)
                     launch_recovery = reviewed_receipt.get("interrupted_launch")
                 else:
-                    write(plan_receipt, self.ordinary_receipt(env, tfvars, original))
+                    write(plan_receipt, self.ordinary_receipt(env, tfvars, receipt if original else None))
                     launch_recovery = None
                 host_instance_id = read(receipt)["instance_id"]
                 fence_state = operation / "teardown-fence.json"

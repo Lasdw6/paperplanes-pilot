@@ -394,6 +394,7 @@ class ProvisionerTests(unittest.TestCase):
             render_provisioner, download=Mock(return_value=archive), vendor_python=Mock(return_value={}),
             release_signing_keys=Mock(return_value=["key"]), qualified_capacity=Mock(return_value={}),
             role_policies=Mock(return_value={}), transport_operations=Mock(return_value={}), template=Mock(return_value={}),
+            require_role_actions=Mock(),
         ):
             render_provisioner.main()
         with tarfile.open(root / "output" / (REVISION + ".tar.gz")) as bundle:
@@ -431,14 +432,66 @@ class ProvisionerTests(unittest.TestCase):
             ("aws_vpc_endpoint", "No exact inventory check for resource kinds: aws_vpc_endpoint."),
             # The runtime knows this kind, but the manager could not read a saved state with it.
             ("aws_sns_topic", "Cannot verify recorded runtime resource type aws_sns_topic."),
+            ("aws_s3_bucket", "Cannot verify recorded runtime resource type aws_s3_bucket."),
         ):
             errors = io.StringIO()
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as scratch, patch.object(sys, "stderr", errors), \
                     self.assertRaises(SystemExit) as stopped:
                 self.rendered_release(Path(scratch), {"sandbox_disk_limits": {"type": "boolean"}},
-                                      known + f'resource "{kind}" "other" {{\n}}\n')
+                                      known + (f'  resource {kind} "other" {{\n  }}\n' if kind == "aws_s3_bucket" else
+                                               f'resource "{kind}" "other" {{\n}}\n'))
             self.assertEqual(stopped.exception.code, 2)
             self.assertIn("a removal of this package could not finish: " + reason, errors.getvalue())
+
+    def module_tar(self, files):
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w") as module:
+            for name, text in files.items():
+                entry = tarfile.TarInfo("deploy/terraform/aws/" + name)
+                entry.size = len(text.encode())
+                module.addfile(entry, io.BytesIO(text.encode()))
+        return output.getvalue()
+
+    def test_every_role_has_the_actions_for_what_the_module_creates(self):
+        from render_provisioner import require_role_actions
+
+        listed = {"aws_vpc": ["ec2:CreateVpc", "ec2:DescribeVpcs", "ec2:DeleteVpc"],
+                  "aws_network_interface": ["ec2:CreateNetworkInterface", "ec2:DeleteNetworkInterface"]}
+        declared = 'resource "aws_vpc" "host" {\n}\nresource "aws_network_interface" "extra" {\n}\n'
+        files = {"main.tf": declared, "tests/required-actions.json": json.dumps({"resource_actions": listed})}
+        pins = {"deployment": {"purchase": "on-demand"}}
+        main = {"apply": ["ec2:CreateVpc", "ec2:DescribeVpcs"], "teardown": ["ec2:DescribeVpcs", "ec2:DeleteVpc"]}
+        both = {"apply": [*main["apply"], "ec2:CreateNetworkInterface"], "teardown": [*main["teardown"], "ec2:DeleteNetworkInterface"]}
+        # The interface belongs to the extra server only.
+        require_role_actions(self.module_tar(files), main, pins)
+        require_role_actions(self.module_tar(files), both, pins | {"extra_server": True})
+        for operations, options, missing in (
+            (main, {"extra_server": True}, "apply ec2:CreateNetworkInterface, teardown ec2:DeleteNetworkInterface"),
+            (main | {"teardown": ["ec2:DeleteVpc"]}, {}, "teardown ec2:DescribeVpcs"),
+            # A right to delete in the wrong role does not help a removal.
+            ({"apply": [*main["apply"], "ec2:DeleteVpc"], "teardown": ["ec2:DescribeVpcs"]}, {}, "teardown ec2:DeleteVpc"),
+        ):
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, f"lacks AWS actions: {missing}$"):
+                require_role_actions(self.module_tar(files), operations, pins | options)
+        for extra, reason in (({"new.tf": "resource aws_s3_bucket new {}"}, "does not list the AWS actions for aws_s3_bucket"),
+                              ({"child/new.tf.json": "{}"}, r"\.tf\.json file")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                require_role_actions(self.module_tar(files | extra), main, pins)
+
+    def test_only_the_removal_role_deletes_what_an_extra_server_needed(self):
+        from render_provisioner import transport_operations
+
+        deletes = {"ec2:DeleteNetworkInterface", "elasticloadbalancing:RemoveListenerCertificates"}
+
+        def policies(deployment):
+            rendered = policy_fixture(deployment)
+            rendered["public_endpoint"]["Statement"].append(
+                {"Effect": "Allow", "Action": sorted(deletes), "Resource": "fixture"})
+            return rendered
+
+        operations = transport_operations(role_policies(policies, PINS | {"extra_server": True}))
+        self.assertEqual({role for role, actions in operations.items() if deletes & set(actions)}, {"teardown"})
+        self.assertLessEqual(deletes, set(operations["teardown"]))
 
     def test_a_saved_state_names_listener_certificates_and_skips_what_only_terraform_keeps(self):
         from cleanup_inventory import resource_exists, state_identities
@@ -471,13 +524,8 @@ class ProvisionerTests(unittest.TestCase):
             "deployment.py": 'for zone in aws(region, "route53", "list-hosted-zones")["HostedZones"]}',
         }
         for form in ("runcmd = [{}]", "runcmd = concat(\n      server.extra ? [[\"extra\"]] : [],\n      [{}],\n    )"):
-            source = io.BytesIO()
-            with tarfile.open(fileobj=source, mode="w") as module:
-                for name, text in (files | {"compute.tf": form.format(start)}).items():
-                    entry = tarfile.TarInfo("deploy/terraform/aws/" + name)
-                    entry.size = len(text)
-                    module.addfile(entry, io.BytesIO(text.encode()))
-            with tarfile.open(fileobj=io.BytesIO(with_private_test_endpoint(source.getvalue(), "ppr-accept-0d0d0d0d"))) as module:
+            source = self.module_tar(files | {"compute.tf": form.format(start)})
+            with tarfile.open(fileobj=io.BytesIO(with_private_test_endpoint(source, "ppr-accept-0d0d0d0d"))) as module:
                 changed = module.extractfile("deploy/terraform/aws/compute.tf").read().decode()
             self.assertEqual(changed, form.format('["sh", "-c", "echo 127.0.0.1 ${local.hostname} >> /etc/hosts"], ' + start))
 

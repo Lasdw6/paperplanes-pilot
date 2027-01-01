@@ -342,13 +342,50 @@ if json.loads(output.getvalue())["empty"] is not True:
 """
 
 
+def module_kinds(module):
+    """Every kind of resource that the files of this open archive declare."""
+    names = module.getnames()
+    if any(name.endswith(".tf.json") for name in names):
+        raise ValueError("the runtime module has a .tf.json file, which this check cannot read")
+    return {kind for name in names if name.endswith(".tf")
+            for kind in re.findall(r'^[ \t]*resource\s+"?(\w+)', module.extractfile(name).read().decode(), re.M)}
+
+
+def require_role_actions(module_tar, operations, pins):
+    """Refuse a package whose roles can't create and later delete everything in the module."""
+    with tarfile.open(fileobj=io.BytesIO(module_tar)) as module:
+        kinds = module_kinds(module)
+        listed = json.load(module.extractfile("deploy/terraform/aws/tests/required-actions.json"))["resource_actions"]
+    listed = listed | {"aws_vpc_endpoint": ["ec2:CreateVpcEndpoint", "ec2:DescribeVpcEndpoints", "ec2:DeleteVpcEndpoints"]}
+    # A guided setup never creates a zone with this module.
+    kinds -= {"terraform_data", "aws_route53_zone"}
+    if pins.get("extra_server") is not True:
+        kinds -= {"aws_network_interface", "aws_lb_listener_certificate"}
+    if pins["deployment"]["purchase"] != "spot" and pins.get("early_stack") is not True:
+        kinds -= {"aws_cloudwatch_log_group", "aws_cloudwatch_log_stream"}
+    if pins.get("test_private_endpoint"):
+        kinds = {kind for kind in kinds if not kind.startswith(("aws_lb", "aws_acm_", "aws_route53_"))}
+    missing = []
+    for kind in sorted(kinds):
+        if kind not in listed:
+            raise ValueError(f"the runtime does not list the AWS actions for {kind}")
+        for action in listed[kind]:
+            verb = action.partition(":")[2]
+            deletes = verb.startswith(("Cancel", "Delete", "Deregister", "Detach", "Disassociate", "Release", "Remove",
+                                       "Revoke", "Terminate"))
+            reads = verb.startswith(("Describe", "Get", "List"))
+            missing += [f"{role} {action}" for role, needed in (("apply", not deletes), ("teardown", deletes or reads))
+                        if needed and action not in operations[role]]
+    if missing:
+        raise ValueError("a role of this package lacks AWS actions: " + ", ".join(sorted(set(missing))))
+
+
 def require_removal_checks(module_tar):
     """Refuse a package that can create a kind of resource that the runtime or the manager cannot check after a removal."""
     with tempfile.TemporaryDirectory() as scratch:
         with tarfile.open(fileobj=io.BytesIO(module_tar)) as module:
+            kinds = sorted(module_kinds(module))
             module.extractall(scratch, filter="data")
-        kinds = sorted({kind for source in Path(scratch).rglob("*.tf")
-                        for kind in re.findall(r'^resource\s+"(\w+)"', source.read_text(encoding="utf-8"), re.M)})
         # The manager reads every saved state with its own list of kinds.
         try:
             for kind in kinds:
@@ -560,6 +597,7 @@ def role_policies(runtime_policies, pins):
         "logs:DeleteLogGroup", "logs:DeleteLogStream", "elasticloadbalancing:DeregisterTargets",
         "elasticloadbalancing:DeleteLoadBalancer", "elasticloadbalancing:DeleteTargetGroup",
         "elasticloadbalancing:DeleteListener", "elasticloadbalancing:DeleteRule",
+        "elasticloadbalancing:RemoveListenerCertificates", "ec2:DeleteNetworkInterface",
     }
     def restrict_record_actions(statement, actions):
         conditions = {operator: dict(values) for operator, values in statement["Condition"].items()}
@@ -1418,6 +1456,7 @@ def main():
         module = with_guided_backup(module)
     try:
         require_removal_checks(module)
+        require_role_actions(module, transport_operations(policies, backups), pins)
     except ValueError as error:
         parser.error(str(error))
     cleanup_binary = None

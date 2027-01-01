@@ -557,9 +557,14 @@ class InterruptedLaunchTests(unittest.TestCase):
         with self.assertRaisesRegex(GuardDenied, r"^AWS inventory is empty\. Prepare a new launch\.$"):
             gate.ordinary_receipt({}, "tfvars", None)
         gate.verify_nothing_left.assert_called_once_with(for_removal=True)
-        gate.ordinary_receipt({}, "tfvars", {"approved": True})
-        gate.managed_state.return_value = ({}, True)
-        gate.ordinary_receipt({}, "tfvars", None)
+        with tempfile.TemporaryDirectory() as scratch:
+            approved = Path(scratch) / "receipt.json"
+            approved.write_text('{"instance_id": "approved"}')
+            self.assertEqual(gate.ordinary_receipt({}, "tfvars", approved), {"instance_id": "approved"})
+            gate.runtime.assert_not_called()
+            gate.managed_state.return_value = ({}, True)
+            for receipt in (None, approved):
+                self.assertEqual(gate.ordinary_receipt({}, "tfvars", receipt), {"instance_id": None})
         self.assertEqual((gate.verify_nothing_left.call_count, gate.runtime.call_count), (1, 2))
 
     def relaunch(self, *, active=None, approvals=(), managed=False, unfinished=None, version=("l", 3), finding=None, **options):

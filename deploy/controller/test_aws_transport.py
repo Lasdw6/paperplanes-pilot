@@ -612,7 +612,8 @@ class GuardedTransportTests(unittest.TestCase):
                    "DeleteSubnet": "SubnetId", "DetachInternetGateway": "InternetGatewayId", "DeleteInternetGateway": "InternetGatewayId",
                    "DeleteVpc": "VpcId", "ReleaseAddress": "AllocationId", "TerminateInstances": "InstanceId.1",
                    "DeleteVpcEndpoints": "VpcEndpointId.1", "DeleteLaunchTemplate": "LaunchTemplateId", "DeleteKeyPair": "KeyName",
-                   "DisassociateRouteTable": "AssociationId", "RevokeSecurityGroupIngress": "GroupId", "RevokeSecurityGroupEgress": "GroupId"}
+                   "DisassociateRouteTable": "AssociationId", "RevokeSecurityGroupIngress": "GroupId", "RevokeSecurityGroupEgress": "GroupId",
+                   "DeleteNetworkInterface": "NetworkInterfaceId"}
         self.transport.ec2_inventory = Mock(return_value=ElementTree.fromstring("<item><keyPairId>listed-2</keyPairId></item>"))
         self.transport.config["aws_transport"]["teardown"] = ["ec2:" + action for action in actions]
         for action, field in actions.items():

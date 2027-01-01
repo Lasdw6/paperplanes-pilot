@@ -390,7 +390,7 @@ APPROVED_DELETES = {
     "DeleteSubnet": "SubnetId", "DetachInternetGateway": "InternetGatewayId", "DeleteInternetGateway": "InternetGatewayId",
     "DeleteVpc": "VpcId", "ReleaseAddress": "AllocationId", "TerminateInstances": "InstanceId.1",
     "DeleteVpcEndpoints": "VpcEndpointId.1", "DeleteLaunchTemplate": "LaunchTemplateId", "DeleteKeyPair": "KeyName",
-    "DisassociateRouteTable": "AssociationId",
+    "DisassociateRouteTable": "AssociationId", "DeleteNetworkInterface": "NetworkInterfaceId",
     "RevokeSecurityGroupIngress": "GroupId", "RevokeSecurityGroupEgress": "GroupId",
 }
 
