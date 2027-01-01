@@ -5,6 +5,8 @@
 - When a sandbox cannot wake or be deleted yet because it is being saved or put to
   sleep, tell the Console that the order was not carried out. The Console can then
   order it again. A delete that the server accepted stays final.
+- Open and restore automatic backups from the Console again. Runtime v0.1.0-alpha.24
+  and later send a new field with a backup's details, and Pilot refused the whole answer.
 
 ## v0.1.0-alpha.17
 
