@@ -1,8 +1,10 @@
 use super::worker::Refusal;
-use crate::assessment::{self, LabelKey};
+use crate::assessment::{
+    self, LabelKey,
+    drive::{self, Block, Inventory},
+};
 use pilot_proto::ErrorCode;
 use ring::hmac;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashSet,
@@ -22,85 +24,7 @@ const DISK_USED_BEFORE: &str = "disk_used_before";
 const DISK_UNREADABLE: &str = "disk_unreadable";
 const PROBE_LIMIT: usize = 64 * 1024;
 const SAMPLE_BYTES: usize = 64 * 1024;
-const MIN_DISK_BYTES: u64 = 300 * 1024 * 1024;
 const BLKGETDISKSEQ: libc::Ioctl = 0x8008_1280_u32 as libc::Ioctl;
-
-#[derive(Deserialize)]
-struct Inventory {
-    blockdevices: Vec<Block>,
-}
-
-#[derive(Deserialize)]
-struct Block {
-    kname: String,
-    #[serde(rename = "type")]
-    kind: String,
-    wwn: Option<String>,
-    serial: Option<String>,
-    tran: Option<String>,
-    size: Option<u64>,
-    #[serde(rename = "log-sec")]
-    logical: Option<u64>,
-    #[serde(rename = "phy-sec")]
-    physical: Option<u64>,
-    ro: Option<bool>,
-    rm: Option<bool>,
-    rota: Option<bool>,
-    fstype: Option<String>,
-    mountpoints: Option<Vec<Option<String>>>,
-    #[serde(default)]
-    children: Vec<Value>,
-}
-
-impl Block {
-    fn hardware_id(&self) -> Option<&str> {
-        self.wwn.as_deref().or(self.serial.as_deref()).filter(|id| {
-            (8..=128).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic())
-        })
-    }
-
-    fn geometry(&self) -> Option<(u64, u64, u64)> {
-        let (size, logical, physical) = (self.size?, self.logical?, self.physical?);
-        (size >= MIN_DISK_BYTES
-            && matches!(logical, 512 | 4096)
-            && matches!(physical, 512 | 4096)
-            && physical >= logical
-            && size % logical == 0)
-            .then_some((size, logical, physical))
-    }
-
-    /// A drive that the kernel reaches itself. A volume of a RAID controller has no transport,
-    /// and a drive in a USB case has its own.
-    fn direct(&self) -> bool {
-        match self.tran.as_deref() {
-            Some("nvme") => true,
-            // A spinning disk is too slow for sandboxes.
-            Some("sata" | "sas") => self.rota == Some(false),
-            _ => false,
-        }
-    }
-
-    fn candidate(&self) -> bool {
-        self.whole() && self.fstype.is_none()
-    }
-
-    /// A drive of the right kind without partitions or mounts. It can still hold a filesystem.
-    fn whole(&self) -> bool {
-        (1..=64).contains(&self.kname.len())
-            && self.kname.bytes().all(|byte| byte.is_ascii_alphanumeric())
-            && self.kind == "disk"
-            && self.direct()
-            && self.ro == Some(false)
-            && self.rm == Some(false)
-            && self.children.is_empty()
-            && self
-                .mountpoints
-                .as_ref()
-                .is_some_and(|points| points.iter().all(Option::is_none))
-            && self.geometry().is_some()
-            && self.hardware_id().is_some()
-    }
-}
 
 async fn inventory() -> io::Result<Inventory> {
     let (status, stdout) = probe(
@@ -110,7 +34,7 @@ async fn inventory() -> io::Result<Inventory> {
             "--bytes",
             "--tree=KNAME",
             "--output",
-            "KNAME,TYPE,WWN,SERIAL,TRAN,SIZE,LOG-SEC,PHY-SEC,RO,RM,ROTA,FSTYPE,MOUNTPOINTS",
+            drive::COLUMNS,
         ],
     )
     .await?;
@@ -131,14 +55,7 @@ pub(super) async fn eligible(report: &Value, key: &LabelKey) -> Result<Vec<Value
     let mut eligible = Vec::new();
     let mut unread = None;
     for item in &inventory.blockdevices {
-        if !item.candidate()
-            || inventory
-                .blockdevices
-                .iter()
-                .filter(|other| other.hardware_id() == item.hardware_id())
-                .count()
-                != 1
-        {
+        if !item.offered(&inventory.blockdevices) {
             continue;
         }
         let alias = assessment::device_label(Some(key.bytes()), &item.kname);
@@ -213,7 +130,10 @@ async fn used_before(item: &Block) -> io::Result<Option<String>> {
     let path = Path::new("/dev").join(&item.kname);
     let meta = fs::symlink_metadata(&path)?;
     let device = format!("{}:{}", libc::major(meta.rdev()), libc::minor(meta.rdev()));
-    if !meta.file_type().is_block_device() || mounted(&device)? || configured(&path, meta.rdev())? {
+    if !meta.file_type().is_block_device()
+        || mounted(&device)?
+        || drive::configured(&path, meta.rdev())?
+    {
         return Ok(None);
     }
     let path = path.to_str().ok_or(ErrorKind::InvalidData)?;
@@ -247,14 +167,7 @@ async fn inspect(
     let name = &item.kname;
     let path = Path::new("/dev").join(name);
     let sysfs = Path::new("/sys/class/block").join(name).canonicalize()?;
-    if !sysfs.starts_with("/sys/devices")
-        || sysfs.starts_with("/sys/devices/virtual")
-        || sysfs.join("partition").try_exists()?
-        || !directory_empty(&sysfs.join("holders"))?
-        || !directory_empty(&sysfs.join("slaves"))?
-        || has_partition(&sysfs)?
-        || behind_a_controller(&sysfs)?
-    {
+    if !drive::stands_alone(&sysfs)? {
         return Err(ErrorKind::InvalidData.into());
     }
     let opened = OpenOptions::new()
@@ -271,7 +184,7 @@ async fn inspect(
     let device = format!("{}:{}", libc::major(meta.rdev()), libc::minor(meta.rdev()));
     let sequence = disk_sequence(&opened)?;
     let resolved = Path::new("/sys/dev/block").join(&device).canonicalize()?;
-    if resolved != sysfs || mounted(&device)? || configured(&path, meta.rdev())? {
+    if resolved != sysfs || mounted(&device)? || drive::configured(&path, meta.rdev())? {
         return Err(ErrorKind::InvalidData.into());
     }
     let path_text = path.to_str().ok_or(ErrorKind::InvalidData)?;
@@ -305,8 +218,7 @@ async fn inspect(
         || disk_sequence(&rechecked)? != sequence
         || disk_sequence(&opened)? != sequence
         || Path::new("/sys/dev/block").join(&device).canonicalize()? != sysfs
-        || !directory_empty(&sysfs.join("holders"))?
-        || has_partition(&sysfs)?
+        || !drive::stands_alone(&sysfs)?
         || mounted(&device)?
     {
         return Err(ErrorKind::InvalidData.into());
@@ -332,17 +244,11 @@ pub(super) async fn format(
     let inventory = inventory().await?;
     let id = approved["id"].as_str().ok_or(ErrorKind::InvalidData)?;
     let mut candidates = inventory.blockdevices.iter().filter(|item| {
-        item.candidate() && assessment::device_label(Some(key.bytes()), &item.kname) == id
+        item.offered(&inventory.blockdevices)
+            && assessment::device_label(Some(key.bytes()), &item.kname) == id
     });
     let item = candidates.next().ok_or(ErrorKind::NotFound)?;
-    if candidates.next().is_some()
-        || inventory
-            .blockdevices
-            .iter()
-            .filter(|other| other.hardware_id() == item.hardware_id())
-            .count()
-            != 1
-    {
+    if candidates.next().is_some() {
         return Err(ErrorKind::InvalidData.into());
     }
     let model = report["disks"]
@@ -519,34 +425,6 @@ fn disk_sequence(file: &File) -> io::Result<u64> {
     Ok(sequence)
 }
 
-fn directory_empty(path: &Path) -> io::Result<bool> {
-    Ok(fs::read_dir(path)?.next().transpose()?.is_none())
-}
-
-fn has_partition(path: &Path) -> io::Result<bool> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() && entry.path().join("partition").try_exists()? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Some RAID controllers show their volumes with a drive's transport. The kernel still marks them.
-fn behind_a_controller(sysfs: &Path) -> io::Result<bool> {
-    let device = sysfs.join("device");
-    let volume = match fs::read_to_string(device.join("raid_level")) {
-        Ok(level) => !matches!(level.trim(), "" | "N/A"),
-        Err(error) if error.kind() == ErrorKind::NotFound => false,
-        Err(error) => return Err(error),
-    };
-    let usb = sysfs
-        .iter()
-        .any(|part| part.as_encoded_bytes().starts_with(b"usb"));
-    Ok(volume || usb || device.join("raid_devices").try_exists()?)
-}
-
 fn mounted(device: &str) -> io::Result<bool> {
     let mut checked = HashSet::new();
     for entry in fs::read_dir("/proc")? {
@@ -622,44 +500,6 @@ fn no_mount_namespace(pid: &Path) -> io::Result<bool> {
     }
 }
 
-fn configured(path: &Path, device: u64) -> io::Result<bool> {
-    for file in ["/etc/fstab", "/etc/crypttab", "/proc/swaps"] {
-        let config = match assessment::read(file, PROBE_LIMIT) {
-            Ok(config) => config,
-            Err(error) if file == "/etc/crypttab" && error.kind() == ErrorKind::NotFound => {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        for value in config
-            .lines()
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .flat_map(str::split_ascii_whitespace)
-        {
-            if value.starts_with("/dev/") {
-                let entry = PathBuf::from(value);
-                if entry == path
-                    || entry.metadata().is_ok_and(|meta| {
-                        meta.file_type().is_block_device() && meta.rdev() == device
-                    })
-                {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    for state in [
-        "/sys/kernel/config/target/core",
-        "/sys/kernel/config/nvmet/subsystems",
-    ] {
-        let path = Path::new(state);
-        if path.try_exists()? && !directory_empty(path)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 async fn probe(program: &str, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
     probe_within(Duration::from_secs(6), program, args).await
 }
@@ -731,75 +571,6 @@ mod tests {
             assert_eq!(made_by_setup(&other), None);
         }
         assert_eq!(made_by_setup(&format!("UUID={uuid}\nTYPE=xfs\n")), None);
-    }
-
-    #[test]
-    fn partitions_are_found_among_plain_sysfs_files() {
-        let sysfs = tempfile::tempdir().unwrap();
-        fs::write(sysfs.path().join("uevent"), "").unwrap();
-        fs::create_dir(sysfs.path().join("queue")).unwrap();
-        assert!(!has_partition(sysfs.path()).unwrap());
-        fs::create_dir(sysfs.path().join("nvme0n1p1")).unwrap();
-        fs::write(sysfs.path().join("nvme0n1p1/partition"), "1").unwrap();
-        assert!(has_partition(sysfs.path()).unwrap());
-    }
-
-    #[test]
-    fn only_solid_state_drives_without_a_controller_are_offered() {
-        let offered = |changes: &Value| {
-            let mut disk = json!({
-                "kname": "sda", "type": "disk", "wwn": "0x5002538f00000001", "serial": "S0000000001",
-                "tran": "sata", "size": 960_197_124_096_u64, "log-sec": 512, "phy-sec": 4096,
-                "ro": false, "rm": false, "rota": false, "fstype": null, "mountpoints": [null],
-            });
-            let fields = changes.as_object().unwrap().clone();
-            disk.as_object_mut().unwrap().extend(fields);
-            serde_json::from_value::<Block>(disk).unwrap().candidate()
-        };
-        for good in [
-            json!({}),
-            json!({"tran": "sas"}),
-            json!({"wwn": null}),
-            json!({"kname": "nvme0n1", "tran": "nvme"}),
-            json!({"kname": "nvme0n1", "tran": "nvme", "rota": null}),
-        ] {
-            assert!(offered(&good), "{good}");
-        }
-        for bad in [
-            json!({"rota": true}),
-            json!({"rota": null}),
-            json!({"rm": true}),
-            json!({"ro": true}),
-            json!({"tran": "usb"}),
-            json!({"tran": "ata"}),
-            json!({"tran": "iscsi"}),
-            json!({"tran": "fc"}),
-            json!({"tran": null}),
-            json!({"wwn": null, "serial": null}),
-            json!({"type": "mpath"}),
-            json!({"fstype": "mpath_member"}),
-            json!({"children": [{"kname": "sda1"}]}),
-        ] {
-            assert!(!offered(&bad), "{bad}");
-        }
-    }
-
-    #[test]
-    fn a_volume_of_a_raid_controller_is_refused() {
-        let sysfs = tempfile::tempdir().unwrap();
-        let device = sysfs.path().join("device");
-        fs::create_dir(&device).unwrap();
-        assert!(!behind_a_controller(sysfs.path()).unwrap());
-        fs::write(device.join("raid_level"), "N/A\n").unwrap();
-        assert!(!behind_a_controller(sysfs.path()).unwrap());
-        fs::write(device.join("raid_level"), "RAID 1(1+0)\n").unwrap();
-        assert!(behind_a_controller(sysfs.path()).unwrap());
-        fs::remove_file(device.join("raid_level")).unwrap();
-        fs::create_dir(device.join("raid_devices")).unwrap();
-        assert!(behind_a_controller(sysfs.path()).unwrap());
-        let usb = sysfs.path().join("usb2/2-1/host6/block/sdb");
-        fs::create_dir_all(&usb).unwrap();
-        assert!(behind_a_controller(&usb).unwrap());
     }
 
     #[test]

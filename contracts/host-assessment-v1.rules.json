@@ -49,7 +49,7 @@
       "area": "disk",
       "required": true,
       "fixable": true,
-      "fix": "Provide a blank direct disk or physical partition for XFS with reflink. Keep existing data, RAID, LVM and encrypted devices in place."
+      "fix": "Provide one whole, empty NVMe drive or SSD for sandboxes, separate from the system disk. A free partition is not enough. Hard disks, USB drives, network storage, and drives in a RAID, LVM or encrypted volume can't be used."
     },
     {
       "id": "transit_range",
