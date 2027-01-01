@@ -252,7 +252,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_busy_sandbox_is_reported_as_not_woken_and_the_order_is_not_repeated() {
+    async fn a_refused_wake_is_reported_as_not_woken_and_the_order_is_not_repeated() {
         use super::super::placement::relay_tests::{Relay, fixture_entry, release_features};
         use super::super::types::tests::fake_runtime_requests;
 
@@ -272,12 +272,12 @@ mod tests {
                 ),
                 (ErrorCode::Busy, false),
             ),
-            // These do not say that this sandbox was left alone.
             (
                 503,
                 refusal("lifecycle_busy", "not enough room to wake the sandbox"),
-                (ErrorCode::RuntimeUnavailable, true),
+                (ErrorCode::RuntimeCapacityExceeded, false),
             ),
+            // These do not say that this sandbox was left alone.
             (
                 503,
                 refusal("service_unavailable", "the sandbox is busy"),
@@ -321,14 +321,90 @@ mod tests {
             // What the Console receives.
             let request: HostedRequest = serde_json::from_value(wake.clone()).unwrap();
             let response = request.response(outcome);
-            let (code, dispatch) = if expected.1 {
-                (json!(expected.0), "outcome_unknown")
+            let dispatch = if expected.1 {
+                "outcome_unknown"
             } else {
-                (json!("busy"), "not_dispatched")
+                "not_dispatched"
             };
             assert_eq!(response["status"], "error");
-            assert_eq!(response["code"], code);
+            assert_eq!(
+                response["code"],
+                match expected.0 {
+                    ErrorCode::Busy => json!("busy"),
+                    ErrorCode::RuntimeCapacityExceeded => json!("runtime_capacity_exceeded"),
+                    code => json!(code),
+                }
+            );
             assert_eq!(response["dispatch"], dispatch, "{status} {body}");
+            assert!(valid("PowerErrorResponse", &response), "{response}");
+        }
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refused_sleep_is_reported_as_known_and_other_conflicts_are_not() {
+        use super::super::placement::relay_tests::{Relay, fixture_entry, release_features};
+        use super::super::types::tests::fake_runtime_requests;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let relay = Relay::new(&listener).await;
+        let hosted = relay.open();
+        let orders = [
+            (Operation::Sleep, "SleepRequest"),
+            (Operation::SleepPolicy, "SleepPolicyRequest"),
+        ];
+        let refusals = [
+            (
+                "sleep_unavailable",
+                (ErrorCode::SleepUnavailable, false),
+                ("sleep_unavailable", "not_dispatched"),
+            ),
+            (
+                "conflict",
+                (ErrorCode::RuntimeConflict, true),
+                ("runtime_conflict", "outcome_unknown"),
+            ),
+        ];
+        let mut requests = vec![(
+            "GET",
+            "/hosted/v1/features?placement=1",
+            200,
+            release_features("00000000-0000-4000-8000-000000000003"),
+        )];
+        for (operation, _) in orders {
+            for (code, ..) in refusals {
+                let (_, _, method, path) = operation.contract();
+                let method = if method == Method::PUT { "PUT" } else { "POST" };
+                requests.push((method, path, 409, json!({"code": code, "message": "no"})));
+            }
+        }
+        let fake = tokio::spawn(fake_runtime_requests(listener, requests));
+        hosted
+            .types
+            .probe_features(&hosted.runtime, RPC_TIMEOUT)
+            .await;
+        for (operation, schema) in orders {
+            let wire = fixture_entry("power", schema);
+            for (_, expected, (code, dispatch)) in refusals {
+                let outcome = hosted
+                    .execute_power(
+                        operation,
+                        &wire,
+                        Budget::new(&Value::Null, unix_ms(), Instant::now(), RPC_TIMEOUT),
+                        || false,
+                        &relay.legacy,
+                        |_| Ok(()),
+                    )
+                    .await;
+                assert_eq!(outcome, Err(expected), "{schema}");
+                let request: HostedRequest = serde_json::from_value(wire.clone()).unwrap();
+                let response = request.response(outcome);
+                assert_eq!(response["code"], code);
+                assert_eq!(response["dispatch"], dispatch);
+                assert!(valid("PowerErrorResponse", &response), "{response}");
+            }
         }
         fake.await.unwrap();
     }
