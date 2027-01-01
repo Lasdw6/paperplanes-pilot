@@ -463,23 +463,19 @@ class ProvisionerTests(unittest.TestCase):
                         self.assertEqual(cleanup_document["backup_cleanup"]["bucket"], "backup-fixture")
                         self.assertNotIn("sleep", cleanup_document["backup_cleanup"])
                         sleep_release = cleanup_release | {"sandbox_sleep_storage": "off"}
-                        for backups, sleep in itertools.product(("on", "off"), ("on", "emptying", "off")):
+                        for backups, sleep in itertools.product(("on", "off"), ("on", "off")):
                             with self.subTest(backups=backups, sleep=sleep), \
                                     patch.object(provisioner_bootstrap, "LIB", library):
                                 chosen = cleanup_config | {"sandbox_backups": backups, "sandbox_sleep_storage": sleep}
                                 configured, _, _ = provisioner_bootstrap.configure_installation(chosen, root, sleep_release, root)
-                                if (backups, sleep) == ("off", "off"):
-                                    self.assertFalse({"sandbox_backup", "backup_cleanup"} & configured.keys())
-                                    continue
                                 storage = configured["sandbox_backup"]
                                 self.assertEqual((storage.get("backups", True), storage.get("sleep", "off")), (backups == "on", sleep))
                                 self.assertEqual(configured["backup_cleanup"]["sleep"], sleep)
-                                if sleep == "off":
-                                    continue
-                                for wrong_config, wrong_release in ((chosen, cleanup_release),
-                                                                    (chosen | {"backup_cleanup_role": ""}, sleep_release)):
+                                with self.assertRaisesRegex(ValueError, "need the cleanup role"):
+                                    provisioner_bootstrap.configure_installation(chosen | {"backup_cleanup_role": ""}, root, sleep_release, root)
+                                if sleep == "on":
                                     with self.assertRaisesRegex(ValueError, "does not support sleeping sandboxes"):
-                                        provisioner_bootstrap.configure_installation(wrong_config, root, wrong_release, root)
+                                        provisioner_bootstrap.configure_installation(chosen, root, cleanup_release, root)
 
                     revision = {
                         "aws": {"aws_account_id": local["account_id"], "stack_arn": config["stack_arn"]},

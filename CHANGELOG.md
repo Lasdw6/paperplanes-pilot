@@ -7,8 +7,9 @@
 - Report why an idle sandbox cannot sleep, when the runtime says so.
 - Prepare for sleeping sandboxes in S3. The setup package can offer the stack setting
   `SandboxSleepStorage`. It is not offered yet, and nothing changes in a setup without it.
-  - The bucket, its permissions and the daily cleanup exist if backups or sleeping
-    sandboxes use them. Servers can never delete from the bucket.
+  - Turning the setting off only stops new copies. Sandboxes in S3 can still wake, and
+    the daily cleanup goes on. The manager reports `off` only after it has proof that
+    none is left. Servers can never delete from the bucket.
   - The manager gives a server the setting only after it has checked that its cleanup
     program knows sleeping sandboxes and has the rights it needs.
   - Tell the Console how many sandboxes sleep on the server and how many in S3, and why

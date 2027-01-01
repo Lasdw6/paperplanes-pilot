@@ -178,11 +178,14 @@ def configure_installation(config, bundle, pins, aws_home):
         deployment["extra_server"] = {"types": extra_types(types)}
     backup = None
     sleep = config.get("sandbox_sleep_storage", "off")
-    if config.get("sandbox_backups") == "on" or sleep != "off":
+    offered = "sandbox_sleep_storage" in pins
+    if sleep != "off" and not offered:
+        raise ValueError("the pinned bundle does not support sleeping sandboxes in S3")
+    if config.get("sandbox_backups") == "on" or offered:
         if pins.get("sandbox_backups") is not True:
             raise ValueError("the pinned bundle does not support sandbox backups")
-        if sleep != "off" and ("sandbox_sleep_storage" not in pins or not config.get("backup_cleanup_role")):
-            raise ValueError("the pinned bundle does not support sleeping sandboxes in S3")
+        if offered and not config.get("backup_cleanup_role"):
+            raise ValueError("sleeping sandboxes in S3 need the cleanup role")
         from guided_backup import backup_settings
         backup = backup_settings(config["sandbox_backup_bucket"], config["console_account"], region,
                                  backups=config.get("sandbox_backups") == "on", sleep=sleep)
@@ -193,7 +196,7 @@ def configure_installation(config, bundle, pins, aws_home):
             raise ValueError("the bundled cleanup binary differs from its release pin")
         atomic_write(LIB / "paperplanes-backup-cleanup", data, 0o700)
         cleanup = {**backup, "role": config["backup_cleanup_role"], "manager": config["attempt"],
-                   "aws_account": config["aws_account"], **({"sleep": sleep} if "sandbox_sleep_storage" in pins else {})}
+                   "aws_account": config["aws_account"], **({"sleep": sleep} if offered else {})}
         backup["cleanup_manager"] = True
     document = {
         **({"early_stack": {"hostname": config["hostname"], "managed_zone_id": config["zone_id"], "types": types,

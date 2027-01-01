@@ -19,7 +19,7 @@ from early_stack import active
 from fleet_gate import STATE, internet_apply_source, read, write
 from fleet_host import Host, protected
 from guided_backup import PREFIX, RETENTION_DAYS, cleanup_environment, namespace
-from sleep_storage import missing_rights, saved_sandboxes
+from sleep_storage import missing_rights, saved_sandboxes, storage_state
 
 BINARY = Path("/usr/local/lib/pilot/paperplanes-backup-cleanup")
 SCRATCH_PREFIX = "pilot-backup-cleanup-"
@@ -266,23 +266,30 @@ def run_cleanup(settings, preview_audit, *, command=command, versioning=bucket_v
             last_completed = result
 
 
-def sleep_report(settings, result, *, sandboxes=saved_sandboxes, missing=missing_rights):
-    """Why the bucket exists, and whether a failed run only lacked rights on sleeping sandboxes."""
+def server_makes_copies(operation, private=STATE / "private"):
+    """Whether the server was made with the switch for copies to S3. None if that is not known."""
+    try:
+        storage = read(private / operation / "deployment.tfvars.json").get("guided_backup")
+        return storage is not None and storage.get("sleep") == "on"
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def sleep_report(settings, result, server_copies, *, sandboxes=saved_sandboxes, missing=missing_rights):
+    """Whether sleeping sandboxes are in S3, and whether a failed run only lacked rights on them."""
     if "sleep" not in settings:
         return {}
-    report = {}
+    count, report = None, {}
     try:
         with tempfile.TemporaryDirectory(prefix=SCRATCH_PREFIX) as tmp:
             env = cleanup_environment(settings, Path(tmp))
             count = sandboxes(settings, env)
-            if settings["sleep"] != "off" or count:
-                report["sleep"] = {"copies": settings["sleep"] == "on", **({} if count is None else {"sandboxes": count})}
             if result["status"] == "storage_error" and result["reason"] == "storage_unavailable":
                 if rights := missing(settings, env):
                     report.update(reason="sleep_rights_missing", missing_rights=rights)
     except (OSError, ValueError, subprocess.SubprocessError):
         pass
-    return report
+    return {"sleep": storage_state(settings["sleep"], count, server_copies), **report}
 
 
 def record_backlog(path, settings, result, *, wall_clock=time.time):
@@ -654,7 +661,7 @@ def main(*, review_only=False):
                 result["backlog_days"] = days
                 if days >= BACKLOG_ALERT_DAYS:
                     note("backup_cleanup_backlog", {"days": days})
-            result.update(sleep_report(settings, result))
+            result.update(sleep_report(settings, result, server_makes_copies(context["operation_id"])))
             note("backup_cleanup_finished", result)
         finally:
             request("backup-cleanup-report", lease_id=lease, result=result)

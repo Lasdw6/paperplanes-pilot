@@ -378,11 +378,11 @@ def failed_stack_outputs(call, stack_arn, attempt_id, name, parameters, tracked)
 
 
 def keeps_sandbox_storage(outputs, parameters=None):
-    """Backups and sleeping sandboxes share one bucket, which stays when the stack goes."""
+    """Backups and sleeping sandboxes share one bucket, which stays when the stack goes. A stack with the sleep setting always has it."""
     def chosen(name):
         return outputs.get(name) or (parameters or {}).get(name)
 
-    return chosen("SandboxBackups") == "on" or chosen("SandboxSleepStorage") in {"on", "emptying"}
+    return chosen("SandboxBackups") == "on" or chosen("SandboxSleepStorage") in {"on", "off"}
 
 
 def journal_digest(document):

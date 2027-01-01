@@ -238,7 +238,7 @@ def validate_request(path, config, frame):
     return frame
 
 
-def deployment_for(revision, config):
+def deployment_for(revision, config, *, removing=False):
     from guided_backup import review_backup, review_sleep_storage
     from early_stack import CAPACITY, plan_candidate, select
 
@@ -246,7 +246,8 @@ def deployment_for(revision, config):
     if (revision.get("sandbox_backups") != backup
             and (backup is not None or revision.get("sandbox_backups") is not False)):
         raise ValueError("reviewed backup storage differs from the locally pinned deployment")
-    if (revision.get("sandbox_sleep_storage") or None) != review_sleep_storage(config.get("sandbox_backup")):
+    # A server can be removed also after the setting has changed.
+    if not removing and (revision.get("sandbox_sleep_storage") or None) != review_sleep_storage(config.get("sandbox_backup")):
         raise ValueError("reviewed storage for sleeping sandboxes differs from the locally pinned deployment")
     host, endpoint, network = (revision[key] for key in ("host", "endpoint", "network"))
     local = config["deployment"]
@@ -575,6 +576,15 @@ class Gate:
             from sleep_storage import require_cleanup
 
             require_cleanup(self.config["backup_cleanup"], BINARY)
+
+    def server_storage(self):
+        """The storage that a new server can reach. It gets none only if nothing uses it and no sandbox sleeps there."""
+        backup = self.config.get("sandbox_backup")
+        if backup and backup.get("backups") is False and backup.get("sleep") != "on":
+            from sleep_storage import unused
+
+            return None if unused(self.config["backup_cleanup"]) else backup
+        return backup
 
     def run_terraform_command(self, env, *args, **options):
         scope = f"ppr-aws-{uuid.uuid4().hex}.scope" if env.get("PPR_TF_LOCK_OWNER") else None
@@ -1347,7 +1357,7 @@ class Gate:
             return self.internet_plan(frame, operation, revision)
         early, bound = self.config.get("early_stack"), None
         try:
-            deployment = deployment_for(revision, self.installed if early and action == "apply" else self.config)
+            deployment = deployment_for(revision, self.installed if early and action == "apply" else self.config, removing=action == "teardown")
         except (KeyError, TypeError, ValueError) as error:
             if action == "teardown":
                 raise
@@ -1375,7 +1385,7 @@ class Gate:
                 self.check_sleep_storage()
                 self.hook("preflight", raw)
             compiled = json.loads(self.runtime(env, "compile-manifest", raw))
-            if backup := self.config.get("sandbox_backup"):
+            if backup := self.server_storage() if action == "apply" else self.config.get("sandbox_backup"):
                 compiled["guided_backup"] = backup
             write(tfvars, compiled)
             backend = operation / "backend.hcl"

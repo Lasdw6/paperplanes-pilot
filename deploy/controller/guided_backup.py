@@ -7,8 +7,8 @@ CLEANUP_RUNTIME_COMMIT = "7cb48b9e9996546c79d41b5acb25846b0a937b5f"
 BUCKET_NAME = r"[a-z0-9][a-z0-9-]{1,61}[a-z0-9]"
 CREATE_BUCKET = "create-backup-bucket"
 ACCOUNT_ID = r"[A-Za-z0-9_-]{1,128}"
-# "emptying" makes no new copies, but sandboxes that are in S3 can still wake and are cleaned up.
-SLEEP_STORAGE = ("on", "off", "emptying")
+# Only says whether servers may make new copies. Sandboxes that are in S3 can wake and are cleaned up either way.
+SLEEP_STORAGE = ("on", "off")
 
 
 def namespace(account):
@@ -19,8 +19,8 @@ def backup_settings(bucket, account, region, *, backups=True, sleep="off"):
     if (not re.fullmatch(BUCKET_NAME, bucket) or not re.fullmatch(ACCOUNT_ID, account)
             or not re.fullmatch(r"[a-z]{2}-[a-z]+-[0-9]", region)):
         raise ValueError("backup storage does not match the guided setup")
-    if sleep not in SLEEP_STORAGE or not backups and sleep == "off":
-        raise ValueError("the sandbox storage has no use")
+    if sleep not in SLEEP_STORAGE:
+        raise ValueError("unknown setting for sleeping sandboxes")
     return {"bucket": bucket, "account": account, "region": region,
             **({} if backups else {"backups": False}), **({} if sleep == "off" else {"sleep": sleep})}
 
@@ -45,6 +45,6 @@ def review_backup(settings):
 
 def review_sleep_storage(settings):
     """What the owner approves about sleeping sandboxes in S3."""
-    if settings and settings.get("sleep"):
-        return {"bucket": settings["bucket"], "copies": settings["sleep"] == "on"}
+    if settings and settings.get("sleep") == "on":
+        return {"bucket": settings["bucket"], "copies": True}
     return None

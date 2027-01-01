@@ -34,6 +34,25 @@ def saved_sandboxes(settings, env, *, run=subprocess.run):
     return None if answer is None else len(answer.get("CommonPrefixes") or ())
 
 
+def unused(settings, *, run=subprocess.run):
+    """True only if S3 itself says that no sandbox sleeps in the bucket. Not knowing counts as used."""
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            return saved_sandboxes(settings, cleanup_environment(settings, Path(tmp)), run=run) == 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def storage_state(setting, sandboxes, server_copies):
+    """Off is never just a setting: it needs proof that nothing is in S3 and that no server can still put something there."""
+    state = {} if sandboxes is None else {"sandboxes": sandboxes}
+    if setting == "on":
+        return {"state": "on", **state}
+    reason = ("sandboxes_left" if sandboxes else "unknown" if sandboxes is None or server_copies is None
+              else "server_makes_copies" if server_copies else None)
+    return {"state": "emptying", "reason": reason, **state} if reason else {"state": "off", **state}
+
+
 def missing_rights(settings, env, *, run=subprocess.run):
     """Asks S3 itself. Reading and deleting use a name that no server writes, so nothing is changed."""
     missing = [] if saved_sandboxes(settings, env, run=run) is not None else ["list"]

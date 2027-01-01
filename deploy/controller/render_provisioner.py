@@ -658,27 +658,34 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup
     """One bucket for backups and sleeping sandboxes. `sleep_storage` is the default of its setting, None if it is not offered."""
     parameters, conditions, resources, outputs = (result[name] for name in ("Parameters", "Conditions", "Resources", "Outputs"))
     enabled = "BackupsEnabled"
+
+    def when_enabled(value, otherwise=ref("AWS::NoValue")):
+        return {"Fn::If": [enabled, value, otherwise]} if enabled else value
+
+    def part(value):
+        return dict(value, Condition=enabled) if enabled else value
+
     if sleep_storage is not None:
         if not cleanup_enabled or sleep_storage not in ("on", "off"):
             raise ValueError("sleeping sandboxes in S3 need the daily cleanup and a default of on or off")
-        enabled = "SandboxStorageEnabled"
+        # CloudFormation can't know whether the setting was ever on. So the bucket and the rights on it don't depend on it:
+        # after "off", sandboxes in S3 still wake and are cleaned up.
+        enabled = None
         parameters["SandboxSleepStorage"] = {
             "Type": "String", "Default": sleep_storage, "AllowedValues": list(SLEEP_STORAGE),
-            "Description": "Keep sleeping sandboxes in S3, with their memory. To turn this off later, choose emptying: "
-                           "sandboxes in S3 can still wake, and the bucket is cleaned up. After off they can't."}
-        conditions[enabled] = {"Fn::Or": [{"Condition": "BackupsEnabled"},
-                                          {"Fn::Not": [{"Fn::Equals": [ref("SandboxSleepStorage"), "off"]}]}]}
+            "Description": "Keep sleeping sandboxes in S3, with their memory. After off, no new ones go there. "
+                           "Those that are there can still wake."}
         outputs["SandboxSleepStorage"] = {"Value": ref("SandboxSleepStorage")}
         config["sandbox_sleep_storage"] = "${SandboxSleepStorage}"
     parameters.update(
         SandboxBackups={"Type": "String", "Default": "off", "AllowedValues": ["on", "off"]},
         ExistingSandboxBackupBucket={"Type": "String", "Default": CREATE_BUCKET, "AllowedPattern": BUCKET_NAME},
     )
-    conditions.update(
-        BackupsEnabled={"Fn::Equals": [ref("SandboxBackups"), "on"]},
-        CreateSandboxBackupBucket={"Fn::And": [{"Condition": enabled},
-                                               {"Fn::Equals": [ref("ExistingSandboxBackupBucket"), CREATE_BUCKET]}]},
-    )
+    new_bucket = {"Fn::Equals": [ref("ExistingSandboxBackupBucket"), CREATE_BUCKET]}
+    if enabled:
+        conditions[enabled] = {"Fn::Equals": [ref("SandboxBackups"), "on"]}
+        new_bucket = {"Fn::And": [{"Condition": enabled}, new_bucket]}
+    conditions["CreateSandboxBackupBucket"] = new_bucket
     bucket = {"Fn::If": ["CreateSandboxBackupBucket", ref("SandboxBackupBucket"), ref("ExistingSandboxBackupBucket")]}
     security = resources["StateBucket"]["Properties"]
     resources["SandboxBackupBucket"] = resource("S3::Bucket", **{
@@ -695,17 +702,17 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup
     bucket_arn = {"Fn::Sub": ["arn:${AWS::Partition}:s3:::${BackupBucket}", {"BackupBucket": bucket}]}
     object_arn = {"Fn::Sub": ["arn:${AWS::Partition}:s3:::${BackupBucket}/" + namespace, {"BackupBucket": bucket}]}
     status_policy = resources["StatusRole"]["Properties"]["Policies"][0]["PolicyDocument"]["Statement"]
-    status_policy.append({"Fn::If": [enabled, allow("s3:GetBucketLocation", bucket_arn), ref("AWS::NoValue")]})
+    status_policy.append(when_enabled(allow("s3:GetBucketLocation", bucket_arn)))
     boundary = resources["RuntimeBoundary"]["Properties"]["PolicyDocument"]["Statement"]
     account = {"StringEquals": {"s3:ResourceAccount": ref("AWS::AccountId")}}
     for statement in (allow("s3:ListBucket", bucket_arn, account | {"StringLike": {"s3:prefix": sub(namespace)}}),
                       allow(["s3:GetObject", "s3:PutObject"], object_arn, account)):
-        boundary.append({"Fn::If": [enabled, statement, ref("AWS::NoValue")]})
+        boundary.append(when_enabled(statement))
     for phase, statements in backup_endpoint_policies(installation_name()).items():
         logical = phase + "BackupEndpointPolicy"
-        resources[logical] = dict(resource("IAM::ManagedPolicy", PolicyDocument=policy(statements)), Condition=enabled)
+        resources[logical] = part(resource("IAM::ManagedPolicy", PolicyDocument=policy(statements)))
         resources[phase + "Role"]["Properties"]["ManagedPolicyArns"].append(
-            {"Fn::If": [enabled, ref(logical), ref("AWS::NoValue")]})
+            when_enabled(ref(logical)))
     if cleanup_enabled:
         scope = object_arn["Fn::Sub"][0][:-1]
         journal_key = "maintenance/cleanup-chunks-v1.json"
@@ -719,7 +726,7 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup
         sleep_keys = ["sleep/*"] if sleep_storage is not None else []
         delete_keys = ("manifests/*", "chunks/*", *sleep_keys, *self_test_keys, journal_key)
         read_keys = dict.fromkeys((*delete_keys, *control_keys))
-        resources["BackupCleanupRole"] = dict(resource(
+        resources["BackupCleanupRole"] = part(resource(
             "IAM::Role", AssumeRolePolicyDocument=policy([allow_trust(getatt("ControllerRole", "Arn"))]),
             Policies=[{"PolicyName": "BackupCleanup", "PolicyDocument": policy([
                 allow("s3:ListBucket", bucket_arn, account | {"StringLike": {"s3:prefix": sub(namespace)}}),
@@ -730,20 +737,20 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup
                 # An ARN wildcard also matches slashes. Keep self-tests one level below the host directory.
                 allow(["s3:GetObject", "s3:DeleteObject"], cleanup_objects("self-test/*/*/*"), account) | {"Effect": "Deny"},
                 allow("s3:GetObjectVersion", cleanup_objects("chunks/*"), account) | {"Effect": "Deny"},
-            ])}]), Condition=enabled)
+            ])}]))
         resources["ControllerAssume"]["Properties"]["PolicyDocument"]["Statement"].append(
-            {"Fn::If": [enabled, allow("sts:AssumeRole", getatt("BackupCleanupRole", "Arn")), ref("AWS::NoValue")]})
+            when_enabled(allow("sts:AssumeRole", getatt("BackupCleanupRole", "Arn"))))
         config["backup_cleanup_role"] = "${BackupCleanupRoleArn}"
-        substitutions["BackupCleanupRoleArn"] = {"Fn::If": [enabled, getatt("BackupCleanupRole", "Arn"), ""]}
-        outputs["SandboxBackupCleanupRuntime"] = {"Value": CLEANUP_RUNTIME_COMMIT, "Condition": enabled}
+        substitutions["BackupCleanupRoleArn"] = when_enabled(getatt("BackupCleanupRole", "Arn"), "")
+        outputs["SandboxBackupCleanupRuntime"] = part({"Value": CLEANUP_RUNTIME_COMMIT})
         if cleanup_runtime_tag is not None:
-            outputs["SandboxBackupCleanupRuntimeTag"] = {"Value": cleanup_runtime_tag, "Condition": enabled}
+            outputs["SandboxBackupCleanupRuntimeTag"] = part({"Value": cleanup_runtime_tag})
     outputs["SandboxBackups"] = {"Value": ref("SandboxBackups")}
-    outputs["SandboxBackupBucket"] = {"Value": bucket, "Condition": enabled}
-    outputs["SandboxBackupRetentionDays"] = {"Value": str(RETENTION_DAYS), "Condition": enabled}
+    outputs["SandboxBackupBucket"] = part({"Value": bucket})
+    outputs["SandboxBackupRetentionDays"] = part({"Value": str(RETENTION_DAYS)})
     config["sandbox_backups"] = "${SandboxBackups}"
     config["sandbox_backup_bucket"] = "${GuidedBackupBucket}"
-    substitutions["GuidedBackupBucket"] = {"Fn::If": [enabled, bucket, ""]}
+    substitutions["GuidedBackupBucket"] = when_enabled(bucket, "")
 
 
 def offered_instance_types(pins):
