@@ -562,8 +562,9 @@ SHA-256, and set the Terraform module commit to the pinned runtime tag commit.
 
 The overlay names runtime alpha.28. Copy `qualified` from the
 [alpha.28 receipts](runtime-capacity.alpha28-ohio.json) into
-`runtime_capacity_acceptance` in the release pins, and use the Ohio AMI from
-those receipts. The [alpha.27 receipts](runtime-capacity.alpha27-ohio.json)
+`runtime_capacity_acceptance` in the release pins, copy `accepted_slowdown` into
+`runtime_capacity_accepted_slowdown`, and use the Ohio AMI from those receipts.
+The [alpha.27 receipts](runtime-capacity.alpha27-ohio.json)
 only serve as the comparison, and the renderer refuses them for alpha.28.
 
 `CLEANUP_RUNTIME_COMMIT` in `guided_backup.py` must name the same runtime
@@ -723,8 +724,16 @@ size and virtualization mode in `instance_types`. The renderer checks both
 workloads, excess-request refusal, cleanup, XFS with reflink, and the matching
 region, AMI, runtime commit, checksum and Terraform module commit. When the
 deployment in the pins has `sandbox_disk_limits`, it also requires the checked
-release files, the disk settings of that size and complete timings with and
-without the limits.
+release files, the disk settings of that size, complete timings with and
+without the limits, and the list of `slower` timings, which may be empty.
+
+The renderer refuses a receipt with `slower` timings until someone accepts them.
+Put that decision in the release pins' `runtime_capacity_accepted_slowdown`:
+`accepted_at`, `accepted_by`, `reason`, the runtime's commit and checksum as
+`runtime_commit` and `runtime_checksums_sha256`, and under `slower` the exact
+lines for each size. It counts for that runtime release and those timings only.
+`--continue-when-slower` does not replace it, because that option only lets the
+sweep measure the next sizes.
 IAM conditions and the manager's guarded transport
 continue to use the one instance type chosen in the stack. The template pins
 the exact slot limit and gp3 size, IOPS and throughput for that choice.

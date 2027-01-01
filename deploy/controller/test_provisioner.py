@@ -1221,16 +1221,44 @@ class ProvisionerTests(unittest.TestCase):
 
         side = {"burst_ms": 200, "warm_create": {"median_ms": 100, "p95_ms": 110}, "cold_create": {"median_ms": 1300, "p95_ms": 1310}}
         rows = [row | {"release_files_verified": True, "sandbox_disk_limits": True, "node_disk_settings": disk_limits(row),
-                       "comparison": {"with_limits": side, "without_limits": side}} for row in old]
+                       "comparison": {"with_limits": side, "without_limits": side}, "slower": []} for row in old]
         with self.subTest("receipts from before the disk limits"), self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
             qualify(old)
         self.assertEqual(qualify(rows), {row["instance_type"]: ["us-east-2"] for row in rows})
         other = rows[-1]["node_disk_settings"] | {"PP_NODE_DISK_WRITE_IOPS": "3000"}
         for wrong in ({"release_files_verified": False}, {"sandbox_disk_limits": False}, {"node_disk_settings": {}},
-                      {"node_disk_settings": other}, {"comparison": None}, {"comparison": {"with_limits": side}},
+                      {"node_disk_settings": other}, {"slower": None}, {"comparison": None}, {"comparison": {"with_limits": side}},
                       {"comparison": {"with_limits": side, "without_limits": side | {"cold_create": {}}}}):
             with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
                 qualify([*rows[:-1], rows[-1] | wrong])
+        self.a_slowdown_needs_a_decision(pins, rows)
+
+    def a_slowdown_needs_a_decision(self, pins, rows):
+        kind, line = rows[-1]["instance_type"], "than the earlier release: warm_create median_ms 120 against 100"
+        # The sweep's own option only lets the next sizes start.
+        rows = [*rows[:-1], rows[-1] | {"slower": [line], "continue_when_slower": "Owner: measure every size"}]
+        accepted = {"runtime_commit": "a" * 40, "runtime_checksums_sha256": "b" * 64, "accepted_at": "2027-01-01",
+                    "accepted_by": "Owner", "reason": "it stops a data loss", "slower": {kind: [line]}}
+
+        def qualify(**decision):
+            return qualified_capacity(pins | {"runtime_capacity_acceptance": rows} | decision)
+
+        for refused in (None, {"runtime_commit": "d" * 40}, {"runtime_checksums_sha256": "d" * 64}, {"reason": " "}, {"reason": None},
+                        {"accepted_by": ""}, {"accepted_at": ""}, {"slower": {}}, {"slower": {kind: [line, "burst_ms 300 against 200"]}}):
+            decision = {} if refused is None else {"runtime_capacity_accepted_slowdown": accepted | refused}
+            with self.subTest(refused=refused), self.assertRaisesRegex(ValueError, f"{kind} is slower .* this runtime release: {line}"):
+                qualify(**decision)
+        self.assertEqual(qualify(runtime_capacity_accepted_slowdown=accepted)[kind], ["us-east-2"])
+
+    def test_published_slowdowns_are_accepted_for_their_release(self):
+        from render_provisioner import HERE, slowdown_accepted
+
+        receipts = json.loads((HERE / "runtime-capacity.alpha28-ohio.json").read_bytes())
+        slower = {row["instance_type"]: row["slower"] for row in receipts["qualified"] if row["slower"]}
+        self.assertEqual(slower, receipts["accepted_slowdown"]["slower"])
+        for row in receipts["qualified"]:
+            self.assertTrue(slowdown_accepted(row, receipts["accepted_slowdown"], receipts["runtime"]), row["instance_type"])
+            self.assertEqual(slowdown_accepted(row, None, receipts["runtime"]), not row["slower"])
 
     def test_capacity_summary_names_every_purchase_and_unfair_timings(self):
         from capacity_acceptance import summary

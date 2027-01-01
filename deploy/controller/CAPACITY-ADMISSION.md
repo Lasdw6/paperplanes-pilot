@@ -30,7 +30,9 @@ Change against alpha.27. Allowed are 10 % for a median, 15 % for a p95 and 25 % 
 | `r8i.4xlarge` | +6.5 % | +7.2 % | **+10.3 %** | +6.5 % | +9.7 % |
 | `r8i.8xlarge` | +6.2 % | +6.3 % | +8.5 % | +7.4 % | -5.2 % |
 
-Prepared starts are slower on every size, and over the margin on five of them. `r8i.4xlarge` is also over the margin for disk limits: 138.3 ms with them against 130.9 ms without. On the other sizes they stayed within the margins. The cause of the slower starts is not proven here, because each release ran on its own server. Alpha.28 ships anyway because it fixes a data loss. No margin was changed, and the `slower` lines are in the receipts.
+Prepared starts are slower on every size, and over the margin on five of them. `r8i.4xlarge` is also over the margin for disk limits: 138.3 ms with them against 130.9 ms without. On the other sizes they stayed within the margins. The cause of the slower starts is not proven here, because each release ran on its own server. No margin was changed, and the `slower` lines are in the receipts.
+
+The slower starts were accepted after the run, on January 1, 2027, because alpha.28 stops a data loss. The receipts file records that decision as `accepted_slowdown`, and the renderer needs it. `c8i.2xlarge` ran first, before the sweep had `--continue-when-slower`, and stopped that sweep. The other eight sizes ran in a second sweep with the option. So the first receipt has no `continue_when_slower` and no `slow_cold_starts`. Its cold start p95 was 1390.7 ms, below the 3 second stop.
 
 Two Spot placements failed before EC2 allocated a server, and the next zone worked. All 11 attempts left nothing behind. [Receipts](runtime-capacity.alpha28-ohio.json)
 
