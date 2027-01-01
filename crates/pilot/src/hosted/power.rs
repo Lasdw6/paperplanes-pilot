@@ -249,4 +249,153 @@ mod tests {
         );
         fake.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn a_busy_sandbox_is_reported_as_not_woken_and_the_order_is_not_repeated() {
+        use super::super::placement::relay_tests::{Relay, fixture_entry, release_features};
+        use super::super::types::tests::fake_runtime_requests;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let relay = Relay::new(&listener).await;
+        let mut hosted = relay.open();
+        hosted.power_enabled = true;
+        let wake = fixture_entry("power", "WakeRequest");
+        let refusal = |code: &str, message: &str| json!({"code": code, "message": message});
+        let answers = [
+            (
+                503,
+                refusal(
+                    "lifecycle_busy",
+                    "the sandbox is busy with a backup or a sleep; try again shortly",
+                ),
+                (ErrorCode::Busy, false),
+            ),
+            // These do not say that this sandbox was left alone.
+            (
+                503,
+                refusal("lifecycle_busy", "not enough room to wake the sandbox"),
+                (ErrorCode::RuntimeUnavailable, true),
+            ),
+            (
+                503,
+                refusal("service_unavailable", "the sandbox is busy"),
+                (ErrorCode::RuntimeUnavailable, true),
+            ),
+            (
+                409,
+                refusal("conflict", "hosted operation conflicts with local state"),
+                (ErrorCode::RuntimeConflict, true),
+            ),
+        ];
+        // The server accepts one request per answer, so a repeated order would fail here.
+        let mut requests = vec![(
+            "GET",
+            "/hosted/v1/features?placement=1",
+            200,
+            release_features("00000000-0000-4000-8000-000000000003"),
+        )];
+        requests.extend(
+            answers.iter().map(|(status, body, _)| {
+                ("POST", "/hosted/v1/sandboxes/wake", *status, body.clone())
+            }),
+        );
+        let fake = tokio::spawn(fake_runtime_requests(listener, requests));
+        hosted
+            .types
+            .probe_features(&hosted.runtime, RPC_TIMEOUT)
+            .await;
+        for (status, body, expected) in answers {
+            let outcome = hosted
+                .execute_power(
+                    Operation::Wake,
+                    &wake,
+                    Budget::new(&Value::Null, unix_ms(), Instant::now(), RPC_TIMEOUT),
+                    || false,
+                    &relay.legacy,
+                    |_| Ok(()),
+                )
+                .await;
+            assert_eq!(outcome, Err(expected), "{status} {body}");
+            // What the Console receives.
+            let request: HostedRequest = serde_json::from_value(wake.clone()).unwrap();
+            let response = request.response(outcome);
+            let (code, dispatch) = if expected.1 {
+                (json!(expected.0), "outcome_unknown")
+            } else {
+                (json!("busy"), "not_dispatched")
+            };
+            assert_eq!(response["status"], "error");
+            assert_eq!(response["code"], code);
+            assert_eq!(response["dispatch"], dispatch, "{status} {body}");
+        }
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_busy_sandbox_reports_a_delete_as_not_carried_out() {
+        use super::super::types::tests::fake_runtime_requests;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let runtime =
+            HostedHttp::new(origin, "test-lifecycle", "test-delete", "test-trust").unwrap();
+        let answers = [
+            (
+                503,
+                "lifecycle_busy",
+                "the sandbox is busy with a backup or a sleep; try again shortly",
+                "busy",
+                "not_dispatched",
+            ),
+            // The server accepted this delete and has to finish it.
+            (
+                503,
+                "service_unavailable",
+                "hosted result unavailable",
+                "runtime_unavailable",
+                "outcome_unknown",
+            ),
+            (
+                409,
+                "conflict",
+                "sandbox is active or changing power state",
+                "runtime_unavailable",
+                "outcome_unknown",
+            ),
+        ];
+        // The server accepts one request per answer, so a repeated order would fail here.
+        let fake = tokio::spawn(fake_runtime_requests(
+            listener,
+            answers
+                .iter()
+                .map(|(status, code, message, ..)| {
+                    (
+                        "POST",
+                        "/hosted/v1/sandboxes/delete",
+                        *status,
+                        json!({"code": code, "message": message}),
+                    )
+                })
+                .collect(),
+        ));
+        for (status, error, _, code, dispatch) in answers {
+            let outcome = forward(&runtime, HostedOp::Delete, &json!({}), RPC_TIMEOUT).await;
+            let request: HostedRequest = serde_json::from_value(json!({
+                "type": "hosted.request", "session_epoch": 1, "id": "delete-1",
+                "op": "runtime.hosted.delete", "params": {},
+            }))
+            .unwrap();
+            let response = request.response(outcome);
+            assert_eq!(response["code"], code, "{status} {error}");
+            assert_eq!(response["dispatch"], dispatch, "{status} {error}");
+            assert!(valid("RpcError", &response));
+        }
+        fake.await.unwrap();
+    }
 }

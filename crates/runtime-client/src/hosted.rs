@@ -19,6 +19,9 @@ pub enum HostedHttpError {
     TypeRefusal(StatusCode, Value),
     /// The runtime itself said that it does not have this sandbox.
     SandboxNotFound,
+    /// The runtime refused a wake or delete order for now and did not carry it out,
+    /// because the sandbox is being saved or put to sleep.
+    SandboxBusy,
     Transport,
     InvalidResponse,
 }
@@ -108,11 +111,29 @@ impl HostedHttp {
                     path,
                     "/hosted/v1/placements/confirm" | "/hosted/v1/sandboxes/get"
                 );
-            if (type_refusal || sandbox_lookup)
+            let sandbox_order = status == StatusCode::SERVICE_UNAVAILABLE
+                && matches!(
+                    path,
+                    "/hosted/v1/sandboxes/wake" | "/hosted/v1/sandboxes/delete"
+                );
+            if (type_refusal || sandbox_lookup || sandbox_order)
                 && let Ok(error) = decode::<Value>(response, 4096).await
             {
                 if type_refusal {
                     return Err(HostedHttpError::TypeRefusal(status, error));
+                }
+                // The runtime uses this code for other reasons too, for example when the
+                // server has no room. Those are not about this sandbox.
+                if sandbox_order {
+                    let busy = error["code"] == "lifecycle_busy"
+                        && error["message"]
+                            .as_str()
+                            .is_some_and(|message| message.starts_with("the sandbox is busy"));
+                    return Err(if busy {
+                        HostedHttpError::SandboxBusy
+                    } else {
+                        HostedHttpError::Status(status)
+                    });
                 }
                 // A missing route has the same code with another message, and a proxy
                 // answers with a body of its own.

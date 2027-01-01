@@ -753,6 +753,11 @@ pub(super) mod tests {
             let mut line = String::new();
             socket.read_line(&mut line).await.unwrap();
             assert_eq!(line.trim_end(), format!("{method} {path} HTTP/1.1"));
+            let credential = if path == "/hosted/v1/sandboxes/delete" {
+                "authorization: Bearer test-delete"
+            } else {
+                "authorization: Bearer test-lifecycle"
+            };
             let mut authorized = false;
             loop {
                 line.clear();
@@ -760,7 +765,7 @@ pub(super) mod tests {
                 if line.trim_end().is_empty() {
                     break;
                 }
-                authorized |= line.trim_end() == "authorization: Bearer test-lifecycle";
+                authorized |= line.trim_end() == credential;
             }
             assert!(authorized);
             let body = body.to_string();
