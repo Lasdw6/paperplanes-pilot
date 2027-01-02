@@ -76,7 +76,21 @@ struct Pending {
     expires_at: Option<u64>,
 }
 
+/// How far the Console's clock may run ahead, in seconds.
+const CLOCK_DIFFERENCE: u64 = 30;
+/// A release that expired this long ago cannot reach the runtime any more.
+const RELEASE_LAPSED_AFTER: u64 = 60 + CLOCK_DIFFERENCE;
+
 impl Pending {
+    /// Without a recorded boot or expiry, an order might still arrive.
+    fn lapsed(&self, boot: Option<Uuid>, now: u64) -> bool {
+        self.boot_id
+            .is_some_and(|recorded| boot.is_some_and(|boot| boot != recorded))
+            || self
+                .expires_at
+                .is_some_and(|expires| expires.saturating_add(RELEASE_LAPSED_AFTER) <= now)
+    }
+
     fn same_order(&self, other: &Self) -> bool {
         self.sandbox == other.sandbox
             && self.generation == other.generation
@@ -162,13 +176,20 @@ impl Journal {
         self.pending.len() != before
     }
 
-    fn acknowledge(&mut self, receipt: &Pending) {
+    /// The runtime confirms a sandbox only if it has no release for it. So a confirm also
+    /// settles an unanswered release that lapsed before the confirm was `sent`.
+    fn acknowledge(&mut self, receipt: &Pending, sent: u64) {
         self.pending.retain(|pending| {
             !pending.same_order(receipt)
                 && !(receipt.successor_host.is_some()
                     && pending.successor_host.is_none()
                     && pending.sandbox == receipt.sandbox
                     && pending.generation <= receipt.generation)
+                && !(receipt.successor_host.is_none()
+                    && pending.successor_host.is_some()
+                    && pending.sandbox == receipt.sandbox
+                    && pending.generation == receipt.generation
+                    && pending.lapsed(receipt.boot_id, sent))
         });
     }
 }
@@ -297,7 +318,7 @@ impl Hosted {
             expires_at: Some(expires_at),
         });
         let now = unix_ms() / 1000;
-        if claims["iat"].as_u64().unwrap() > now.saturating_add(30) {
+        if claims["iat"].as_u64().unwrap() > now.saturating_add(CLOCK_DIFFERENCE) {
             return Err(denied);
         }
         let stale = if order_boot != boot {
@@ -444,7 +465,7 @@ impl Hosted {
             if let (Some(order), Some((journal, _))) = (&pending, &mut journal) {
                 #[cfg(all(test, unix))]
                 crash_tests::checkpoint(crash_tests::Boundary::BeforeAcknowledgement);
-                journal.acknowledge(order);
+                journal.acknowledge(order, now);
                 journal.save(&journal_path, true)?;
             }
         }
@@ -757,7 +778,7 @@ mod tests {
         assert!(Journal::read(&path, "account", "other", 256).is_err());
         let mut restarted = Journal::read(&path, "account", "host", 256).unwrap();
         assert_eq!(restarted.pending.len(), 241);
-        restarted.acknowledge(&supersede);
+        restarted.acknowledge(&supersede, 0);
         restarted.save(&path, true).unwrap();
         let restarted = Journal::read(&path, "account", "host", 256).unwrap();
         assert!(!restarted.pending.contains(&confirm));

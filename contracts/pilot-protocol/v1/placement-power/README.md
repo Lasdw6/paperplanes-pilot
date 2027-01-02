@@ -68,6 +68,28 @@ journal and answers `not_found`:
 - The runtime answers 409, and `get` for the same target then says `expired`, or
   gives that same 404 because the sandbox was deleted.
 
+A successful confirm can also settle a supersede that never got a clear answer.
+The runtime confirms a sandbox only if it has recorded no supersede for it. So
+the sandbox stays on this server, provided that the supersede can no longer
+arrive. Pilot drops an open supersede for the same sandbox and generation when
+one of these was true before it sent the confirm to the runtime:
+
+- The supersede names another boot than the confirm.
+- Its signature expired at least 90 seconds ago on Pilot's clock. That is one
+  minute plus the 30 seconds by which the clocks may differ.
+
+Otherwise the supersede stays open, also across a restart of Pilot, and the
+confirm is still answered with success. **The answer does not say which one
+happened.** While an order is open, Pilot refuses every place as `busy` and
+closes the connection on `host.reconcile.ack`. So after a supersede without a
+clear answer, Console must either send the same supersede again until it gets a
+clear answer, or stop sending it, wait, send a new confirm and only then send
+`host.reconcile.ack`. Wait seven minutes after the last supersede was signed:
+five minutes of validity, the 90 seconds, and 30 seconds of clock difference.
+
+A dropped supersede never reaches the runtime again, because Pilot refuses an
+expired signature and another boot. Console can still sign a new one.
+
 Any other 404, such as for a missing route, and any other conflict leave the
 confirm pending. A 404 never settles a supersede. `not_found` says nothing about
 other generations, and it is no fence for starting the sandbox elsewhere.

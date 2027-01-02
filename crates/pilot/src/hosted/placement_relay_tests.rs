@@ -726,6 +726,166 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
     fake.await.unwrap();
 }
 
+/// Leaves a release without an answer, lets `age` change what the journal says about it and
+/// then confirms the sandbox. Returns the confirm's outcome and whether the release is open.
+async fn confirm_after_unclear_release(
+    confirm: Answers,
+    age: impl FnOnce(&mut Pending, u64),
+) -> (HostedOutcome, bool) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let mut claims = fresh_claims("SupersedeClaims", RELEASE_BOOT);
+    claims["target"]["host_id"] = json!("dest");
+    claims["order"]["successor"]["host_id"] = json!("next");
+    let release = fixture.wire(Operation::Supersede, "current", &claims);
+    let mut kept = fresh_claims("ConfirmClaims", RELEASE_BOOT);
+    kept["target"] = claims["target"].clone();
+    let mut answers = vec![
+        ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+        (
+            "POST",
+            SUPERSEDE,
+            503,
+            json!({"code":"service_unavailable","message":"hosted result unavailable"}),
+        ),
+        ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+    ];
+    answers.extend(confirm);
+    // Every request that reaches this runtime must be one of these, in this order.
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(listener, answers));
+    let hosted = fixture.open();
+    hosted
+        .types
+        .probe_features(&hosted.runtime, RPC_TIMEOUT)
+        .await;
+    assert_eq!(
+        fixture.send(&hosted, Operation::Supersede, &release).await,
+        Err((ErrorCode::RuntimeUnavailable, true))
+    );
+    let now = unix_ms() / 1000;
+    let mut journal = hosted.placement_journal().unwrap();
+    let mut open = journal.pending.pop_first().unwrap();
+    assert!(journal.pending.is_empty());
+    age(&mut open, now);
+    journal.pending.insert(open.clone());
+    journal
+        .save(&hosted.placement_journal_path(), true)
+        .unwrap();
+    drop(hosted);
+
+    let hosted = fixture.open();
+    assert!(!hosted.placement_ready());
+    hosted
+        .types
+        .probe_features(&hosted.runtime, RPC_TIMEOUT)
+        .await;
+    let wire = fixture.wire(Operation::Confirm, "current", &kept);
+    let outcome = fixture.send(&hosted, Operation::Confirm, &wire).await;
+    if hosted.placement_ready() {
+        // The release can still arrive late, but it never reaches the runtime again.
+        let mut late = claims.clone();
+        late["iat"] = json!(now - 400);
+        late["exp"] = json!(now - 100);
+        let late = fixture.wire(Operation::Supersede, "current", &late);
+        assert_eq!(
+            fixture.send(&hosted, Operation::Supersede, &late).await,
+            Err((ErrorCode::DeadlineExceeded, false))
+        );
+        assert!(hosted.placement_ready());
+    }
+    drop(hosted);
+
+    let hosted = fixture.open();
+    let pending = hosted.placement_journal().unwrap().pending;
+    assert_eq!(hosted.placement_ready(), pending.is_empty());
+    let still_open = pending.contains(&open);
+    if outcome.is_ok() {
+        assert_eq!(pending.len(), usize::from(still_open));
+    }
+    fake.await.unwrap();
+    (outcome, still_open)
+}
+
+fn confirm_receipt() -> Answers {
+    let mut receipt = fixture_entry("placement", "ConfirmResponse")["result"].clone();
+    receipt["target"] = fresh_claims("SupersedeClaims", RELEASE_BOOT)["target"].clone();
+    receipt["target"]["host_id"] = json!("dest");
+    receipt["boot_id"] = json!(RELEASE_BOOT);
+    vec![("POST", CONFIRM, 200, receipt)]
+}
+
+#[tokio::test]
+async fn a_confirm_settles_an_unanswered_release_only_once_it_lapsed() {
+    type Age = fn(&mut Pending, u64);
+    let cases: [(&str, Age, bool); 8] = [
+        ("just sent", |_, _| {}, true),
+        (
+            "expired",
+            |release, now| release.expires_at = Some(now - 1),
+            true,
+        ),
+        (
+            "expired a minute ago, within the clock difference",
+            |release, now| release.expires_at = Some(now - 70),
+            true,
+        ),
+        (
+            "lapsed",
+            |release, now| release.expires_at = Some(now - 90),
+            false,
+        ),
+        (
+            "another boot",
+            |release, _| release.boot_id = Uuid::parse_str(RESTART_BOOT).ok(),
+            false,
+        ),
+        (
+            "nothing recorded",
+            |release, _| (release.boot_id, release.expires_at) = (None, None),
+            true,
+        ),
+        (
+            "lapsed, another generation",
+            |release, now| {
+                release.expires_at = Some(now - 90);
+                release.generation += 1;
+            },
+            true,
+        ),
+        (
+            "lapsed, another sandbox",
+            |release, now| {
+                release.expires_at = Some(now - 90);
+                release.sandbox = Uuid::from_u128(77);
+            },
+            true,
+        ),
+    ];
+    for (name, age, open) in cases {
+        let (outcome, still_open) = confirm_after_unclear_release(confirm_receipt(), age).await;
+        assert!(outcome.is_ok(), "{name}: {outcome:?}");
+        assert_eq!(still_open, open, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_refused_confirm_leaves_a_lapsed_release_open() {
+    let lapsed = |release: &mut Pending, now| release.expires_at = Some(now - 90);
+    for status in [409, 503] {
+        let mut answers = vec![(
+            "POST",
+            CONFIRM,
+            status,
+            json!({"code":"conflict","message":"hosted operation conflicts with local state"}),
+        )];
+        if status == 409 {
+            answers.push(("POST", "/hosted/v1/sandboxes/get", 503, json!({})));
+        }
+        let (outcome, still_open) = confirm_after_unclear_release(answers, lapsed).await;
+        assert!(outcome.is_err() && still_open, "{status}");
+    }
+}
+
 #[tokio::test]
 async fn a_definite_runtime_refusal_unblocks_reissuing_a_previously_uncertain_order() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
