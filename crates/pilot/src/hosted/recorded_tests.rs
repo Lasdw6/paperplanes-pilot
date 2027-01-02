@@ -121,6 +121,7 @@ async fn refused(line: &Value) -> Option<String> {
             let body = json!({
                 "include_power": query.contains("power=1"),
                 "include_disk_released": query.contains("disk_released=1"),
+                "include_cannot_sleep": query.contains("cannot_sleep=1"),
             });
             match forward(&runtime, op, &body, timeout).await {
                 Ok(_) => (status >= 300).then(|| "an error became a result".into()),

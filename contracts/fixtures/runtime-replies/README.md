@@ -12,8 +12,9 @@ For each runtime release, run it with sleep enabled and save three files:
   features: `method`, `path`, `status` and `response`, one answer of each kind.
   Save them between Pilot and the runtime while a Console uses two servers:
   create, change, list, back up, restore as a copy, move to the other server,
-  sleep, wake, drain, revoke and delete. Leave out the requests, because they
-  hold signed orders. The test
+  sleep, wake, drain, revoke and delete. Restart Pilot once while a sandbox
+  runs, because the Console confirms a sandbox only after a new connection.
+  Leave out the requests, because they hold signed orders. The test
   `recorded_answers_of_every_hosted_operation_reach_the_console` sends each
   answer through the checks that Pilot uses for the Console. It fails when the
   runtime release in `release-pins.capacity.example.json` has no such file.
