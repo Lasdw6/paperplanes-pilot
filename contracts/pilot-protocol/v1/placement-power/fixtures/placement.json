@@ -488,6 +488,30 @@
           "released_at": "2026-12-28T15:00:00Z"
         }
       }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_awake",
+        "dispatch": "not_dispatched"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_awake",
+        "dispatch": "outcome_unknown"
+      }
     }
   ],
   "invalid": [
@@ -1022,6 +1046,18 @@
           "reason": "older_snapshot:00000000-0000-4000-8000-00000000000a",
           "released_at": "2026-12-28T15:00:00Z"
         }
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.confirm",
+        "status": "error",
+        "code": "sandbox_awake",
+        "dispatch": "not_dispatched"
       }
     }
   ]

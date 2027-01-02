@@ -418,6 +418,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sandbox_in_use_refuses_sleep_with_the_runtimes_reason() {
+        use super::super::placement::relay_tests::{Relay, fixture_entry, release_features};
+        use super::super::types::tests::fake_runtime_requests;
+
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let relay = Relay::new(&listener).await;
+        let hosted = relay.open();
+        let known = [
+            "background",
+            "connections",
+            "busy",
+            "cpu_busy",
+            "activity_unknown",
+        ];
+        let in_use = |reason: &str| json!({"code":"sandbox_in_use","message":"no","reason":reason});
+        let mut requests = vec![(
+            "GET",
+            "/hosted/v1/features?placement=1",
+            200,
+            release_features("00000000-0000-4000-8000-000000000003"),
+        )];
+        let path = "/hosted/v1/sandboxes/sleep";
+        for reason in known {
+            requests.push(("POST", path, 409, in_use(reason)));
+        }
+        // A reason from a later runtime, and none at all, stay unknown as before.
+        requests.push(("POST", path, 409, in_use("full_moon")));
+        requests.push((
+            "POST",
+            path,
+            409,
+            json!({"code":"sandbox_in_use","message":"no"}),
+        ));
+        let fake = tokio::spawn(fake_runtime_requests(listener, requests));
+        hosted
+            .types
+            .probe_features(&hosted.runtime, RPC_TIMEOUT)
+            .await;
+        let wire = fixture_entry("power", "SleepRequest");
+        for reason in known.map(Some).into_iter().chain([None, None]) {
+            let outcome = hosted
+                .execute_power(
+                    Operation::Sleep,
+                    &wire,
+                    Budget::new(&Value::Null, unix_ms(), Instant::now(), RPC_TIMEOUT),
+                    || false,
+                    &relay.legacy,
+                    |_| Ok(()),
+                )
+                .await;
+            let request: HostedRequest = serde_json::from_value(wire.clone()).unwrap();
+            let response = request.response(outcome);
+            let (code, dispatch) = match reason {
+                Some(_) => ("sandbox_in_use", "not_dispatched"),
+                None => ("runtime_conflict", "outcome_unknown"),
+            };
+            assert_eq!(response["code"], code);
+            assert_eq!(response["dispatch"], dispatch);
+            assert_eq!(
+                response.get("reason"),
+                reason.map(|reason| json!(reason)).as_ref()
+            );
+            assert!(valid("PowerErrorResponse", &response), "{response}");
+        }
+        fake.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn only_a_busy_sandbox_reports_a_delete_as_not_carried_out() {
         use super::super::types::tests::fake_runtime_requests;
 

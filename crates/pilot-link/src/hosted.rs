@@ -247,7 +247,12 @@ impl HostedRequest {
             }
             Err((code, dispatched)) => {
                 response["status"] = json!("error");
-                response["code"] = json!(code);
+                if let Some(reason) = code.in_use_reason() {
+                    response["code"] = json!("sandbox_in_use");
+                    response["reason"] = json!(reason);
+                } else {
+                    response["code"] = json!(code);
+                }
                 response["dispatch"] = json!(if dispatched {
                     "outcome_unknown"
                 } else {

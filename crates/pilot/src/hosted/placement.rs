@@ -394,7 +394,7 @@ impl Hosted {
                             | StatusCode::UNAUTHORIZED
                             | StatusCode::BAD_REQUEST
                             | StatusCode::UNPROCESSABLE_ENTITY
-                    )
+                    ) | HostedHttpError::SandboxAwake
                 );
                 let nothing_to_confirm = operation == Operation::Confirm
                     && match error {

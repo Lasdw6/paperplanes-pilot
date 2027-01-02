@@ -946,6 +946,57 @@ async fn a_definite_runtime_refusal_unblocks_reissuing_a_previously_uncertain_or
     fake.await.unwrap();
 }
 
+/// The sandbox woke before the release. It stays, and nothing waits for an answer.
+#[tokio::test]
+async fn a_refused_release_of_an_awake_sandbox_is_final() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let mut claims = fresh_claims("SupersedeClaims", RELEASE_BOOT);
+    claims["target"]["host_id"] = json!("dest");
+    claims["order"]["successor"]["host_id"] = json!("next");
+    let wire = fixture.wire(Operation::Supersede, "current", &claims);
+    let awake =
+        json!({"code":"sandbox_awake","message":"the sandbox is awake, so it was not released"});
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(
+        listener,
+        vec![
+            ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+            ("POST", SUPERSEDE, 409, awake.clone()),
+            (
+                "POST",
+                SUPERSEDE,
+                503,
+                json!({"code":"service_unavailable","message":"no"}),
+            ),
+            ("POST", SUPERSEDE, 409, awake.clone()),
+            ("POST", SUPERSEDE, 409, awake),
+        ],
+    ));
+    let hosted = fixture.open();
+    hosted
+        .types
+        .probe_features(&hosted.runtime, RPC_TIMEOUT)
+        .await;
+    let send = || fixture.send(&hosted, Operation::Supersede, &wire);
+    let refused = send().await;
+    assert_eq!(refused, Err((ErrorCode::SandboxAwake, false)));
+    assert!(hosted.placement_ready());
+    let request: HostedRequest = serde_json::from_value(wire.clone()).unwrap();
+    let response = request.response(refused);
+    assert_eq!(response["code"], "sandbox_awake");
+    assert_eq!(response["dispatch"], "not_dispatched");
+    assert!(valid("SupersedeRefusal", &response), "{response}");
+
+    // An earlier order without an answer could still arrive, so the first refusal after
+    // it is not final. The next one is.
+    assert_eq!(send().await, Err((ErrorCode::RuntimeUnavailable, true)));
+    assert!(!hosted.placement_ready());
+    assert_eq!(send().await, Err((ErrorCode::SandboxAwake, true)));
+    assert!(hosted.placement_ready());
+    assert_eq!(send().await, Err((ErrorCode::SandboxAwake, false)));
+    fake.await.unwrap();
+}
+
 /// The answers of a runtime to one order: its own, then what `get` says if Pilot asks.
 type Answers = Vec<(&'static str, &'static str, u16, Value)>;
 

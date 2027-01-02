@@ -580,6 +580,71 @@
         "code": "sleep_unavailable",
         "dispatch": "not_dispatched"
       }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "sandbox_in_use",
+        "dispatch": "not_dispatched",
+        "reason": "background"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "sandbox_in_use",
+        "dispatch": "not_dispatched",
+        "reason": "connections"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "sandbox_in_use",
+        "dispatch": "not_dispatched",
+        "reason": "busy"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "sandbox_in_use",
+        "dispatch": "not_dispatched",
+        "reason": "cpu_busy"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "sandbox_in_use",
+        "dispatch": "not_dispatched",
+        "reason": "activity_unknown"
+      }
     }
   ],
   "invalid": [
@@ -1049,6 +1114,70 @@
         "status": "error",
         "code": "runtime_capacity_exceeded",
         "dispatch": "not_dispatched"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "sandbox_in_use",
+        "dispatch": "not_dispatched"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "sandbox_in_use",
+        "dispatch": "outcome_unknown",
+        "reason": "background"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "sleep_unavailable",
+        "dispatch": "not_dispatched",
+        "reason": "background"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "sandbox_in_use",
+        "dispatch": "not_dispatched",
+        "reason": "full"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "wake-1",
+        "op": "runtime.hosted.wake",
+        "status": "error",
+        "code": "sandbox_in_use",
+        "dispatch": "not_dispatched",
+        "reason": "background"
       }
     }
   ]

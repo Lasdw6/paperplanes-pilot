@@ -90,6 +90,13 @@ five minutes of validity, the 90 seconds, and 30 seconds of clock difference.
 A dropped supersede never reaches the runtime again, because Pilot refuses an
 expired signature and another boot. Console can still sign a new one.
 
+The runtime refuses to give up a sandbox that is awake, waking up or falling
+asleep: 409 with its code `sandbox_awake`. Pilot answers the supersede with
+`sandbox_awake` (`SupersedeRefusal` in `schema.json`) and drops it from its
+journal. With `not_dispatched` this is final: the sandbox runs on here, nothing
+was recorded, and it must not be started elsewhere. With `outcome_unknown`, an
+earlier copy of the order never got an answer. Send the order again then.
+
 Any other 404, such as for a missing route, and any other conflict leave the
 confirm pending. A 404 never settles a supersede. `not_found` says nothing about
 other generations, and it is no fence for starting the sandbox elsewhere.
@@ -217,11 +224,25 @@ If sleep is off on the server, or not possible for this sandbox, a sleep order
 or a sleep policy is answered with `sleep_unavailable` and `not_dispatched`.
 Nothing was changed.
 
+If a sandbox is in use, a sleep order is answered with `sandbox_in_use`,
+`not_dispatched` and a `reason`. It stays awake, and nothing was changed.
+
+| `reason` | What keeps it awake |
+| --- | --- |
+| `background` | Work in the background |
+| `connections` | Open connections |
+| `busy` | A command or file transfer that still runs |
+| `cpu_busy` | It uses too much CPU |
+| `activity_unknown` | The server could not tell whether it is idle |
+
+Every other conflict stays `runtime_conflict` and `outcome_unknown`. Update the
+Console before a Pilot that sends `sandbox_awake` or `sandbox_in_use`.
+
 Errors of `runtime.hosted.sleep_policy`, `runtime.hosted.sleep` and
 `runtime.hosted.wake` have the shape `PowerErrorResponse`. It is the `RpcError`
 of the base protocol for these three operations, with the codes
-`runtime_conflict`, `runtime_capacity_exceeded`, `backup_unavailable` and
-`sleep_unavailable` added.
+`runtime_conflict`, `runtime_capacity_exceeded`, `backup_unavailable`,
+`sleep_unavailable` and `sandbox_in_use` added. Only the last one has a `reason`.
 
 `runtime.hosted.sleep_policy` carries the enrolled account, host, profile
 and runtime policy. Express idle time and memory retention in seconds
