@@ -1422,26 +1422,28 @@ class ProvisionerTests(unittest.TestCase):
     def test_published_slowdowns_are_accepted_for_their_release(self):
         from render_provisioner import HERE, unaccepted_slowdown
 
-        receipts = json.loads((HERE / "runtime-capacity.alpha28-ohio.json").read_bytes())
-        measured = {(row["instance_type"], line) for row in receipts["qualified"] for line in row["slower"]}
-        accepted = [(kind, line) for decision in receipts["accepted_slowdown"] for kind, lines in decision["slower"].items() for line in lines]
-        self.assertEqual(sorted(accepted), sorted(measured))
-        for row in receipts["qualified"]:
-            self.assertEqual(unaccepted_slowdown(row, receipts["accepted_slowdown"], receipts["runtime"]), [])
-            self.assertEqual(unaccepted_slowdown(row, [], receipts["runtime"]), row["slower"])
+        for name in ("alpha28", "alpha31"):
+            receipts = json.loads((HERE / f"runtime-capacity.{name}-ohio.json").read_bytes())
+            measured = {(row["instance_type"], line) for row in receipts["qualified"] for line in row["slower"]}
+            accepted = [(kind, line) for decision in receipts["accepted_slowdown"] for kind, lines in decision["slower"].items() for line in lines]
+            self.assertEqual(sorted(accepted), sorted(measured))
+            for row in receipts["qualified"]:
+                self.assertEqual(unaccepted_slowdown(row, receipts["accepted_slowdown"], receipts["runtime"]), [])
+                self.assertEqual(unaccepted_slowdown(row, [], receipts["runtime"]), row["slower"])
 
     def test_published_slowdowns_match_the_published_timings(self):
         from capacity_acceptance import LIMITS_MARGIN, RELEASE_MARGIN, slower_results
         from render_provisioner import HERE
 
         read = lambda name: json.loads((HERE / f"runtime-capacity.{name}-ohio.json").read_bytes())["qualified"]
-        earlier = {row["instance_type"]: row for row in read("alpha27")}
-        for row in read("alpha28"):
-            sides = row["comparison"]
-            slower = [f"than the earlier release: {line}" for line in slower_results(row, earlier[row["instance_type"]], RELEASE_MARGIN)]
-            slower += [f"than without disk limits: {line}" for line in slower_results(
-                sides["with_limits"], sides["without_limits"], LIMITS_MARGIN)]
-            self.assertEqual(row["slower"], slower, row["instance_type"])
+        for before, name in (("alpha27", "alpha28"), ("alpha28", "alpha31")):
+            earlier = {row["instance_type"]: row for row in read(before)}
+            for row in read(name):
+                sides = row["comparison"]
+                slower = [f"than the earlier release: {line}" for line in slower_results(row, earlier[row["instance_type"]], RELEASE_MARGIN)]
+                slower += [f"than without disk limits: {line}" for line in slower_results(
+                    sides["with_limits"], sides["without_limits"], LIMITS_MARGIN)]
+                self.assertEqual(row["slower"], slower, (name, row["instance_type"]))
 
     def test_capacity_summary_names_every_purchase_and_unfair_timings(self):
         from capacity_acceptance import summary
