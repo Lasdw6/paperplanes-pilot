@@ -946,6 +946,91 @@ async fn a_definite_runtime_refusal_unblocks_reissuing_a_previously_uncertain_or
     fake.await.unwrap();
 }
 
+/// The sandbox woke before the release. It stays, and nothing waits for an answer. But an
+/// earlier release without an answer may still go through, until it lapsed.
+#[tokio::test]
+async fn a_refused_release_of_an_awake_sandbox_is_final() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let mut claims = fresh_claims("SupersedeClaims", RELEASE_BOOT);
+    claims["target"]["host_id"] = json!("dest");
+    claims["order"]["successor"]["host_id"] = json!("next");
+    let wire = fixture.wire(Operation::Supersede, "current", &claims);
+    let awake =
+        json!({"code":"sandbox_awake","message":"the sandbox is awake, so it was not released"});
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(
+        listener,
+        vec![
+            ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+            ("POST", SUPERSEDE, 409, awake.clone()),
+            (
+                "POST",
+                SUPERSEDE,
+                503,
+                json!({"code":"service_unavailable","message":"no"}),
+            ),
+            ("POST", SUPERSEDE, 409, awake.clone()),
+            ("POST", SUPERSEDE, 409, awake.clone()),
+            (
+                "POST",
+                SUPERSEDE,
+                403,
+                json!({"code":"forbidden","message":"no"}),
+            ),
+            ("POST", SUPERSEDE, 409, awake.clone()),
+            ("POST", SUPERSEDE, 409, awake.clone()),
+            ("POST", SUPERSEDE, 409, awake),
+        ],
+    ));
+    let hosted = fixture.open();
+    hosted
+        .types
+        .probe_features(&hosted.runtime, RPC_TIMEOUT)
+        .await;
+    let send = || fixture.send(&hosted, Operation::Supersede, &wire);
+    let refused = send().await;
+    assert_eq!(refused, Err((ErrorCode::SandboxAwake, false)));
+    assert!(hosted.placement_ready());
+    let request: HostedRequest = serde_json::from_value(wire.clone()).unwrap();
+    let response = request.response(refused);
+    assert_eq!(response["code"], "sandbox_awake");
+    assert_eq!(response["dispatch"], "not_dispatched");
+    assert!(valid("SupersedeRefusal", &response), "{response}");
+
+    assert_eq!(send().await, Err((ErrorCode::RuntimeUnavailable, true)));
+    let pending = || hosted.placement_journal().unwrap().pending;
+    let unanswered = pending();
+    assert_eq!(unanswered.len(), 1);
+    // No refusal settles it, however often the order comes, also with a new signature.
+    claims["iat"] = json!(claims["iat"].as_u64().unwrap() + 1);
+    claims["exp"] = json!(claims["exp"].as_u64().unwrap() + 1);
+    let renewed = fixture.wire(Operation::Supersede, "current", &claims);
+    for (wire, code) in [
+        (&wire, ErrorCode::SandboxAwake),
+        (&renewed, ErrorCode::SandboxAwake),
+        (&renewed, ErrorCode::Forbidden),
+        (&renewed, ErrorCode::SandboxAwake),
+    ] {
+        let refused = fixture.send(&hosted, Operation::Supersede, wire).await;
+        assert_eq!(refused, Err((code, true)));
+        assert!(pending() == unanswered, "{code:?}");
+    }
+    // Once it lapsed, the runtime's word that the sandbox is awake covers it too.
+    let mut journal = hosted.placement_journal().unwrap();
+    let mut lapsed = journal.pending.pop_first().unwrap();
+    lapsed.expires_at = Some(unix_ms() / 1000 - 90);
+    journal.pending.insert(lapsed);
+    journal
+        .save(&hosted.placement_journal_path(), true)
+        .unwrap();
+    for _ in 0..2 {
+        let refused = fixture.send(&hosted, Operation::Supersede, &renewed).await;
+        assert_eq!(refused, Err((ErrorCode::SandboxAwake, false)));
+        assert!(hosted.placement_ready());
+    }
+    fake.await.unwrap();
+}
+
 /// The answers of a runtime to one order: its own, then what `get` says if Pilot asks.
 type Answers = Vec<(&'static str, &'static str, u16, Value)>;
 

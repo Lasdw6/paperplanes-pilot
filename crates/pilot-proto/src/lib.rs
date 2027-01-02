@@ -486,6 +486,20 @@ pub enum ErrorCode {
     TypeSleepUnavailable,
     #[error("this sandbox cannot sleep on this server")]
     SleepUnavailable,
+    /// An order to give up a sandbox changed nothing, because the sandbox is awake.
+    #[error("the sandbox is awake, so it was not given up")]
+    SandboxAwake,
+    // Why a sandbox stayed awake. `in_use_reason` has the form for the Console.
+    #[error("the sandbox works in the background, so it cannot sleep now")]
+    InUseBackground,
+    #[error("the sandbox has open connections, so it cannot sleep now")]
+    InUseConnections,
+    #[error("a command or file transfer runs in the sandbox, so it cannot sleep now")]
+    InUseBusy,
+    #[error("the sandbox is busy, so it cannot sleep now")]
+    InUseCpuBusy,
+    #[error("the sandbox may still be working, so it cannot sleep now")]
+    InUseActivityUnknown,
     #[error("backup storage did not answer, so the sandbox is still asleep")]
     BackupUnavailable,
     #[error("sandbox type catalog is full")]
@@ -500,6 +514,33 @@ pub enum ErrorCode {
     TypeApprovalInvalid,
     #[error("local service error")]
     Internal,
+}
+
+impl ErrorCode {
+    /// The refusal of a sleep order for a sandbox in use, by the runtime's reason.
+    pub fn sandbox_in_use(reason: &str) -> Option<Self> {
+        [
+            Self::InUseBackground,
+            Self::InUseConnections,
+            Self::InUseBusy,
+            Self::InUseCpuBusy,
+            Self::InUseActivityUnknown,
+        ]
+        .into_iter()
+        .find(|code| code.in_use_reason() == Some(reason))
+    }
+
+    /// Hosted sessions get these as the code `sandbox_in_use` with this reason.
+    pub fn in_use_reason(self) -> Option<&'static str> {
+        Some(match self {
+            Self::InUseBackground => "background",
+            Self::InUseConnections => "connections",
+            Self::InUseBusy => "busy",
+            Self::InUseCpuBusy => "cpu_busy",
+            Self::InUseActivityUnknown => "activity_unknown",
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize)]

@@ -1178,6 +1178,51 @@
       },
       "additionalProperties": false
     },
+    "SupersedeRefusal": {
+      "type": "object",
+      "required": [
+        "type",
+        "session_epoch",
+        "id",
+        "op",
+        "status",
+        "code",
+        "dispatch"
+      ],
+      "properties": {
+        "type": {
+          "const": "hosted.response"
+        },
+        "session_epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"
+        },
+        "op": {
+          "const": "runtime.hosted.supersede"
+        },
+        "status": {
+          "const": "error"
+        },
+        "code": {
+          "const": "sandbox_awake"
+        },
+        "dispatch": {
+          "type": "string",
+          "enum": [
+            "not_dispatched",
+            "outcome_unknown"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
     "PowerListRequest": {
       "type": "object",
       "required": [
@@ -1553,7 +1598,8 @@
             "runtime_conflict",
             "runtime_capacity_exceeded",
             "backup_unavailable",
-            "sleep_unavailable"
+            "sleep_unavailable",
+            "sandbox_in_use"
           ]
         },
         "dispatch": {
@@ -1561,6 +1607,16 @@
           "enum": [
             "not_dispatched",
             "outcome_unknown"
+          ]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "background",
+            "connections",
+            "busy",
+            "cpu_busy",
+            "activity_unknown"
           ]
         }
       },
@@ -1607,6 +1663,33 @@
               "dispatch": {
                 "const": "not_dispatched"
               }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "code": {
+                "const": "sandbox_in_use"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "reason"
+            ],
+            "properties": {
+              "op": {
+                "const": "runtime.hosted.sleep"
+              },
+              "dispatch": {
+                "const": "not_dispatched"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "reason": false
             }
           }
         }

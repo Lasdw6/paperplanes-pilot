@@ -2,6 +2,7 @@ use crate::{
     RuntimeError,
     http::{authorization, decode},
 };
+use pilot_proto::ErrorCode;
 use reqwest::{Client, Method, StatusCode, header::HeaderValue};
 use serde_json::Value;
 use std::{net::IpAddr, time::Duration};
@@ -28,6 +29,10 @@ pub enum HostedHttpError {
     WakeStorageUnavailable,
     /// Sleep is off on the server, or not possible for this sandbox. Nothing was changed.
     SleepUnavailable,
+    /// The sandbox is in use, for the reason that the runtime gave, and stayed awake.
+    SandboxInUse(ErrorCode),
+    /// The sandbox is awake, so an order to give it up changed nothing.
+    SandboxAwake,
     Transport,
     InvalidResponse,
 }
@@ -127,14 +132,32 @@ impl HostedHttp {
                     path,
                     "/hosted/v1/sandboxes/sleep" | "/hosted/v1/sleep-policy"
                 );
-            if (type_refusal || sandbox_lookup || sandbox_order || sleep_order)
+            let release_order =
+                status == StatusCode::CONFLICT && path == "/hosted/v1/placements/supersede";
+            if (type_refusal || sandbox_lookup || sandbox_order || sleep_order || release_order)
                 && let Ok(error) = decode::<Value>(response, 4096).await
             {
                 if type_refusal {
                     return Err(HostedHttpError::TypeRefusal(status, error));
                 }
+                if release_order {
+                    return Err(if error["code"] == "sandbox_awake" {
+                        HostedHttpError::SandboxAwake
+                    } else {
+                        HostedHttpError::Status(status)
+                    });
+                }
                 if sleep_order {
-                    return Err(if error["code"] == "sleep_unavailable" {
+                    let in_use = error["reason"]
+                        .as_str()
+                        .filter(|_| {
+                            path == "/hosted/v1/sandboxes/sleep"
+                                && error["code"] == "sandbox_in_use"
+                        })
+                        .and_then(ErrorCode::sandbox_in_use);
+                    return Err(if let Some(code) = in_use {
+                        HostedHttpError::SandboxInUse(code)
+                    } else if error["code"] == "sleep_unavailable" {
                         HostedHttpError::SleepUnavailable
                     } else {
                         HostedHttpError::Status(status)
