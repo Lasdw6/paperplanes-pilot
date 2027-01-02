@@ -20,7 +20,7 @@ import time
 import uuid
 
 from cleanup_inventory import (
-    INVENTORY_ERRORS, STACK_READY, RemainingResources, assert_inventory_empty, backend_versions, inspect_backend,
+    INVENTORY_ERRORS, STACK_READY, RemainingResources, assert_inventory_empty, backend_versions, in_aws, inspect_backend,
     only_failed_stack_resource, resource_ids, stack_resources,
 )
 
@@ -95,8 +95,26 @@ def aws_refusal(stderr):
     return f" ({match[1]})" if "nauthorized" in match[1] or "Denied" in match[1] else f" ({match[1]}: {match[2].strip().rstrip('.')[:200]})"
 
 
+class UncheckedKinds(ValueError):
+    """The packaged runtime has no check for a kind of resource. Another try ends the same way."""
+
+    REPORT = re.compile(r"No exact inventory check for resource kinds: ([a-z0-9_]{1,60}(?:, [a-z0-9_]{1,60}){0,30})\.")
+    FINDING = "This manager version cannot check whether AWS deleted: "
+
+    @classmethod
+    def find(cls, stderr):
+        match = cls.REPORT.fullmatch((stderr or "").strip())
+        return match and cls(match[1].split(", "))
+
+    def __init__(self, kinds):
+        names = {"aws_vpc_endpoint": "VPC endpoint"}
+        super().__init__(f"{self.FINDING}{listed(names.get(kind, kind) for kind in kinds)}.")
+
+
 def teardown_finding(error, deleted):
     """Say what a teardown check found, for the diagnostics that Console shows the owner."""
+    if isinstance(error, UncheckedKinds):
+        return "unverified", str(error)
     if not deleted and not isinstance(error, RemainingResources):
         return "unverified", "The check that AWS deleted every resource in the plan did not finish."
     detail = "AWS deleted every resource in the plan." if deleted else "The removal in AWS is not complete."
@@ -1098,8 +1116,12 @@ class Gate:
         finally:
             self.config = selected
 
-    def ordinary_receipt(self, env, tfvars, original):
-        if not original and self.config.get("aws_transport") and not self.managed_state(env)[1]:
+    def ordinary_receipt(self, env, tfvars, approved):
+        """The receipt for this plan. `approved` is the receipt file of a removal that the owner already approved."""
+        if self.config.get("aws_transport") and not self.managed_state(env)[1]:
+            if approved:
+                # The runtime can't describe a state without AWS resources. The approved receipt still names them all.
+                return read(approved)
             self.report_empty()  # For example, the manager stopped between the approval and Terraform.
         return json.loads(self.runtime(env, "receipt", tfvars))
 
@@ -1148,7 +1170,7 @@ class Gate:
     def managed_state(self, env):
         raw = self.terraform(env, "state", "pull").strip()
         state = json.loads(raw) if raw else {"lineage": None, "serial": 0, "resources": []}
-        return state, any(row["mode"] == "managed" and row["instances"] for row in state["resources"])
+        return state, any(in_aws(row) and row["instances"] for row in state["resources"])
 
     def recovery_receipt(self, env, tfvars, version, source, original):
         from interrupted_launch import attachments, discover, enrollment_may_have_started, launch_limits
@@ -1435,7 +1457,7 @@ class Gate:
                     write(plan_receipt, reviewed_receipt)
                     launch_recovery = reviewed_receipt.get("interrupted_launch")
                 else:
-                    write(plan_receipt, self.ordinary_receipt(env, tfvars, original))
+                    write(plan_receipt, self.ordinary_receipt(env, tfvars, receipt if original else None))
                     launch_recovery = None
                 host_instance_id = read(receipt)["instance_id"]
                 fence_state = operation / "teardown-fence.json"
@@ -1454,9 +1476,9 @@ class Gate:
             saved_plan = json.loads(self.terraform(env, "show", "-json", str(saved)))
             changes = [{"address": row["address"], "action": row["change"]["actions"][0]}
                        for row in saved_plan.get("resource_changes", [])
-                       if row["mode"] == "managed" and row["change"]["actions"] in (["create"], ["update"])]
+                       if in_aws(row) and row["change"]["actions"] in (["create"], ["update"])]
             if (action == "teardown" and original and not targets and not changes and self.config.get("aws_transport")
-                    and self.managed_state(env)[1]):
+                    and any(row["mode"] == "managed" and row["instances"] for row in self.managed_state(env)[0]["resources"])):
                 # Everything the approved removal tracked is gone, for example because the customer deleted it by hand.
                 # This saved plan deletes nothing. Applying it only records that in the state.
                 self.terraform({**self.environment("teardown"), "PPR_TF_LOCK_OWNER": operation.name},
@@ -1811,7 +1833,7 @@ class Gate:
         if state["serial"] <= manifest["state_serial"]:
             return "state_serial"
         # A failed launch leaves empty entries for resources that Terraform never created.
-        resources = [(item["type"], instance) for item in state["resources"] if item["mode"] == "managed" for instance in item["instances"]]
+        resources = [(item["type"], instance) for item in state["resources"] if in_aws(item) for instance in item["instances"]]
         if not resources:
             return None
         allocations = [instance["attributes"]["id"] for kind, instance in resources if kind == "aws_eip"]
@@ -2102,6 +2124,8 @@ class Gate:
             if error.returncode == 1:
                 # The pinned Runtime validates the bound receipt before making either of these reports.
                 detail = (error.stderr or "").strip()
+                if unchecked := UncheckedKinds.find(detail):
+                    return inconclusive(unchecked)
                 if detail == "Terraform still tracks resources in this deployment.":
                     retry_path.unlink(missing_ok=True)
                     return None

@@ -390,7 +390,7 @@ APPROVED_DELETES = {
     "DeleteSubnet": "SubnetId", "DetachInternetGateway": "InternetGatewayId", "DeleteInternetGateway": "InternetGatewayId",
     "DeleteVpc": "VpcId", "ReleaseAddress": "AllocationId", "TerminateInstances": "InstanceId.1",
     "DeleteVpcEndpoints": "VpcEndpointId.1", "DeleteLaunchTemplate": "LaunchTemplateId", "DeleteKeyPair": "KeyName",
-    "DisassociateRouteTable": "AssociationId",
+    "DisassociateRouteTable": "AssociationId", "DeleteNetworkInterface": "NetworkInterfaceId",
     "RevokeSecurityGroupIngress": "GroupId", "RevokeSecurityGroupEgress": "GroupId",
 }
 
@@ -779,6 +779,8 @@ class GuardedTransport:
                 raise GuardDenied("resource", "The Route 53 request targets a different runtime zone.")
         elif service == "acm" and operation in {"RequestCertificate", "AddTagsToCertificate", "DeleteCertificate", "RemoveTagsFromCertificate"}:
             return self.authorize_certificate(operation, parameters)
+        elif service == "elasticloadbalancing" and operation in {"AddListenerCertificates", "RemoveListenerCertificates"}:
+            self.check_listener_certificate(operation, parameters)
         elif service == "iam":
             role_name = self.deployment["name"] + "-runtime"
             if any(name in parameters and parameters[name] != role_name for name in ("RoleName", "InstanceProfileName")):
@@ -961,6 +963,32 @@ class GuardedTransport:
 
             return None, clear_certificate
         return None
+
+    def check_listener_certificate(self, operation, parameters):
+        """IAM limits both calls to this installation's listener, but it can't limit which certificate they name."""
+        listener, certificate = (parameters.get(name) for name in ("ListenerArn", "Certificates.member.1.CertificateArn"))
+        balancer = f"{self.region}:{self.deployment['account_id']}:%s/app/{self.deployment['name']}-data/[a-f0-9]{{16}}"
+        if (set(parameters) - {"Action", "Version"} != {"ListenerArn", "Certificates.member.1.CertificateArn"}
+                or not self.is_certificate_arn(certificate)
+                or not re.fullmatch("arn:aws:elasticloadbalancing:" + balancer % "listener" + "/[a-f0-9]{16}", listener)):
+            raise GuardDenied("resource", "The request must name one certificate and this installation's listener.")
+        if operation == "RemoveListenerCertificates":
+            # Terraform's ID for this resource joins both ARNs. An ARN has no underscore here, so the ID names one exact pair.
+            if self.phase != "teardown" or f"{listener}_{certificate}" not in (self.approved_deletes or ()):
+                raise GuardDenied("resource", "The approved removal does not list this certificate on this listener.")
+            return
+        endpoint = self.deployment["endpoint"]
+        if (self.phase != "apply" or not self.deployment.get("extra_server") or endpoint["mode"] != "public"
+                or self.read_control("extra-certificate")[0].get("arn") != certificate):
+            raise GuardDenied("resource", "The controller did not issue this certificate for the extra server.")
+        main = endpoint.get("public_certificate_arn") or self.read_control("certificate")[0].get("arn")
+        status, document = self.query("elasticloadbalancing", "DescribeListeners", "2015-12-01",
+                                      **{"ListenerArns.member.1": listener})
+        found = document.findall("{*}DescribeListenersResult/{*}Listeners/{*}member") if status == 200 else []
+        if (len(found) != 1 or not main or [found[0].findtext("{*}" + name) for name in ("ListenerArn", "Protocol", "Port")]
+                != [listener, "HTTPS", "443"]
+                or [item.text for item in found[0].findall("{*}Certificates/{*}member/{*}CertificateArn")] != [main]):
+            raise GuardDenied("resource", "AWS could not verify this installation's HTTPS listener.")
 
     def authorize_launch(self, parameters):
         approval = self.launch_approval

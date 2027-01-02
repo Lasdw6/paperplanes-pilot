@@ -12,7 +12,7 @@ import time
 from urllib.parse import quote, urlencode
 from xml.etree import ElementTree
 
-from fleet_gate import CONFIG, NETWORK_MODE, PILOT, STATE, Gate, encoded, read, run, strict_object
+from fleet_gate import CONFIG, NETWORK_MODE, PILOT, STATE, Gate, UncheckedKinds, encoded, read, run, strict_object
 from fleet_host import HOST_CONFIG, Host, VcpuQuotaExceeded, protected
 from managed_dns import check_delegation, zone_report
 from aws_guard import GuardDenied, remaining_request_time, request_deadline
@@ -787,8 +787,9 @@ def checks(config, host_config, candidate=None, *, deadline=None):
         if last.get("detail"):
             server_gone = server_gone or left_without_server(last["detail"])
             checked, following = (time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(last[key])) for key in ("checked", "after"))
-            advice = "The manager repeats this check by itself." + (
-                " Delete what it lists as still in AWS." if last["code"] == "remaining" and "Delete" not in last["detail"] else "")
+            advice = "Contact support." if last["detail"].startswith(UncheckedKinds.FINDING) else (
+                "The manager repeats this check by itself." + (
+                    " Delete what it lists as still in AWS." if last["code"] == "remaining" and "Delete" not in last["detail"] else ""))
             readiness.append({"id": ":".join(filter(None, ("teardown_check", last["code"], gate.current["operation_id"], last.get("check")))), "ok": False,
                               "detail": f"{last['detail'][:880]} Last checked at {checked}. Next check after {following}.",
                               "remediation": advice})
