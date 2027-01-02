@@ -675,7 +675,8 @@ def attach_backups(result, config, substitutions, cleanup_enabled=False, cleanup
         parameters["SandboxSleepStorage"] = {
             "Type": "String", "Default": sleep_storage, "AllowedValues": list(SLEEP_STORAGE),
             "Description": "Keep sleeping sandboxes in S3, with their memory. Choose this when you create the stack. A later "
-                           "change doesn't reach a running server and stops the daily cleanup of the bucket."}
+                           "change doesn't reach a running server and stops the daily cleanup of the bucket. The stack "
+                           "has the bucket and its cleanup role also with off. AWS keeps the bucket when you delete the stack."}
         outputs["SandboxSleepStorage"] = {"Value": ref("SandboxSleepStorage")}
         config["sandbox_sleep_storage"] = "${SandboxSleepStorage}"
     parameters.update(

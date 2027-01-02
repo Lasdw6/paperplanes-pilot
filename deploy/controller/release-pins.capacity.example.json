@@ -21,6 +21,7 @@
   "sandbox_backups": true,
   "backup_cleanup": true,
   "sandbox_sleep_storage": "off",
+  "extra_server": true,
   "runtime_amis": {
     "us-east-2": "ami-064e9f551eeaee19a"
   },

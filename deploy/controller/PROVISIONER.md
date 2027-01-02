@@ -616,9 +616,15 @@ the server unless the customer or the Console chooses `on`. Keep `off` until the
 Console sends the parameter itself. With `on` as the default, a Console that
 doesn't know the parameter gets stacks whose plans the manager refuses, because
 the reviewed plan doesn't name the storage. Every stack from this package has
-the bucket, the cleanup role and their permissions, also with `off`. Don't
-remove this pin from a later package. See
+the bucket, the cleanup role and their permissions, also with `off`. AWS keeps
+the bucket when the stack is deleted, and the Console names it after the removal.
+Don't remove this pin from a later package. See
 [sleeping sandboxes in the same bucket](../../docs/guided-backup-cleanup.md#sleeping-sandboxes-in-the-same-bucket).
+
+`extra_server` adds the manager's role for one more server during busy times. Nothing
+starts until the owner chooses a server type and a monthly limit in the Console and
+approves both with a passkey. Setups with an address longer than 58 characters get no
+extra server.
 
 `CLEANUP_RUNTIME_COMMIT` in `guided_backup.py` must name the same runtime
 commit, and a test checks that. Compare the runtime's `backup-gc` code before you change it.
