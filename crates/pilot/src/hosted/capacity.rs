@@ -86,7 +86,8 @@ fn image_check(response: &mut Value) -> Option<&'static str> {
         .find(|known| state == *known)
 }
 
-/// Without an answer for this long, the state is unknown and not reported.
+/// Without an answer for this long, a check may have ended. A problem stays until an
+/// answer says otherwise.
 const IMAGE_CHECK_KEPT: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -103,7 +104,9 @@ impl Reader {
         self.image
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .filter(|(_, answered)| answered.elapsed() < IMAGE_CHECK_KEPT)
+            .filter(|(state, answered)| {
+                *state != "checking" || answered.elapsed() < IMAGE_CHECK_KEPT
+            })
             .map(|(state, _)| state)
     }
 
@@ -251,8 +254,14 @@ mod tests {
             assert_eq!(reader.image_check(), expected, "{status} {image:?}");
         }
         let long_ago = Instant::now().checked_sub(IMAGE_CHECK_KEPT).unwrap();
-        *reader.image.lock().unwrap() = Some(("checking", long_ago));
-        assert_eq!(reader.image_check(), None);
+        for (state, expected) in [
+            ("checking", None),
+            ("failed", Some("failed")),
+            ("timed_out", Some("timed_out")),
+        ] {
+            *reader.image.lock().unwrap() = Some((state, long_ago));
+            assert_eq!(reader.image_check(), expected);
+        }
     }
 
     #[test]
