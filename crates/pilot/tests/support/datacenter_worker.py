@@ -104,6 +104,9 @@ def calls(name="host"):
 class worker:
     """The worker as systemd starts it, stopped at the end of the block like a power cut would."""
 
+    def __init__(self, log=None):
+        self.log = log
+
     def __enter__(self):
         Path(SOCKET).unlink(missing_ok=True)
         listener = socket.socket(socket.AF_UNIX)
@@ -116,7 +119,7 @@ class worker:
 
         self.process = subprocess.Popen(
             ["/bin/bash", "-c", ACTIVATE], preexec_fn=activate, close_fds=False, start_new_session=True,
-            env={"PATH": "/usr/bin:/bin", "RUST_LOG": "info"},
+            env={"PATH": "/usr/bin:/bin", "RUST_LOG": "info"}, stdout=self.log, stderr=self.log,
         )
         listener.close()
         return self
@@ -626,6 +629,33 @@ def case_requests_after_a_removal():
     with worker() as run:
         answer = run.ask(request)
         assert "Err" in answer and answer != {"Err": "busy"}, answer
+
+
+def case_the_hosted_pilot_asks_about_either_kind_of_install_once():
+    assessment()
+    write("/var/mounted-at", "ActiveEnterTimestampMonotonic=8123456\n")
+    saved = {"phase": "ready", "step": "complete", "local_removal": False}
+    status = json.loads((FIXTURES / "status.json").read_text())
+    for kind, other_kind in ((None, V2 / "fixtures"), ("address", FIXTURES)):
+        operation(**saved, operation_id=status["operation_id"],
+                  managed=kind and {"keys": {"proof_pem": "", "account_pem": ""}, "nonces": [], "proofs": {"signed": []}})
+
+        def about(params):
+            return run.ask({"verb": "managed", "action": "install", "params": params})
+
+        with open("/var/log-worker", "w") as log, worker(log) as run:
+            answer = about(status)
+            assert answer["Ok"]["phase"] == "ready", (kind, answer)
+            assert "request refused" not in Path("/var/log-worker").read_text(), (kind, Path("/var/log-worker").read_text())
+            # A real refusal still gets its answer and its line.
+            other = about(status | {"operation_id": str(uuid.uuid4())})
+            assert other == {"Err": "not_found"}, (kind, other)
+            assert Path("/var/log-worker").read_text().count("request refused") == 1, kind
+            # Nothing but a question or a removal comes in this way, and a removal has to fit the install.
+            assert about({"verb": "stop"}) == {"Err": "invalid_params"}, kind
+            misfit = json.loads((other_kind / "remove.json").read_text())
+            assert about(misfit) == {"Err": "invalid_params"}, kind
+        assert journal()["phase"] == "ready" and journal()["removal_sha256"] is None, kind
 
 
 def case_a_mount_missed_at_boot_is_tried_again():

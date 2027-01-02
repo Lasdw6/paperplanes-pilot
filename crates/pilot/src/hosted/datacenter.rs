@@ -53,18 +53,6 @@ async fn worker(request: String) -> Result<Value, String> {
     }
 }
 
-/// An install with a Paperplanes address answers only the second version of a request, and any
-/// other install only the first. The one that does not fit changes nothing.
-async fn about_install(params: &Value, id: &Value) -> Result<Value, String> {
-    match worker(params.to_string()).await {
-        Err(code) if code == "not_found" || code == "invalid_params" => {
-            let second = json!({"verb": "v2", "request_id": id, "params": params});
-            worker(second.to_string()).await
-        }
-        answer => answer,
-    }
-}
-
 /// Whether this server runs the proxy of a Paperplanes address.
 pub(super) fn managed_address() -> bool {
     Path::new("/usr/local/bin/paperplanes-caddy").exists()
@@ -132,7 +120,9 @@ impl Hosted {
                         "request_id": command["id"], "session_nonce": nonce, "params": params});
                     worker(ask.to_string()).await
                 } else if matches!(verb, "status" | "remove") && params["verb"] == verb {
-                    about_install(params, &command["id"]).await
+                    // The worker knows which version of the contract this install belongs to.
+                    let ask = json!({"verb": "managed", "action": "install", "params": params});
+                    worker(ask.to_string()).await
                 } else {
                     Err("invalid_request".to_owned())
                 };

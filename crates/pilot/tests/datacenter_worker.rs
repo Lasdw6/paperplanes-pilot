@@ -74,6 +74,7 @@ cases! {
     #[cfg(target_arch = "x86_64")]
     a_power_cut_empties_the_package_indexes
     requests_after_a_removal
+    the_hosted_pilot_asks_about_either_kind_of_install_once
     a_mount_missed_at_boot_is_tried_again
     a_renewed_certificate_is_loaded
     an_address_is_proven_on_port_443_only

@@ -1001,6 +1001,11 @@ async fn receive(stream: &mut UnixStream) -> Result<Value, Refusal> {
     .map_err(|_| ErrorCode::DeadlineExceeded)?
     .map_err(|_| ErrorCode::InvalidRequest)?;
     let envelope = pilot::strict_json(&bytes).unwrap_or_default();
+    if envelope["verb"] == "managed" && envelope["action"] == "install" {
+        return tokio::task::spawn_blocking(move || about_install(&envelope["params"]))
+            .await
+            .map_err(|_| ErrorCode::Internal)?;
+    }
     if envelope["verb"] == "managed" {
         let answer = tokio::task::spawn_blocking(move || managed_request(&envelope)).await;
         return Ok(answer.map_err(|_| ErrorCode::Internal)??);
@@ -1016,6 +1021,21 @@ async fn receive(stream: &mut UnixStream) -> Result<Value, Refusal> {
     tokio::task::spawn_blocking(move || dispatch(wire, &request_id, &input, journal))
         .await
         .map_err(|_| ErrorCode::Internal)?
+}
+
+/// A question about this install, or its removal, that the hosted Pilot passes on. The Console
+/// doesn't say which version of the contract it uses, so the saved install decides that.
+fn about_install(input: &Value) -> Result<Value, Refusal> {
+    if !matches!(input["verb"].as_str(), Some("status" | "remove")) {
+        return Err(ErrorCode::InvalidParams.into());
+    }
+    let journal = PathBuf::from(JOURNAL);
+    let wire = read_operation(&journal)
+        .map_err(|_| ErrorCode::Internal)?
+        .ok_or(ErrorCode::NotFound)?
+        .wire();
+    super::check(wire, input)?;
+    dispatch(wire, "", input, journal)
 }
 
 /// The owner's key, as this server saved it when it was paired.
