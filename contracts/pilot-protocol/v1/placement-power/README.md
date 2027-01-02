@@ -46,6 +46,11 @@ names that snapshot, exactly as in the runtime's placement contract:
 - `unreadable_snapshot:<snapshot-id>`: a snapshot that could be newer cannot be read, so
   the restore stopped. The runtime's log identifies the object for the operator.
 
+It can also fail with `deadline_exceeded`: the time of the order was too short to load the
+backup. Nothing is left on the server, so `released_at` is always there. Send a new order
+with the next generation and more time. Without `released_at`, Pilot reports
+`creation_failed`.
+
 The ID is a lowercase UUID. `PlacementSnapshotFailure` in `schema.json` is the closed
 shape. `runtime.hosted.create_status` gives the same answer for the attempt, but only in a
 session that accepted `hosted.placement.v1`. In any other session, and for every other
