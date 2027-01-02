@@ -2572,6 +2572,14 @@
             "null"
           ],
           "minimum": 0
+        },
+        "generation": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 9007199254740991
         }
       },
       "additionalProperties": false
