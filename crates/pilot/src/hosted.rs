@@ -1480,6 +1480,11 @@ mod tests {
         let rejected = Err((ErrorCode::ResultUnavailable, true));
         let cases = [
             (known.clone(), Ok(known.clone())),
+            (
+                changed("/restore_bytes", json!(9)),
+                Ok(changed("/restore_bytes", json!(9))),
+            ),
+            (changed("/restore_bytes", json!(-1)), rejected.clone()),
             (changed("/checked_at_ms", json!(3)), Ok(known.clone())),
             (
                 changed("/source/new_field", json!({"a": 1})),

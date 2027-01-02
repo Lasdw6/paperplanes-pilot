@@ -228,6 +228,12 @@ server keeps its sleeping sandboxes:
 - `final_backups_waiting`: deleted sandboxes whose last backup isn't stored yet.
 - `final_backups_lost`: deleted sandboxes whose last backup couldn't be made, in
   the last seven days.
+- `sleepers_not_copied`: sleeping sandboxes that could not be copied to S3 for 15
+  minutes. The server keeps them and tries again.
+
+`runtime.hosted.snapshot_get` can say `restore_bytes` for a complete backup: how
+much a restore of it has to load. `uploaded_bytes` is less if an earlier backup had
+already stored a part. Use `restore_bytes` for the budget of a place order.
 
 A field is missing if there is nothing to say. Before you run a Pilot that sends
 any of this, update the Console to a version that knows it. An older Console
