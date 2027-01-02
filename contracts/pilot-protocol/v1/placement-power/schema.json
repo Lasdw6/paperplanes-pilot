@@ -1552,6 +1552,7 @@
             "internal",
             "runtime_conflict",
             "runtime_capacity_exceeded",
+            "backup_unavailable",
             "sleep_unavailable"
           ]
         },
@@ -1569,7 +1570,10 @@
           "if": {
             "properties": {
               "code": {
-                "const": "runtime_capacity_exceeded"
+                "enum": [
+                  "runtime_capacity_exceeded",
+                  "backup_unavailable"
+                ]
               }
             }
           },

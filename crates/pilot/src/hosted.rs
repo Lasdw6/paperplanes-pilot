@@ -1270,6 +1270,7 @@ fn mutation_failure(error: HostedHttpError) -> (ErrorCode, bool) {
         // The order was not carried out, so the Console may send it again.
         HostedHttpError::SandboxBusy => (ErrorCode::Busy, false),
         HostedHttpError::NoRoomToWake => (ErrorCode::RuntimeCapacityExceeded, false),
+        HostedHttpError::WakeStorageUnavailable => (ErrorCode::BackupUnavailable, false),
         HostedHttpError::SleepUnavailable => (ErrorCode::SleepUnavailable, false),
         HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
         _ => (ErrorCode::RuntimeUnavailable, true),

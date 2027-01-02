@@ -529,6 +529,18 @@
         "id": "wake-1",
         "op": "runtime.hosted.wake",
         "status": "error",
+        "code": "backup_unavailable",
+        "dispatch": "not_dispatched"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "wake-1",
+        "op": "runtime.hosted.wake",
+        "status": "error",
         "code": "busy",
         "dispatch": "not_dispatched"
       }
@@ -988,6 +1000,30 @@
         "op": "runtime.hosted.sleep",
         "status": "error",
         "code": "runtime_capacity_exceeded",
+        "dispatch": "not_dispatched"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "wake-1",
+        "op": "runtime.hosted.wake",
+        "status": "error",
+        "code": "backup_unavailable",
+        "dispatch": "outcome_unknown"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "backup_unavailable",
         "dispatch": "not_dispatched"
       }
     },
