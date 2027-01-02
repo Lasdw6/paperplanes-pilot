@@ -7,12 +7,22 @@ use serde_json::{Value, json};
 /// The create has failed either way, so an unknown reason becomes the general
 /// `creation_failed`. Everything else in the reply must still be valid.
 ///
+/// Since 0.1.0-alpha.29 the runtime also explains the reason in a `message`. The
+/// Console has its own words for it and the contract has no such field, so it is
+/// dropped. Otherwise the Console would never learn that the create failed.
+///
 /// With `placement`, a placement that another snapshot stopped keeps its reason.
 /// The Console needs the snapshot's ID to place the sandbox again.
 pub(super) fn generalize(result: &mut Value, placement: bool) {
-    if result["state"] != "failed"
-        || !result["reason"].is_string()
-        || valid("CreateOutcome", result)
+    if result["state"] != "failed" || !result["reason"].is_string() {
+        return;
+    }
+    if result["message"].is_string()
+        && let Some(fields) = result.as_object_mut()
+    {
+        fields.remove("message");
+    }
+    if valid("CreateOutcome", result)
         || valid("RestoreDiskSizeMismatchOutcome", result)
         || (placement && valid("PlacementSnapshotFailure", result))
     {
@@ -123,6 +133,22 @@ mod tests {
     }
 
     #[test]
+    fn the_explanation_of_a_newer_runtime_is_dropped() {
+        for (reason, sent) in [
+            ("deadline_exceeded", "creation_failed"),
+            ("image_unusable", "creation_failed"),
+            ("readiness_failed", "readiness_failed"),
+            ("interrupted_create", "interrupted_create"),
+            ("restore_disk_size_mismatch", "restore_disk_size_mismatch"),
+        ] {
+            let mut explained = failed(reason);
+            explained["message"] = json!("The request ran out of time.");
+            assert!(!valid("CreateOutcome", &explained));
+            assert_eq!(generalized(explained), failed(sent));
+        }
+    }
+
+    #[test]
     fn a_reply_with_any_other_problem_is_still_refused() {
         let mut replies = vec![json!(null), json!([]), json!({"state": "failed"})];
         for (key, value) in [
@@ -133,6 +159,7 @@ mod tests {
             ("attempt", json!({"account_id": "acme"})),
             ("released_at", json!("yesterday")),
             ("extra", json!("field")),
+            ("message", json!({"text": "not words"})),
         ] {
             let mut reply = failed("new_reason");
             reply[key] = value;
