@@ -49,6 +49,10 @@
   Update the Console first: older versions don't know this answer.
 - Price a setup with sandbox backups on. The manager did not know that the S3 network
   endpoint is free, so it refused every such plan. Setups with backups off did not have this problem.
+- Tell the Console while a server still checks its sandbox image after a start, or
+  when that check failed, and again as soon as the check ends. Before, the server
+  counted as ready while it refused every new sandbox. Needs a runtime newer than
+  v0.1.0-alpha.28.
 
 ## v0.1.0-alpha.18
 

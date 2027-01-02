@@ -312,6 +312,23 @@ A snapshot without `capacity` uses the legacy enrollment-based headroom.
 This includes sessions without the negotiated capability, measurements
 that are unavailable or invalid, and degraded hosts.
 
+Pilot also advertises `hosted.image-check.v1`. When the Console acknowledges it
+together with `hosted.capacity.v1`, a snapshot has `image_check` while the server
+takes no new sandboxes because of their image:
+
+- `checking`: after a start, the server reads the image once. Pilot asks the
+  runtime every second and sends the next snapshot as soon as the check ends.
+  It also sends a snapshot right after the runtime refused a create.
+- `failed`: the image is missing, damaged or unreadable. The runtime repeats the
+  check every few minutes.
+- `timed_out`: the check has run for five minutes, so the disk may hang.
+
+Without the field, the image is good or the runtime does not say. `health`
+stays `ready`, because nothing else is affected: sandboxes on the server run,
+and commands, deletes, sleep and wakes work. The Console must not choose the
+server for a create, restore or move while the field is there. Needs a runtime
+newer than v0.1.0-alpha.28.
+
 Pilot advertises `hosted.health.v1` and includes the optional `telemetry`
 object in inventory snapshots when the console selects it. Runtime liveness
 comes from the local health endpoint, VM count comes from runtime inventory,
