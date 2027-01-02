@@ -52,10 +52,12 @@
   when that check failed, and again as soon as the check ends. Before, the server
   counted as ready while it refused every new sandbox. Needs a runtime newer than
   v0.1.0-alpha.28.
-- When the setup of an AWS server fails, the fleet manager now keeps the end of its log,
-  without secrets, before it runs the setup again and after a run that failed too. Its
-  own journal names the step that failed and the file. Needs a runtime newer than
-  v0.1.0-alpha.30 for the step; with older ones the step is `unknown`.
+- When the setup of an AWS server fails, the fleet manager now keeps a short report before
+  it runs the setup again, and after a run that failed too. Its own journal names the step
+  that failed and the file. Needs a runtime newer than v0.1.0-alpha.30; with older ones
+  the step is `unknown`.
+- A setup that ended with an error never goes on to enrollment, even if it had already
+  marked the server as ready.
 
 ## v0.1.0-alpha.18
 

@@ -34,8 +34,8 @@ from fleet_host_remote import check_endpoint
 HOST_CONFIG = Path('/etc/pilot/fleet-host.json')
 REMOTE = Path(__file__).with_name('fleet_host_remote.py')
 INSTANCE_ID = re.compile(r'i-[a-f0-9]{8,17}\Z')
-SETUP_LOG_MARK = '--- PAPERPLANES SETUP LOG ---\n'
-SETUP_LOG_LIMIT = 16_384
+SETUP_REPORT_MARK = '--- PAPERPLANES SETUP REPORT ---\n'
+SETUP_REPORT_LIMIT = 8_192
 SETUP_FAILURE = re.compile(r'^Setup failed at step "([A-Za-z ]{1,60})" \((line (?:[0-9]{1,5}|unknown), exit [0-9]{1,3})\)\.$', re.M)
 CONSOLE_RETRY_SECONDS = 300
 CONSOLE_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
@@ -112,6 +112,8 @@ def save_text(path, text):
 
 
 class Host:
+    reported_setups = frozenset()
+
     def __init__(self, gate, config, *, caller=None):
         self.gate = gate
         self.config = config
@@ -421,29 +423,35 @@ class Host:
         raise TimeoutError('host SSM setup timed out')
 
     def bootstrap(self, instance_id, operation_dir):
-        """Finish the server's setup. Keep the log of a failed run before the next one starts."""
+        """Finish the server's setup. Keep the report of a failed run before the next one starts."""
+        first_report = operation_dir / 'setup-report-first.txt'
+        # Only a saved first report allows the server to run its setup again.
+        retry = first_report.exists() or instance_id in self.reported_setups
         try:
-            return self.ssm(instance_id, 'Bootstrap', 400)
+            return self.ssm(instance_id, 'RetrySetup' if retry else 'Bootstrap', 400)
         except HostCommandFailed as error:
-            first = error.code == 76
-            _, found, log = error.output.partition(SETUP_LOG_MARK)
-            if not found:
+            _, found, report = error.output.partition(SETUP_REPORT_MARK)
+            if not found and error.code != 76:
                 raise
-            # The server already removed secrets and limited the size. Do not rely on its limit.
-            log = ''.join(c if c == '\n' or c.isprintable() else ' ' for c in log)
-            log = log.encode()[-SETUP_LOG_LIMIT:].decode(errors='ignore')
-            path = operation_dir / ('setup-log-first.txt' if first else 'setup-log-retry.txt')
-            save_text(path, log)
-            failure = next(reversed(SETUP_FAILURE.findall(log)), None)
+            # The server sends only known lines. Do not rely on that here.
+            report = ''.join(c if c == '\n' or ' ' <= c <= '~' else ' ' for c in report)[-SETUP_REPORT_LIMIT:]
+            failure = next(reversed(SETUP_FAILURE.findall(report)), None)
             step = f'"{failure[0]}" ({failure[1]})' if failure else 'unknown'
+            path = operation_dir / 'setup-report-retry.txt' if retry else first_report
+            record = {'event': 'server_setup_failed', 'run': 'retry' if retry else 'first',
+                      'instance_id': instance_id, 'step': step, 'report': str(path)}
+            try:
+                save_text(path, report)
+            except OSError:
+                # The journal then holds the report itself.
+                record['report'] = report
             syslog.openlog('paperplanes-fleet-host')
-            syslog.syslog(syslog.LOG_ERR, json.dumps({
-                'event': 'server_setup_failed', 'run': 'first' if first else 'retry', 'instance_id': instance_id,
-                'step': step, 'log': str(path),
-            }))
-            if first:
+            syslog.syslog(syslog.LOG_ERR, json.dumps(record))
+            if not retry:
+                self.reported_setups |= {instance_id}
                 return False
-            raise ServerSetupFailed(f'Server setup failed at step {step}. The log is in {path}.') from error
+            raise ServerSetupFailed(f'Server setup failed at step {step}. '
+                                    'See journalctl -t paperplanes-fleet-host.') from error
 
     def remote(self, instance_id, action, host_key, payload=None, *, timeout=300):
         if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/=]{40,120}', host_key):

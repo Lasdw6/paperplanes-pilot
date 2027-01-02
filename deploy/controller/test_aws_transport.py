@@ -1298,6 +1298,10 @@ class GuardedTransportTests(unittest.TestCase):
         transport.dispatch("ssm", "POST", "/", headers, json.dumps(request).encode())
         transport.dispatch("ssm", "POST", "/", invocation, body)
         self.assertEqual(self.upstream.call_count, 2)
+        for operation in ("RetrySetup", "HostKey"):
+            fixed = request | {"Parameters": {"Operation": [operation]}}
+            transport.dispatch("ssm", "POST", "/", headers, json.dumps(fixed).encode())
+        self.assertEqual(self.upstream.call_count, 4)
 
     def test_modify_instance_attribute_is_rejected_even_if_configured(self):
         self.transport.config["aws_transport"]["apply"].append("ec2:ModifyInstanceAttribute")

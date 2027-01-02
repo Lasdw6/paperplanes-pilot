@@ -1087,21 +1087,24 @@ class GateTests(unittest.TestCase):
                                       ('/usr/local/sbin/paperplanes-bootstrap', bootstrap),
                                       ('/var/lib/paperplanes-bootstrap/ready', ready),
                                       ('/run/paperplanes-fleet-bootstrap.lock', root / 'bootstrap.lock'),
-                                      ('/run/paperplanes-first-setup-log-shown', root / 'shown'),
                                       ('/var/log/cloud-init-output.log', root / 'first.log'),
                                       ('/var/log/paperplanes-setup-retry.log', root / 'retry.log'),
                                       ('/var/lib/paperplanes-bootstrap/fleet-handoff', keys),
                                       ('/etc/ssh/ssh_host_ed25519_key.pub', host_key),
-                                      ('{{Operation}}', 'Bootstrap'), ('${AWS::Region}', 'us-east-2')):
+                                      ('${AWS::Region}', 'us-east-2'), ('/var/lib/paperplanes-bootstrap', root)):
                 script = script.replace(original, str(fixture))
 
-            def run_bootstrap(cloud, final):
+            def run_bootstrap(cloud, final, operation='Bootstrap'):
                 env = {**os.environ, 'PATH': f'{root}:' + os.environ['PATH'], 'CLOUD_STATE': cloud, 'FINAL_STATE': final}
-                return subprocess.run(['sh', '-c', script], capture_output=True, env=env).returncode
+                return subprocess.run(['sh', '-c', script.replace('{{Operation}}', operation)],
+                                      capture_output=True, env=env).returncode
 
             self.assertEqual(run_bootstrap('running', 'activating'), 75)
+            self.assertEqual(run_bootstrap('running', 'activating', 'RetrySetup'), 75)
             self.assertFalse(ready.exists())
-            self.assertEqual(run_bootstrap('error', 'failed'), 0)
+            self.assertEqual(run_bootstrap('error', 'failed'), 76)
+            self.assertFalse(ready.exists())
+            self.assertEqual(run_bootstrap('error', 'failed', 'RetrySetup'), 0)
             self.assertTrue(ready.exists())
             self.assertEqual(source.read_text(), 'URIs: https://us-east-2.ec2.archive.ubuntu.com/ubuntu/\n'
                              'URIs: https://security.ubuntu.com/ubuntu/\n'
