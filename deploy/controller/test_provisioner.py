@@ -1706,6 +1706,47 @@ class ProvisionerTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Missing the comparison"):
                 workload_result("\n".join(incomplete))
 
+    @unittest.skipUnless(os.environ.get("PPR_TEST_RUNTIME_SOURCE"), "requires the source of the pinned runtime")
+    def test_capacity_script_fits_the_pinned_module(self):
+        source = Path(os.environ["PPR_TEST_RUNTIME_SOURCE"])
+        pinned = json.loads(Path(__file__).with_name("release-pins.capacity.example.json").read_bytes())["deployment"]["runtime"]["commit"]
+        self.assertEqual(subprocess.check_output(["git", "-C", source, "rev-parse", "HEAD"], text=True).strip(), pinned)
+        functions = Path(__file__).with_name("capacity_bootstrap.sh").read_text().partition("\ntrap ")[0]
+        module = source / "deploy/terraform/aws"
+
+        def check(folder):
+            return subprocess.run(["bash", "-c", functions + '\ncheck_module "$1"', "check", folder], capture_output=True, text=True)
+
+        def agent(path):
+            return subprocess.run(["bash", "-c", functions + '\nagent_profile 7 "$1"', "check", path], capture_output=True, text=True)
+
+        self.assertEqual((check(module).returncode, check(module).stderr), (0, ""))
+        profile = json.loads(agent(source / "profiles/agent.json").stdout)
+        self.assertEqual((profile["admission"]["max_per_node"], profile["start"]["pool_size"]), (7, 2))
+        with tempfile.TemporaryDirectory() as scratch:
+            copy = Path(scratch)
+            (copy / "host").mkdir()
+            for name, old, new in (
+                ("compute.tf", "iops       = var.deployment.sandbox_volume_iops", "iops       = 3000"),
+                ("compute.tf", "throughput = var.deployment.sandbox_volume_throughput", "throughput = 125"),
+                ("compute.tf", "floor(coalesce(server.throughput, 125) * 4 / 5)", "coalesce(server.throughput, 125)"),
+                ("compute.tf", "coalesce(server.iops, 3000)", "coalesce(server.iops, 6000)"),
+                ("compute.tf", "server in local.servers : key => concat(", "server in local.others : key => concat("),
+                ("compute.tf", "30-disk-limits.conf", "40-disk-limits.conf"),
+                ("compute.tf", "PP_NODE_SLEEP_ENABLED=true", "PP_NODE_SLEEP=true"),
+                ("host/bootstrap.sh", "reflink=1", "reflink=0"),
+            ):
+                for file in ("compute.tf", "host/bootstrap.sh"):
+                    (copy / file).write_bytes((module / file).read_bytes())
+                text = (copy / name).read_text()
+                self.assertIn(old, text)
+                (copy / name).write_text(text.replace(old, new))
+                with self.subTest(new):
+                    self.assertRegex(check(copy).stderr, "^RuntimeError: the module ")
+            other = copy / "agent.json"
+            other.write_text((source / "profiles/agent.json").read_text().replace('"memory_mb": 1024', '"memory_mb": 2048'))
+            self.assertNotEqual(agent(other).returncode, 0)
+
     def test_capacity_checks_the_settings_of_the_running_node_and_kernel(self):
         import capacity_workload
 
