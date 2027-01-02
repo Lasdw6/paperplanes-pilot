@@ -1160,7 +1160,7 @@ def template(runtime_policies, pins, bundle_url, bundle_sha, bundle_size, origin
     resources["RuntimeHostDocument"] = resource("SSM::Document", Name=sub("${AWS::StackName}-runtime-host"),
         DocumentType="Command", DocumentFormat="JSON", Content={
             "schemaVersion": "2.2",
-            "parameters": {"Operation": {"type": "String", "allowedValues": ["Bootstrap", "HostKey"],
+            "parameters": {"Operation": {"type": "String", "allowedValues": ["Bootstrap", "RetrySetup", "HostKey"],
                                          "description": "Approved runtime host operation"}},
             "mainSteps": [{"name": "runtimeHost", "action": "aws:runShellScript", "inputs": {
                 "timeoutSeconds": "400", "runCommand": [sub(host_commands)],

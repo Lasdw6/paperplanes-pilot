@@ -38,7 +38,8 @@ It returns `{"verified":true}` only when the requested checks succeed.
   generate its CSR and authority key there. The helper selects the signed
   regional Ubuntu HTTPS mirror when the instance uses Ubuntu's default archive.
   If cloud-init has stopped and bootstrap is incomplete, it retries the fixed
-  runtime bootstrap under a lock. Pin the host's SSH key through Systems Manager, send the CSR through the
+  runtime bootstrap under a lock. It first saves a report of the failed run, see
+  [When the setup of a server fails](#when-the-setup-of-a-server-fails). Pin the host's SSH key through Systems Manager, send the CSR through the
   controller's mTLS identity, and run the fixed runtime `paperplanes-enroll`
   entry point over SSH through Session Manager. Stage trust and private TLS
   over SSH. The helper makes an HTTPS readiness request from the host's VPC
@@ -118,6 +119,31 @@ to the original approval. Reconcile from the console after host setup succeeds.
 The backend and controller are outside the
 fleet destroy plan. Their removal needs a separate customer action after
 fleet teardown and enrollment revocation.
+
+## When the setup of a server fails
+
+Cloud-init runs the setup once. If that run fails, the controller first saves a short
+report about it. Only then does it run the setup again, one time for each attempt to
+connect the server.
+
+On the controller, `journalctl -t paperplanes-fleet-host` shows a `server_setup_failed`
+record with the step, script line and exit code, and the path of the report. The reports
+are in the private folder of the operation:
+
+| File in `/var/lib/paperplanes-fleet-ops/private/OPERATION_ID/` | Content |
+| --- | --- |
+| `setup-report-first.txt` | The run by cloud-init. |
+| `setup-report-retry.txt` | The latest run by the controller that failed too. |
+
+A report has only lines of a fixed shape: the reason, step, line and exit code, free disk
+space and memory, the state of the services, and error numbers of `curl` and the
+installer. Other text never leaves the server, as it could hold a secret. The step is
+`unknown` if the runtime is v0.1.0-alpha.30 or older, or if the setup could not report it.
+The Console gets neither the report nor the step.
+
+The full logs stay on the server, readable by root only: `/var/log/cloud-init-output.log`
+for the first run, and `/var/log/paperplanes-setup-retry.log` for the last 256 KiB of the
+latest other run.
 
 ## Recovered acceptance run
 

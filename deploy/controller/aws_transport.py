@@ -750,7 +750,7 @@ class GuardedTransport:
             else:
                 valid = (set(parameters) == {"InstanceIds", "DocumentName", "DocumentVersion", "Parameters"}
                          and parameters.get("DocumentVersion") == "1" and arguments in (
-                             {"Operation": ["Bootstrap"]}, {"Operation": ["HostKey"]},
+                             {"Operation": ["Bootstrap"]}, {"Operation": ["RetrySetup"]}, {"Operation": ["HostKey"]},
                          ))
             if not valid:
                 raise GuardDenied("operation", "SSM permits only the fixed runtime host document parameters.")
