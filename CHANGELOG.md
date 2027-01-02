@@ -31,6 +31,9 @@
 - When the Console asked a server to hand over a sandbox and never got a clear answer, a later
   confirmation can now settle that. The server no longer stays closed for it. It waits until the
   old request can't arrive any more, which is 90 seconds after its signature expired.
+- On your own server with a Paperplanes address, the setup service no longer logs "data center
+  request refused" each time the Console asks how the server is. Nothing was refused. Real
+  refusals are still logged.
 - Prepare for sleeping sandboxes in S3. The setup package can offer the stack setting
   `SandboxSleepStorage`. It is not offered yet, and nothing changes in a setup without it.
   - It is chosen when the stack is created. Changing it in CloudFormation later replaces
