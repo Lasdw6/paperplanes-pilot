@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- New AWS setups get runtime v0.1.0-alpha.30.
 - The server check and the setup now use the same rules for the sandbox drive. Before, the
   check called an empty partition, a hard disk, a USB drive or network storage suitable,
   and setup then had no drive to offer. The check now says that a whole, empty NVMe drive

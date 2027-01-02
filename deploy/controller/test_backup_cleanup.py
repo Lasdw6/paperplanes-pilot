@@ -555,3 +555,11 @@ class BackupCleanupTests(unittest.TestCase):
         pin["commit"] = "a" * 40
         with self.assertRaisesRegex(ValueError, "reviewed runtime"):
             download_cleanup_binary(pins)
+
+    def test_the_example_pins_name_one_complete_runtime_release(self):
+        pins = json.loads((Path(__file__).parent / "release-pins.capacity.example.json").read_bytes())["deployment"]
+        self.assertEqual(pins["runtime"]["commit"], CLEANUP_RUNTIME_COMMIT)
+        self.assertRegex(pins["runtime"]["commit"], r"\A[a-f0-9]{40}\Z")
+        self.assertRegex(pins["runtime"]["checksums_sha256"], r"\A[a-f0-9]{64}\Z")
+        for field in ("build_digest", "profile_revision"):
+            self.assertRegex(pins[field], r"\Asha256:[a-f0-9]{64}\Z")

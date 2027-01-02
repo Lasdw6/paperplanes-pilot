@@ -10,12 +10,12 @@
       "archive_sha256": null
     },
     "runtime": {
-      "tag": "v0.1.0-alpha.28",
-      "commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
-      "checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c"
+      "tag": "v0.1.0-alpha.30",
+      "commit": "FILL_IN_RUNTIME_COMMIT",
+      "checksums_sha256": "FILL_IN_SHA256SUMS_SHA256"
     },
     "profile_revision": "sha256:8dff03fde426a91b2682c36df5eeded4f95c5c4948e73098e459cd2d7b61657a",
-    "build_digest": "sha256:54edee3e006bf3b265f854f9ea6e88334f8a8442843cc6dd1d335177bf430c1f"
+    "build_digest": "sha256:FILL_IN_ROOTFS_SHA256"
   },
   "scale_with_hardware": true,
   "sandbox_backups": true,

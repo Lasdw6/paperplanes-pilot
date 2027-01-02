@@ -560,12 +560,12 @@ an overlay for the last reviewed release pins. Its Pilot archive fields are
 filled after publishing the archive. Use its verified public byte count and
 SHA-256, and set the Terraform module commit to the pinned runtime tag commit.
 
-The overlay names runtime alpha.28. Copy `qualified` from the
-[alpha.28 receipts](runtime-capacity.alpha28-ohio.json) into
+Use the capacity receipts of exactly the runtime that the overlay names. They are
+linked in [the capacity results](CAPACITY-ADMISSION.md). Copy `qualified` into
 `runtime_capacity_acceptance` in the release pins, copy `accepted_slowdown` into
 `runtime_capacity_accepted_slowdown`, and use the Ohio AMI from those receipts.
-The [alpha.27 receipts](runtime-capacity.alpha27-ohio.json)
-only serve as the comparison, and the renderer refuses them for alpha.28.
+Receipts of an earlier release only serve as the comparison, and the renderer
+refuses them for this one.
 
 The overlay also sets `sandbox_backups` and `backup_cleanup`. They put the two
 options into the package and switch nothing on. The stack's `SandboxBackups`
@@ -584,7 +584,7 @@ the reviewed plan doesn't name it. See
 [sleeping sandboxes in the same bucket](../../docs/guided-backup-cleanup.md#sleeping-sandboxes-in-the-same-bucket).
 
 `CLEANUP_RUNTIME_COMMIT` in `guided_backup.py` must name the same runtime
-commit. Compare the runtime's `backup-gc` code before you change it.
+commit, and a test checks that. Compare the runtime's `backup-gc` code before you change it.
 
 | Field | Source |
 | --- | --- |
