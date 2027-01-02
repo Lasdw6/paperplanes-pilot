@@ -6,6 +6,7 @@
   backup or a release still runs. Before, it waited for them, up to 30 minutes, and could
   not be managed meanwhile. What was running goes on and is not started twice, and access
   can be taken away in the meantime.
+- Taking away a customer's key no longer waits for a sandbox that is being created.
 - A release or confirm of one sandbox that never got a clear answer no longer keeps the
   whole server from getting sandboxes. Only this sandbox can't be placed there until its
   order has an answer. A release that is still running does not hold up other sandboxes

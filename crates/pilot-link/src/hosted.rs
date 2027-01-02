@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pilot_proto::{ErrorCode, MAX_SAFE_JSON_INTEGER};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -146,9 +147,9 @@ const PLACEMENT_LANE: usize = 8;
 pub(crate) const LANES: usize = 9;
 
 /// Whether a request can start although one of an earlier connection still runs in its
-/// lane. Reads change nothing. Access changes wait for each other. A restore or a place has
-/// an attempt key, and the runtime runs it once. Pilot itself keeps releases and
-/// confirmations of one sandbox apart. Everything else waits, as on one connection.
+/// lane. Reads change nothing. Access changes wait for each other. Pilot itself keeps
+/// releases and confirmations of one sandbox apart. Everything else waits, as on one
+/// connection. A restore or a place waits only for itself.
 pub(crate) fn runs_beside_earlier(lane: usize) -> bool {
     matches!(lane, 0 | ACCESS_LANE | 3 | 5 | PLACEMENT_LANE)
 }
@@ -242,6 +243,31 @@ impl HostedRequest {
         self.op == HostedOp::SnapshotRestore
             && serde_json::from_str::<Value>(self.params.get())
                 .is_ok_and(|params| params["source"].get("profile_revision").is_some())
+    }
+
+    /// What the order is called when it is sent again. `None` if that can't be said, so that
+    /// any other of its kind may be the same one. It is not checked here whether the order is
+    /// allowed.
+    pub(crate) fn order_key(&self) -> Option<String> {
+        let params: Value = serde_json::from_str(self.params.get()).ok()?;
+        let target = |target: &Value| {
+            let generation = target["generation"].as_u64()?;
+            Some(format!("{}:{generation}", target["sandbox_id"].as_str()?))
+        };
+        let key = match self.op {
+            HostedOp::Create => &params["attempt"]["attempt_key"],
+            HostedOp::SnapshotRestore => &params["create"]["attempt"]["attempt_key"],
+            HostedOp::Patch | HostedOp::SetDrain => &params["mutation_id"],
+            HostedOp::Delete => &params["request"]["operation_id"],
+            HostedOp::Sleep | HostedOp::Wake => return target(&params["target"]),
+            HostedOp::Place => {
+                let claims = params["signed_order"].as_str()?.split('.').nth(1)?;
+                let claims = URL_SAFE_NO_PAD.decode(claims).ok()?;
+                return target(&serde_json::from_slice::<Value>(&claims).ok()?["target"]);
+            }
+            _ => return None,
+        };
+        key.as_str().map(str::to_owned)
     }
 
     pub(crate) fn requires_power_capability(&self) -> bool {

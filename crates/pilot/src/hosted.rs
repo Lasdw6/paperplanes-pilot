@@ -808,7 +808,7 @@ impl Hosted {
             ),
             _ => None,
         };
-        let _security = match op {
+        let mut access = match op {
             HostedOp::InstallSigners | HostedOp::RevokeAccess => Some(self.security.lock().await),
             HostedOp::Create if request.signer_set_version.is_some() => {
                 Some(self.security.lock().await)
@@ -922,6 +922,13 @@ impl Hosted {
                 // The runtime may apply the revocation even if its reply is lost.
                 self.remember_signer_revocation(&body, false)?;
             }
+        }
+        if op == HostedOp::Create {
+            // A create can take as long as its sandbox needs to start, and taking access away
+            // never waits for that. Which of the two the runtime gets first does not matter: it
+            // checks the customer's key, grant and binding again when the sandbox is ready, and
+            // the signer at every access.
+            access.take();
         }
         let mut result = self
             .forward_bounded(op, &mut body, &budget, remaining)

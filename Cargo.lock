@@ -2072,6 +2072,7 @@ name = "pilot-link"
 version = "0.1.0-alpha.18"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "futures-util",
  "jsonschema",
  "pem",

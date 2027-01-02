@@ -9,7 +9,10 @@ use ring::{
 };
 use runtime_client::HttpRuntime;
 use std::fs;
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
 
 pub(super) const FEATURES: &str = "/hosted/v1/features?placement=1";
 pub(super) const PLACE: &str = "/hosted/v1/placements";
@@ -118,6 +121,7 @@ impl Relay {
         bundle["state_file"] = json!(path.join("state.json"));
         bundle["bootstrap_issuer"] = json!("https://keys.example");
         bundle["max_sandboxes"] = json!(240);
+        bundle["customer_delete_keys"] = json!({"current":jwk(&keys["current"])});
         bundle["initial_signer_set"] = json!(sign(
             &root,
             bundle["trust_root_id"].as_str().unwrap(),
@@ -874,7 +878,6 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
 /// of the next connection are then recorded beside it.
 #[tokio::test]
 async fn a_release_that_still_runs_forgets_no_order_that_came_meanwhile() {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let fixture = Relay::new(&listener).await;
     let release = |sandbox: Option<Uuid>| {
@@ -895,42 +898,16 @@ async fn a_release_that_still_runs_forgets_no_order_that_came_meanwhile() {
     receipt["target"] = slow["target"].clone();
     receipt["boot_id"] = json!(RELEASE_BOOT);
 
-    let request = async || {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut socket = BufReader::new(socket);
-        let (mut first, mut length) = (String::new(), 0);
-        socket.read_line(&mut first).await.unwrap();
-        loop {
-            let mut line = String::new();
-            socket.read_line(&mut line).await.unwrap();
-            if line.trim_end().is_empty() {
-                break;
-            }
-            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                length = value.trim().parse().unwrap();
-            }
-        }
-        socket.read_exact(&mut vec![0; length]).await.unwrap();
-        (first, socket)
-    };
-    let answer = async |mut socket: BufReader<tokio::net::TcpStream>, status: u16, body: Value| {
-        let body = body.to_string();
-        let reply = format!(
-            "HTTP/1.1 {status} Test response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        socket.write_all(reply.as_bytes()).await.unwrap();
-    };
     let hosted = fixture.open();
     tokio::join!(reconcile(&hosted, 1), async {
-        let (_, socket) = request().await;
+        let (_, socket) = request(&listener).await;
         answer(socket, 200, release_features(RELEASE_BOOT)).await;
     });
 
     let (ended, ()) = tokio::join!(
         fixture.send(&hosted, Operation::Supersede, &slow_wire),
         async {
-            let (first, running) = request().await;
+            let (first, running) = request(&listener).await;
             assert!(first.contains(SUPERSEDE), "{first}");
             // Sent again, it does not run twice, and nobody takes it for refused.
             assert_eq!(
@@ -942,7 +919,7 @@ async fn a_release_that_still_runs_forgets_no_order_that_came_meanwhile() {
             let (lost, ()) = tokio::join!(
                 fixture.send(&hosted, Operation::Supersede, &other_wire),
                 async {
-                    let (first, socket) = request().await;
+                    let (first, socket) = request(&listener).await;
                     assert!(first.contains(SUPERSEDE), "{first}");
                     answer(
                         socket,
@@ -961,6 +938,118 @@ async fn a_release_that_still_runs_forgets_no_order_that_came_meanwhile() {
     assert!(!journal.has_order_for(slow_sandbox));
     assert!(journal.has_order_for(other));
     assert!(hosted.running_orders.lock().unwrap().is_empty());
+}
+
+/// The runtime gets a request and can answer it later.
+async fn request(listener: &TcpListener) -> (String, BufReader<TcpStream>) {
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut socket = BufReader::new(socket);
+    let (mut first, mut length) = (String::new(), 0);
+    socket.read_line(&mut first).await.unwrap();
+    loop {
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        if line.trim_end().is_empty() {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    socket.read_exact(&mut vec![0; length]).await.unwrap();
+    (first, socket)
+}
+
+async fn answer(mut socket: BufReader<TcpStream>, status: u16, body: Value) {
+    let body = body.to_string();
+    let reply = format!(
+        "HTTP/1.1 {status} Test response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(reply.as_bytes()).await.unwrap();
+}
+
+/// A create waits for its sandbox to start. A customer's key, or a signer, loses its access
+/// without waiting for that.
+#[tokio::test]
+async fn access_is_taken_away_while_a_create_still_runs() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let hosted = fixture.open();
+    tokio::join!(reconcile(&hosted, 1), async {
+        let (_, socket) = request(&listener).await;
+        answer(socket, 200, release_features(RELEASE_BOOT)).await;
+    });
+    let profile = &hosted.enrollment.profiles[0];
+    let attempt = json!({
+        "account_id":"account","host_id":"dest","attempt_key":"create","operation_id":"create",
+    });
+    let create = json!({
+        "type":"hosted.request","op":"runtime.hosted.create","id":"create","session_epoch":1,
+        "signer_set_version":1,
+        "params":{
+            "attempt":attempt,"profile_id":profile["profile_id"],
+            "profile_revision":profile["profile_revision"],
+            "budget":{"deadline_ms":unix_ms()+20_000,"remaining_ms":20_000},"metadata":{},
+            "binding":{
+                "grant_id":"grant","originating_key_id":"customer-key",
+                "client_key_thumbprint":URL_SAFE_NO_PAD.encode([7; 32]),"operations":["exec"],
+            },
+        },
+    });
+    let revoke = |sequence: u64, kind: &str, subject: &str| {
+        let now = unix_ms() / 1000;
+        let request = json!({
+            "account_id":"account","host_id":"dest","sequence":sequence,"kind":kind,
+            "subject_id":subject,
+        });
+        let mut claims = request.clone();
+        claims["iss"] = json!(hosted.enrollment.delete_issuer);
+        claims["aud"] = json!("paperplanes.pilot.revocation.v1");
+        claims["iat"] = json!(now);
+        claims["exp"] = json!(now + 30);
+        let typ = "pp-host-revocation+jwt";
+        json!({
+            "type":"hosted.request","op":"runtime.hosted.revoke_access","id":"revoke",
+            "session_epoch":1,"params":{
+                "request":request,
+                "authorization":sign(&fixture.keys["current"], "current", typ, &claims),
+            },
+        })
+    };
+    let (created, ()) = tokio::join!(execute(&hosted, &fixture.legacy, &create), async {
+        let (first, running) = request(&listener).await;
+        assert!(first.starts_with("POST /hosted/v1/sandboxes "), "{first}");
+        for (sequence, kind, subject) in [
+            (1, "account_key", "customer-key"),
+            (2, "signer", "retired-a"),
+        ] {
+            let order = revoke(sequence, kind, subject);
+            let (revoked, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                let revoke = async {
+                    let revoked = execute(&hosted, &fixture.legacy, &order).await;
+                    assert!(revoked.is_ok(), "{revoked:?}");
+                    revoked
+                };
+                tokio::join!(revoke, async {
+                    let (first, socket) = request(&listener).await;
+                    assert!(first.contains("/hosted/v1/revocations"), "{first}");
+                    let applied = json!({
+                        "account_id":"account","host_id":"dest","sequence":sequence,
+                        "applied_at":"2026-12-28T15:00:00Z",
+                    });
+                    answer(socket, 200, applied).await;
+                })
+            })
+            .await
+            .expect("the revocation does not wait for the create");
+            assert_eq!(revoked.unwrap()["sequence"], sequence);
+        }
+        let rejected = json!({"state":"rejected","attempt":attempt,"reason":"policy_denied"});
+        answer(running, 200, rejected).await;
+    });
+    assert_eq!(created.unwrap()["reason"], "policy_denied");
+    assert_eq!(hosted.revocation_sequence(), Some(2));
 }
 
 /// Leaves a release without an answer, lets `age` change what the journal says about it and

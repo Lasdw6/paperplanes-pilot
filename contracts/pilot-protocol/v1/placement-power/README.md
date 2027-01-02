@@ -117,13 +117,20 @@ Orders that run when the connection is lost go on, and Pilot connects again at o
 answers are not sent on the new connection. Console must ask for the result with
 `runtime.hosted.create_status`, or send the same order again:
 
-- **Place:** goes to the runtime again, which runs it once per attempt key.
+- **Place or restore as a copy:** `busy` with `outcome_unknown` while this very order still
+  runs. Afterwards it goes to the runtime again, which runs it once per attempt key. Other
+  places and copies run beside it.
 - **Confirm or supersede:** `busy` with `outcome_unknown` while an order for the same
   sandbox still runs. Send it again later. Orders for other sandboxes run beside it.
-- **Create, patch, delete, drain, sleep, wake, type and elastic changes:** `busy` with
-  `outcome_unknown` while one of the same lane still runs from an earlier connection.
-- **Revocations and signer sets:** accepted. Until one that came on an earlier connection
-  has ended, changes that need the reconcile ack are `busy` with `outcome_unknown`.
+- **Create, patch, delete, drain, sleep, wake, type and elastic changes:** `busy` while one
+  of the same lane still runs from an earlier connection.
+- **Revocations and signer sets:** accepted, also while a create runs. Until one that came
+  on an earlier connection has ended, changes that need the reconcile ack are `busy`.
+
+`busy` comes with `not_dispatched` if Pilot can rule out that this order ran before. It knows
+an order again by its attempt key (create, copy), `mutation_id` (patch, drain),
+`operation_id` (delete), or sandbox and generation (place, sleep, wake). Otherwise it comes
+with `outcome_unknown`.
 
 Pilot keeps up to 32 such requests. With more, it finishes one before it connects again.
 
