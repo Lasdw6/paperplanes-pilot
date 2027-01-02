@@ -36,6 +36,10 @@ pub enum HostedHttpError {
     /// The newest backup lacks the last changes, so an order to give the sandbox up changed
     /// nothing.
     SandboxNotBackedUp(DiskGap),
+    /// The last backup of a delete needs the confirmation of this copy after a restart.
+    BootConfirmationRequired,
+    /// The server has given this copy to another one, so a confirmation changed nothing.
+    PlacementReleased,
     Transport,
     InvalidResponse,
 }
@@ -165,11 +169,36 @@ impl HostedHttp {
                 );
             let release_order =
                 status == StatusCode::CONFLICT && path == "/hosted/v1/placements/supersede";
-            if (type_refusal || sandbox_lookup || sandbox_order || sleep_order || release_order)
+            let named = match (status, path) {
+                (StatusCode::CONFLICT, "/hosted/v1/sandboxes/delete") => Some((
+                    "waiting_for_boot_confirmation",
+                    HostedHttpError::BootConfirmationRequired,
+                )),
+                (StatusCode::CONFLICT, "/hosted/v1/placements/confirm") => {
+                    Some(("placement_released", HostedHttpError::PlacementReleased))
+                }
+                _ => None,
+            };
+            if (type_refusal
+                || sandbox_lookup
+                || sandbox_order
+                || sleep_order
+                || release_order
+                || named.is_some())
                 && let Ok(error) = decode::<Value>(response, 4096).await
             {
                 if type_refusal {
                     return Err(HostedHttpError::TypeRefusal(status, error));
+                }
+                if let Some((reason, named)) = named {
+                    // Without the reason it is another conflict, and its result is unknown.
+                    return Err(
+                        if error["code"] == "conflict" && error["reason"] == reason {
+                            named
+                        } else {
+                            HostedHttpError::Status(status)
+                        },
+                    );
                 }
                 if release_order {
                     return Err(if error["code"] == "sandbox_awake" {

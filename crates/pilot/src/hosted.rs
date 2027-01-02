@@ -1234,6 +1234,10 @@ async fn forward(
             }
             // The delete was not accepted, so the Console may order it again.
             HostedHttpError::SandboxBusy => (ErrorCode::Busy, false),
+            // An earlier try of this delete may have been accepted.
+            HostedHttpError::BootConfirmationRequired => {
+                (ErrorCode::BootConfirmationRequired, true)
+            }
             HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
             _ => (ErrorCode::RuntimeUnavailable, true),
         })?;
@@ -1304,6 +1308,7 @@ fn mutation_failure(error: HostedHttpError) -> (ErrorCode, bool) {
         HostedHttpError::SandboxInUse(code) => (code, false),
         HostedHttpError::SandboxAwake => (ErrorCode::SandboxAwake, false),
         HostedHttpError::SandboxNotBackedUp(gap) => (ErrorCode::SandboxNotBackedUp(gap), false),
+        HostedHttpError::PlacementReleased => (ErrorCode::PlacementReleased, false),
         HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
         _ => (ErrorCode::RuntimeUnavailable, true),
     }

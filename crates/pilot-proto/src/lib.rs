@@ -515,6 +515,12 @@ pub enum ErrorCode {
     /// a backup.
     #[error("the last changes of the sandbox are not backed up, so it was not given up")]
     SandboxNotBackedUp(DiskGap),
+    /// A delete goes on once the Console has confirmed this copy on the current boot.
+    #[error("the sandbox must be confirmed after the restart before it can be deleted")]
+    BootConfirmationRequired,
+    /// The server has given this copy to another one for good, so nothing is left to confirm.
+    #[error("the sandbox was released to another server")]
+    PlacementReleased,
     // Why a sandbox stayed awake. `in_use_reason` has the form for the Console.
     #[error("the sandbox works in the background, so it cannot sleep now")]
     InUseBackground,

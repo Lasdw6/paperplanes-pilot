@@ -1046,7 +1046,8 @@
             "result_unavailable",
             "deadline_exceeded",
             "cancelled",
-            "internal"
+            "internal",
+            "boot_confirmation_required"
           ]
         },
         "dispatch": {

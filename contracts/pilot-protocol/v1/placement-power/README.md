@@ -346,9 +346,22 @@ remember an earlier order without an answer.
 | `cpu_busy` | It uses too much CPU |
 | `activity_unknown` | The server could not tell whether it is idle |
 
-Every other conflict stays `runtime_conflict` and `outcome_unknown`. Update the
-Console before a Pilot that sends `sandbox_awake`, `sandbox_not_backed_up` or
-`sandbox_in_use`.
+Two more answers have their own code:
+
+| Operation | `code` | Meaning |
+| --- | --- | --- |
+| `runtime.hosted.confirm` | `placement_released` | This server gave the sandbox to another one. This copy never runs here again. |
+| `runtime.hosted.delete` | `boot_confirmation_required` | The server restarted, and the last backup of this delete needs a confirmation of exactly this copy first. Confirm it, then send the same delete again. |
+
+The second one always comes with `outcome_unknown`, because an earlier try of the delete
+may have been accepted. Both need a runtime with alpha.32 or newer. Go by the code, not by
+`dispatch`.
+
+Every other conflict of these orders stays `runtime_conflict` and `outcome_unknown`, and
+every other failed delete stays as it was. A confirm with `runtime_conflict` can be sent
+again. Update the Console before a Pilot that sends `sandbox_awake`,
+`sandbox_not_backed_up`, `sandbox_in_use`, `placement_released` or
+`boot_confirmation_required`.
 
 Errors of `runtime.hosted.sleep_policy`, `runtime.hosted.sleep` and
 `runtime.hosted.wake` have the shape `PowerErrorResponse`. It is the `RpcError`

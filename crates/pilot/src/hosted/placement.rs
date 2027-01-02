@@ -460,6 +460,7 @@ impl Hosted {
                             | StatusCode::UNPROCESSABLE_ENTITY
                     ) | HostedHttpError::SandboxAwake
                         | HostedHttpError::SandboxNotBackedUp(_)
+                        | HostedHttpError::PlacementReleased
                 );
                 let nothing_to_confirm = operation == Operation::Confirm
                     && match error {

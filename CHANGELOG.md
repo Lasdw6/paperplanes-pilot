@@ -11,6 +11,9 @@
   whole server from getting sandboxes. Only this sandbox can't be placed there until its
   order has an answer. A release that is still running does not hold up other sandboxes
   either.
+- The Console now learns when a delete waits for the confirmation after a restart
+  (`boot_confirmation_required`), and when a server has really released a sandbox
+  (`placement_released`). Before, both looked like any other error.
 - When a moved sandbox started and its time ended before the Console saw the result, Pilot
   now says so. Before, the Console never got an answer, and a delete of the sandbox waited
   as well.

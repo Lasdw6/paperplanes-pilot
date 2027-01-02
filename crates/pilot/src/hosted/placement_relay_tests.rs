@@ -1552,6 +1552,40 @@ async fn a_confirmation_with_nothing_left_to_confirm_is_settled() {
     }
 }
 
+/// The release may still need its answer here, so it stays pending.
+#[tokio::test]
+async fn a_confirmation_of_a_released_copy_is_settled_by_its_name_only() {
+    let conflict = |reason: Option<&str>| {
+        let mut body =
+            json!({"code":"conflict","message":"hosted operation conflicts with local state"});
+        if let Some(reason) = reason {
+            body["reason"] = json!(reason);
+        }
+        body
+    };
+    let answers = vec![("POST", CONFIRM, 409, conflict(Some("placement_released")))];
+    let (outcome, pending) = settle(Operation::Confirm, "ConfirmClaims", answers).await;
+    assert_eq!(outcome, Err((ErrorCode::PlacementReleased, false)));
+    assert!(!pending);
+    for reason in [
+        None,
+        Some("new_reason"),
+        Some("waiting_for_boot_confirmation"),
+    ] {
+        let answers = vec![
+            ("POST", CONFIRM, 409, conflict(reason)),
+            ("POST", GET_SANDBOX, 500, json!({})),
+        ];
+        let (outcome, pending) = settle(Operation::Confirm, "ConfirmClaims", answers).await;
+        assert_eq!(
+            outcome,
+            Err((ErrorCode::RuntimeConflict, true)),
+            "{reason:?}"
+        );
+        assert!(pending, "{reason:?}");
+    }
+}
+
 #[tokio::test]
 async fn an_unclear_answer_leaves_the_order_pending() {
     let conflict =
