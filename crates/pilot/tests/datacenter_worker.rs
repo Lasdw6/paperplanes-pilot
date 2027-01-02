@@ -63,6 +63,7 @@ cases! {
     the_owner_can_end_the_wait_for_a_receipt
     the_owner_is_told_what_to_do
     a_lost_disk_is_left_alone
+    a_disk_lost_after_the_drain_is_left_alone
     a_damaged_sandbox_folder_is_named
     setup_saves_the_digest_of_its_settings
     a_day_old_approval_changes_nothing

@@ -1,127 +1,42 @@
 use super::worker::Refusal;
-use crate::assessment::{self, LabelKey};
+use crate::assessment::{
+    self, LabelKey,
+    drive::{
+        self, Asker, Block, Device, Examined, Geometry, Refused, inventory, mounted, probe,
+        probe_within,
+    },
+    read,
+};
 use pilot_proto::ErrorCode;
 use ring::hmac;
-use serde::Deserialize;
 use serde_json::{Value, json};
+#[cfg(target_arch = "x86_64")]
+use std::fs::File;
 use std::{
-    collections::HashSet,
-    fs::{self, File, OpenOptions},
+    fs,
     io::{self, ErrorKind},
-    os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    os::unix::fs::{FileTypeExt, MetadataExt},
+    path::Path,
     process::Stdio,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command, time::timeout};
+use tokio::{process::Command, time::timeout};
 
 /// Lets a later setup tell the owner where a filesystem came from.
 pub(super) const LABEL: &str = "paperplanes";
 /// The Console shows its own text for each of these.
 const DISK_USED_BEFORE: &str = "disk_used_before";
 const DISK_UNREADABLE: &str = "disk_unreadable";
-const PROBE_LIMIT: usize = 64 * 1024;
-const SAMPLE_BYTES: usize = 64 * 1024;
-const MIN_DISK_BYTES: u64 = 300 * 1024 * 1024;
-const BLKGETDISKSEQ: libc::Ioctl = 0x8008_1280_u32 as libc::Ioctl;
+/// The reason in the report, and the code of a setup that stops because of it.
+const DISK_REFUSED: [(&str, &str); 3] = [
+    ("second_controller", "disk_second_controller"),
+    ("not_pcie", "disk_not_pcie"),
+    ("named_in_settings", "disk_named_in_settings"),
+];
+const SANDBOXES: &str = "/var/lib/paperplanes-sandboxes";
 
-#[derive(Deserialize)]
-struct Inventory {
-    blockdevices: Vec<Block>,
-}
-
-#[derive(Deserialize)]
-struct Block {
-    kname: String,
-    #[serde(rename = "type")]
-    kind: String,
-    wwn: Option<String>,
-    serial: Option<String>,
-    tran: Option<String>,
-    size: Option<u64>,
-    #[serde(rename = "log-sec")]
-    logical: Option<u64>,
-    #[serde(rename = "phy-sec")]
-    physical: Option<u64>,
-    ro: Option<bool>,
-    rm: Option<bool>,
-    rota: Option<bool>,
-    fstype: Option<String>,
-    mountpoints: Option<Vec<Option<String>>>,
-    #[serde(default)]
-    children: Vec<Value>,
-}
-
-impl Block {
-    fn hardware_id(&self) -> Option<&str> {
-        self.wwn.as_deref().or(self.serial.as_deref()).filter(|id| {
-            (8..=128).contains(&id.len()) && id.bytes().all(|byte| byte.is_ascii_graphic())
-        })
-    }
-
-    fn geometry(&self) -> Option<(u64, u64, u64)> {
-        let (size, logical, physical) = (self.size?, self.logical?, self.physical?);
-        (size >= MIN_DISK_BYTES
-            && matches!(logical, 512 | 4096)
-            && matches!(physical, 512 | 4096)
-            && physical >= logical
-            && size % logical == 0)
-            .then_some((size, logical, physical))
-    }
-
-    /// A drive that the kernel reaches itself. A volume of a RAID controller has no transport,
-    /// and a drive in a USB case has its own.
-    fn direct(&self) -> bool {
-        match self.tran.as_deref() {
-            Some("nvme") => true,
-            // A spinning disk is too slow for sandboxes.
-            Some("sata" | "sas") => self.rota == Some(false),
-            _ => false,
-        }
-    }
-
-    fn candidate(&self) -> bool {
-        self.whole() && self.fstype.is_none()
-    }
-
-    /// A drive of the right kind without partitions or mounts. It can still hold a filesystem.
-    fn whole(&self) -> bool {
-        (1..=64).contains(&self.kname.len())
-            && self.kname.bytes().all(|byte| byte.is_ascii_alphanumeric())
-            && self.kind == "disk"
-            && self.direct()
-            && self.ro == Some(false)
-            && self.rm == Some(false)
-            && self.children.is_empty()
-            && self
-                .mountpoints
-                .as_ref()
-                .is_some_and(|points| points.iter().all(Option::is_none))
-            && self.geometry().is_some()
-            && self.hardware_id().is_some()
-    }
-}
-
-async fn inventory() -> io::Result<Inventory> {
-    let (status, stdout) = probe(
-        "/usr/bin/lsblk",
-        &[
-            "--json",
-            "--bytes",
-            "--tree=KNAME",
-            "--output",
-            "KNAME,TYPE,WWN,SERIAL,TRAN,SIZE,LOG-SEC,PHY-SEC,RO,RM,ROTA,FSTYPE,MOUNTPOINTS",
-        ],
-    )
-    .await?;
-    if status != 0 {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    serde_json::from_slice(&stdout).map_err(io::Error::other)
-}
-
-/// The disks that can be offered. Without one, the refusal says when a disk could not be read or
-/// was used by Paperplanes before.
+/// The disks that can be offered. Without one, the refusal gives the reason when there is one that
+/// the owner can do something about.
 pub(super) async fn eligible(report: &Value, key: &LabelKey) -> Result<Vec<Value>, Refusal> {
     let unreadable = |error: io::Error| {
         tracing::warn!(%error, "no disk could be read");
@@ -130,46 +45,32 @@ pub(super) async fn eligible(report: &Value, key: &LabelKey) -> Result<Vec<Value
     let inventory = inventory().await.map_err(unreadable)?;
     let mut eligible = Vec::new();
     let mut unread = None;
+    let reported = report["disks"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut reasons: Vec<_> = reported
+        .iter()
+        .filter_map(|disk| disk["reason"].as_str())
+        .collect();
     for item in &inventory.blockdevices {
-        if !item.candidate()
-            || inventory
-                .blockdevices
-                .iter()
-                .filter(|other| other.hardware_id() == item.hardware_id())
-                .count()
-                != 1
-        {
+        if !item.offered(&inventory.blockdevices) {
             continue;
         }
         let alias = assessment::device_label(Some(key.bytes()), &item.kname);
-        let reported = report["disks"].as_array().and_then(|disks| {
-            disks
-                .iter()
-                .find(|disk| disk["id"] == alias && disk["fit"] == "whole_disk")
-        });
-        let Some(reported) = reported else {
+        let Some(reported) = reported
+            .iter()
+            .find(|disk| disk["id"] == alias && disk["fit"] == "whole_disk")
+        else {
             continue;
         };
-        let mut tries = 0;
-        loop {
-            match inspect(item, &alias, &reported["model"], key, false).await {
-                Ok((evidence, _)) => eligible.push(evidence),
-                Err(error) if error.kind() == ErrorKind::InvalidData => {
-                    tracing::info!(disk = alias, %error, "disk not offered");
-                }
-                // The server is busy, or something changed while it was read.
-                Err(error) if tries < 3 && error.kind() != ErrorKind::TimedOut => {
-                    tracing::info!(disk = alias, %error, "disk could not be read, trying again");
-                    tries += 1;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    continue;
-                }
-                Err(error) => {
-                    tracing::warn!(disk = alias, %error, "disk could not be read");
-                    unread = Some(error);
-                }
+        match drive::examine(&item.kname, Asker::Setup).await {
+            Ok(examined) => eligible.push(evidence(&examined, &alias, &reported["model"], key)),
+            Err(Refused::Unreadable(error)) => {
+                tracing::warn!(disk = alias, %error, "disk could not be read");
+                unread = Some(error);
             }
-            break;
+            Err(refused) => {
+                tracing::info!(disk = alias, reason = refused.reason(), "disk not offered");
+                reasons.push(refused.reason());
+            }
         }
     }
     if eligible.is_empty() {
@@ -185,6 +86,11 @@ pub(super) async fn eligible(report: &Value, key: &LabelKey) -> Result<Vec<Value
             // With several of them, one of the names could be taken for the only one.
             refusal.filesystem_uuid = used.pop().filter(|_| used.is_empty());
             return Err(refusal);
+        }
+        for (reason, refusal) in DISK_REFUSED {
+            if reasons.contains(&reason) {
+                return Err(Refusal::new(ErrorCode::RuntimeConflict, refusal));
+            }
         }
     }
     if eligible.len() > 64 {
@@ -213,7 +119,10 @@ async fn used_before(item: &Block) -> io::Result<Option<String>> {
     let path = Path::new("/dev").join(&item.kname);
     let meta = fs::symlink_metadata(&path)?;
     let device = format!("{}:{}", libc::major(meta.rdev()), libc::minor(meta.rdev()));
-    if !meta.file_type().is_block_device() || mounted(&device)? || configured(&path, meta.rdev())? {
+    if !meta.file_type().is_block_device()
+        || mounted(&device, Asker::Setup)?
+        || drive::configured(&path, meta.rdev())?
+    {
         return Ok(None);
     }
     let path = path.to_str().ok_or(ErrorKind::InvalidData)?;
@@ -235,91 +144,14 @@ fn made_by_setup(found: &str) -> Option<String> {
         .map(|uuid| uuid.to_string())
 }
 
-async fn inspect(
-    item: &Block,
-    alias: &str,
-    model: &Value,
-    key: &LabelKey,
-    lock: bool,
-) -> io::Result<(Value, File)> {
-    let (size, logical, physical) = item.geometry().ok_or(ErrorKind::InvalidData)?;
-    let serial = item.hardware_id().ok_or(ErrorKind::InvalidData)?;
-    let name = &item.kname;
-    let path = Path::new("/dev").join(name);
-    let sysfs = Path::new("/sys/class/block").join(name).canonicalize()?;
-    if !sysfs.starts_with("/sys/devices")
-        || sysfs.starts_with("/sys/devices/virtual")
-        || sysfs.join("partition").try_exists()?
-        || !directory_empty(&sysfs.join("holders"))?
-        || !directory_empty(&sysfs.join("slaves"))?
-        || has_partition(&sysfs)?
-        || behind_a_controller(&sysfs)?
-    {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)?;
-    if lock {
-        fs2::FileExt::try_lock_exclusive(&opened)?;
-    }
-    let meta = opened.metadata()?;
-    if !meta.file_type().is_block_device() {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    let device = format!("{}:{}", libc::major(meta.rdev()), libc::minor(meta.rdev()));
-    let sequence = disk_sequence(&opened)?;
-    let resolved = Path::new("/sys/dev/block").join(&device).canonicalize()?;
-    if resolved != sysfs || mounted(&device)? || configured(&path, meta.rdev())? {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    let path_text = path.to_str().ok_or(ErrorKind::InvalidData)?;
-    let (blkid, output) =
-        probe("/usr/sbin/blkid", &["-p", "-o", "export", "--", path_text]).await?;
-    let (wipefs, signatures) = probe(
-        "/usr/sbin/wipefs",
-        &[
-            "--no-act",
-            "--noheadings",
-            "--output",
-            "TYPE",
-            "--",
-            path_text,
-        ],
-    )
-    .await?;
-    if blkid != 2
-        || !output.is_empty()
-        || wipefs != 0
-        || !signatures.iter().all(u8::is_ascii_whitespace)
-    {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    let (digest, residue) = sample(&opened, size, logical, key.bytes())?;
-    let rechecked = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&path)?;
-    if rechecked.metadata()?.rdev() != meta.rdev()
-        || disk_sequence(&rechecked)? != sequence
-        || disk_sequence(&opened)? != sequence
-        || Path::new("/sys/dev/block").join(&device).canonicalize()? != sysfs
-        || !directory_empty(&sysfs.join("holders"))?
-        || has_partition(&sysfs)?
-        || mounted(&device)?
-    {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    let identity = identity(serial, (size, logical, physical), key);
-    Ok((
-        json!({
-            "id": alias, "model": model, "size_bytes": size.to_string(),
-            "identity_sha256": identity, "sample_sha256": digest,
-            "residue": if residue { "unsigned" } else { "clean" },
-        }),
-        opened,
-    ))
+fn evidence(examined: &Examined, alias: &str, model: &Value, key: &LabelKey) -> Value {
+    let (digest, residue) = sample_digest(&examined.sample, examined.geometry, key);
+    json!({
+        "id": alias, "model": model, "size_bytes": examined.geometry.0.to_string(),
+        "identity_sha256": identity(&examined.hardware, examined.geometry, key),
+        "sample_sha256": digest,
+        "residue": if residue { "unsigned" } else { "clean" },
+    })
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -332,17 +164,11 @@ pub(super) async fn format(
     let inventory = inventory().await?;
     let id = approved["id"].as_str().ok_or(ErrorKind::InvalidData)?;
     let mut candidates = inventory.blockdevices.iter().filter(|item| {
-        item.candidate() && assessment::device_label(Some(key.bytes()), &item.kname) == id
+        item.offered(&inventory.blockdevices)
+            && assessment::device_label(Some(key.bytes()), &item.kname) == id
     });
     let item = candidates.next().ok_or(ErrorKind::NotFound)?;
-    if candidates.next().is_some()
-        || inventory
-            .blockdevices
-            .iter()
-            .filter(|other| other.hardware_id() == item.hardware_id())
-            .count()
-            != 1
-    {
+    if candidates.next().is_some() {
         return Err(ErrorKind::InvalidData.into());
     }
     let model = report["disks"]
@@ -354,7 +180,9 @@ pub(super) async fn format(
         })
         .map(|disk| &disk["model"])
         .ok_or(ErrorKind::InvalidData)?;
-    let (current, locked) = inspect(item, id, model, key, true).await?;
+    // All of this is read from the opened drive, and only this opened drive is formatted.
+    let examined = drive::examine_once(&item.kname, Asker::Setup, true).await?;
+    let current = evidence(&examined, id, model, key);
     if approved["known_disposable"] != true
         || approved["residue_confirmed"] != (current["residue"] == "unsigned")
         || !same(&current, approved)
@@ -369,7 +197,10 @@ pub(super) async fn format(
         return Err(ErrorKind::InvalidData.into());
     }
     journal_intent()?;
-    super::formatter::make_xfs(&locked, uuid)
+    let file: &File = &examined.file;
+    super::formatter::make_xfs(file, uuid, || {
+        drive::still_alone(&examined.device).map_err(io::Error::from)
+    })
 }
 
 /// The observed disk is the approved one and still holds the same sampled bytes.
@@ -385,30 +216,96 @@ pub(super) fn same(observed: &Value, approved: &Value) -> bool {
     .all(|field| observed[field] == approved[field])
 }
 
-fn identity(serial: &str, (size, logical, physical): (u64, u64, u64), key: &LabelKey) -> String {
+fn identity(hardware: &str, (size, logical, physical): Geometry, key: &LabelKey) -> String {
     let mut context = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA256, key.bytes()));
-    context.update(b"paperplanes.datacenter-disk-identity.v1\0");
-    context.update(format!("{serial}\0{size}\0{logical}\0{physical}").as_bytes());
+    context.update(b"paperplanes.datacenter-disk-identity.v2\0");
+    context.update(format!("{hardware}\0{size}\0{logical}\0{physical}").as_bytes());
     hex::encode(context.sign().as_ref())
 }
 
+fn approved_hardware(approved: &Value, device: &Device, hardware: &str, key: &LabelKey) -> bool {
+    device
+        .geometry()
+        .is_some_and(|geometry| approved["identity_sha256"] == identity(hardware, geometry, key))
+}
+
+/// Why the approved disk was refused, when that is something the owner can change on the server.
+/// The system's settings only count before the format.
+pub(super) async fn refusal(
+    approved: &Value,
+    key: &LabelKey,
+    settings: bool,
+) -> Option<&'static str> {
+    let inventory = inventory().await.ok()?;
+    let reason = inventory
+        .blockdevices
+        .iter()
+        .filter(|item| item.kind == "disk")
+        .find_map(|item| {
+            let (device, hardware) = drive::identify(&item.kname).ok()?;
+            if !approved_hardware(approved, &device, &hardware, key) {
+                return None;
+            }
+            let sysfs = Path::new("/sys/class/block").join(&item.kname);
+            if let Err(refused) = drive::connection(&sysfs.canonicalize().ok()?) {
+                return Some(refused.reason());
+            }
+            let path = Path::new("/dev").join(&item.kname);
+            (settings && drive::configured(&path, device.rdev).unwrap_or(false))
+                .then(|| Refused::Named.reason())
+        })?;
+    DISK_REFUSED
+        .into_iter()
+        .find_map(|(known, code)| (known == reason).then_some(code))
+}
+
+/// How strictly the approved disk is checked before it is mounted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Stage {
+    /// Right after the format. This also checks the filesystem itself.
+    Formatted,
+    /// Setup has not finished.
+    Setup,
+    /// Sandboxes live on it. A second way to the same drive must not take it away from them.
+    SetUp,
+}
+
 /// Read-only proof that the approved hardware carries the planned filesystem.
-/// `check` also verifies the unmounted filesystem itself.
-pub(super) async fn formatted(approved: &Value, key: &LabelKey, check: bool) -> io::Result<()> {
+pub(super) async fn formatted(approved: &Value, key: &LabelKey, stage: Stage) -> io::Result<()> {
     let inventory = inventory().await?;
-    let mut matching = inventory.blockdevices.iter().filter(|item| {
-        item.kind == "disk"
-            && item
-                .hardware_id()
-                .zip(item.geometry())
-                .is_some_and(|(serial, geometry)| {
-                    approved["identity_sha256"] == identity(serial, geometry, key)
-                })
-    });
-    let item = matching.next().ok_or(ErrorKind::NotFound)?;
-    if matching.next().is_some() || !item.children.is_empty() {
-        return Err(ErrorKind::InvalidData.into());
+    let mut ways = Vec::new();
+    let mut unread = None;
+    for item in inventory
+        .blockdevices
+        .iter()
+        .filter(|item| item.kind == "disk")
+    {
+        match drive::identify(&item.kname) {
+            Ok((device, hardware)) => {
+                if approved_hardware(approved, &device, &hardware, key) {
+                    ways.push((item, device.rdev));
+                }
+            }
+            // An empty card reader, for example.
+            Err(error) => unread = Some(error),
+        }
     }
+    let Some(&(item, _)) = ways.first() else {
+        return Err(unread.unwrap_or_else(|| ErrorKind::NotFound.into()));
+    };
+    let alone = drive::connection(
+        &Path::new("/sys/class/block")
+            .join(&item.kname)
+            .canonicalize()?,
+    );
+    if stage == Stage::SetUp {
+        if ways.len() > 1 || matches!(alone, Err(Refused::SecondController)) {
+            tracing::warn!("the sandbox drive is now connected more than once");
+        }
+    } else {
+        alone?;
+    }
+    let allowed = allowed(&ways, stage)?;
     let path = Path::new("/dev").join(&item.kname);
     let path = path.to_str().ok_or(ErrorKind::InvalidData)?;
     let uuid = approved["filesystem_uuid"]
@@ -442,10 +339,14 @@ pub(super) async fn formatted(approved: &Value, key: &LabelKey, check: bool) -> 
     )
     .await?;
     let devices = String::from_utf8(devices).map_err(io::Error::other)?;
-    if status != 0 || devices.lines().collect::<Vec<_>>() != [path] {
+    let devices = devices
+        .lines()
+        .map(|device| Ok(fs::metadata(device)?.rdev()))
+        .collect::<io::Result<Vec<_>>>()?;
+    if status != 0 || devices.is_empty() || !devices.iter().all(|device| allowed.contains(device)) {
         return Err(io::Error::other("The filesystem UUID is not unique"));
     }
-    if check {
+    if stage == Stage::Formatted {
         let repair = Command::new("/usr/sbin/xfs_repair")
             .args(["-n", path])
             .env_clear()
@@ -462,6 +363,54 @@ pub(super) async fn formatted(approved: &Value, key: &LabelKey, check: bool) -> 
     Ok(())
 }
 
+/// The devices that may show the filesystem: the drive, and on a server that is set up also other
+/// ways to it and what Linux makes of all ways together.
+fn allowed(ways: &[(&Block, u64)], stage: Stage) -> io::Result<Vec<u64>> {
+    let mut allowed = Vec::new();
+    for (item, device) in ways {
+        allowed.push(*device);
+        for child in &item.children {
+            if child.kind != "mpath" {
+                return Err(io::Error::other("The disk is used in another way"));
+            }
+            allowed.push(fs::metadata(Path::new("/dev").join(&child.kname))?.rdev());
+        }
+    }
+    if stage != Stage::SetUp && allowed.len() != 1 {
+        return Err(io::Error::other("The disk is connected more than once"));
+    }
+    Ok(allowed)
+}
+
+/// How the mounted sandbox drive is connected by now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ways {
+    One,
+    Several,
+    /// `multipathd` made its own device, and does so again with one way left. The runtime does not
+    /// start on a stacked device.
+    Combined,
+}
+
+pub(super) fn ways() -> io::Result<Ways> {
+    let mounts = read("/proc/self/mountinfo", 1024 * 1024)?;
+    let Some(device) = mounts.lines().find_map(|line| {
+        let mut fields = line.split_ascii_whitespace().skip(2);
+        let device = fields.next()?;
+        (fields.nth(1)? == SANDBOXES).then_some(device)
+    }) else {
+        return Ok(Ways::One);
+    };
+    let disk = Path::new("/sys/dev/block").join(device).canonicalize()?;
+    if fs::read_dir(disk.join("slaves"))?.next().is_some() {
+        return Ok(Ways::Combined);
+    }
+    Ok(match drive::connection(&disk) {
+        Err(Refused::SecondController) => Ways::Several,
+        _ => Ways::One,
+    })
+}
+
 pub(super) async fn mounted_as_approved(uuid: &str) -> io::Result<bool> {
     let (status, found) = probe(
         "/usr/bin/findmnt",
@@ -469,7 +418,7 @@ pub(super) async fn mounted_as_approved(uuid: &str) -> io::Result<bool> {
             "--noheadings",
             "--raw",
             "--mountpoint",
-            "/var/lib/paperplanes-sandboxes",
+            SANDBOXES,
             "--output",
             "FSTYPE,UUID,FSROOT",
         ],
@@ -478,238 +427,29 @@ pub(super) async fn mounted_as_approved(uuid: &str) -> io::Result<bool> {
     Ok(status == 0 && found.trim_ascii() == format!("xfs {uuid} /").as_bytes())
 }
 
-fn sample(file: &File, size: u64, logical: u64, key: &[u8]) -> io::Result<(String, bool)> {
-    let window = SAMPLE_BYTES as u64;
-    if !window.is_multiple_of(logical) || size < window * 8 {
-        return Err(ErrorKind::InvalidData.into());
-    }
-    let mut bytes = vec![0; SAMPLE_BYTES];
-    let key = hmac::Key::new(hmac::HMAC_SHA256, key);
-    let mut digest = hmac::Context::with_key(&key);
+/// The sampled bytes as one value, and whether any of them is not zero.
+fn sample_digest(
+    sample: &[(u64, Vec<u8>)],
+    (size, logical, _): Geometry,
+    key: &LabelKey,
+) -> (String, bool) {
+    let mut digest = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA256, key.bytes()));
     digest.update(b"paperplanes.datacenter-disk-sample.v1\0");
     digest.update(&size.to_be_bytes());
     digest.update(&logical.to_be_bytes());
-    let mut residue = false;
-    for offset in [0, size / 4, size / 2, size - size / 4, size - window] {
-        let offset = offset / logical * logical;
-        file.read_exact_at(&mut bytes, offset)?;
-        if offset == 0
-            && (bytes.get(510..512) == Some(&[0x55, 0xaa])
-                || bytes.get(logical as usize..logical as usize + 8) == Some(b"EFI PART"))
-            || (offset == size - window
-                && bytes.get((window - logical) as usize..(window - logical) as usize + 8)
-                    == Some(b"EFI PART"))
-        {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        residue |= bytes.iter().any(|value| *value != 0);
+    for (offset, bytes) in sample {
         digest.update(&offset.to_be_bytes());
-        digest.update(&bytes);
+        digest.update(bytes);
     }
-    Ok((hex::encode(digest.sign().as_ref()), residue))
-}
-
-fn disk_sequence(file: &File) -> io::Result<u64> {
-    use std::os::fd::AsRawFd;
-    let mut sequence = 0u64;
-    // BLKGETDISKSEQ writes a single u64 to the supplied output pointer.
-    if unsafe { libc::ioctl(file.as_raw_fd(), BLKGETDISKSEQ, &mut sequence) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(sequence)
-}
-
-fn directory_empty(path: &Path) -> io::Result<bool> {
-    Ok(fs::read_dir(path)?.next().transpose()?.is_none())
-}
-
-fn has_partition(path: &Path) -> io::Result<bool> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        if entry.file_type()?.is_dir() && entry.path().join("partition").try_exists()? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Some RAID controllers show their volumes with a drive's transport. The kernel still marks them.
-fn behind_a_controller(sysfs: &Path) -> io::Result<bool> {
-    let device = sysfs.join("device");
-    let volume = match fs::read_to_string(device.join("raid_level")) {
-        Ok(level) => !matches!(level.trim(), "" | "N/A"),
-        Err(error) if error.kind() == ErrorKind::NotFound => false,
-        Err(error) => return Err(error),
-    };
-    let usb = sysfs
+    let residue = sample
         .iter()
-        .any(|part| part.as_encoded_bytes().starts_with(b"usb"));
-    Ok(volume || usb || device.join("raid_devices").try_exists()?)
-}
-
-fn mounted(device: &str) -> io::Result<bool> {
-    let mut checked = HashSet::new();
-    for entry in fs::read_dir("/proc")? {
-        let entry = entry?;
-        if !entry
-            .file_name()
-            .as_encoded_bytes()
-            .iter()
-            .all(u8::is_ascii_digit)
-        {
-            continue;
-        }
-        let Some((namespace, table)) = mounts(&entry.path(), &checked)? else {
-            continue;
-        };
-        if table
-            .lines()
-            .any(|line| line.split_ascii_whitespace().nth(2) == Some(device))
-        {
-            return Ok(true);
-        }
-        checked.insert(namespace);
-    }
-    Ok(false)
-}
-
-/// The mounts that a process sees and the namespace they belong to. Nothing for a process that has
-/// none or whose namespace is already checked.
-fn mounts(pid: &Path, checked: &HashSet<PathBuf>) -> io::Result<Option<(PathBuf, String)>> {
-    let look = || {
-        let namespace = fs::read_link(pid.join("ns/mnt"))?;
-        if checked.contains(&namespace) {
-            return Ok(None);
-        }
-        let table = assessment::read(pid.join("mountinfo"), 1024 * 1024)?;
-        if fs::read_link(pid.join("ns/mnt"))? != namespace {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        Ok(Some((namespace, table)))
-    };
-    let mut tries = 0;
-    loop {
-        let error: io::Error = match look() {
-            Ok(found) => return Ok(found),
-            Err(error) => error,
-        };
-        if no_mount_namespace(pid)? {
-            return Ok(None);
-        }
-        // A process that is ending loses its mounts a moment before it counts as ended.
-        tries += 1;
-        if tries == 20 {
-            tracing::info!(process = %pid.display(), %error, "cannot read the mounts of a process");
-            return Err(error);
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn no_mount_namespace(pid: &Path) -> io::Result<bool> {
-    match assessment::read(pid.join("status"), PROBE_LIMIT) {
-        Ok(status) => Ok(status.lines().any(|line| {
-            line.strip_prefix("Kthread:")
-                .is_some_and(|value| value.trim() == "1")
-                || line
-                    .strip_prefix("State:")
-                    .is_some_and(|value| value.trim().starts_with('Z'))
-        })),
-        Err(error) => match pid.try_exists()? {
-            true => Err(error),
-            false => Ok(true),
-        },
-    }
-}
-
-fn configured(path: &Path, device: u64) -> io::Result<bool> {
-    for file in ["/etc/fstab", "/etc/crypttab", "/proc/swaps"] {
-        let config = match assessment::read(file, PROBE_LIMIT) {
-            Ok(config) => config,
-            Err(error) if file == "/etc/crypttab" && error.kind() == ErrorKind::NotFound => {
-                continue;
-            }
-            Err(error) => return Err(error),
-        };
-        for value in config
-            .lines()
-            .filter(|line| !line.trim_start().starts_with('#'))
-            .flat_map(str::split_ascii_whitespace)
-        {
-            if value.starts_with("/dev/") {
-                let entry = PathBuf::from(value);
-                if entry == path
-                    || entry.metadata().is_ok_and(|meta| {
-                        meta.file_type().is_block_device() && meta.rdev() == device
-                    })
-                {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-    for state in [
-        "/sys/kernel/config/target/core",
-        "/sys/kernel/config/nvmet/subsystems",
-    ] {
-        let path = Path::new(state);
-        if path.try_exists()? && !directory_empty(path)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-async fn probe(program: &str, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
-    probe_within(Duration::from_secs(6), program, args).await
-}
-
-async fn probe_within(limit: Duration, program: &str, args: &[&str]) -> io::Result<(i32, Vec<u8>)> {
-    let mut command = Command::new(program);
-    let mut child = command
-        .args(args)
-        .env_clear()
-        .env("LC_ALL", "C")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let output = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
-    let mut bytes = Vec::new();
-    timeout(limit, async {
-        output
-            .take(PROBE_LIMIT as u64 + 1)
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() > PROBE_LIMIT {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        let code = child.wait().await?.code().ok_or(ErrorKind::Interrupted)?;
-        Ok((code, bytes))
-    })
-    .await
-    .map_err(|_| io::Error::from(ErrorKind::TimedOut))?
+        .any(|(_, bytes)| bytes.iter().any(|value| *value != 0));
+    (hex::encode(digest.sign().as_ref()), residue)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Processes start and end all the time while the disks are checked.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_process_that_is_ending_does_not_fail_the_check() {
-        for _ in 0..1500 {
-            let mut child = std::process::Command::new("/bin/true").spawn().unwrap();
-            let pid = PathBuf::from(format!("/proc/{}", child.id()));
-            for _ in 0..40 {
-                mounts(&pid, &HashSet::new()).unwrap();
-            }
-            child.wait().unwrap();
-            assert!(mounts(&pid, &HashSet::new()).unwrap().is_none());
-        }
-    }
 
     #[test]
     fn only_a_filesystem_that_setup_labelled_was_used_before() {
@@ -734,100 +474,66 @@ mod tests {
     }
 
     #[test]
-    fn partitions_are_found_among_plain_sysfs_files() {
-        let sysfs = tempfile::tempdir().unwrap();
-        fs::write(sysfs.path().join("uevent"), "").unwrap();
-        fs::create_dir(sysfs.path().join("queue")).unwrap();
-        assert!(!has_partition(sysfs.path()).unwrap());
-        fs::create_dir(sysfs.path().join("nvme0n1p1")).unwrap();
-        fs::write(sysfs.path().join("nvme0n1p1/partition"), "1").unwrap();
-        assert!(has_partition(sysfs.path()).unwrap());
+    fn the_sample_digest_covers_the_bytes_the_geometry_and_the_key() {
+        let key = LabelKey::example;
+        let geometry = (1 << 40, 512, 4096);
+        let clean = vec![(0, vec![0; 64]), (4096, vec![0; 64])];
+        let mut marked = clean.clone();
+        marked[1].1[63] = 1;
+        let first = sample_digest(&clean, geometry, &key(7));
+        assert!(!first.1);
+        assert_eq!(first, sample_digest(&clean, geometry, &key(7)));
+        assert!(sample_digest(&marked, geometry, &key(7)).1);
+        for other in [
+            sample_digest(&marked, geometry, &key(7)),
+            sample_digest(&clean, geometry, &key(8)),
+            sample_digest(&clean, (1 << 41, 512, 4096), &key(7)),
+            sample_digest(&clean, (1 << 40, 4096, 4096), &key(7)),
+        ] {
+            assert_ne!(first.0, other.0);
+        }
     }
 
+    /// The approval is for one drive. Another one in the same slot, or a change on it, is refused.
     #[test]
-    fn only_solid_state_drives_without_a_controller_are_offered() {
-        let offered = |changes: &Value| {
-            let mut disk = json!({
-                "kname": "sda", "type": "disk", "wwn": "0x5002538f00000001", "serial": "S0000000001",
-                "tran": "sata", "size": 960_197_124_096_u64, "log-sec": 512, "phy-sec": 4096,
-                "ro": false, "rm": false, "rota": false, "fstype": null, "mountpoints": [null],
-            });
-            let fields = changes.as_object().unwrap().clone();
-            disk.as_object_mut().unwrap().extend(fields);
-            serde_json::from_value::<Block>(disk).unwrap().candidate()
+    fn another_drive_with_the_same_name_is_not_the_approved_one() {
+        let key = LabelKey::example(7);
+        let geometry = (1 << 40, 512, 4096);
+        let seen = |hardware: &str, geometry, byte| {
+            let file = tempfile::tempfile().unwrap();
+            let examined = Examined::example(file, hardware, geometry, vec![(0, vec![byte; 64])]);
+            evidence(&examined, "disk-1", &json!("Model"), &key)
         };
-        for good in [
-            json!({}),
-            json!({"tran": "sas"}),
-            json!({"wwn": null}),
-            json!({"kname": "nvme0n1", "tran": "nvme"}),
-            json!({"kname": "nvme0n1", "tran": "nvme", "rota": null}),
+        let approved = seen("eui.0025385b21404321", geometry, 0);
+        assert!(same(&seen("eui.0025385b21404321", geometry, 0), &approved));
+        for other in [
+            seen("eui.0025385b21404322", geometry, 0),
+            seen("eui.0025385b21404321", (1 << 41, 512, 4096), 0),
+            seen("eui.0025385b21404321", (1 << 40, 4096, 4096), 0),
+            seen("eui.0025385b21404321", geometry, 1),
         ] {
-            assert!(offered(&good), "{good}");
-        }
-        for bad in [
-            json!({"rota": true}),
-            json!({"rota": null}),
-            json!({"rm": true}),
-            json!({"ro": true}),
-            json!({"tran": "usb"}),
-            json!({"tran": "ata"}),
-            json!({"tran": "iscsi"}),
-            json!({"tran": "fc"}),
-            json!({"tran": null}),
-            json!({"wwn": null, "serial": null}),
-            json!({"type": "mpath"}),
-            json!({"fstype": "mpath_member"}),
-            json!({"children": [{"kname": "sda1"}]}),
-        ] {
-            assert!(!offered(&bad), "{bad}");
+            assert!(!same(&other, &approved), "{other}");
         }
     }
 
+    /// `/dev/null` stands for a device number here.
     #[test]
-    fn a_volume_of_a_raid_controller_is_refused() {
-        let sysfs = tempfile::tempdir().unwrap();
-        let device = sysfs.path().join("device");
-        fs::create_dir(&device).unwrap();
-        assert!(!behind_a_controller(sysfs.path()).unwrap());
-        fs::write(device.join("raid_level"), "N/A\n").unwrap();
-        assert!(!behind_a_controller(sysfs.path()).unwrap());
-        fs::write(device.join("raid_level"), "RAID 1(1+0)\n").unwrap();
-        assert!(behind_a_controller(sysfs.path()).unwrap());
-        fs::remove_file(device.join("raid_level")).unwrap();
-        fs::create_dir(device.join("raid_devices")).unwrap();
-        assert!(behind_a_controller(sysfs.path()).unwrap());
-        let usb = sysfs.path().join("usb2/2-1/host6/block/sdb");
-        fs::create_dir_all(&usb).unwrap();
-        assert!(behind_a_controller(&usb).unwrap());
-    }
-
-    #[test]
-    fn sample_distinguishes_residue_and_rejects_backup_gpt() {
-        let disk = tempfile::tempfile().unwrap();
-        let size = 1024 * 1024;
-        disk.set_len(size).unwrap();
-        let clean = sample(&disk, size, 4096, &[7; 32]).unwrap();
-        assert!(!clean.1);
-        disk.write_all_at(b"old unsigned bytes", size / 2).unwrap();
-        let marked = sample(&disk, size, 4096, &[7; 32]).unwrap();
-        assert!(marked.1);
-        assert_ne!(clean.0, marked.0);
-        assert_ne!(marked.0, sample(&disk, size, 4096, &[8; 32]).unwrap().0);
-        disk.write_all_at(b"EFI PART", size - 4096).unwrap();
-        assert!(sample(&disk, size, 4096, &[7; 32]).is_err());
-    }
-
-    #[test]
-    fn sample_refuses_primary_gpt_mbr_and_short_read() {
-        let disk = tempfile::tempfile().unwrap();
-        let size = 1024 * 1024;
-        assert!(sample(&disk, size, 512, &[7; 32]).is_err());
-        disk.set_len(size).unwrap();
-        disk.write_all_at(b"EFI PART", 512).unwrap();
-        assert!(sample(&disk, size, 512, &[7; 32]).is_err());
-        disk.write_all_at(&[0; 8], 512).unwrap();
-        disk.write_all_at(&[0x55, 0xaa], 510).unwrap();
-        assert!(sample(&disk, size, 512, &[7; 32]).is_err());
+    fn only_a_server_that_is_set_up_may_have_several_ways_to_its_drive() {
+        let block = |children: Value| -> Block {
+            serde_json::from_value(
+                json!({"kname": "nvme0n1", "type": "disk", "children": children}),
+            )
+            .unwrap()
+        };
+        let plain = block(json!([]));
+        let claimed = block(json!([{"kname": "null", "type": "mpath"}]));
+        let partition = block(json!([{"kname": "null", "type": "part"}]));
+        for stage in [Stage::Formatted, Stage::Setup, Stage::SetUp] {
+            assert_eq!(allowed(&[(&plain, 1)], stage).unwrap(), [1]);
+            assert!(allowed(&[(&partition, 1)], stage).is_err());
+            let set_up = stage == Stage::SetUp;
+            assert_eq!(allowed(&[(&plain, 1), (&plain, 2)], stage).is_ok(), set_up);
+            assert_eq!(allowed(&[(&claimed, 1)], stage).is_ok(), set_up);
+        }
     }
 }
