@@ -333,7 +333,61 @@ async fn place_forwards_the_signed_order_and_checks_the_live_generation() {
         Err((ErrorCode::ResultUnavailable, true))
     );
     assert_eq!(execute(&hosted, &fixture.legacy, &wire).await, Ok(ready));
+    assert!(hosted.no_open_orders());
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_order_without_an_answer_blocks_only_its_own_sandbox() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let claims = fresh_claims("PlaceClaims", RELEASE_BOOT);
+    let wire = fixture.wire(Operation::Place, "current", &claims);
+    let pending = fixture_entry("placement", "PlaceResponse")["result"].clone();
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(
+        listener,
+        vec![
+            ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+            ("POST", PLACE, 200, pending.clone()),
+            ("POST", PLACE, 200, pending.clone()),
+        ],
+    ));
+    let hosted = fixture.open();
+    reconcile(&hosted, 1).await;
+    let open_order = |sandbox: Uuid| {
+        let mut journal = hosted.placement_journal().unwrap();
+        journal.pending = BTreeSet::from([Pending {
+            sandbox,
+            generation: 1,
+            successor_host: Some("next".into()),
+            envelope: "ab".repeat(32),
+            boot_id: Uuid::parse_str(RELEASE_BOOT).ok(),
+            expires_at: Some(unix_ms() / 1000 + 300),
+        }]);
+        let path = hosted.placement_journal_path();
+        journal.save(&path, true).unwrap();
+    };
+    let place = || execute(&hosted, &fixture.legacy, &wire);
+    let busy = Err((ErrorCode::Busy, false));
+
+    open_order(Uuid::from_u128(77));
+    assert_eq!(place().await, Ok(pending.clone()));
     assert!(hosted.placement_ready());
+
+    open_order(sandbox_id(&claims["target"]).unwrap());
+    assert_eq!(place().await, busy);
+    assert!(hosted.placement_ready());
+
+    // Pilot can't tell any more which sandbox has an open order.
+    let path = hosted.placement_journal_path();
+    let kept = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"{").unwrap();
+    assert_eq!(place().await, busy);
+    assert!(!hosted.placement_ready());
+
+    std::fs::write(&path, kept).unwrap();
+    open_order(Uuid::from_u128(77));
+    assert_eq!(place().await, Ok(pending));
     fake.await.unwrap();
 }
 
@@ -614,7 +668,7 @@ async fn placement_fails_closed_during_probe_errors_and_recovers() {
         fixture.send(&hosted, Operation::Confirm, &wire).await,
         Err((ErrorCode::RuntimeUnavailable, false))
     );
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
     assert_eq!(probe().await, Some(true));
     assert_eq!(
         fixture.send(&hosted, Operation::Confirm, &wire).await,
@@ -670,10 +724,10 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
         fixture.send(&hosted, Operation::Supersede, &old_wire).await,
         Err((ErrorCode::RuntimeUnavailable, true))
     );
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     drop(hosted);
     let hosted = fixture.open();
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     hosted
         .types
         .probe_features(&hosted.runtime, RPC_TIMEOUT)
@@ -682,7 +736,7 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
         fixture.send(&hosted, Operation::Supersede, &old_wire).await,
         Err((ErrorCode::RuntimeConflict, true))
     );
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     hosted
         .types
         .probe_features(&hosted.runtime, RPC_TIMEOUT)
@@ -700,7 +754,7 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
             .await,
         Err((ErrorCode::RuntimeConflict, true))
     );
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
 
     claims["boot_id"] = json!(RESTART_BOOT);
     let replay = fixture.wire(Operation::Supersede, "current", &claims);
@@ -708,12 +762,12 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
         fixture.send(&hosted, Operation::Supersede, &replay).await,
         Err((ErrorCode::ResultUnavailable, true))
     );
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     assert_eq!(
         fixture.send(&hosted, Operation::Supersede, &old_wire).await,
         Err((ErrorCode::RuntimeConflict, false))
     );
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     assert_eq!(
         fixture.send(&hosted, Operation::Supersede, &replay).await,
         Ok(receipt_without_snapshot)
@@ -722,7 +776,7 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
         fixture.send(&hosted, Operation::Supersede, &replay).await,
         Ok(receipt)
     );
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
     fake.await.unwrap();
 }
 
@@ -774,14 +828,14 @@ async fn confirm_after_unclear_release(
     drop(hosted);
 
     let hosted = fixture.open();
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     hosted
         .types
         .probe_features(&hosted.runtime, RPC_TIMEOUT)
         .await;
     let wire = fixture.wire(Operation::Confirm, "current", &kept);
     let outcome = fixture.send(&hosted, Operation::Confirm, &wire).await;
-    if hosted.placement_ready() {
+    if hosted.no_open_orders() {
         // The release can still arrive late, but it never reaches the runtime again.
         let mut late = claims.clone();
         late["iat"] = json!(now - 400);
@@ -791,13 +845,13 @@ async fn confirm_after_unclear_release(
             fixture.send(&hosted, Operation::Supersede, &late).await,
             Err((ErrorCode::DeadlineExceeded, false))
         );
-        assert!(hosted.placement_ready());
+        assert!(hosted.no_open_orders());
     }
     drop(hosted);
 
     let hosted = fixture.open();
     let pending = hosted.placement_journal().unwrap().pending;
-    assert_eq!(hosted.placement_ready(), pending.is_empty());
+    assert_eq!(hosted.no_open_orders(), pending.is_empty());
     let still_open = pending.contains(&open);
     if outcome.is_ok() {
         assert_eq!(pending.len(), usize::from(still_open));
@@ -817,7 +871,7 @@ fn confirm_receipt() -> Answers {
 #[tokio::test]
 async fn a_confirm_settles_an_unanswered_release_only_once_it_lapsed() {
     type Age = fn(&mut Pending, u64);
-    let cases: [(&str, Age, bool); 8] = [
+    let cases: [(&str, Age, bool); 10] = [
         ("just sent", |_, _| {}, true),
         (
             "expired",
@@ -845,10 +899,23 @@ async fn a_confirm_settles_an_unanswered_release_only_once_it_lapsed() {
             true,
         ),
         (
-            "lapsed, another generation",
+            "lapsed, a later generation that never came here",
             |release, now| {
                 release.expires_at = Some(now - 90);
                 release.generation += 1;
+            },
+            false,
+        ),
+        (
+            "a later generation, but it can still arrive",
+            |release, _| release.generation += 1,
+            true,
+        ),
+        (
+            "lapsed, an earlier generation",
+            |release, now| {
+                release.expires_at = Some(now - 90);
+                release.generation -= 1;
             },
             true,
         ),
@@ -922,19 +989,19 @@ async fn a_definite_runtime_refusal_unblocks_reissuing_a_previously_uncertain_or
         fixture.send(&hosted, Operation::Confirm, &wire).await,
         Err((ErrorCode::RuntimeUnavailable, true))
     );
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     drop(hosted);
     let hosted = fixture.open();
     hosted
         .types
         .probe_features(&hosted.runtime, RPC_TIMEOUT)
         .await;
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     assert_eq!(
         fixture.send(&hosted, Operation::Confirm, &wire).await,
         Err((ErrorCode::Forbidden, true))
     );
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
     let mut fresh = claims;
     fresh["exp"] = json!(fresh["exp"].as_u64().unwrap() + 1);
     let reissue = fixture.wire(Operation::Confirm, "current", &fresh);
@@ -942,7 +1009,7 @@ async fn a_definite_runtime_refusal_unblocks_reissuing_a_previously_uncertain_or
         fixture.send(&hosted, Operation::Confirm, &reissue).await,
         Ok(receipt)
     );
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
     fake.await.unwrap();
 }
 
@@ -990,7 +1057,7 @@ async fn a_refused_release_of_an_awake_sandbox_is_final() {
     let send = || fixture.send(&hosted, Operation::Supersede, &wire);
     let refused = send().await;
     assert_eq!(refused, Err((ErrorCode::SandboxAwake, false)));
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
     let request: HostedRequest = serde_json::from_value(wire.clone()).unwrap();
     let response = request.response(refused);
     assert_eq!(response["code"], "sandbox_awake");
@@ -1026,7 +1093,7 @@ async fn a_refused_release_of_an_awake_sandbox_is_final() {
     for _ in 0..2 {
         let refused = fixture.send(&hosted, Operation::Supersede, &renewed).await;
         assert_eq!(refused, Err((ErrorCode::SandboxAwake, false)));
-        assert!(hosted.placement_ready());
+        assert!(hosted.no_open_orders());
     }
     fake.await.unwrap();
 }
@@ -1090,7 +1157,7 @@ async fn a_release_that_would_lose_changes_is_refused_with_the_runtimes_reason()
     let request: HostedRequest = serde_json::from_value(wire.clone()).unwrap();
     for (reason, at) in refusals {
         let refused = fixture.send(&hosted, Operation::Supersede, &wire).await;
-        assert!(hosted.placement_ready());
+        assert!(hosted.no_open_orders());
         let response = request.response(refused);
         assert_eq!(response["code"], "sandbox_not_backed_up");
         assert_eq!(response["dispatch"], "not_dispatched");
@@ -1112,13 +1179,13 @@ async fn a_release_that_would_lose_changes_is_refused_with_the_runtimes_reason()
     assert_eq!(response["code"], "sandbox_not_backed_up");
     assert_eq!(response["dispatch"], "outcome_unknown");
     assert!(valid("SupersedeRefusal", &response), "{response}");
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     // The same release, now with the owner's word, gets its receipt and settles it.
     assert_eq!(
         fixture.send(&hosted, Operation::Supersede, &accepted).await,
         Ok(receipt)
     );
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
     fake.await.unwrap();
 }
 

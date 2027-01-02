@@ -148,6 +148,10 @@ impl Journal {
         state::write(path, &bytes, false).map_err(|_| (ErrorCode::Internal, dispatched))
     }
 
+    fn has_order_for(&self, sandbox: Uuid) -> bool {
+        self.pending.iter().any(|order| order.sandbox == sandbox)
+    }
+
     fn record(&mut self, order: &Pending) -> Result<bool, (ErrorCode, bool)> {
         if self.pending.contains(order) {
             return Ok(false);
@@ -183,8 +187,9 @@ impl Journal {
         found
     }
 
-    /// The runtime confirms a sandbox only if it has no release for it. So a confirm also
-    /// settles an unanswered release that lapsed before the confirm was `sent`.
+    /// The runtime confirms a sandbox only if it has no release for this or a later
+    /// generation. So a confirm also settles such a release that never got an answer, if it
+    /// lapsed before the confirm was `sent`.
     fn acknowledge(&mut self, receipt: &Pending, sent: u64) {
         self.pending.retain(|pending| {
             !pending.same_order(receipt)
@@ -195,7 +200,7 @@ impl Journal {
                 && !(receipt.successor_host.is_none()
                     && pending.successor_host.is_some()
                     && pending.sandbox == receipt.sandbox
-                    && pending.generation == receipt.generation
+                    && pending.generation >= receipt.generation
                     && pending.lapsed(receipt.boot_id, sent))
         });
     }
@@ -239,7 +244,13 @@ impl Hosted {
         )
     }
 
+    /// Whether Pilot knows which orders are open. An open one blocks only its own sandbox.
     pub(crate) fn placement_ready(&self) -> bool {
+        self.placement_journal().is_ok()
+    }
+
+    #[cfg(test)]
+    fn no_open_orders(&self) -> bool {
         self.placement_journal()
             .is_ok_and(|journal| journal.pending.is_empty())
     }
@@ -352,7 +363,11 @@ impl Hosted {
             if !self.datacenter_open(wire["session_epoch"].as_u64().unwrap_or_default()) {
                 return Err((ErrorCode::RuntimeUnavailable, false));
             }
-            if !self.placement_ready() || !self.data_ready.load(Ordering::Acquire) {
+            let sandbox = sandbox_id(target).expect("validated sandbox");
+            let open = self
+                .placement_journal()
+                .map_or(true, |journal| journal.has_order_for(sandbox));
+            if open || !self.data_ready.load(Ordering::Acquire) {
                 return Err((ErrorCode::Busy, false));
             }
         }

@@ -69,10 +69,11 @@ journal and answers `not_found`:
   gives that same 404 because the sandbox was deleted.
 
 A successful confirm can also settle a supersede that never got a clear answer.
-The runtime confirms a sandbox only if it has recorded no supersede for it. So
-the sandbox stays on this server, provided that the supersede can no longer
-arrive. Pilot drops an open supersede for the same sandbox and generation when
-one of these was true before it sent the confirm to the runtime:
+The runtime confirms a sandbox only if it has recorded no supersede for this or a
+later generation. So the sandbox stays on this server, provided that the supersede
+can no longer arrive. Pilot drops an open supersede for the same sandbox and the
+same or a later generation when one of these was true before it sent the confirm to
+the runtime:
 
 - The supersede names another boot than the confirm.
 - Its signature expired at least 90 seconds ago on Pilot's clock. That is one
@@ -80,12 +81,16 @@ one of these was true before it sent the confirm to the runtime:
 
 Otherwise the supersede stays open, also across a restart of Pilot, and the
 confirm is still answered with success. **The answer does not say which one
-happened.** While an order is open, Pilot refuses every place as `busy` and
-closes the connection on `host.reconcile.ack`. So after a supersede without a
-clear answer, Console must either send the same supersede again until it gets a
-clear answer, or stop sending it, wait, send a new confirm and only then send
-`host.reconcile.ack`. Wait seven minutes after the last supersede was signed:
-five minutes of validity, the 90 seconds, and 30 seconds of clock difference.
+happened.** While an order is open, Pilot refuses to place the same sandbox as
+`busy`. Everything else goes on: other sandboxes, and `host.reconcile.ack`. So
+Console must remember the open order itself. After a supersede without a clear
+answer, it must either send the same supersede again until it gets a clear answer,
+or stop sending it, wait, and send a new confirm. Only then can it place this
+sandbox here. Wait seven minutes after the last supersede was signed: five minutes
+of validity, the 90 seconds, and 30 seconds of clock difference.
+
+If Pilot cannot read its journal, it does not know which orders are open. It then
+refuses every place and closes the connection on `host.reconcile.ack`.
 
 A dropped supersede never reaches the runtime again, because Pilot refuses an
 expired signature and another boot. Console can still sign a new one.
