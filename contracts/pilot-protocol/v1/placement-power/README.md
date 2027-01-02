@@ -97,9 +97,13 @@ sandbox here. Wait seven minutes after the last supersede was signed: five minut
 of validity, the 90 seconds, and 30 seconds of clock difference.
 
 Confirm and supersede have their own lane, one at a time. A supersede can wait minutes for
-a final backup. Meanwhile, work on other sandboxes and `host.reconcile.ack` go on. Only
-`runtime.hosted.revoke_access` and `runtime.hosted.install_signers` are refused as `busy`
-then, and a confirm or supersede is refused while one of these two runs.
+a final backup. Meanwhile, work on other sandboxes, `host.reconcile.ack`,
+`runtime.hosted.revoke_access` and `runtime.hosted.install_signers` go on.
+
+If the key that signed a running order is revoked or leaves the signer set, the runtime
+stops the order. A confirm or supersede that has not taken effect is then `forbidden`, and
+nothing was changed. A place that still loads its backup fails with `creation_failed`.
+Earlier runtimes finish such an order.
 
 If Pilot cannot read its journal, it does not know which orders are open. It then
 refuses every place and closes the connection on `host.reconcile.ack`.

@@ -137,7 +137,8 @@ pub enum HostedOp {
     Elastic,
 }
 
-/// Everything that changes a sandbox waits while access to the server changes.
+/// Changes that need reconciliation wait while access to the server changes. A revocation
+/// waits for no order. If it takes the key that signed a running one, the runtime stops it.
 pub(crate) const ACCESS_LANE: usize = 1;
 /// A release can take minutes. It holds up only its own sandbox: its order is in the journal
 /// before it waits for anything, and the runtime does one thing at a time for a sandbox.
@@ -192,16 +193,6 @@ impl HostedOp {
 
     pub fn placement_reconciliation(self) -> bool {
         matches!(self, Self::Confirm | Self::Supersede)
-    }
-
-    /// The lane that must be idle too. A key may not be revoked while an order that it
-    /// signed is under way, and the other way round.
-    pub(crate) fn excluded_lane(self) -> Option<usize> {
-        match self.lane() {
-            ACCESS_LANE => Some(PLACEMENT_LANE),
-            PLACEMENT_LANE => Some(ACCESS_LANE),
-            _ => None,
-        }
     }
 
     pub(crate) fn lane(self) -> usize {

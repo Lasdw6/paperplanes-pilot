@@ -1250,10 +1250,6 @@ impl HostedSession {
                 {
                     Some(ErrorCode::UnsupportedOp)
                 } else if self.busy[lane]
-                    || request
-                        .op
-                        .excluded_lane()
-                        .is_some_and(|lane| self.busy[lane])
                     || (request.op.placement_reconciliation()
                         && !self.reconciled
                         && self.placement_receipts.len() >= 1000
@@ -1897,7 +1893,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_release_under_way_holds_up_only_releases_and_key_changes() {
+    async fn a_release_under_way_holds_up_only_releases() {
         use tokio::net::TcpListener;
         use tokio_tungstenite::tungstenite::protocol::Role;
 
@@ -1974,17 +1970,16 @@ mod tests {
             capabilities: capabilities.clone(),
             ..Default::default()
         };
-        for (first, held_up, goes_on) in [
-            (
-                RELEASE,
-                &[RELEASE, CONFIRM, REVOKE, SIGNERS][..],
-                &OTHERS[..],
-            ),
-            (CONFIRM, &[RELEASE, REVOKE][..], &OTHERS[..]),
+        // The access change comes last, because it holds up some of the others itself. By
+        // then a start is under way too.
+        for (first, held_up, goes_on, last) in [
+            (RELEASE, &[RELEASE, CONFIRM][..], &OTHERS[..], REVOKE),
+            (CONFIRM, &[RELEASE][..], &OTHERS[..], SIGNERS),
             (
                 REVOKE,
-                &[RELEASE, CONFIRM, SIGNERS, OTHERS[0], OTHERS[1]][..],
+                &[SIGNERS, OTHERS[0], OTHERS[1]][..],
                 &OTHERS[4..],
+                RELEASE,
             ),
         ] {
             let ack = serde_json::from_value(json!({
@@ -1997,7 +1992,7 @@ mod tests {
             let mut pending = PendingRequests::default().hosted;
             let started = [first].into_iter().map(|op| (op, true));
             let refused = held_up.iter().map(|op| (*op, false));
-            let others = goes_on.iter().map(|op| (*op, true));
+            let others = goes_on.iter().copied().chain([last]).map(|op| (op, true));
             for (op, accepted) in started.chain(refused).chain(others) {
                 let before = pending.len();
                 let request = json!({
