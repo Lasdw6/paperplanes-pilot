@@ -130,7 +130,8 @@ def userdata(args, capacity):
             f"TERRAFORM_MODULE_COMMIT={args.terraform_module_commit} "
             f"RUNTIME_CHECKSUMS={args.runtime_checksums_sha256} SLOTS={capacity['max_sandboxes']} "
             f"DISK_GIB={capacity['sandbox_volume_gib']} CREATE_MODE={args.mode} "
-            f"DISK_LIMITS={shlex.quote(' '.join(f'{key}={value}' for key, value in limits.items()))}\n" +
+            f"DISK_LIMITS={shlex.quote(' '.join(f'{key}={value}' for key, value in limits.items()))} "
+            f"SLEEP_ENABLED={'true' if args.sleep_enabled else 'false'}\n" +
             (HERE / "capacity_bootstrap.sh").read_text() +
             '\npython3 /root/ppr-capacity-workload.py "$SLOTS" /root/ppr-capacity-tokens.json "$CREATE_MODE" "$TERRAFORM_MODULE_COMMIT"\n').replace(
                 "# WORKLOAD", "cat >/root/ppr-capacity-workload.py <<'PY_WORKLOAD'\n" +
@@ -394,7 +395,7 @@ def qualify(args, aws, capacity, cost, attempt, guest_log):
                         "terraform_module_commit": args.terraform_module_commit, "over_limit_refused": True,
                         "release_files_verified": True, "sandbox_disk_limits": args.sandbox_disk_limits,
                         "node_disk_settings": disk_limits(capacity) if args.sandbox_disk_limits else {},
-                        "sandboxes_verified": capacity["max_sandboxes"]}
+                        "sleep_enabled": args.sleep_enabled, "sandboxes_verified": capacity["max_sandboxes"]}
             if args.sandbox_disk_limits:
                 expected["compared"] = True
             if args.mode in ("sequential", "sequential_and_burst"):
@@ -562,6 +563,8 @@ def main():
     parser.add_argument("--terraform-module-commit", required=True)
     parser.add_argument("--sandbox-disk-limits", action="store_true",
                         help="limit sandbox disk use as the Terraform module does, and compare with an unlimited runtime")
+    parser.add_argument("--sleep-enabled", action="store_true",
+                        help="allow sleep on the server as the Terraform module does for sleep_enabled")
     parser.add_argument("--earlier", type=Path, metavar="RECEIPTS",
                         help="results of an earlier release; stop the sweep when a size is slower")
     parser.add_argument("--continue-when-slower", metavar="DECISION",

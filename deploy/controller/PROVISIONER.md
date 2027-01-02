@@ -437,6 +437,35 @@ new deployment, so the server tells the runtime what its sandbox volume can do.
 It refuses a runtime module without this setting (before alpha.28). Turning it
 on for an existing deployment replaces the server and deletes its sandbox volume.
 
+The renderer also turns on `sleep_enabled` once the pinned runtime module has that
+setting. Then a sandbox type or profile can let its idle sandboxes sleep. Without such
+a type nothing sleeps. An own server gets the same through the runtime installer's
+`--sleep-enabled` option. What changes on a server that allows sleep:
+
+- **Number of sandboxes.** The maximum stays the same and counts awake sandboxes.
+  Sleeping ones come on top, as far as the disk allows. While at least one sandbox
+  sleeps, new sandboxes leave one place free, so that it can wake.
+- **Disk room.** Today a sleeping sandbox keeps its whole disk reservation and adds its saved
+  memory. The volume of each size was planned with room for twice the sandboxes, so no
+  size needs a larger volume. The table shows the room for the 1 GiB agent with a 4 GiB
+  disk while the server also runs its maximum.
+- **Waking** needs a free place. On a full server it fails with a capacity error, and
+  the caller can try again.
+- **Memory size.** At 125 MiB/s, sandboxes with 2 GiB or more usually do not fall asleep
+  by themselves, because saving them takes too long.
+
+| Server | Most awake | Can sleep as well, all memory in use |
+| --- | --- | --- |
+| c8i.2xlarge | 7 | 11 |
+| m8i.2xlarge | 8 | 12 |
+| c8i.4xlarge | 16 | 18 |
+| c8i.8xlarge | 32 | 31 |
+| r7iz.metal-16xl | 64 | 56 |
+| c7i, m7i and r7i.metal-24xl | 96 | 80 |
+
+These numbers are calculated from the runtime's disk rules. They are not measured, and
+prepared warm sandboxes take some of the same room.
+
 For this setup flow, pin Pilot alpha.18 for both the controller and host.
 The host installer checks the ceiling Pilot writes and rejects mismatches.
 Publish the updated controller bundle before the Console chooses limits

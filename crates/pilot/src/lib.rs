@@ -603,6 +603,16 @@ impl<R: Runtime> Handler for Pilot<R> {
         self.hosted.as_ref()?.placement_confirmation()
     }
 
+    fn hosted_image_check(&self) -> Option<&'static str> {
+        self.hosted.as_ref()?.image_check()
+    }
+
+    async fn hosted_image_check_ended(&self) {
+        if let Some(hosted) = &self.hosted {
+            hosted.image_check_ended().await;
+        }
+    }
+
     async fn hosted_report(
         &self,
         epoch: u64,

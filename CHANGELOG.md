@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- New servers can let idle sandboxes sleep, as soon as the pinned runtime can switch it
+  on. Nothing sleeps unless its sandbox type or profile asks for it. Needs a runtime
+  newer than v0.1.0-alpha.28.
 - The server check and the setup now use the same rules for the sandbox drive. Before, the
   check called an empty partition, a hard disk, a USB drive or network storage suitable,
   and setup then had no drive to offer. The check now says that a whole, empty NVMe drive
@@ -45,6 +48,10 @@
   Update the Console first: older versions don't know this answer.
 - Price a setup with sandbox backups on. The manager did not know that the S3 network
   endpoint is free, so it refused every such plan. Setups with backups off did not have this problem.
+- Tell the Console while a server still checks its sandbox image after a start, or
+  when that check failed, and again as soon as the check ends. Before, the server
+  counted as ready while it refused every new sandbox. Needs a runtime newer than
+  v0.1.0-alpha.28.
 
 ## v0.1.0-alpha.18
 

@@ -1,9 +1,13 @@
 use pilot_proto::MAX_SAFE_JSON_INTEGER;
-use reqwest::Method;
-use runtime_client::{HostedCredential, HostedHttp};
+use reqwest::{Method, StatusCode};
+use runtime_client::{HostedCredential, HostedHttp, HostedHttpError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+use tokio::sync::Mutex as AsyncMutex;
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -73,26 +77,73 @@ fn parse_extended(mut response: Value, profile: Resources) -> Option<Report> {
     Some(report)
 }
 
-pub(super) async fn read(runtime: &HostedHttp, profile: Resources, power: bool) -> Option<Report> {
-    let path = if power {
-        "/hosted/v1/capacity?power=1"
-    } else {
-        "/hosted/v1/capacity"
-    };
-    let response = runtime
-        .send(
-            Method::GET,
-            path,
-            HostedCredential::Lifecycle,
-            &Value::Null,
-            Duration::from_secs(2),
-        )
-        .await
-        .ok()?;
-    if power {
-        parse_extended(response, profile)
-    } else {
-        Report::parse(response, profile)
+/// Why the server takes no new sandboxes because of their image. A runtime before
+/// 0.1.0-alpha.29 does not say, and a state that Pilot does not know changes nothing.
+fn image_check(response: &mut Value) -> Option<&'static str> {
+    let state = response.as_object_mut()?.remove("image")?;
+    ["checking", "failed", "timed_out"]
+        .into_iter()
+        .find(|known| state == *known)
+}
+
+/// Without an answer for this long, a check may have ended. A problem stays until an
+/// answer says otherwise.
+const IMAGE_CHECK_KEPT: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+pub(super) struct Reader {
+    /// The runtime measures for one caller at a time and refuses a second one.
+    lane: AsyncMutex<()>,
+    /// Kept for a while when the runtime does not answer, so a check does not seem
+    /// to end.
+    image: Mutex<Option<(&'static str, Instant)>>,
+}
+
+impl Reader {
+    pub(super) fn image_check(&self) -> Option<&'static str> {
+        self.image
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .filter(|(state, answered)| {
+                *state != "checking" || answered.elapsed() < IMAGE_CHECK_KEPT
+            })
+            .map(|(state, _)| state)
+    }
+
+    pub(super) async fn read(
+        &self,
+        runtime: &HostedHttp,
+        profile: Resources,
+        power: bool,
+    ) -> Option<Report> {
+        let _lane = self.lane.lock().await;
+        let path = if power {
+            "/hosted/v1/capacity?power=1&image=1"
+        } else {
+            "/hosted/v1/capacity?image=1"
+        };
+        let response = runtime
+            .send(
+                Method::GET,
+                path,
+                HostedCredential::Lifecycle,
+                &Value::Null,
+                Duration::from_secs(2),
+            )
+            .await;
+        let mut response = match response {
+            Ok(response) => response,
+            Err(HostedHttpError::Status(StatusCode::NOT_FOUND)) => Value::Null,
+            Err(_) => return None,
+        };
+        let image = image_check(&mut response);
+        *self.image.lock().unwrap_or_else(|error| error.into_inner()) =
+            image.map(|state| (state, Instant::now()));
+        if power {
+            parse_extended(response, profile)
+        } else {
+            Report::parse(response, profile)
+        }
     }
 }
 
@@ -120,6 +171,10 @@ mod tests {
     }
 
     async fn read_response(status: &str, body: Value) -> Option<Report> {
+        read_with(&Reader::default(), status, body).await
+    }
+
+    async fn read_with(reader: &Reader, status: &str, body: Value) -> Option<Report> {
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap())
             .parse()
@@ -137,7 +192,7 @@ mod tests {
                 request.push(stream.read_u8().await.unwrap());
             }
             let request = String::from_utf8(request).unwrap().to_ascii_lowercase();
-            assert!(request.starts_with("get /hosted/v1/capacity http/1.1"));
+            assert!(request.starts_with("get /hosted/v1/capacity?image=1 http/1.1"));
             assert!(request.contains("authorization: bearer test-lifecycle"));
             let length = request
                 .lines()
@@ -148,7 +203,7 @@ mod tests {
             stream.write_all(response.as_bytes()).await.unwrap();
             stream.shutdown().await.unwrap();
         });
-        let result = read(&runtime, PROFILE, false).await;
+        let result = reader.read(&runtime, PROFILE, false).await;
         server.await.unwrap();
         result
     }
@@ -169,6 +224,44 @@ mod tests {
         let report = read_response("200 OK", full_server()).await.unwrap();
         assert_eq!(report.capacity.slots, 7);
         assert_eq!(report.headroom.values(), [0; 4]);
+    }
+
+    #[tokio::test]
+    async fn only_a_clear_answer_ends_the_image_check() {
+        let reader = Reader::default();
+        assert_eq!(reader.image_check(), None);
+        for (status, image, expected) in [
+            ("200 OK", Some("checking"), Some("checking")),
+            // The runtime restarts, or measures for somebody else.
+            ("503 Service Unavailable", None, Some("checking")),
+            ("200 OK", Some("ready"), None),
+            ("200 OK", Some("failed"), Some("failed")),
+            ("500 Internal Server Error", None, Some("failed")),
+            ("200 OK", Some("timed_out"), Some("timed_out")),
+            ("200 OK", Some("a new state"), None),
+            ("200 OK", Some("checking"), Some("checking")),
+            // Runtimes that do not say.
+            ("200 OK", None, None),
+            ("200 OK", Some("checking"), Some("checking")),
+            ("404 Not Found", None, None),
+        ] {
+            let mut body = full_server();
+            if let Some(image) = image {
+                body["image"] = json!(image);
+            }
+            let report = read_with(&reader, status, body).await;
+            assert_eq!(report.is_some(), status == "200 OK", "{status} {image:?}");
+            assert_eq!(reader.image_check(), expected, "{status} {image:?}");
+        }
+        let long_ago = Instant::now().checked_sub(IMAGE_CHECK_KEPT).unwrap();
+        for (state, expected) in [
+            ("checking", None),
+            ("failed", Some("failed")),
+            ("timed_out", Some("timed_out")),
+        ] {
+            *reader.image.lock().unwrap() = Some((state, long_ago));
+            assert_eq!(reader.image_check(), expected);
+        }
     }
 
     #[test]
