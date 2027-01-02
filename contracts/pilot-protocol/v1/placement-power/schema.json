@@ -423,6 +423,11 @@
           "minimum": 0,
           "maximum": 9007199254740991
         },
+        "in_storage": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
         "wake_reserve": {
           "type": "integer",
           "minimum": 0,

@@ -23,6 +23,29 @@
       }
     },
     {
+      "schema": "RuntimePowerCapacity",
+      "value": {
+        "capacity": {
+          "slots": 7,
+          "cpu_millis": 8000,
+          "memory_bytes": 16000000000,
+          "disk_bytes": 120000000000
+        },
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 4000,
+          "memory_bytes": 8000000000,
+          "disk_bytes": 60000000000
+        },
+        "power": {
+          "active": 2,
+          "asleep": 1,
+          "in_storage": 1,
+          "wake_reserve": 1
+        }
+      }
+    },
+    {
       "schema": "PowerInventory",
       "value": {
         "type": "host.inventory.report",
@@ -567,6 +590,29 @@
           "active": 2,
           "asleep": 1,
           "wake_reserve": -1
+        }
+      }
+    },
+    {
+      "schema": "RuntimePowerCapacity",
+      "value": {
+        "capacity": {
+          "slots": 7,
+          "cpu_millis": 8000,
+          "memory_bytes": 16000000000,
+          "disk_bytes": 120000000000
+        },
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 4000,
+          "memory_bytes": 8000000000,
+          "disk_bytes": 60000000000
+        },
+        "power": {
+          "active": 2,
+          "asleep": 1,
+          "in_storage": -1,
+          "wake_reserve": 1
         }
       }
     },

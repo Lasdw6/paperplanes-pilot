@@ -25,6 +25,17 @@
 - Tell the Console whether sleep is on at a server. It can then offer sleep only there.
   Sandboxes that are still asleep stay visible and can be woken everywhere.
 - Report why an idle sandbox cannot sleep, when the runtime says so.
+- Prepare for sleeping sandboxes in S3. The setup package can offer the stack setting
+  `SandboxSleepStorage`. It is not offered yet, and nothing changes in a setup without it.
+  - It is chosen when the stack is created. Changing it in CloudFormation later replaces
+    the manager: a running server goes on as before, and the daily cleanup stops. The
+    bucket and its rights stay, so sandboxes in S3 can still wake.
+  - The manager reports `off` only after it has proof that no sandbox is left in S3.
+    Servers can never delete from the bucket.
+  - The manager gives a server the setting only after it has checked that its cleanup
+    program knows sleeping sandboxes and has the rights it needs.
+  - Tell the Console how many sandboxes sleep on the server and how many in S3, and why
+    a server keeps them. Update the Console first: older versions don't know these fields.
 - When a server is too full to wake a sandbox, or cannot put one to sleep, say clearly
   that the order was not carried out. Before, the outcome was reported as unknown.
 - Price a setup with sandbox backups on. The manager did not know that the S3 network
