@@ -1271,6 +1271,90 @@ class GuardedTransportTests(unittest.TestCase):
         self.assertEqual(acm("DeleteCertificate", {"CertificateArn": arn + "2"}), 200)
         self.assertEqual(records, {"certificate": {"arn": arn + "1"}, "extra-certificate": {"arn": None}})
 
+    LISTENER = "arn:aws:elasticloadbalancing:us-east-2:123456789012:listener/app/test-data/0123456789abcdef/%016x"
+    CERTIFICATE = "arn:aws:acm:us-east-2:123456789012:certificate/01234567-89ab-4cde-8fab-%012x"
+
+    def change_listener_certificate(self, operation, listener, *certificates, **extra):
+        body = {"Action": operation, "Version": "2015-12-01", "ListenerArn": listener} | extra | {
+            f"Certificates.member.{number}.CertificateArn": arn for number, arn in enumerate(certificates, 1)}
+        self.upstream.reset_mock()
+        status = self.transport.dispatch("elasticloadbalancing", "POST", "/", {}, urlencode(body).encode())[0]
+        self.assertEqual(parse_qs(self.upstream.call_args.args[-1].decode())["Action"], [operation])
+        return status
+
+    def refuse_listener_certificate(self, operation, *request, **extra):
+        with self.assertRaises(GuardDenied):
+            self.change_listener_certificate(operation, *request, **extra)
+        self.assertNotIn(operation.encode(), b"".join(call.args[-1] for call in self.upstream.call_args_list))
+
+    def test_a_removal_detaches_only_the_approved_certificate_from_its_approved_listener(self):
+        transport, operation = self.transport, "RemoveListenerCertificates"
+        transport.deployment["name"] = "test"
+        transport.config["aws_transport"].update(dict.fromkeys(("teardown", "apply"), ["elasticloadbalancing:" + operation]))
+        transport.phase = "teardown"
+        (listener, other), (first, second) = ([arn % number for number in (1, 2)] for arn in (self.LISTENER, self.CERTIFICATE))
+        transport.approved_deletes = [listener, other, first, second, f"{listener}_{first}", f"{other}_{second}"]
+        for pair in ((listener, first), (other, second), (listener, first)):  # Terraform can repeat a removal.
+            self.assertEqual(self.change_listener_certificate(operation, *pair), 200)
+        for request in ((listener, second), (other, first), (listener, first, second), (listener,), (f"{listener}_{first}", first)):
+            with self.subTest(request):
+                self.refuse_listener_certificate(operation, *request)
+        for extra in ({"Certificates.member.1.IsDefault": "true"}, {"Certificates.member.2.CertificateArn": first}, {"Other": "1"}):
+            with self.subTest(extra):
+                self.refuse_listener_certificate(operation, listener, first, **extra)
+        # A removal without an extra server lists no pair.
+        for approved in ([listener, first], [], None):
+            transport.approved_deletes = approved
+            self.refuse_listener_certificate(operation, listener, first)
+        transport.phase, transport.approved_deletes = "apply", [f"{listener}_{first}"]
+        self.refuse_listener_certificate(operation, listener, first)
+
+    def test_a_launch_attaches_only_the_extra_certificate_to_its_own_https_listener(self):
+        transport, operation = self.transport, "AddListenerCertificates"
+        main, extra, foreign = (self.CERTIFICATE % number for number in (1, 2, 3))
+        listener, other = (self.LISTENER % number for number in (1, 2))
+        transport.deployment.update(name="test", extra_server={"types": {"c8i.2xlarge": {}}}, endpoint={
+            "mode": "public", "hostname": "runtime.example.com", "public_zone_id": "ZFIXTURE1"})
+        transport.config["aws_transport"].update(dict.fromkeys(
+            ("teardown", "apply"), ["elasticloadbalancing:" + operation, "elasticloadbalancing:DescribeListeners"]))
+        records = {"certificate": {"arn": main}, "extra-certificate": {"arn": extra}}
+        transport.read_control = Mock(side_effect=lambda name: (records[name], '"etag"'))
+        live = {listener: ("HTTPS", "443", main), other: ("HTTPS", "8443", main)}
+
+        def answer(*call):
+            request = parse_qs(call[-1].decode())
+            if request["Action"] == [operation]:
+                return 200, {}, b"<AddListenerCertificatesResponse/>"
+            arn = request["ListenerArns.member.1"][0]
+            protocol, port, certificate = live[arn]
+            return 200, {}, (
+                '<DescribeListenersResponse xmlns="http://elasticloadbalancing.amazonaws.com/doc/2015-12-01/"><DescribeListenersResult>'
+                f'<Listeners><member><ListenerArn>{arn}</ListenerArn><Protocol>{protocol}</Protocol><Port>{port}</Port><Certificates>'
+                f'<member><CertificateArn>{certificate}</CertificateArn></member></Certificates></member></Listeners>'
+                '</DescribeListenersResult></DescribeListenersResponse>').encode()
+
+        self.upstream.side_effect = answer
+        for _ in range(2):  # The provider repeats the request until AWS knows the new certificate.
+            self.assertEqual(self.change_listener_certificate(operation, listener, extra), 200)
+        elsewhere = listener.replace("test-data", "other-data")
+        live[elsewhere] = live[listener]
+        for request in ((listener, main), (listener, foreign), (other, extra), (elsewhere, extra), (listener, extra, foreign), (listener,)):
+            with self.subTest(request):
+                self.refuse_listener_certificate(operation, *request)
+        self.refuse_listener_certificate(operation, listener, extra, **{"Certificates.member.1.IsDefault": "true"})
+        live[listener] = "HTTPS", "443", foreign
+        self.refuse_listener_certificate(operation, listener, extra)
+        live[listener] = "HTTPS", "443", main
+        transport.phase, transport.approved_deletes = "teardown", [f"{listener}_{extra}"]
+        self.refuse_listener_certificate(operation, listener, extra)
+        transport.phase = "apply"
+        for pending in ({"arn": None}, {"arn": None, "requesting": "event"}):
+            records["extra-certificate"] = pending
+            self.refuse_listener_certificate(operation, listener, extra)
+        records["extra-certificate"] = {"arn": extra}
+        del transport.deployment["extra_server"]
+        self.refuse_listener_certificate(operation, listener, extra)
+
     def test_fixed_ssm_document_rejects_free_form_commands_and_unissued_invocations(self):
         transport = self.transport
         transport.phase = "host"
