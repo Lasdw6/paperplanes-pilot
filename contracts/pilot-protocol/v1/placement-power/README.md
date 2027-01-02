@@ -14,9 +14,10 @@ Pilot envelopes for `runtime.hosted.place`, `runtime.hosted.confirm` and
 
 Pilot reports `placement_boot_id` in inventory when `hosted.placement.v1`
 is accepted. After a reconnect, Console reads inventory, submits the required
-confirm orders on the current boot, and waits for their successful responses. It can
-send supersede orders after the reconcile ack. Console persists outstanding orders and
-replays them as needed.
+confirm orders on the current boot, and waits for their successful responses. Send
+supersede orders only after the reconcile ack. One that succeeds while the ack is on its
+way is missing in `placement_orders`, and Pilot then closes the connection. Console
+persists outstanding orders and replays them as needed.
 It sends the existing `host.reconcile.ack` with `placement_boot_id` and
 `placement_orders`, the unique hosted request IDs acknowledged in this
 session for the reconciliation. An empty array means no orders were required.
