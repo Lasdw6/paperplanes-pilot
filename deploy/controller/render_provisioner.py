@@ -231,13 +231,14 @@ def supports_sandbox_internet(module_tar, runtime_tree, runtime_commit):
     return "internet" in profile_schema["$defs"]["EgressMode"].get("enum", [])
 
 
-def with_disk_limits(deployment, module_tar):
-    """A new server always tells the runtime what its sandbox volume can do."""
+def with_node_settings(deployment, module_tar):
+    """A new server always tells the runtime what its sandbox volume can do, and allows sleep where the module can."""
     with tarfile.open(fileobj=io.BytesIO(module_tar)) as supplied:
         schema = json.load(supplied.extractfile("deploy/terraform/aws/deployment-v1.schema.json"))
-    if "sandbox_disk_limits" not in schema["properties"]["deployment"]["properties"]:
+    fields = schema["properties"]["deployment"]["properties"]
+    if "sandbox_disk_limits" not in fields:
         raise ValueError("the runtime module has no sandbox_disk_limits setting; pin runtime alpha.28 or later")
-    return deployment | {"sandbox_disk_limits": True}
+    return deployment | {"sandbox_disk_limits": True} | ({"sleep_enabled": True} if "sleep_enabled" in fields else {})
 
 
 def with_small_profile(module_tar, default_profile):
@@ -800,6 +801,8 @@ def qualified_capacity(pins):
         limited = pins["deployment"].get("sandbox_disk_limits") is True
         limits = {"release_files_verified": True, "sandbox_disk_limits": True,
                   "node_disk_settings": disk_limits(capacity)} if limited else {}
+        if pins["deployment"].get("sleep_enabled") is True:
+            limits["sleep_enabled"] = True
         hardware_amis = ({"us-east-2": pins["hardware_test_ami"]}
                          if pins.get("early_stack") else pins["runtime_amis"])
         passed = [
@@ -1369,7 +1372,7 @@ def main():
     profile = subprocess.check_output(["git", "-C", str(args.runtime_tree), "show", runtime["commit"] + ":profiles/agent.json"])
     pins["sandbox_internet"] = supports_sandbox_internet(module, args.runtime_tree, runtime["commit"])
     try:
-        pins["deployment"] = with_disk_limits(pins["deployment"], module)
+        pins["deployment"] = with_node_settings(pins["deployment"], module)
     except ValueError as error:
         parser.error(str(error))
     with tarfile.open(fileobj=io.BytesIO(module)) as archive:

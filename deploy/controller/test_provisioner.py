@@ -393,6 +393,8 @@ class ProvisionerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as scratch:
             root = Path(scratch)
             release = self.rendered_release(root, {"sandbox_disk_limits": {"type": "boolean"}})
+            # Runtimes before the sleep switch refuse unknown settings.
+            self.assertNotIn("sleep_enabled", release["deployment"])
             with patch.object(provisioner_bootstrap, "CONF", root), \
                     patch.object(provisioner_bootstrap, "run", return_value=b"fixture-public-key"), \
                     patch.object(provisioner_bootstrap.os, "fchown", create=True), \
@@ -400,6 +402,24 @@ class ProvisionerTests(unittest.TestCase):
                 document, _, manifest = provisioner_bootstrap.configure_installation(config, root, release, root)
             self.assertIs(json.loads(manifest.read_text())["deployment"]["sandbox_disk_limits"], True)
             self.assertIs(document["deployment"]["sandbox_disk_limits"], True)
+
+    def test_a_new_server_allows_sleep_once_the_runtime_module_can(self):
+        config, trust = guided_installation()
+        config.update(instance_type="c8i.2xlarge")
+        raw_trust = json.dumps(trust | {"max_sandboxes": 7}).encode()
+        config.update(host_trust=base64.b64encode(raw_trust).decode(), host_trust_sha256=digest(raw_trust))
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch)
+            release = self.rendered_release(root, {name: {"type": "boolean"} for name in ("sandbox_disk_limits", "sleep_enabled")})
+            with patch.object(provisioner_bootstrap, "CONF", root), \
+                    patch.object(provisioner_bootstrap, "run", return_value=b"fixture-public-key"), \
+                    patch.object(provisioner_bootstrap.os, "fchown", create=True), \
+                    patch.object(provisioner_bootstrap.os, "chown", create=True):
+                document, _, manifest = provisioner_bootstrap.configure_installation(config, root, release, root)
+            self.assertIs(json.loads(manifest.read_text())["deployment"]["sleep_enabled"], True)
+            self.assertIs(document["deployment"]["sleep_enabled"], True)
+            # Sleep does not change how many sandboxes a size may run.
+            self.assertEqual(document["deployment"]["max_sandboxes"], 7)
 
     def test_rendering_refuses_a_runtime_module_without_disk_limits(self):
         errors = io.StringIO()
@@ -1248,6 +1268,10 @@ class ProvisionerTests(unittest.TestCase):
             with self.subTest(wrong=wrong), self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
                 qualify([*rows[:-1], rows[-1] | wrong])
         self.a_slowdown_needs_a_decision(pins, rows)
+        pins = pins | {"deployment": pins["deployment"] | {"sleep_enabled": True}}
+        with self.subTest("receipts from before sleep"), self.assertRaisesRegex(ValueError, "passing AWS capacity test"):
+            qualify(rows)
+        self.assertEqual(len(qualify([row | {"sleep_enabled": True} for row in rows])), len(rows))
 
     def a_slowdown_needs_a_decision(self, pins, rows):
         kind, line = rows[-1]["instance_type"], "than the earlier release: warm_create median_ms 120 against 100"
@@ -1435,10 +1459,10 @@ class ProvisionerTests(unittest.TestCase):
         self.assertEqual(disk_limits(CATALOG["c8i.8xlarge"]), {
             "PP_NODE_DISK_READ_MIB_PER_SEC": "267", "PP_NODE_DISK_WRITE_MIB_PER_SEC": "213", "PP_NODE_DISK_WRITE_IOPS": "2560"})
         args = Namespace(runtime_tag="v0.1.0-alpha.28", runtime_commit="a" * 40, terraform_module_commit="b" * 40,
-                         runtime_checksums_sha256="c" * 64, mode="sequential_and_burst", sandbox_disk_limits=True)
+                         runtime_checksums_sha256="c" * 64, mode="sequential_and_burst", sandbox_disk_limits=True, sleep_enabled=False)
         for enabled, expected in (True, "DISK_LIMITS='PP_NODE_DISK_READ_MIB_PER_SEC=125 PP_NODE_DISK_WRITE_MIB_PER_SEC=100 "
-                                        "PP_NODE_DISK_WRITE_IOPS=2400'\n"), (False, "DISK_LIMITS=''\n"):
-            args.sandbox_disk_limits = enabled
+                                        "PP_NODE_DISK_WRITE_IOPS=2400' SLEEP_ENABLED=true\n"), (False, "DISK_LIMITS='' SLEEP_ENABLED=false\n"):
+            args.sandbox_disk_limits = args.sleep_enabled = enabled
             packed = userdata(args, CATALOG["c8i.2xlarge"])
             self.assertLess(len(packed), 16 * 1024)
             script = gzip.decompress(packed).decode()
@@ -1573,6 +1597,9 @@ class ProvisionerTests(unittest.TestCase):
             self.assertEqual(capacity_workload.verify_disk_settings(limits)["wiops"], "2400")
             with self.assertRaisesRegex(RuntimeError, "running node has disk settings"):
                 capacity_workload.verify_disk_settings({})
+            capacity_workload.verify_sleep_setting(False)
+            with self.assertRaisesRegex(RuntimeError, "sleep should be on"):
+                capacity_workload.verify_sleep_setting(True)
             limit.return_value = kernel.replace("104857600", "524288000")
             with self.assertRaisesRegex(RuntimeError, "kernel limits sandboxes"):
                 capacity_workload.verify_disk_settings(limits)

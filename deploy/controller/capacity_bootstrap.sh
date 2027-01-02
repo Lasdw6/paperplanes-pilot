@@ -85,6 +85,13 @@ if [[ -n "$DISK_LIMITS" ]]; then
   { echo '[Service]'; printf 'Environment=%s\n' "${limits[@]}"; } \
     >/etc/systemd/system/paperplanes-node.service.d/30-disk-limits.conf
 fi
+if [[ "$SLEEP_ENABLED" == true ]]; then
+  git -C "$work/runtime" show "$TERRAFORM_MODULE_COMMIT:deploy/terraform/aws/compute.tf" >"$work/compute.tf"
+  grep -Fq 'var.deployment.sleep_enabled ? ["PP_NODE_SLEEP_ENABLED=true"] : []' "$work/compute.tf"
+  # A separate file, because the comparison removes the disk limits for a while.
+  printf '[Service]\nEnvironment=PP_NODE_SLEEP_ENABLED=true\n' \
+    >/etc/systemd/system/paperplanes-node.service.d/31-sleep.conf
+fi
 stage=install
 printf '[Service]\nEnvironment=RUST_LOG=info,pp_create=info,pp_exec=warn,pp_http=warn\nEnvironment=NO_COLOR=1\n' \
   >/etc/systemd/system/paperplanes-node.service.d/capacity-timing.conf

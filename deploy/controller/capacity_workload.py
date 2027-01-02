@@ -175,11 +175,22 @@ def wait_for_template(started):
     return round(time.monotonic() - started, 1)
 
 
-def verify_disk_settings(expected):
-    """Compare the running node and the kernel limit on all sandboxes with the expected settings."""
+def node_settings(prefix):
+    """The settings with this prefix in the environment of the running node."""
     pid = subprocess.check_output(["systemctl", "show", "--property", "MainPID", "--value", NODE], text=True).strip()
     environment = Path(f"/proc/{pid}/environ").read_bytes().decode().split("\0")
-    settings = dict(entry.split("=", 1) for entry in environment if entry.startswith("PP_NODE_DISK_"))
+    return dict(entry.split("=", 1) for entry in environment if entry.startswith(prefix))
+
+
+def verify_sleep_setting(enabled):
+    settings = node_settings("PP_NODE_SLEEP_")
+    if settings != ({"PP_NODE_SLEEP_ENABLED": "true"} if enabled else {}):
+        raise RuntimeError(f"the running node has sleep settings {settings}, but sleep should be {'on' if enabled else 'off'}")
+
+
+def verify_disk_settings(expected):
+    """Compare the running node and the kernel limit on all sandboxes with the expected settings."""
+    settings = node_settings("PP_NODE_DISK_")
     if settings != expected:
         raise RuntimeError(f"the running node has disk settings {settings}, expected {expected}")
     _, *fields = IO_MAX.read_text().split()
@@ -261,11 +272,13 @@ def verify_guest_files(tag):
         raise RuntimeError("pp-guest in the guest image is not the released file")
 
 
-def run(limit, tokens, mode, module_commit, tag, limits):
+def run(limit, tokens, mode, module_commit, tag, limits, sleep):
     result = {"sandbox_creation": mode, "filesystem": "xfs", "filesystem_reflink": True,
-              "terraform_module_commit": module_commit, "sandbox_disk_limits": bool(limits), "node_disk_settings": limits}
+              "terraform_module_commit": module_commit, "sandbox_disk_limits": bool(limits), "node_disk_settings": limits,
+              "sleep_enabled": sleep}
     wait_healthy(tokens["operate"])
     result["kernel_disk_limits"] = verify_disk_settings(limits)
+    verify_sleep_setting(sleep)
     if mode in ("sequential", "sequential_and_burst"):
         result["sequential_sandboxes_verified"] = exercise(limit, tokens)
         print(f"PAPERPLANES_CAPACITY_PROGRESS sequential={limit}", flush=True)
@@ -295,4 +308,4 @@ def run(limit, tokens, mode, module_commit, tag, limits):
 
 if __name__ == "__main__":
     run(int(sys.argv[1]), json.loads(Path(sys.argv[2]).read_bytes()), sys.argv[3], sys.argv[4], os.environ["RUNTIME_TAG"],
-        dict(entry.split("=", 1) for entry in os.environ["DISK_LIMITS"].split()))
+        dict(entry.split("=", 1) for entry in os.environ["DISK_LIMITS"].split()), os.environ["SLEEP_ENABLED"] == "true")
