@@ -1,12 +1,12 @@
 {
   "pilot_artifact": {
-    "version": "v0.1.0-alpha.18",
+    "version": "v0.1.0-alpha.19",
     "bytes": null,
     "sha256": null
   },
   "deployment": {
     "pilot": {
-      "tag": "v0.1.0-alpha.18",
+      "tag": "v0.1.0-alpha.19",
       "archive_sha256": null
     },
     "runtime": {

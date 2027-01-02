@@ -1,14 +1,15 @@
 # Changelog
 
-## Unreleased
+## v0.1.0-alpha.19
 
-- New AWS setups get runtime v0.1.0-alpha.30.
+Install fresh. Setups from earlier alphas are not carried over. New AWS setups get
+runtime v0.1.0-alpha.30.
+
 - New AWS setups can use one extra server during busy times, once the owner turns it on.
   They always get the S3 bucket for backups and sleeping sandboxes, also if both are off.
   The bucket stays after a removal.
-- New servers can let idle sandboxes sleep, as soon as the pinned runtime can switch it
-  on. Nothing sleeps unless its sandbox type or profile asks for it. Needs a runtime
-  newer than v0.1.0-alpha.28.
+- New servers let idle sandboxes sleep. Nothing sleeps unless its sandbox type or profile
+  asks for it.
 - The server check and the setup now use the same rules for the sandbox drive. Before, the
   check called an empty partition, a hard disk, a USB drive or network storage suitable,
   and setup then had no drive to offer. The check now says that a whole, empty NVMe drive
@@ -35,8 +36,8 @@
 - When the Console asked a server to hand over a sandbox and never got a clear answer, a later
   confirmation can now settle that. The server no longer stays closed for it. It waits until the
   old request can't arrive any more, which is 90 seconds after its signature expired.
-- Prepare for sleeping sandboxes in S3. The setup package can offer the stack setting
-  `SandboxSleepStorage`. It is not offered yet, and nothing changes in a setup without it.
+- Sleeping sandboxes can move to S3, so they take no space on the server. The new stack
+  setting `SandboxSleepStorage` turns this on. It is off by default.
   - It is chosen when the stack is created. Changing it in CloudFormation later replaces
     the manager: a running server goes on as before, and the daily cleanup stops. The
     bucket and its rights stay, so sandboxes in S3 can still wake.
@@ -54,14 +55,22 @@
   endpoint is free, so it refused every such plan. Setups with backups off did not have this problem.
 - Tell the Console while a server still checks its sandbox image after a start, or
   when that check failed, and again as soon as the check ends. Before, the server
-  counted as ready while it refused every new sandbox. Needs a runtime newer than
-  v0.1.0-alpha.28.
+  counted as ready while it refused every new sandbox.
 - When the setup of an AWS server fails, the fleet manager now keeps a short report before
   it runs the setup again, and after a run that failed too. Its own journal names the step
-  that failed and the file. Needs a runtime newer than v0.1.0-alpha.30; with older ones
-  the step is `unknown`.
+  that failed and the file. With runtime v0.1.0-alpha.30 the step is still `unknown`.
 - A setup that ended with an error never goes on to enrollment, even if it had already
   marked the server as ready.
+- A removal with sandbox backups on can finish. Before, the check that AWS deleted everything
+  did not know the S3 network endpoint and was repeated for ever. If the manager cannot check
+  a kind of resource, it now names it.
+- The manager attaches only its own certificate to the load balancer's HTTPS listener, and a
+  removal detaches only the one in the approved plan.
+
+Not offered yet:
+
+- Backups, sleeping in S3 and the extra server in guided setup. The setup package contains
+  all three. Each stays off until the owner turns it on.
 
 ## v0.1.0-alpha.18
 
