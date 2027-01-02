@@ -407,6 +407,7 @@ impl Hosted {
                             | StatusCode::BAD_REQUEST
                             | StatusCode::UNPROCESSABLE_ENTITY
                     ) | HostedHttpError::SandboxAwake
+                        | HostedHttpError::SandboxNotBackedUp(_)
                 );
                 let nothing_to_confirm = operation == Operation::Confirm
                     && match error {
@@ -428,10 +429,13 @@ impl Hosted {
                     journal.pending.remove(order);
                     let was_pending = earlier.is_some();
                     // It does not settle an earlier release without an answer. Only the
-                    // word that the sandbox still runs here does, once the earlier order
+                    // word that the sandbox still belongs here does, once the earlier order
                     // cannot arrive any more.
                     let settled = earlier.as_ref().is_none_or(|earlier| {
-                        code == ErrorCode::SandboxAwake && earlier.lapsed(Some(boot), now)
+                        matches!(
+                            code,
+                            ErrorCode::SandboxAwake | ErrorCode::SandboxNotBackedUp(_)
+                        ) && earlier.lapsed(Some(boot), now)
                     });
                     if !settled && operation == Operation::Supersede {
                         journal.pending.extend(earlier.take());

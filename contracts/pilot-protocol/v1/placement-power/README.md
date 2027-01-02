@@ -99,6 +99,29 @@ earlier release of this sandbox never got an answer and may still go through. Se
 the order again then. The answer stays `outcome_unknown` until 90 seconds after the
 earlier order expired.
 
+The runtime also refuses if the newest backup lacks the last changes on the disk:
+409 with its code `sandbox_not_backed_up`. It first tries to make that backup.
+Pilot passes the code on with a `reason`, and with `captured_at` if there is a
+backup. That is the time of the disk state it holds. `dispatch` means the same as
+for `sandbox_awake`.
+
+| `reason` | Meaning | What to do |
+| --- | --- | --- |
+| `in_progress` | The backup is being made now | Send the order again after a few seconds |
+| `crashed` | The sandbox stopped by itself, and its last disk could not be backed up | Ask the owner |
+| `backup_failed` | The last backup failed | Try again, or ask the owner |
+| `not_backed_up` | Nothing backed up the last state | Try again, or ask the owner |
+| `unknown` | The server cannot tell | Ask the owner |
+
+If the owner goes on without these changes, sign `accept_disk_gap: true` into the
+order. This skips only this refusal. A sandbox that is awake is still refused.
+
+The receipt then says in `final_snapshot.disk` if the snapshot has the last state of
+the disk. `{"covered":true}` means it does. Otherwise it has the `reason`, and
+`captured_at` if known. A receipt without `disk` proves nothing. If the server knows
+nothing about the sandbox, it releases it with `"covered":false` and the reason
+`unknown`. If that placement never became ready, this is no gap.
+
 Any other 404, such as for a missing route, and any other conflict leave the
 confirm pending. A 404 never settles a supersede. `not_found` says nothing about
 other generations, and it is no fence for starting the sandbox elsewhere.
@@ -240,7 +263,8 @@ remember an earlier order without an answer.
 | `activity_unknown` | The server could not tell whether it is idle |
 
 Every other conflict stays `runtime_conflict` and `outcome_unknown`. Update the
-Console before a Pilot that sends `sandbox_awake` or `sandbox_in_use`.
+Console before a Pilot that sends `sandbox_awake`, `sandbox_not_backed_up` or
+`sandbox_in_use`.
 
 Errors of `runtime.hosted.sleep_policy`, `runtime.hosted.sleep` and
 `runtime.hosted.wake` have the shape `PowerErrorResponse`. It is the `RpcError`

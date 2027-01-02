@@ -1291,6 +1291,7 @@ fn mutation_failure(error: HostedHttpError) -> (ErrorCode, bool) {
         HostedHttpError::SleepUnavailable => (ErrorCode::SleepUnavailable, false),
         HostedHttpError::SandboxInUse(code) => (code, false),
         HostedHttpError::SandboxAwake => (ErrorCode::SandboxAwake, false),
+        HostedHttpError::SandboxNotBackedUp(gap) => (ErrorCode::SandboxNotBackedUp(gap), false),
         HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
         _ => (ErrorCode::RuntimeUnavailable, true),
     }

@@ -397,6 +397,10 @@
       "properties": {
         "successor": {
           "$ref": "#/$defs/Target"
+        },
+        "accept_disk_gap": {
+          "type": "boolean",
+          "description": "The owner gives up the changes that are in no backup. Absent means false."
         }
       },
       "required": [
@@ -572,6 +576,9 @@
               "type": "integer",
               "minimum": 1,
               "maximum": 9007199254740991
+            },
+            "disk": {
+              "$ref": "#/$defs/FinalDisk"
             }
           },
           "required": [
@@ -606,6 +613,50 @@
           },
           "required": [
             "state",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "FinalDisk": {
+      "description": "Whether the snapshot has the last state of the disk. Without this field, nobody checked.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "covered": {
+              "const": true
+            }
+          },
+          "required": [
+            "covered"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "covered": {
+              "const": false
+            },
+            "captured_at": {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "Z$"
+            },
+            "reason": {
+              "type": "string",
+              "enum": [
+                "crashed",
+                "backup_failed",
+                "not_backed_up",
+                "unknown"
+              ]
+            }
+          },
+          "required": [
+            "covered",
             "reason"
           ],
           "additionalProperties": false

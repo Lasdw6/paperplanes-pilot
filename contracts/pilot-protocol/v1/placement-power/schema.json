@@ -1211,7 +1211,11 @@
           "const": "error"
         },
         "code": {
-          "const": "sandbox_awake"
+          "type": "string",
+          "enum": [
+            "sandbox_awake",
+            "sandbox_not_backed_up"
+          ]
         },
         "dispatch": {
           "type": "string",
@@ -1219,9 +1223,42 @@
             "not_dispatched",
             "outcome_unknown"
           ]
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "in_progress",
+            "crashed",
+            "backup_failed",
+            "not_backed_up",
+            "unknown"
+          ]
+        },
+        "captured_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
         }
       },
-      "additionalProperties": false
+      "additionalProperties": false,
+      "if": {
+        "properties": {
+          "code": {
+            "const": "sandbox_not_backed_up"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "reason"
+        ]
+      },
+      "else": {
+        "properties": {
+          "reason": false,
+          "captured_at": false
+        }
+      }
     },
     "PowerListRequest": {
       "type": "object",
