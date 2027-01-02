@@ -133,7 +133,7 @@ each, in the private folder of the operation:
 
 On the controller, `journalctl -t paperplanes-fleet-host` shows a `server_setup_failed`
 record with the step that failed and the path of the file. The step is `unknown` if the
-runtime is v0.1.0-alpha.29 or older, or if the setup could not report it.
+runtime is v0.1.0-alpha.30 or older, or if the setup could not report it.
 
 The server removes text that looks like a token, key, password or signed link before it
 sends the log through Systems Manager. The Console gets neither the log nor the step.
