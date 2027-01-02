@@ -494,7 +494,8 @@ impl Hosted {
                 {
                     return Err((ErrorCode::ResultUnavailable, true));
                 }
-                self.check_live_placement(sandbox, &budget).await?;
+                let current = self.placed_sandbox(sandbox, &budget, legacy).await?;
+                response["result"]["sandbox"] = current;
             }
         } else {
             if !same_target(&result["target"], target)
@@ -539,16 +540,39 @@ impl Hosted {
         }
     }
 
-    pub(super) async fn check_live_placement(
+    /// A ready answer shows the sandbox as it was at its start. Its time can be over
+    /// before the Console sees that answer, so give it the sandbox as it is now. An
+    /// ended one never runs again in this generation. The runtime itself says when
+    /// the sandbox was deleted and nothing of it is left.
+    pub(super) async fn placed_sandbox(
         &self,
-        sandbox: &Value,
+        started: &Value,
         budget: &Budget,
-    ) -> Result<(), (ErrorCode, bool)> {
+        legacy: &impl Runtime,
+    ) -> HostedOutcome {
         let unavailable = (ErrorCode::ResultUnavailable, true);
-        if !self.sandbox(sandbox) {
+        if !self.sandbox(started) {
             return Err(unavailable);
         }
-        self.check_live_target(&sandbox["target"], budget).await
+        if started["state"] == "deleted" {
+            return Ok(started.clone());
+        }
+        let current = self.current_sandbox(&started["target"], budget).await?;
+        match current["state"].as_str() {
+            Some("running") => Ok(started.clone()),
+            Some("expired" | "stopped")
+                if current["profile_id"] == started["profile_id"]
+                    && current["profile_revision"] == started["profile_revision"]
+                    && current["revision"].as_u64() >= started["revision"].as_u64()
+                    && serde_json::to_vec(&current).is_ok_and(|bytes| {
+                        !self.runtime.contains_credential(&bytes)
+                            && !legacy.contains_credential(&bytes)
+                    }) =>
+            {
+                Ok(current)
+            }
+            _ => Err(unavailable),
+        }
     }
 
     pub(super) async fn check_live_target(
@@ -556,6 +580,13 @@ impl Hosted {
         target: &Value,
         budget: &Budget,
     ) -> Result<(), (ErrorCode, bool)> {
+        if self.current_sandbox(target, budget).await?["state"] != "running" {
+            return Err((ErrorCode::ResultUnavailable, true));
+        }
+        Ok(())
+    }
+
+    async fn current_sandbox(&self, target: &Value, budget: &Budget) -> HostedOutcome {
         let unavailable = (ErrorCode::ResultUnavailable, true);
         let timeout = budget
             .remaining()
@@ -565,13 +596,10 @@ impl Hosted {
             .forward(HostedOp::Get, &json!({"target": target}), timeout)
             .await
             .map_err(|_| unavailable)?;
-        if !self.sandbox(&current)
-            || !same_target(&current["target"], target)
-            || current["state"] != "running"
-        {
+        if !self.sandbox(&current) || !same_target(&current["target"], target) {
             return Err(unavailable);
         }
-        Ok(())
+        Ok(current)
     }
 }
 

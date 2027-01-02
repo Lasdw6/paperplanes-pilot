@@ -939,7 +939,8 @@ impl Hosted {
                 .as_u64()
                 .is_some_and(|generation| generation > 1)
         {
-            self.check_live_placement(&result["sandbox"], &budget)
+            result["sandbox"] = self
+                .placed_sandbox(&result["sandbox"], &budget, legacy)
                 .await?;
         }
         match op {

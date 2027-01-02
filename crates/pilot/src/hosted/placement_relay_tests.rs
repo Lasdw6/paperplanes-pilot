@@ -337,6 +337,93 @@ async fn place_forwards_the_signed_order_and_checks_the_live_generation() {
     fake.await.unwrap();
 }
 
+/// The Console was away while the sandbox started, and asks only after it ended.
+#[tokio::test]
+async fn a_start_that_ended_before_the_console_asked_gets_a_final_answer() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let claims = fresh_claims("PlaceClaims", RELEASE_BOOT);
+    let wire = fixture.wire(Operation::Place, "current", &claims);
+    let ready = ready_placement(&claims);
+    let status = json!({
+        "type":"hosted.request","op":"runtime.hosted.create_status","id":"ended-status",
+        "session_epoch":1,"params":{"attempt":ready["attempt"],"fence_if_missing":true},
+    });
+    let now = |state: &str| {
+        let mut sandbox = ready["sandbox"].clone();
+        sandbox["state"] = json!(state);
+        sandbox["revision"] = json!(6);
+        sandbox["observed_at"] = json!("2026-12-28T16:00:05Z");
+        sandbox
+    };
+    let answer = |sandbox: &Value| {
+        let mut answer = ready.clone();
+        answer["sandbox"] = sandbox.clone();
+        answer
+    };
+    let changed = |field: &str, value: Value| {
+        let mut sandbox = now("expired");
+        sandbox[field] = value;
+        sandbox
+    };
+    let mut next_generation = now("expired");
+    next_generation["target"]["generation"] = json!(3);
+    let deleted = answer(&now("deleted"));
+    // The runtime still has its copy, or says itself that nothing is left.
+    let ended = [now("expired"), now("stopped")];
+    let unclear = [
+        (200, next_generation),
+        (200, changed("profile_revision", json!("another"))),
+        (200, changed("revision", json!(4))),
+        (200, changed("data_origin", json!("https://other.example"))),
+        (200, now("deleted")),
+        (404, not_found("sandbox not found")),
+        (503, json!({})),
+    ];
+    let mut replies = vec![("GET", FEATURES, 200, release_features(RELEASE_BOOT))];
+    for (code, sandbox) in ended
+        .iter()
+        .map(|sandbox| (200, sandbox.clone()))
+        .chain(unclear.iter().cloned())
+    {
+        for path in [CREATE_STATUS, PLACE] {
+            replies.push(("POST", path, 200, ready.clone()));
+            replies.push(("POST", GET_SANDBOX, code, sandbox.clone()));
+        }
+    }
+    for path in [CREATE_STATUS, PLACE] {
+        replies.push(("POST", path, 200, deleted.clone()));
+    }
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(listener, replies));
+    let hosted = fixture.open();
+    reconcile(&hosted, 1).await;
+    for sandbox in &ended {
+        for request in [&status, &wire] {
+            assert_eq!(
+                execute(&hosted, &fixture.legacy, request).await,
+                Ok(answer(sandbox))
+            );
+        }
+    }
+    for (_, sandbox) in &unclear {
+        for request in [&status, &wire] {
+            assert_eq!(
+                execute(&hosted, &fixture.legacy, request).await,
+                Err((ErrorCode::ResultUnavailable, true)),
+                "{sandbox}"
+            );
+        }
+    }
+    for request in [&status, &wire] {
+        assert_eq!(
+            execute(&hosted, &fixture.legacy, request).await,
+            Ok(deleted.clone())
+        );
+    }
+    assert!(hosted.no_open_orders());
+    fake.await.unwrap();
+}
+
 #[tokio::test]
 async fn an_order_without_an_answer_blocks_only_its_own_sandbox() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

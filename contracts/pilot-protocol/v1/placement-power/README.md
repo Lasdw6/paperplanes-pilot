@@ -63,8 +63,21 @@ pending confirm and supersede orders beside its hosted state with the digest,
 boot and expiry of the latest envelope. A stale retry retires a matching
 journal entry only when it is the same envelope or the recorded envelope is
 itself stale. Pilot reports the earlier dispatch as uncertain. Reissue the
-same logical order with current authorization to recover its outcome. Pilot
-checks any ready place receipt against the currently running generation.
+same logical order with current authorization to recover its outcome.
+
+A `ready` answer means that exactly this generation started. Before Pilot passes it
+on, for `place` and for `runtime.hosted.create_status`, it asks the runtime for the
+current state of that exact target. `sandbox` in the answer then says how it is now:
+
+- `running`: it runs.
+- `expired` or `stopped`: it started and has ended since. It never runs again in this
+  generation. Its copy may still be on the server. The inventory says with
+  `disk_released` when it no longer is.
+- `deleted`: it started and was deleted since. Nothing of it is left on the server.
+
+These answers are final. The sandbox may have changed its data while it ran, so never
+treat them as a start without effect. When the current state is unclear, Pilot answers
+`result_unavailable`, and the Console asks again.
 
 A confirm can also have nothing left to confirm. Pilot then drops it from its
 journal and answers `not_found`:
