@@ -166,14 +166,21 @@ impl Journal {
     }
 
     fn retire_stale(&mut self, incoming: &Pending, boot: Uuid, now: u64) -> bool {
-        let before = self.pending.len();
-        self.pending.retain(|pending| {
-            !pending.same_order(incoming)
-                || !(pending.envelope == incoming.envelope
+        let blocked = |pending: &Pending| {
+            pending.same_order(incoming)
+                && (pending.envelope == incoming.envelope
                     || pending.boot_id.is_some_and(|recorded| recorded != boot)
                     || pending.expires_at.is_some_and(|expires| expires <= now))
+        };
+        let found = self.pending.iter().any(blocked);
+        // A release that the runtime got just before may still go through.
+        self.pending.retain(|pending| {
+            !blocked(pending)
+                || pending.successor_host.is_some()
+                    && pending.expires_at.is_some()
+                    && !pending.lapsed(Some(boot), now)
         });
-        self.pending.len() != before
+        found
     }
 
     /// The runtime confirms a sandbox only if it has no release for it. So a confirm also
@@ -357,7 +364,12 @@ impl Hosted {
         let journal_path = self.placement_journal_path();
         let mut journal = if let Some(order) = &pending {
             let mut journal = self.placement_journal()?;
-            let was_pending = journal.pending.iter().any(|entry| entry.same_order(order));
+            let earlier = journal
+                .pending
+                .iter()
+                .find(|entry| entry.same_order(order))
+                .cloned();
+            let was_pending = earlier.is_some();
             if journal.record(order)? {
                 #[cfg(all(test, unix))]
                 crash_tests::checkpoint(crash_tests::Boundary::BeforeJournal);
@@ -365,7 +377,7 @@ impl Hosted {
                 #[cfg(all(test, unix))]
                 crash_tests::checkpoint(crash_tests::Boundary::AfterJournal);
             }
-            Some((journal, was_pending))
+            Some((journal, earlier))
         } else {
             None
         };
@@ -410,12 +422,22 @@ impl Hosted {
                     mutation_failure(error).0
                 };
                 if (refused || nothing_to_confirm)
-                    && let (Some(order), Some((journal, was_pending))) = (&pending, &mut journal)
+                    && let (Some(order), Some((journal, earlier))) = (&pending, &mut journal)
                 {
                     // A definite answer retires this envelope even on retry.
                     journal.pending.remove(order);
-                    journal.save(&journal_path, *was_pending)?;
-                    return Err((code, *was_pending));
+                    let was_pending = earlier.is_some();
+                    // It does not settle an earlier release without an answer. Only the
+                    // word that the sandbox still runs here does, once the earlier order
+                    // cannot arrive any more.
+                    let settled = earlier.as_ref().is_none_or(|earlier| {
+                        code == ErrorCode::SandboxAwake && earlier.lapsed(Some(boot), now)
+                    });
+                    if !settled && operation == Operation::Supersede {
+                        journal.pending.extend(earlier.take());
+                    }
+                    journal.save(&journal_path, was_pending)?;
+                    return Err((code, !settled));
                 }
                 return Err((code, !refused));
             }

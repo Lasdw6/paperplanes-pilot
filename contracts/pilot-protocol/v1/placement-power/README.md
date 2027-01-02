@@ -95,7 +95,9 @@ asleep: 409 with its code `sandbox_awake`. Pilot answers the supersede with
 `sandbox_awake` (`SupersedeRefusal` in `schema.json`) and drops it from its
 journal. With `not_dispatched` this is final: the sandbox runs on here, nothing
 was recorded, and it must not be started elsewhere. With `outcome_unknown`, an
-earlier copy of the order never got an answer. Send the order again then.
+earlier release of this sandbox never got an answer and may still go through. Send
+the order again then. The answer stays `outcome_unknown` until 90 seconds after the
+earlier order expired.
 
 Any other 404, such as for a missing route, and any other conflict leave the
 confirm pending. A 404 never settles a supersede. `not_found` says nothing about
@@ -225,7 +227,9 @@ or a sleep policy is answered with `sleep_unavailable` and `not_dispatched`.
 Nothing was changed.
 
 If a sandbox is in use, a sleep order is answered with `sandbox_in_use`,
-`not_dispatched` and a `reason`. It stays awake, and nothing was changed.
+`not_dispatched` and a `reason`. It stays awake, and nothing was changed. This is
+about this order only. Give each sleep order a new ID, because Pilot doesn't
+remember an earlier order without an answer.
 
 | `reason` | What keeps it awake |
 | --- | --- |
