@@ -25,6 +25,9 @@
 - Tell the Console whether sleep is on at a server. It can then offer sleep only there.
   Sandboxes that are still asleep stay visible and can be woken everywhere.
 - Report why an idle sandbox cannot sleep, when the runtime says so.
+- When the Console asked a server to hand over a sandbox and never got a clear answer, a later
+  confirmation can now settle that. The server no longer stays closed for it. It waits until the
+  old request can't arrive any more, which is 90 seconds after its signature expired.
 - Prepare for sleeping sandboxes in S3. The setup package can offer the stack setting
   `SandboxSleepStorage`. It is not offered yet, and nothing changes in a setup without it.
   - It is chosen when the stack is created. Changing it in CloudFormation later replaces
