@@ -2,11 +2,44 @@
 
 ## Unreleased
 
+- The server check and the setup now use the same rules for the sandbox drive. Before, the
+  check called an empty partition, a hard disk, a USB drive or network storage suitable,
+  and setup then had no drive to offer. The check now says that a whole, empty NVMe drive
+  or SSD is needed. `partition` is gone from `fit` in the report.
+- Accept data center NVMe drives that can have several controllers, as long as only one is
+  connected. Setup refused them before. With a second controller, every NVMe drive is now
+  refused, also when Linux shows only one way to it.
+- Say why a drive can't be used: a second controller, not connected by PCIe, could not be
+  read, or named in the server's own settings.
+- Setup reads the hardware ID and the size from the drive that it opened, and checks the
+  connection again right before it formats the drive and before it mounts it.
+- A server that is set up keeps its sandbox drive when a second controller appears.
+  `pilot status` then shows a warning. When `multipathd` makes its own device from both
+  ways, sandboxes can't start, and the warning says what to do.
+- Find drives that `/etc/fstab` or `/etc/crypttab` names with escaped characters, and refuse
+  a drive when such an entry leads nowhere and could mean it. Notes, mount points, and entries
+  for memory, network or optical drives do not count.
+- A setup that stops because of the approved drive says why: a second controller, not
+  connected by PCIe, or named in the server's own settings.
+- `pilot datacenter-remove --disk-lost` also works when the drive breaks while it is cleared.
 - Tell the Console whether sleep is on at a server. It can then offer sleep only there.
   Sandboxes that are still asleep stay visible and can be woken everywhere.
 - Report why an idle sandbox cannot sleep, when the runtime says so.
+- Prepare for sleeping sandboxes in S3. The setup package can offer the stack setting
+  `SandboxSleepStorage`. It is not offered yet, and nothing changes in a setup without it.
+  - It is chosen when the stack is created. Changing it in CloudFormation later replaces
+    the manager: a running server goes on as before, and the daily cleanup stops. The
+    bucket and its rights stay, so sandboxes in S3 can still wake.
+  - The manager reports `off` only after it has proof that no sandbox is left in S3.
+    Servers can never delete from the bucket.
+  - The manager gives a server the setting only after it has checked that its cleanup
+    program knows sleeping sandboxes and has the rights it needs.
+  - Tell the Console how many sandboxes sleep on the server and how many in S3, and why
+    a server keeps them. Update the Console first: older versions don't know these fields.
 - When a server is too full to wake a sandbox, or cannot put one to sleep, say clearly
   that the order was not carried out. Before, the outcome was reported as unknown.
+- When S3 does not answer a wake, say that the sandbox is still asleep and can be woken again.
+  Update the Console first: older versions don't know this answer.
 - Price a setup with sandbox backups on. The manager did not know that the S3 network
   endpoint is free, so it refused every such plan. Setups with backups off did not have this problem.
 

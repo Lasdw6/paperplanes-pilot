@@ -24,6 +24,8 @@ pub enum HostedHttpError {
     SandboxBusy,
     /// The server has no room to wake this sandbox, so it was not woken.
     NoRoomToWake,
+    /// The backup storage that has the files of this sandbox did not answer. It is still asleep.
+    WakeStorageUnavailable,
     /// Sleep is off on the server, or not possible for this sandbox. Nothing was changed.
     SleepUnavailable,
     Transport,
@@ -148,10 +150,14 @@ impl HostedHttp {
                     let full = path == "/hosted/v1/sandboxes/wake"
                         && error["code"] == "lifecycle_busy"
                         && error["message"] == "not enough room to wake the sandbox";
+                    let no_storage = path == "/hosted/v1/sandboxes/wake"
+                        && error["code"] == "backup_unavailable";
                     return Err(if busy {
                         HostedHttpError::SandboxBusy
                     } else if full {
                         HostedHttpError::NoRoomToWake
+                    } else if no_storage {
+                        HostedHttpError::WakeStorageUnavailable
                     } else {
                         HostedHttpError::Status(status)
                     });

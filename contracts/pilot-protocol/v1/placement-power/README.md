@@ -143,6 +143,31 @@ has a capacity sample for power. Fields are `active`, `asleep` and
 `wake_reserve`. The usual capacity and headroom fields still describe
 the runtime's available resources, and lifecycle keeps its existing states.
 
+With `hosted.power.storage.v1`, the server can keep sleeping sandboxes in S3.
+`power` then has `in_storage`, also if it is 0. They are part of `asleep`, so
+`asleep` minus `in_storage` are on the server. If the field is missing, the
+number is unknown. Never show that as 0. Pilot sends this capability also while
+the setting is off, because sandboxes can still be in S3.
+
+The backup health in `telemetry.recovery.backup.coordination` can say why a
+server keeps its sleeping sandboxes:
+
+- `unfinished_cleanups`: how many cleanups stopped before they were done. Only
+  sandboxes that need a file from their lists stay on the server.
+- `deletes_settle_at_ms`: a time in Unix milliseconds. Soon after it, the server
+  no longer waits for these cleanups.
+
+`telemetry.recovery.backup` itself has more:
+
+- `status: "off"`: the server makes no automatic backups, and its storage works.
+- `final_backups_waiting`: deleted sandboxes whose last backup isn't stored yet.
+- `final_backups_lost`: deleted sandboxes whose last backup couldn't be made, in
+  the last seven days.
+
+A field is missing if there is nothing to say. Before you run a Pilot that sends
+any of this, update the Console to a version that knows it. An older Console
+closes the connection when it gets a field or value that it doesn't know.
+
 Use `include_power: true` on `runtime.hosted.list` for the runtime's flat
 per-sandbox power fields. The request can still use `include_disk_released`.
 A runtime can omit the extension for sandboxes without a power state.
@@ -162,6 +187,10 @@ If the server has no room to wake a sandbox, the wake is answered with
 `runtime_capacity_exceeded` and `not_dispatched`. The sandbox was not woken, and
 the same order can be sent again later.
 
+If the storage with the files of a sandbox does not answer, the wake is answered
+with `backup_unavailable` and `not_dispatched`. The sandbox is still asleep, and
+the same order can be sent again later.
+
 If sleep is off on the server, or not possible for this sandbox, a sleep order
 or a sleep policy is answered with `sleep_unavailable` and `not_dispatched`.
 Nothing was changed.
@@ -169,7 +198,8 @@ Nothing was changed.
 Errors of `runtime.hosted.sleep_policy`, `runtime.hosted.sleep` and
 `runtime.hosted.wake` have the shape `PowerErrorResponse`. It is the `RpcError`
 of the base protocol for these three operations, with the codes
-`runtime_conflict`, `runtime_capacity_exceeded` and `sleep_unavailable` added.
+`runtime_conflict`, `runtime_capacity_exceeded`, `backup_unavailable` and
+`sleep_unavailable` added.
 
 `runtime.hosted.sleep_policy` carries the enrolled account, host, profile
 and runtime policy. Express idle time and memory retention in seconds

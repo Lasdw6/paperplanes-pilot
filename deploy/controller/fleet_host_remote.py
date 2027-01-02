@@ -1,9 +1,12 @@
 """Fixed host commands sent over customer-authenticated SSH."""
 import base64
 import errno
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import signal
 import socket
@@ -15,6 +18,7 @@ import time
 import tomllib
 from urllib.request import HTTPRedirectHandler, HTTPSHandler, ProxyHandler, Request, build_opener
 from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 import uuid
 import zipfile
 
@@ -22,6 +26,7 @@ ROOT = Path('/var/lib/paperplanes-bootstrap/fleet-handoff')
 RUNTIME = ROOT.parent
 BOOTSTRAP_CONFIG = Path('/etc/paperplanes-bootstrap.json')
 SERVER_ENV = Path('/etc/paperplanes/server.env')
+BACKUP_ENV = Path('/etc/paperplanes/pilot-backup.env')
 PILOT_CONFIG = Path('/etc/pilot/pilot.toml')
 HOSTED_CONFIG = Path('/etc/paperplanes/hosted.json')
 LIFECYCLE = Path('/etc/pilot/hosted-lifecycle.token')
@@ -537,6 +542,60 @@ def backup_probe():
             return {'backup_check': 'failed', 'backup_reason': reason}
     return {'backup_check': 'failed'}
 
+
+def s3_refuses(method, settings, key, credentials, extra):
+    """Sends one signed request for a name that doesn't exist. True if S3 refuses it."""
+    bucket, region = settings['PP_BACKUP_BUCKET'], settings['PP_BACKUP_REGION']
+    host, path = f'{bucket}.s3.{region}.amazonaws.com', '/' + quote(key)
+    now, empty = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()), hashlib.sha256(b'').hexdigest()
+    headers = {'host': host, 'x-amz-content-sha256': empty, 'x-amz-date': now,
+               'x-amz-security-token': credentials['Token'], **extra}
+    names = ';'.join(sorted(headers))
+    canonical = '\n'.join([method, path, '', *(f'{name}:{headers[name]}' for name in sorted(headers)), '', names, empty])
+    scope = f'{now[:8]}/{region}/s3/aws4_request'
+    message = '\n'.join(['AWS4-HMAC-SHA256', now, scope, hashlib.sha256(canonical.encode()).hexdigest()])
+    signing = ('AWS4' + credentials['SecretAccessKey']).encode()
+    for part in (*scope.split('/'), message):
+        signing = hmac.new(signing, part.encode(), 'sha256').digest()
+    headers['authorization'] = (f'AWS4-HMAC-SHA256 Credential={credentials["AccessKeyId"]}/{scope}, '
+                                f'SignedHeaders={names}, Signature={signing.hex()}')
+    request = Request(f'https://{host}{path}', method=method, headers=headers, data=b'' if method == 'PUT' else None)
+    try:
+        with build_opener(NoRedirects(), ProxyHandler({})).open(request, timeout=15):
+            return False
+    except HTTPError as error:
+        answer = error.read(8192).decode('utf-8', 'replace')
+        if error.code == 403:
+            # S3 hides that a name doesn't exist from a role that may not list the whole bucket. Then the request itself was allowed.
+            return not re.search(r'not authorized to perform:? s3:ListBucket\b', answer)
+        if error.code == 412 or error.code == 404 and 'NoSuchBucket' not in answer:
+            return False
+        raise
+
+
+def sleep_storage_probe():
+    """Whether this server's own role may read and write the folder of sleeping sandboxes.
+
+    Cleanup stops at a file that it doesn't know, and a server can't delete. So the write may only replace a file that
+    doesn't exist, and S3 answers that it is missing. The name has the form of a real one, so cleanup would remove it.
+    """
+    try:
+        settings = dict(line.split('=', 1) for line in BACKUP_ENV.read_text().splitlines() if line)
+        roles, token = '/latest/meta-data/iam/security-credentials/', imds_token()
+        credentials = json.loads(imds_get(roles + imds_get(roles, token).strip(), token))
+        key = (f'{settings["PP_BACKUP_PREFIX"]}/hosted/{settings["PP_BACKUP_HOSTED_ACCOUNT"]}/v1/'
+               f'sleep/{uuid.uuid4()}/1/{uuid.uuid4()}/state')
+    except (OSError, ValueError, KeyError):
+        return {'sleep_storage_check': 'not_checked'}
+    write_only_over = {'if-match': '"' + '0' * 32 + '"', 'x-amz-server-side-encryption': 'AES256'}
+    try:
+        refused = [s3_refuses('GET', settings, key, credentials, {}), s3_refuses('PUT', settings, key, credentials, write_only_over)]
+    except (OSError, ValueError, KeyError):
+        return {'sleep_storage_check': 'failed', 'sleep_storage_reason': 'storage_unreachable'}
+    return ({'sleep_storage_check': 'failed', 'sleep_storage_reason': 'access_denied'} if any(refused)
+            else {'sleep_storage_check': 'passed'})
+
+
 INTERNET_CONTROL = '/usr/local/sbin/paperplanes-sandbox-internet'
 INTERNET_LOCK = Path('/run/paperplanes-internet-operation.lock')
 INTERNET_VOLATILE = Path('/run/paperplanes-internet-operation.json')
@@ -709,6 +768,9 @@ def main():
         return
     elif action == 'backup-probe':
         print(json.dumps(backup_probe()))
+        return
+    elif action == 'sleep-storage-probe':
+        print(json.dumps(sleep_storage_probe()))
         return
     elif action == 'verify':
         check_endpoint(document)

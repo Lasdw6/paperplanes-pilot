@@ -582,6 +582,21 @@ class ProvisionerTests(unittest.TestCase):
                         self.assertEqual((library / binary.name).read_bytes(), reviewed)
                         self.assertTrue((root / "backup-cleanup-enabled").is_file())
                         self.assertEqual(cleanup_document["backup_cleanup"]["bucket"], "backup-fixture")
+                        self.assertNotIn("sleep", cleanup_document["backup_cleanup"])
+                        sleep_release = cleanup_release | {"sandbox_sleep_storage": "off"}
+                        for backups, sleep in itertools.product(("on", "off"), ("on", "off")):
+                            with self.subTest(backups=backups, sleep=sleep), \
+                                    patch.object(provisioner_bootstrap, "LIB", library):
+                                chosen = cleanup_config | {"sandbox_backups": backups, "sandbox_sleep_storage": sleep}
+                                configured, _, _ = provisioner_bootstrap.configure_installation(chosen, root, sleep_release, root)
+                                storage = configured["sandbox_backup"]
+                                self.assertEqual((storage.get("backups", True), storage.get("sleep", "off")), (backups == "on", sleep))
+                                self.assertEqual(configured["backup_cleanup"]["sleep"], sleep)
+                                with self.assertRaisesRegex(ValueError, "need the cleanup role"):
+                                    provisioner_bootstrap.configure_installation(chosen | {"backup_cleanup_role": ""}, root, sleep_release, root)
+                                if sleep == "on":
+                                    with self.assertRaisesRegex(ValueError, "does not support sleeping sandboxes"):
+                                        provisioner_bootstrap.configure_installation(chosen, root, cleanup_release, root)
 
                     revision = {
                         "aws": {"aws_account_id": local["account_id"], "stack_arn": config["stack_arn"]},

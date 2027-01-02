@@ -9,6 +9,11 @@ use std::io;
 pub(crate) struct LabelKey([u8; 32]);
 
 impl LabelKey {
+    #[cfg(test)]
+    pub(crate) fn example(byte: u8) -> Self {
+        Self([byte; 32])
+    }
+
     pub(crate) fn generate() -> io::Result<Self> {
         let mut bytes = [0; 32];
         SystemRandom::new()
