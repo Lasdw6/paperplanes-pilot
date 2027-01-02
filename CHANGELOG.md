@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- New AWS setups get runtime v0.1.0-alpha.30.
+- New AWS setups get runtime v0.1.0-alpha.31.
 - New AWS setups can use one extra server during busy times, once the owner turns it on.
   They always get the S3 bucket for backups and sleeping sandboxes, also if both are off.
   The bucket stays after a removal.

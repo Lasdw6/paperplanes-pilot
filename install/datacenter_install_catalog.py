@@ -4,10 +4,10 @@
 Download both releases first. The Pilot archive has to be the final one, because the catalog names its checksum.
 
   gh release download v0.1.0-alpha.18 -R Lasdw6/paperplanes-pilot -D pilot
-  gh release download v0.1.0-alpha.30 -R Lasdw6/Paperplanes -D runtime
+  gh release download v0.1.0-alpha.31 -R Lasdw6/Paperplanes -D runtime
   gh release download v2.11.9 -R caddyserver/caddy -p caddy_2.11.9_linux_amd64.tar.gz -D caddy
   python3 install/datacenter_install_catalog.py --pilot pilot --pilot-tag v0.1.0-alpha.18 \\
-      --runtime runtime --runtime-tag v0.1.0-alpha.30 --caddy caddy --ca staging --output datacenter-install-catalog.json
+      --runtime runtime --runtime-tag v0.1.0-alpha.31 --caddy caddy --ca staging --output datacenter-install-catalog.json
 
 Every checksum is computed from these files. The result is the same every time. Do not reformat it: its name on a
 server is the SHA-256 of its exact bytes.
