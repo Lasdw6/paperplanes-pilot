@@ -433,6 +433,28 @@ impl ApprovalToken {
     }
 }
 
+/// What the newest backup of a sandbox does not hold.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DiskGap {
+    pub reason: DiskGapReason,
+    /// The disk state that the newest backup has, in Unix milliseconds. None without one.
+    pub captured_at_ms: Option<u64>,
+    /// Names the disk as it is now. An owner can only accept the gap of this state. None if
+    /// the runtime cannot tell it.
+    pub disk_state: Option<uuid::Uuid>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiskGapReason {
+    /// The missing backup is being made.
+    InProgress,
+    Crashed,
+    BackupFailed,
+    NotBackedUp,
+    Unknown,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, thiserror::Error)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -489,6 +511,10 @@ pub enum ErrorCode {
     /// An order to give up a sandbox changed nothing, because the sandbox is awake.
     #[error("the sandbox is awake, so it was not given up")]
     SandboxAwake,
+    /// An order to give up a sandbox changed nothing, because its last changes are not in
+    /// a backup.
+    #[error("the last changes of the sandbox are not backed up, so it was not given up")]
+    SandboxNotBackedUp(DiskGap),
     // Why a sandbox stayed awake. `in_use_reason` has the form for the Console.
     #[error("the sandbox works in the background, so it cannot sleep now")]
     InUseBackground,

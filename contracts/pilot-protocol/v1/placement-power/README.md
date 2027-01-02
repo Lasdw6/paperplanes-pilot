@@ -46,6 +46,11 @@ names that snapshot, exactly as in the runtime's placement contract:
 - `unreadable_snapshot:<snapshot-id>`: a snapshot that could be newer cannot be read, so
   the restore stopped. The runtime's log identifies the object for the operator.
 
+It can also fail with `deadline_exceeded`: the time of the order was too short to load the
+backup. Nothing is left on the server, so `released_at` is always there. Send a new order
+with the next generation and more time. Without `released_at`, Pilot reports
+`creation_failed`.
+
 The ID is a lowercase UUID. `PlacementSnapshotFailure` in `schema.json` is the closed
 shape. `runtime.hosted.create_status` gives the same answer for the attempt, but only in a
 session that accepted `hosted.placement.v1`. In any other session, and for every other
@@ -98,6 +103,40 @@ was recorded, and it must not be started elsewhere. With `outcome_unknown`, an
 earlier release of this sandbox never got an answer and may still go through. Send
 the order again then. The answer stays `outcome_unknown` until 90 seconds after the
 earlier order expired.
+
+The runtime also refuses if the newest backup lacks the last changes on the disk:
+409 with its code `sandbox_not_backed_up`. It first tries to make that backup.
+Pilot passes the code on with a `reason`, and with `captured_at` if there is a
+backup. That is the time of the disk state it holds. `dispatch` means the same as
+for `sandbox_awake`.
+
+| `reason` | Meaning | What to do |
+| --- | --- | --- |
+| `in_progress` | The backup is being made now | Send the order again after a few seconds |
+| `crashed` | The sandbox stopped by itself, and its last disk could not be backed up | Ask the owner |
+| `backup_failed` | The last backup failed | Try again, or ask the owner |
+| `not_backed_up` | Nothing backed up the last state | Try again, or ask the owner |
+| `unknown` | The server cannot tell | Ask the owner |
+
+The refusal also has a `disk_state`, a UUID that names the disk as it is now. It
+changes whenever the sandbox could have written again: with every sleep, and once more
+when it stops. Treat it as opaque. Show the owner this refusal, and keep the value with
+their answer.
+
+If the owner goes on without these changes, sign that value into the order as
+`accept_disk_gap`. The runtime compares it under the same lock as the release. If the
+disk has changed since, it refuses again with the new `disk_state`, or releases the
+sandbox with a complete backup. Ask the owner again after a new refusal. The approval
+skips only this refusal. A sandbox that is awake is still refused.
+
+Only the reason `unknown` can come without a `disk_state`. Then nobody can accept the
+gap. Send the order again later.
+
+The receipt then says in `final_snapshot.disk` if the snapshot has the last state of
+the disk. `{"covered":true}` means it does. Otherwise it has the `reason`, and
+`captured_at` if known. A receipt without `disk` proves nothing. If the server knows
+nothing about the sandbox, it releases it with `"covered":false` and the reason
+`unknown`. If that placement never became ready, this is no gap.
 
 Any other 404, such as for a missing route, and any other conflict leave the
 confirm pending. A 404 never settles a supersede. `not_found` says nothing about
@@ -194,6 +233,14 @@ server keeps its sleeping sandboxes:
 - `final_backups_waiting`: deleted sandboxes whose last backup isn't stored yet.
 - `final_backups_lost`: deleted sandboxes whose last backup couldn't be made, in
   the last seven days.
+- `sleepers_not_copied`: sleeping sandboxes that could not be copied to S3 for 15
+  minutes. The server keeps them and tries again.
+
+`runtime.hosted.snapshot_get` can say `restore_bytes` for a complete backup: how
+much a restore of it has to load. `uploaded_bytes` is less if an earlier backup had
+already stored a part. Use `restore_bytes` for the budget of a place order.
+It can also say `generation`: the generation of the sandbox that made the backup.
+A place order has to name this number for a backup that it starts from.
 
 A field is missing if there is nothing to say. Before you run a Pilot that sends
 any of this, update the Console to a version that knows it. An older Console
@@ -240,7 +287,8 @@ remember an earlier order without an answer.
 | `activity_unknown` | The server could not tell whether it is idle |
 
 Every other conflict stays `runtime_conflict` and `outcome_unknown`. Update the
-Console before a Pilot that sends `sandbox_awake` or `sandbox_in_use`.
+Console before a Pilot that sends `sandbox_awake`, `sandbox_not_backed_up` or
+`sandbox_in_use`.
 
 Errors of `runtime.hosted.sleep_policy`, `runtime.hosted.sleep` and
 `runtime.hosted.wake` have the shape `PowerErrorResponse`. It is the `RpcError`

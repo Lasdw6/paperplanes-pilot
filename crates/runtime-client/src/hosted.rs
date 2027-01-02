@@ -2,7 +2,7 @@ use crate::{
     RuntimeError,
     http::{authorization, decode},
 };
-use pilot_proto::ErrorCode;
+use pilot_proto::{DiskGap, DiskGapReason, ErrorCode};
 use reqwest::{Client, Method, StatusCode, header::HeaderValue};
 use serde_json::Value;
 use std::{net::IpAddr, time::Duration};
@@ -33,6 +33,9 @@ pub enum HostedHttpError {
     SandboxInUse(ErrorCode),
     /// The sandbox is awake, so an order to give it up changed nothing.
     SandboxAwake,
+    /// The newest backup lacks the last changes, so an order to give the sandbox up changed
+    /// nothing.
+    SandboxNotBackedUp(DiskGap),
     Transport,
     InvalidResponse,
 }
@@ -43,6 +46,34 @@ pub struct HostedHttp {
     lifecycle: HeaderValue,
     customer_delete: HeaderValue,
     trust_admin: HeaderValue,
+}
+
+/// None if this is another conflict, or says something that this Pilot doesn't know.
+fn disk_gap(error: &Value) -> Option<DiskGap> {
+    if error["code"] != "sandbox_not_backed_up" {
+        return None;
+    }
+    let captured_at_ms = match error.get("captured_at") {
+        None => None,
+        Some(at) => {
+            let at = time::OffsetDateTime::parse(
+                at.as_str()?,
+                &time::format_description::well_known::Rfc3339,
+            )
+            .ok()?;
+            Some(u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()?)
+        }
+    };
+    let reason = serde_json::from_value(error["reason"].clone()).ok()?;
+    let disk_state = match error.get("disk_state") {
+        None if reason == DiskGapReason::Unknown => None,
+        state => Some(state?.as_str()?.parse().ok()?),
+    };
+    Some(DiskGap {
+        reason,
+        captured_at_ms,
+        disk_state,
+    })
 }
 
 impl HostedHttp {
@@ -143,6 +174,8 @@ impl HostedHttp {
                 if release_order {
                     return Err(if error["code"] == "sandbox_awake" {
                         HostedHttpError::SandboxAwake
+                    } else if let Some(gap) = disk_gap(&error) {
+                        HostedHttpError::SandboxNotBackedUp(gap)
                     } else {
                         HostedHttpError::Status(status)
                     });

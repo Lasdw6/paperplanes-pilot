@@ -372,6 +372,7 @@ mod tests {
             ("/backup/status", json!("off")),
             ("/backup/final_backups_waiting", json!(1)),
             ("/backup/final_backups_lost", json!(3)),
+            ("/backup/sleepers_not_copied", json!(2)),
             ("/backup/coordination_error", json!("unfinished_cleanup")),
             ("/backup/coordination/unfinished_cleanups", json!(2)),
             (

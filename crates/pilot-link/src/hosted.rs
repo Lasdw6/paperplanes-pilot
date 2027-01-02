@@ -250,6 +250,15 @@ impl HostedRequest {
                 if let Some(reason) = code.in_use_reason() {
                     response["code"] = json!("sandbox_in_use");
                     response["reason"] = json!(reason);
+                } else if let ErrorCode::SandboxNotBackedUp(gap) = code {
+                    response["code"] = json!("sandbox_not_backed_up");
+                    response["reason"] = json!(gap.reason);
+                    if let Some(at) = gap.captured_at_ms.and_then(utc) {
+                        response["captured_at"] = json!(at);
+                    }
+                    if let Some(state) = gap.disk_state {
+                        response["disk_state"] = json!(state);
+                    }
                 } else {
                     response["code"] = json!(code);
                 }
@@ -262,6 +271,13 @@ impl HostedRequest {
         }
         response
     }
+}
+
+fn utc(unix_ms: u64) -> Option<String> {
+    time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(unix_ms) * 1_000_000)
+        .ok()?
+        .format(&time::format_description::well_known::Rfc3339)
+        .ok()
 }
 
 pub type HostedOutcome = Result<Value, (ErrorCode, bool)>;

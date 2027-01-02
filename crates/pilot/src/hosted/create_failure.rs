@@ -12,7 +12,8 @@ use serde_json::{Value, json};
 /// dropped. Otherwise the Console would never learn that the create failed.
 ///
 /// With `placement`, a placement that another snapshot stopped keeps its reason.
-/// The Console needs the snapshot's ID to place the sandbox again.
+/// The Console needs the snapshot's ID to place the sandbox again. So does one whose time
+/// was too short, because only more time helps.
 pub(super) fn generalize(result: &mut Value, placement: bool) {
     if result["state"] != "failed" || !result["reason"].is_string() {
         return;
@@ -69,7 +70,7 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_reason_is_kept_only_for_placement_and_only_in_its_exact_form() {
+    fn a_placement_reason_is_kept_only_for_placement_and_only_in_its_exact_form() {
         const ID: &str = "0192f0c1-2b3c-7d4e-8f50-a1b2c3d4e5f6";
         let placed = |reason: &str| {
             let mut result = failed(reason);
@@ -96,7 +97,12 @@ mod tests {
                 assert_eq!(placed(&wrong), failed("creation_failed"), "{wrong:?}");
             }
         }
-        assert_eq!(placed("deadline_exceeded"), failed("creation_failed"));
+        // Only if nothing is left here. Otherwise the time is not what the Console must know.
+        assert_eq!(placed("deadline_exceeded"), failed("deadline_exceeded"));
+        let mut kept = failed("deadline_exceeded");
+        kept.as_object_mut().unwrap().remove("released_at");
+        generalize(&mut kept, true);
+        assert_eq!(kept["reason"], "creation_failed");
         // Nothing else in the reply may be off.
         let mut extra = failed(&format!("newer_snapshot:{ID}"));
         extra["detail"] = json!("text");

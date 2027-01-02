@@ -354,14 +354,14 @@ async fn a_failed_create_with_an_unknown_reason_reaches_the_console_as_failed() 
             "released_at":"2026-12-31T15:26:39Z",
         })
     };
-    let mut wrong_attempt = failed("deadline_exceeded");
+    let mut wrong_attempt = failed("new_reason");
     wrong_attempt["attempt"]["operation_id"] = json!("another-create");
     let fake = tokio::spawn(types::tests::fake_runtime_requests(
         listener,
         vec![
             ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
-            ("POST", PLACE, 200, failed("deadline_exceeded")),
-            ("POST", CREATE_STATUS, 200, failed("deadline_exceeded")),
+            ("POST", PLACE, 200, failed("new_reason")),
+            ("POST", CREATE_STATUS, 200, failed("new_reason")),
             ("POST", CREATE_STATUS, 200, wrong_attempt.clone()),
             ("POST", PLACE, 200, wrong_attempt),
         ],
@@ -385,7 +385,7 @@ async fn a_failed_create_with_an_unknown_reason_reaches_the_console_as_failed() 
 }
 
 #[tokio::test]
-async fn a_placement_stopped_by_another_snapshot_names_it_to_a_placement_console() {
+async fn a_placement_console_gets_the_reason_of_a_failed_placement() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let fixture = Relay::new(&listener).await;
     let claims = fresh_claims("PlaceClaims", RELEASE_BOOT);
@@ -403,26 +403,29 @@ async fn a_placement_stopped_by_another_snapshot_names_it_to_a_placement_console
     };
     let newer = failed("newer_snapshot:0192f0c1-2b3c-7d4e-8f50-a1b2c3d4e5f6");
     let unreadable = failed("unreadable_snapshot:0192f0c1-2b3c-7d4e-8f50-a1b2c3d4e5f7");
+    let late = failed("deadline_exceeded");
     let fake = tokio::spawn(types::tests::fake_runtime_requests(
         listener,
         vec![
             ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
             ("POST", PLACE, 200, newer.clone()),
             ("POST", PLACE, 200, unreadable.clone()),
+            ("POST", PLACE, 200, late.clone()),
             ("POST", CREATE_STATUS, 200, newer.clone()),
             ("POST", CREATE_STATUS, 200, unreadable.clone()),
+            ("POST", CREATE_STATUS, 200, late.clone()),
             ("POST", CREATE_STATUS, 200, unreadable.clone()),
         ],
     ));
     let hosted = fixture.open();
     reconcile(&hosted, 1).await;
-    for expected in [&newer, &unreadable] {
+    for expected in [&newer, &unreadable, &late] {
         assert_eq!(
             execute(&hosted, &fixture.legacy, &wire).await.as_ref(),
             Ok(expected)
         );
     }
-    for expected in [&newer, &unreadable] {
+    for expected in [&newer, &unreadable, &late] {
         assert_eq!(
             execute_in(&hosted, &fixture.legacy, &status, true)
                 .await
@@ -1028,6 +1031,97 @@ async fn a_refused_release_of_an_awake_sandbox_is_final() {
         assert_eq!(refused, Err((ErrorCode::SandboxAwake, false)));
         assert!(hosted.placement_ready());
     }
+    fake.await.unwrap();
+}
+
+/// The last changes are not in a backup yet. The sandbox stays until they are, or until
+/// the owner gives them up.
+#[tokio::test]
+async fn a_release_that_would_lose_changes_is_refused_with_the_runtimes_reason() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let mut claims = fresh_claims("SupersedeClaims", RELEASE_BOOT);
+    claims["target"]["host_id"] = json!("dest");
+    claims["order"]["successor"]["host_id"] = json!("next");
+    let wire = fixture.wire(Operation::Supersede, "current", &claims);
+    let state = Uuid::from_u128(7);
+    claims["order"]["accept_disk_gap"] = json!(state);
+    let accepted = fixture.wire(Operation::Supersede, "current", &claims);
+    let gap = |reason: &str, at: Option<&str>| {
+        let mut body = json!({"code":"sandbox_not_backed_up","message":"no","reason":reason});
+        if let Some(at) = at {
+            body["captured_at"] = json!(at);
+        }
+        // Only an unknown gap can come without one.
+        if reason != "unknown" {
+            body["disk_state"] = json!(state);
+        }
+        body
+    };
+    let refusals = [
+        ("in_progress", None),
+        ("crashed", Some("2026-12-28T14:30:00Z")),
+        ("backup_failed", Some("2026-12-28T14:30:00.25Z")),
+        ("not_backed_up", None),
+        ("unknown", None),
+    ];
+    let receipt = json!({
+        "target": claims["target"], "boot_id": RELEASE_BOOT,
+        "final_snapshot": {"state":"known","snapshot_id":Uuid::from_u128(2),"generation":1,
+            "disk":{"covered":false,"captured_at":"2026-12-28T14:30:00Z","reason":"crashed"}},
+    });
+    let mut replies = vec![("GET", FEATURES, 200, release_features(RELEASE_BOOT))];
+    for (reason, at) in refusals {
+        replies.push(("POST", SUPERSEDE, 409, gap(reason, at)));
+    }
+    // What this Pilot doesn't know stays unclear.
+    replies.push(("POST", SUPERSEDE, 409, gap("full_moon", None)));
+    replies.push(("POST", SUPERSEDE, 409, gap("crashed", Some("yesterday"))));
+    for disk_state in [Value::Null, json!("stopped")] {
+        let mut unusable = gap("crashed", None);
+        unusable["disk_state"] = disk_state;
+        replies.push(("POST", SUPERSEDE, 409, unusable));
+    }
+    replies.push(("POST", SUPERSEDE, 409, gap("crashed", None)));
+    replies.push(("POST", SUPERSEDE, 200, receipt.clone()));
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(listener, replies));
+    let hosted = fixture.open();
+    hosted
+        .types
+        .probe_features(&hosted.runtime, RPC_TIMEOUT)
+        .await;
+    let request: HostedRequest = serde_json::from_value(wire.clone()).unwrap();
+    for (reason, at) in refusals {
+        let refused = fixture.send(&hosted, Operation::Supersede, &wire).await;
+        assert!(hosted.placement_ready());
+        let response = request.response(refused);
+        assert_eq!(response["code"], "sandbox_not_backed_up");
+        assert_eq!(response["dispatch"], "not_dispatched");
+        assert_eq!(response["reason"], reason);
+        assert_eq!(response.get("captured_at"), at.map(|at| json!(at)).as_ref());
+        let named = (reason != "unknown").then(|| json!(state));
+        assert_eq!(response.get("disk_state"), named.as_ref());
+        assert!(valid("SupersedeRefusal", &response), "{response}");
+    }
+    for _ in 0..4 {
+        assert_eq!(
+            fixture.send(&hosted, Operation::Supersede, &wire).await,
+            Err((ErrorCode::RuntimeConflict, true))
+        );
+    }
+    // An earlier order without an answer may still go through.
+    let refused = fixture.send(&hosted, Operation::Supersede, &wire).await;
+    let response = request.response(refused);
+    assert_eq!(response["code"], "sandbox_not_backed_up");
+    assert_eq!(response["dispatch"], "outcome_unknown");
+    assert!(valid("SupersedeRefusal", &response), "{response}");
+    assert!(!hosted.placement_ready());
+    // The same release, now with the owner's word, gets its receipt and settles it.
+    assert_eq!(
+        fixture.send(&hosted, Operation::Supersede, &accepted).await,
+        Ok(receipt)
+    );
+    assert!(hosted.placement_ready());
     fake.await.unwrap();
 }
 

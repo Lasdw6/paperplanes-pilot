@@ -463,6 +463,27 @@
             "attempt_key": "place-2",
             "operation_id": "place-2"
           },
+          "reason": "deadline_exceeded",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
           "reason": "unreadable_snapshot:00000000-0000-4000-8000-00000000000a",
           "released_at": "2026-12-28T15:00:00Z"
         }
@@ -511,6 +532,215 @@
         "status": "error",
         "code": "sandbox_awake",
         "dispatch": "outcome_unknown"
+      }
+    },
+    {
+      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/SupersedeClaims",
+      "value": {
+        "iss": "https://keys.example",
+        "aud": "paperplanes-runtime-placement",
+        "iat": 1798473600,
+        "exp": 1798473900,
+        "boot_id": "00000000-0000-4000-8000-000000000003",
+        "target": {
+          "account_id": "account",
+          "host_id": "source",
+          "sandbox_id": "00000000-0000-4000-8000-000000000001",
+          "generation": 1
+        },
+        "order": {
+          "successor": {
+            "account_id": "account",
+            "host_id": "dest",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 2
+          },
+          "accept_disk_gap": "00000000-0000-4000-8000-000000000007"
+        }
+      }
+    },
+    {
+      "schema": "SupersedeResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "ok",
+        "result": {
+          "target": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "boot_id": "00000000-0000-4000-8000-000000000003",
+          "final_snapshot": {
+            "state": "known",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1,
+            "disk": {
+              "covered": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "SupersedeResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "ok",
+        "result": {
+          "target": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "boot_id": "00000000-0000-4000-8000-000000000003",
+          "final_snapshot": {
+            "state": "known",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1,
+            "disk": {
+              "covered": false,
+              "captured_at": "2026-12-28T14:30:00Z",
+              "reason": "crashed"
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "SupersedeResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "ok",
+        "result": {
+          "target": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "boot_id": "00000000-0000-4000-8000-000000000003",
+          "final_snapshot": {
+            "state": "known",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1,
+            "disk": {
+              "covered": false,
+              "reason": "unknown"
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "reason": "in_progress",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "reason": "crashed",
+        "captured_at": "2026-12-28T14:30:00Z",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "reason": "backup_failed",
+        "captured_at": "2026-12-28T14:30:00.25Z",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "reason": "not_backed_up",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "reason": "unknown",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "reason": "unknown"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "outcome_unknown",
+        "reason": "not_backed_up",
+        "captured_at": "2026-12-28T14:30:00Z",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
       }
     }
   ],
@@ -1058,6 +1288,288 @@
         "status": "error",
         "code": "sandbox_awake",
         "dispatch": "not_dispatched"
+      }
+    },
+    {
+      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/SupersedeClaims",
+      "value": {
+        "iss": "https://keys.example",
+        "aud": "paperplanes-runtime-placement",
+        "iat": 1798473600,
+        "exp": 1798473900,
+        "boot_id": "00000000-0000-4000-8000-000000000003",
+        "target": {
+          "account_id": "account",
+          "host_id": "source",
+          "sandbox_id": "00000000-0000-4000-8000-000000000001",
+          "generation": 1
+        },
+        "order": {
+          "successor": {
+            "account_id": "account",
+            "host_id": "dest",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 2
+          },
+          "accept_disk_gap": "yes"
+        }
+      }
+    },
+    {
+      "schema": "SupersedeResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "ok",
+        "result": {
+          "target": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "boot_id": "00000000-0000-4000-8000-000000000003",
+          "final_snapshot": {
+            "state": "known",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1,
+            "disk": {
+              "covered": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "SupersedeResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "ok",
+        "result": {
+          "target": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "boot_id": "00000000-0000-4000-8000-000000000003",
+          "final_snapshot": {
+            "state": "known",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1,
+            "disk": {
+              "covered": true,
+              "reason": "crashed"
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "SupersedeResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "ok",
+        "result": {
+          "target": {
+            "account_id": "account",
+            "host_id": "source",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 1
+          },
+          "boot_id": "00000000-0000-4000-8000-000000000003",
+          "final_snapshot": {
+            "state": "known",
+            "snapshot_id": "00000000-0000-4000-8000-000000000002",
+            "generation": 1,
+            "disk": {
+              "covered": false,
+              "reason": "in_progress"
+            }
+          }
+        }
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "reason": "full_moon",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "reason": "crashed",
+        "captured_at": "2026-12-28T14:30:00+01:00",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_awake",
+        "dispatch": "not_dispatched",
+        "reason": "crashed"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_awake",
+        "dispatch": "not_dispatched",
+        "captured_at": "2026-12-28T14:30:00Z"
+      }
+    },
+    {
+      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/SupersedeClaims",
+      "value": {
+        "iss": "https://keys.example",
+        "aud": "paperplanes-runtime-placement",
+        "iat": 1798473600,
+        "exp": 1798473900,
+        "boot_id": "00000000-0000-4000-8000-000000000003",
+        "target": {
+          "account_id": "account",
+          "host_id": "source",
+          "sandbox_id": "00000000-0000-4000-8000-000000000001",
+          "generation": 1
+        },
+        "order": {
+          "successor": {
+            "account_id": "account",
+            "host_id": "dest",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 2
+          },
+          "accept_disk_gap": true
+        }
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "reason": "crashed"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "reason": "crashed",
+        "disk_state": "stopped"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_awake",
+        "dispatch": "not_dispatched",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "deadline_exceeded"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "deadline_exceeded:note.txt",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
       }
     }
   ]

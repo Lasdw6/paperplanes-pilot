@@ -1291,6 +1291,7 @@ fn mutation_failure(error: HostedHttpError) -> (ErrorCode, bool) {
         HostedHttpError::SleepUnavailable => (ErrorCode::SleepUnavailable, false),
         HostedHttpError::SandboxInUse(code) => (code, false),
         HostedHttpError::SandboxAwake => (ErrorCode::SandboxAwake, false),
+        HostedHttpError::SandboxNotBackedUp(gap) => (ErrorCode::SandboxNotBackedUp(gap), false),
         HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
         _ => (ErrorCode::RuntimeUnavailable, true),
     }
@@ -1479,6 +1480,16 @@ mod tests {
         let rejected = Err((ErrorCode::ResultUnavailable, true));
         let cases = [
             (known.clone(), Ok(known.clone())),
+            (
+                changed("/restore_bytes", json!(9)),
+                Ok(changed("/restore_bytes", json!(9))),
+            ),
+            (changed("/restore_bytes", json!(-1)), rejected.clone()),
+            (
+                changed("/generation", json!(2)),
+                Ok(changed("/generation", json!(2))),
+            ),
+            (changed("/generation", json!(0)), rejected.clone()),
             (changed("/checked_at_ms", json!(3)), Ok(known.clone())),
             (
                 changed("/source/new_field", json!({"a": 1})),

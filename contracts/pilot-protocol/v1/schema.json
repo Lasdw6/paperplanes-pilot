@@ -2337,6 +2337,10 @@
         "final_backups_lost": {
           "type": "integer",
           "minimum": 0
+        },
+        "sleepers_not_copied": {
+          "type": "integer",
+          "minimum": 0
         }
       },
       "additionalProperties": false
@@ -2561,6 +2565,21 @@
             "null"
           ],
           "minimum": 0
+        },
+        "restore_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "generation": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 1,
+          "maximum": 9007199254740991
         }
       },
       "additionalProperties": false
