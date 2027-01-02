@@ -1584,6 +1584,43 @@ class ProvisionerTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "did not prepare its warm template"):
             run(ready_at=1000)
 
+    def test_capacity_repeats_the_disk_limit_rounds_on_one_size_without_risking_its_result(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        import capacity_workload
+        from capacity_acceptance import repeats, workload_result
+
+        self.assertEqual([repeats(Namespace(instance_type=size, repeat_comparison="m8i.2xlarge")) for size in
+                          ("c8i.2xlarge", "m8i.2xlarge")], [False, True])
+        self.assertFalse(repeats(Namespace(instance_type="m8i.2xlarge")))
+        limits = {"PP_NODE_DISK_WRITE_IOPS": "2400"}
+        with_limits, without = (limits, True), ({}, False)
+        for uptime, broken, expected, stopped in (
+            (350, None, [with_limits, without, without, with_limits], None),
+            (601, None, [], "no time for another pair"), (350, 1, [with_limits], "broken"),
+        ):
+            with self.subTest(uptime=uptime, broken=broken), tempfile.TemporaryDirectory() as folder:
+                setting, seen = Path(folder) / "limits.conf", []
+                setting.write_text("limits")
+
+                def measure(limit, tokens, expected):
+                    if len(seen) == broken:
+                        raise RuntimeError("broken")
+                    seen.append((expected, setting.exists()))
+                    return {"burst_ms": len(seen)}
+
+                with patch.object(capacity_workload, "DISK_LIMITS", setting), patch.object(
+                    capacity_workload, "measure_again", measure), patch.object(
+                    capacity_workload, "Path", lambda path: Namespace(read_text=lambda: f"{uptime}.0 1.0")
+                ), redirect_stdout(io.StringIO()) as printed:
+                    capacity_workload.repeat_disk_limits(7, {}, limits)
+                self.assertEqual(seen, expected)
+                self.assertEqual(setting.read_text(), "limits")
+                result = workload_result(printed.getvalue() + 'PAPERPLANES_CAPACITY_RESULT {"compared":false}')
+                self.assertEqual([row["round"] == "with_limits" for row in result.get("comparison_repeats", [])],
+                                 [on for _, on in expected])
+                self.assertEqual(result.get("comparison_repeats_stopped"), stopped)
+
     def test_capacity_latency_counts_only_traced_warm_spare_adoptions(self):
         import capacity_workload
 

@@ -758,6 +758,8 @@ have these limits. After the qualification it repeats the timed creates without
 the limits and then with them again, so the setting can be judged apart from
 the release. Both rounds start when the node has prepared its warm template.
 They also report how long that took and how many sandboxes had to start cold.
+One pair of rounds can differ by chance. `--repeat-comparison SIZE` repeats both
+rounds twice more on one size, in alternating order, after everything else.
 
 `--earlier` compares each size with the results of an earlier release. The
 timings for it come from the qualification. It first fills the server one by
