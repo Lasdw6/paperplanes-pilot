@@ -367,6 +367,26 @@ mod tests {
     }
 
     #[test]
+    fn passes_on_the_state_of_the_backup_storage() {
+        for (path, value) in [
+            ("/backup/status", json!("off")),
+            ("/backup/final_backups_waiting", json!(1)),
+            ("/backup/final_backups_lost", json!(3)),
+            ("/backup/coordination_error", json!("unfinished_cleanup")),
+            ("/backup/coordination/unfinished_cleanups", json!(2)),
+            (
+                "/backup/coordination/deletes_settle_at_ms",
+                json!(1_798_800_000_000_u64),
+            ),
+            ("/backup/coordination/deletes_settle_at_ms", json!(null)),
+        ] {
+            let mut report = known();
+            set(&mut report, path, value);
+            assert_eq!(fit_report(&report), (Some(report), vec![]), "{path}");
+        }
+    }
+
+    #[test]
     fn a_wrong_known_field_still_rejects_the_report() {
         for (path, wrong) in [
             ("/degraded", json!("true")),
@@ -382,6 +402,9 @@ mod tests {
             ("/backup/settings", json!(null)),
             ("/backup/settings/retention_days", json!(0)),
             ("/backup/coordination/gc_unconfirmed_write", json!("true")),
+            ("/backup/coordination/unfinished_cleanups", json!(-1)),
+            ("/backup/coordination/deletes_settle_at_ms", json!("soon")),
+            ("/backup/final_backups_waiting", json!(-1)),
             (
                 "/backup/coordination/oldest_registration/holder",
                 json!("not-a-uuid"),

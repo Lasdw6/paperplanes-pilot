@@ -484,6 +484,10 @@ pub enum ErrorCode {
     TypeLimitExceeded,
     #[error("sleep settings are not supported by this server version")]
     TypeSleepUnavailable,
+    #[error("this sandbox cannot sleep on this server")]
+    SleepUnavailable,
+    #[error("backup storage did not answer, so the sandbox is still asleep")]
+    BackupUnavailable,
     #[error("sandbox type catalog is full")]
     TypeTooMany,
     #[error("server internet is off")]

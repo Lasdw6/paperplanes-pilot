@@ -489,6 +489,95 @@ async fn offers_placement_and_power_only_when_the_runtime_reports_them() {
 }
 
 #[tokio::test]
+async fn sleep_is_offered_only_where_it_is_on_and_reasons_only_when_known() {
+    use pilot_link::{
+        CANNOT_SLEEP_CAPABILITY, PLACEMENT_CAPABILITY, POWER_CAPABILITY, POWER_ENABLED_CAPABILITY,
+        SLEEP_STORAGE_CAPABILITY,
+    };
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let hosted = fixture.open();
+    assert!(hosted.begin(1));
+    hosted.data_ready.store(true, Ordering::Release);
+    let report = |names: &[&str]| json!({"capabilities": names, "boot_id": RELEASE_BOOT});
+    let (wake, enabled, reasons) = (
+        "sandbox_sleep_wake",
+        "sandbox_sleep_enabled",
+        "sandbox_cannot_sleep",
+    );
+    let cases = [
+        // Sleep is off, but a sandbox that is asleep stays visible and can wake.
+        (
+            report(&[wake, reasons, PLACEMENT_CAPABILITY]),
+            vec![POWER_CAPABILITY, CANNOT_SLEEP_CAPABILITY],
+        ),
+        (
+            report(&[wake, enabled, reasons, PLACEMENT_CAPABILITY]),
+            vec![
+                POWER_CAPABILITY,
+                POWER_ENABLED_CAPABILITY,
+                CANNOT_SLEEP_CAPABILITY,
+            ],
+        ),
+        (
+            report(&[wake, enabled, PLACEMENT_CAPABILITY]),
+            vec![POWER_CAPABILITY, POWER_ENABLED_CAPABILITY],
+        ),
+        // Sleep is off by now, but sandboxes can still be in S3.
+        (
+            report(&[wake, "sandbox_sleep_storage", PLACEMENT_CAPABILITY]),
+            vec![POWER_CAPABILITY, SLEEP_STORAGE_CAPABILITY],
+        ),
+        (
+            report(&[
+                enabled,
+                reasons,
+                "sandbox_sleep_storage",
+                PLACEMENT_CAPABILITY,
+            ]),
+            vec![],
+        ),
+    ];
+    let page = fixture_entry("power", "PowerListResponse")["result"].clone();
+    let mut replies: Vec<_> = Vec::new();
+    for (body, expected) in &cases {
+        replies.push(("GET", FEATURES, 200, body.clone()));
+        if expected.contains(&CANNOT_SLEEP_CAPABILITY) {
+            replies.push((
+                "POST",
+                "/hosted/v1/sandboxes/list?power=1&cannot_sleep=1",
+                200,
+                page.clone(),
+            ));
+        }
+    }
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(listener, replies));
+    for (body, expected) in cases {
+        hosted
+            .types
+            .probe_features(&hosted.runtime, RPC_TIMEOUT)
+            .await;
+        let offered: Vec<_> = hosted
+            .hello()
+            .capabilities
+            .iter()
+            .copied()
+            .filter(|name| name.starts_with("hosted.power"))
+            .collect();
+        assert_eq!(offered, expected, "{body}");
+        let mut list = fixture_entry("power", "PowerListRequest");
+        list["params"]["include_cannot_sleep"] = json!(true);
+        let outcome = execute(&hosted, &fixture.legacy, &list).await;
+        if expected.contains(&CANNOT_SLEEP_CAPABILITY) {
+            assert_eq!(outcome, Ok(page.clone()));
+        } else {
+            assert_eq!(outcome, Err((ErrorCode::UnsupportedOp, false)));
+        }
+    }
+    fake.await.unwrap();
+}
+
+#[tokio::test]
 async fn placement_fails_closed_during_probe_errors_and_recovers() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let fixture = Relay::new(&listener).await;

@@ -410,6 +410,8 @@ class Server:
     ADDRESS = "9.9.9.9"
     LOCAL = "10.0.2.15"
     sata = False
+    shared = False
+    controllers = 1
     without = ""
 
     def __init__(self, lab):
@@ -436,8 +438,10 @@ class Server:
         lab = self.lab
         console = f"guestfwd=tcp:10.0.2.100:443-cmd:nc -N 127.0.0.1 {lab.port + 2}"
         device = ("ide-hd,bus=ide.2,serial=customer-data,wwn=0x5000c50000000001,rotation_rate=1,drive=data" if self.sata
-                  else "nvme,serial=customer-data,drive=data")
-        disk = ["-drive", f"file={self.data_disk},if=none,id=data,format=raw,discard=unmap,cache=unsafe", "-device", device] if data else []
+                  else "nvme-ns,bus=c0,drive=data,nsid=1,shared=on" if self.shared else "nvme,serial=customer-data,drive=data")
+        disk = ["-drive", f"file={self.data_disk},if=none,id=data,format=raw,discard=unmap,cache=unsafe", *(["-device", "nvme-subsys,id=s0,nqn=s0", *(part for number in range(self.controllers) for part in
+                    ("-device", f"nvme,id=c{number},serial=customer-data,subsys=s0"))] if self.shared else []),
+                "-device", device] if data else []
         (self.root / "qmp").unlink(missing_ok=True)
         self.process = lab.spawn(
             "vm", "qemu-system-x86_64", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", "4", "-m", "8192", "-nographic",
@@ -877,6 +881,92 @@ def case_sata(lab):
     """The same install on a SATA solid state disk."""
     Server.sata = True
     case_install(lab)
+
+
+def case_shared(lab):
+    """A data center NVMe drive that can have a second controller. During setup a second one is refused.
+    Afterwards it is only reported, and the sandboxes keep their drive."""
+    Server.shared = True
+    made, refused = [], []
+
+    def boot_with(controllers):
+        made[0].server.cut_power()
+        Server.controllers = controllers
+        made[0].server.start()
+
+    def on_step(saved):
+        if saved["step"] == "install_packages" and not refused:
+            refused.append("waiting")
+            boot_with(2)
+            return True
+        if saved["error_code"] == "disk_second_controller" and refused == ["waiting"]:
+            assert not saved["format_handoff_recorded"], saved
+            refused.append("refused")
+            boot_with(1)
+            say("resumed with one controller:", made[0].server.ok(made[0].v2("resume", plan_sha256=made[0].plan_sha))["phase"])
+            return True
+        # The same once the drive is formatted, until the setup is done.
+        if saved["step"] in ("configure_guard", "configure_https", "run_canary") and refused == ["waiting", "refused"]:
+            refused.append("formatted")
+            boot_with(2)
+            return True
+        if refused[2:] == ["formatted"] and saved["error_code"]:
+            assert saved["error_code"] == "disk_second_controller", saved
+            refused.append("not mounted")
+            boot_with(1)
+            say("resumed with one controller:", made[0].server.ok(made[0].v2("resume", plan_sha256=made[0].plan_sha))["phase"])
+            return True
+        return False
+
+    install = installed(lab, on_step, kind=lambda server: made.append(Install(server)) or made[0])
+    server = install.server
+    assert refused == ["waiting", "refused", "formatted", "not mounted"], refused
+    install.activate()
+    wait(lambda: server.journal()["cutover_done"], 60, "the cutover")
+    check_running(install)
+    warning = "more than one controller"
+    assert warning not in server.out("pilot status", check=False)
+
+    def works(what):
+        units = "paperplanes-node paperplanes-server pilot pilot-datacenter-install"
+        wait(lambda: server.out(f"systemctl is-active {units}; mountpoint -q /var/lib/paperplanes-sandboxes && echo mounted", check=False).split()
+             == ["active"] * 4 + ["mounted"] and install.web("/healthz")[0] == 404, 120, what)
+        check_running(install)
+        sandbox, boot = sandbox_of(install)
+        assert boot()["exit_code"] == 0
+        install.runtime("DELETE", f"/v0/sandboxes/{sandbox}")
+        say(what, "works:", server.out("findmnt -no SOURCE,FSTYPE /var/lib/paperplanes-sandboxes; lsblk -rno KNAME,TYPE | grep -E 'nvme|dm-'").split("\n"))
+
+    boot_with(2)
+    works("a second controller")
+    assert warning in server.out("pilot status", check=False), server.out("pilot status", check=False)
+    server.run("printf 'GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX nvme_core.multipath=N\"\\n' >/etc/default/grub.d/99-multipath.cfg; "
+               "echo 'options nvme_core multipath=N' >/etc/modprobe.d/multipath.conf; update-grub 2>/dev/null; sync; "
+               # GRUB does not read the journal of /boot, so the new file has to be in its place before the power goes.
+               "fsfreeze -f /boot && fsfreeze -u /boot")
+    boot_with(2)
+    assert server.out("cat /sys/module/nvme_core/parameters/multipath") == "N"
+    # Now multipathd makes one device of both ways. The drive stays mounted, but the runtime refuses a stacked device.
+    wait(lambda: server.out("findmnt -no SOURCE,FSTYPE /var/lib/paperplanes-sandboxes", check=False).split()[1:] == ["xfs"], 120, "the mount")
+    assert server.out("findmnt -no SOURCE /var/lib/paperplanes-sandboxes").startswith("/dev/mapper/")
+    wait(lambda: "stacked block devices are unsupported" in server.out("journalctl -b --no-pager -u paperplanes-node", check=False), 120, "the refusal")
+    status = server.out("pilot status", check=False)
+    assert "Sandboxes can't start on that device" in status, status
+    say("a second controller without Linux's own multipath: still mounted, and the status says that sandboxes can't start")
+    # What the status tells the owner to do.
+    server.run("""id=$(multipath -ll | sed -n 's/^mpatha (\\(.*\\)) .*/\\1/p'); test -n "$id"; """
+               """printf 'blacklist {\\n    wwid "%s"\\n}\\n' "$id" >>/etc/multipath.conf; sync""")
+    boot_with(2)
+    works("the drive on multipathd's blacklist")
+    assert warning in server.out("pilot status", check=False), server.out("pilot status", check=False)
+    boot_with(1)
+    works("one controller again")
+    assert warning not in server.out("pilot status", check=False)
+    install.remove()
+    wait(lambda: server.journal()["phase"] == "removed", 180, "the removal")
+    # These are from this case and from multipathd, not from the install.
+    server.run("rm /etc/default/grub.d/99-multipath.cfg /etc/modprobe.d/multipath.conf /etc/multipath/wwids")
+    check_removed(install)
 
 
 def case_packages(lab):

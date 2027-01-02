@@ -94,6 +94,18 @@ struct Progress {
     backup_check: Option<BackupCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     backup_reason: Option<BackupReason>,
+    /// Whether the server itself can read and write the folder of sleeping sandboxes. Never a backup check.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sleep_storage_check: Option<BackupCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sleep_storage_reason: Option<SleepStorageReason>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum SleepStorageReason {
+    AccessDenied,
+    StorageUnreachable,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -365,6 +377,9 @@ fn read_progress(path: &Path) -> Option<Progress> {
         || (progress.backup_check.is_some() && !matches!(progress.phase, Phase::Verified))
         || (progress.backup_reason.is_some()
             && !matches!(progress.backup_check, Some(BackupCheck::Failed)))
+        || (progress.sleep_storage_check.is_some() && !matches!(progress.phase, Phase::Verified))
+        || (progress.sleep_storage_reason.is_some()
+            && !matches!(progress.sleep_storage_check, Some(BackupCheck::Failed)))
         || !digest(&progress.revision_sha256)
         || (progress.reason.is_some()
             && (!matches!(progress.phase, Phase::RecoveryRequired)
@@ -820,6 +835,33 @@ mod tests {
         result["backup_reason"] = json!("unexpected arbitrary text");
         fs::write(&path, result.to_string()).unwrap();
         assert!(read_progress(&path).is_none());
+    }
+
+    #[test]
+    fn a_check_of_sleep_storage_keeps_its_own_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress.json");
+        let verified = json!({
+            "operation_id": Uuid::new_v4(), "revision_sha256": "a".repeat(64), "sequence": 3, "phase": "verified",
+            "sleep_storage_check": "failed", "sleep_storage_reason": "access_denied"
+        });
+        let sent = |change: Value| {
+            let mut progress = verified.clone();
+            progress
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            fs::write(&path, progress.to_string()).unwrap();
+            read_progress(&path).map(|progress| json!(progress))
+        };
+        assert_eq!(sent(json!({})), Some(verified.clone()));
+        for refused in [
+            json!({"phase": "verifying"}),
+            json!({"sleep_storage_check": "passed"}),
+            json!({"sleep_storage_reason": "restore_mismatch"}),
+        ] {
+            assert_eq!(sent(refused.clone()), None, "{refused}");
+        }
     }
 
     #[test]

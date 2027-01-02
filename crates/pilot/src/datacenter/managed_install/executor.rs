@@ -238,13 +238,16 @@ pub(super) async fn step(
             | Step::RunCanary
             | Step::EnrollManaged
     ) {
-        run(
+        let mounted = run(
             "/usr/bin/systemctl",
             &["start", UNITS[0]],
             Duration::from_secs(120),
         )
-        .await
-        .map_err(fail("disk_mount_failed"))?;
+        .await;
+        if let Err(error) = mounted {
+            let failure = fail("disk_mount_failed")(error);
+            return Err(with_reason(failure, plan, pending, false).await);
+        }
     }
     Ok(match operation.step {
         Step::Accept if operation.wire() == Wire::V2 => (Phase::Staging, Step::CheckingAddress),
@@ -312,9 +315,11 @@ pub(super) async fn step(
             (Phase::Mounted, Step::MountDisk)
         }
         Step::MountDisk => {
-            host(&["mount", field(&plan["disk"], "filesystem_uuid")?])
-                .await
-                .map_err(fail("disk_mount_failed"))?;
+            let uuid = field(&plan["disk"], "filesystem_uuid")?;
+            if let Err(error) = host(&["mount", uuid]).await {
+                let failure = fail("disk_mount_failed")(error);
+                return Err(with_reason(failure, plan, pending, false).await);
+            }
             (Phase::Installing, Step::InstallRuntime)
         }
         Step::InstallRuntime => {
@@ -698,6 +703,15 @@ fn report(operation: &Operation) -> Result<Value, Failure> {
         .ok_or_else(|| denied("local_recovery_required", "saved report"))
 }
 
+/// Say why the approved disk is refused, when the owner can change that on the server.
+async fn with_reason(failure: Failure, plan: &Value, pending: &Pending, settings: bool) -> Failure {
+    let code = disk::refusal(&plan["disk"], &pending.label_key, settings).await;
+    Failure {
+        code: code.unwrap_or(failure.code),
+        ..failure
+    }
+}
+
 async fn check_disk(operation: &Operation, plan: &Value, pending: &Pending) -> Result<(), Failure> {
     if operation.wire() == Wire::V1 {
         prepare::verify_certificate(field(&plan["data"], "hostname")?)
@@ -715,7 +729,8 @@ async fn check_disk(operation: &Operation, plan: &Value, pending: &Pending) -> R
             _ => Err(denied("disk_ineligible", "a disk could not be read")),
         })?;
     if !observed.iter().any(|disk| disk::same(disk, selected)) {
-        return Err(denied("disk_changed", "no disk matches the approved one"));
+        let failure = denied("disk_changed", "no disk matches the approved one");
+        return Err(with_reason(failure, plan, pending, true).await);
     }
     Ok(())
 }
@@ -734,7 +749,7 @@ async fn format_disk(
     let key = pending.label_key.clone();
     let selected = plan["disk"].clone();
     if operation.format_handoff_recorded {
-        return disk::formatted(&selected, &key, true)
+        return disk::formatted(&selected, &key, disk::Stage::Formatted)
             .await
             .map(drop)
             .map_err(uncertain);
@@ -761,10 +776,10 @@ async fn format_disk(
         return Err(if started {
             uncertain(error)
         } else {
-            fail("disk_changed")(error)
+            with_reason(fail("disk_changed")(error), plan, pending, true).await
         });
     }
-    disk::formatted(&selected, &key, true)
+    disk::formatted(&selected, &key, disk::Stage::Formatted)
         .await
         .map(drop)
         .map_err(uncertain)
@@ -780,7 +795,13 @@ pub(in crate::datacenter) async fn check_before_mount() -> io::Result<()> {
     {
         return Err(invalid());
     }
-    disk::formatted(&plan["disk"], &pending.label_key, false)
+    // Before the first sandbox, another way to the drive is a reason to stop.
+    let stage = if operation.completion.is_some() || operation.phase == Phase::Removing {
+        disk::Stage::SetUp
+    } else {
+        disk::Stage::Setup
+    };
+    disk::formatted(&plan["disk"], &pending.label_key, stage)
         .await
         .map(drop)
 }
@@ -1684,7 +1705,13 @@ pub(super) async fn removal_step(operation: &Operation) -> Result<(Phase, Step),
         }
         // Saved on its own, before the units that find and mount the disk are deleted.
         Step::ClearDisk => {
-            if unpacked {
+            // The disk can also break after the drain. Then it is left alone in the same way.
+            if unpacked
+                && operation.disk_lost
+                && disk_is_lost(operation).await.map_err(fail(unconfirmed))?
+            {
+                stop_without_disk().await?;
+            } else if unpacked {
                 let uuid = field(&plan(operation)?["disk"], "filesystem_uuid")?;
                 host(&["clear-disk", uuid])
                     .await

@@ -22,6 +22,12 @@ pub enum HostedHttpError {
     /// The runtime refused a wake or delete order for now and did not carry it out,
     /// because the sandbox is being saved or put to sleep.
     SandboxBusy,
+    /// The server has no room to wake this sandbox, so it was not woken.
+    NoRoomToWake,
+    /// The backup storage that has the files of this sandbox did not answer. It is still asleep.
+    WakeStorageUnavailable,
+    /// Sleep is off on the server, or not possible for this sandbox. Nothing was changed.
+    SleepUnavailable,
     Transport,
     InvalidResponse,
 }
@@ -116,11 +122,23 @@ impl HostedHttp {
                     path,
                     "/hosted/v1/sandboxes/wake" | "/hosted/v1/sandboxes/delete"
                 );
-            if (type_refusal || sandbox_lookup || sandbox_order)
+            let sleep_order = status == StatusCode::CONFLICT
+                && matches!(
+                    path,
+                    "/hosted/v1/sandboxes/sleep" | "/hosted/v1/sleep-policy"
+                );
+            if (type_refusal || sandbox_lookup || sandbox_order || sleep_order)
                 && let Ok(error) = decode::<Value>(response, 4096).await
             {
                 if type_refusal {
                     return Err(HostedHttpError::TypeRefusal(status, error));
+                }
+                if sleep_order {
+                    return Err(if error["code"] == "sleep_unavailable" {
+                        HostedHttpError::SleepUnavailable
+                    } else {
+                        HostedHttpError::Status(status)
+                    });
                 }
                 // The runtime uses this code for other reasons too, for example when the
                 // server has no room. Those are not about this sandbox.
@@ -129,8 +147,17 @@ impl HostedHttp {
                         && error["message"]
                             .as_str()
                             .is_some_and(|message| message.starts_with("the sandbox is busy"));
+                    let full = path == "/hosted/v1/sandboxes/wake"
+                        && error["code"] == "lifecycle_busy"
+                        && error["message"] == "not enough room to wake the sandbox";
+                    let no_storage = path == "/hosted/v1/sandboxes/wake"
+                        && error["code"] == "backup_unavailable";
                     return Err(if busy {
                         HostedHttpError::SandboxBusy
+                    } else if full {
+                        HostedHttpError::NoRoomToWake
+                    } else if no_storage {
+                        HostedHttpError::WakeStorageUnavailable
                     } else {
                         HostedHttpError::Status(status)
                     });

@@ -1,4 +1,5 @@
 import base64
+import importlib.util
 import io
 import json
 import os
@@ -46,6 +47,77 @@ class FleetHostRemoteTests(unittest.TestCase):
                                              io.BytesIO(json.dumps(payload).encode())]
                     self.assertEqual(fleet_host_remote.backup_probe(), expected)
                     self.assertEqual(step.open.call_count, 2 if capabilities else 1)
+
+    def sleep_probe(self, answers, settings=None):
+        """Runs the server's check. Only the two network services are replaced: the instance's role and S3."""
+        sent = []
+
+        def answer(request, timeout):
+            if "169.254.169.254" in request.full_url:
+                path = request.full_url.partition("169.254.169.254")[2]
+                return io.BytesIO({"/latest/api/token": b"token", "/latest/meta-data/iam/security-credentials/": b"host-role"}.get(
+                    path, json.dumps({"AccessKeyId": "AKIDEXAMPLE", "SecretAccessKey": "secret", "Token": "session"}).encode()))
+            sent.append(request)
+            result = answers[request.get_method()]
+            if isinstance(result, Exception):
+                raise result
+            code, text = result
+            if code == 200:
+                return io.BytesIO(b"")
+            raise HTTPError(request.full_url, code, "refused", {}, io.BytesIO(text.encode()))
+
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch) / "pilot-backup.env"
+            path.write_text(settings or "PP_BACKUP_BUCKET=sandbox-fixture\nPP_BACKUP_REGION=us-east-2\n"
+                            "PP_BACKUP_HOSTED_ACCOUNT=test-account\nPP_BACKUP_PREFIX=paperplanes\nPP_BACKUP_SLEEP_COPIES=true\n")
+            with patch.object(fleet_host_remote, "BACKUP_ENV", path), patch.object(fleet_host_remote, "build_opener") as factory:
+                factory.return_value.open.side_effect = answer
+                return fleet_host_remote.sleep_storage_probe(), sent
+
+    def test_the_server_asks_s3_for_its_own_rights_on_sleeping_sandboxes_and_stores_nothing(self):
+        gone = (404, "<Error><Code>NoSuchKey</Code></Error>")
+        hidden = (403, "<Code>AccessDenied</Code><Message>User: role is not authorized to perform: s3:ListBucket on resource</Message>")
+        denied = (403, "<Code>AccessDenied</Code><Message>Access Denied</Message>")
+        passed, refused, unreachable = ({"sleep_storage_check": "passed"}, {"sleep_storage_check": "failed", "sleep_storage_reason": "access_denied"},
+                                        {"sleep_storage_check": "failed", "sleep_storage_reason": "storage_unreachable"})
+        for read, write, expected in (
+            (gone, gone, passed), (hidden, gone, passed), (gone, (412, ""), passed),
+            (denied, gone, refused), (gone, denied, refused), (denied, denied, refused),
+            (gone, (404, "<Code>NoSuchBucket</Code>"), unreachable), ((503, ""), gone, unreachable), (gone, URLError("no route"), unreachable),
+        ):
+            with self.subTest(read=read, write=write):
+                result, sent = self.sleep_probe({"GET": read, "PUT": write})
+                self.assertEqual(result, expected)
+                names = {request.full_url for request in sent}
+                self.assertEqual(len(names), 1)
+                # Cleanup stops at a name that it doesn't know. This one has the form of a real file.
+                self.assertRegex(names.pop(), r"^https://sandbox-fixture\.s3\.us-east-2\.amazonaws\.com/"
+                                 r"paperplanes/hosted/test-account/v1/sleep/[0-9a-f-]{36}/1/[0-9a-f-]{36}/state$")
+                for request in sent:
+                    self.assertEqual(request.get_header("If-match"), '"' + "0" * 32 + '"' if request.get_method() == "PUT" else None)
+        # Without its settings or its role, the server can't ask. That is no failed check.
+        self.assertEqual(self.sleep_probe({}, settings="PP_BACKUP_BUCKET=sandbox-fixture\n"), ({"sleep_storage_check": "not_checked"}, []))
+
+    @unittest.skipUnless(importlib.util.find_spec("botocore"), "compares with the signature of the AWS library")
+    def test_the_request_has_the_signature_that_the_aws_library_makes(self):
+        from botocore.auth import S3SigV4Auth
+        from botocore.awsrequest import AWSRequest
+        from botocore.credentials import Credentials
+        _, sent = self.sleep_probe({"GET": (404, ""), "PUT": (404, "")})
+        for request in sent:
+            headers = {name.lower(): value for name, value in request.header_items()}
+            signature, stamp = headers.pop("authorization"), headers["x-amz-date"]
+            theirs = AWSRequest(method=request.get_method(), url=request.full_url, data=b"", headers={
+                name: value for name, value in headers.items() if name not in ("host", "x-amz-date", "x-amz-security-token", "x-amz-content-sha256")})
+            theirs.context.update(timestamp=stamp, signing={}, payload_signing_enabled=True)
+            auth = S3SigV4Auth(Credentials("AKIDEXAMPLE", "secret", "session"), "s3", "us-east-2")
+            theirs.headers.add_header("X-Amz-Date", stamp)
+            theirs.headers.add_header("X-Amz-Security-Token", "session")
+            theirs.headers.add_header("X-Amz-Content-SHA256", headers["x-amz-content-sha256"])
+            scope = signature.partition("SignedHeaders=")[2].partition(",")[0]
+            ours = signature.rpartition("Signature=")[2]
+            self.assertEqual(auth.signature(auth.string_to_sign(theirs, auth.canonical_request(theirs)), theirs), ours)
+            self.assertEqual(auth.signed_headers(auth.headers_to_sign(theirs)), scope)
 
     def test_guided_enrollment_enables_upgrades_before_install_receipt(self):
         with tempfile.TemporaryDirectory() as scratch:

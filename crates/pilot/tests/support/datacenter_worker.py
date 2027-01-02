@@ -137,8 +137,9 @@ class worker:
 
     def ask(self, request):
         with socket.socket(socket.AF_UNIX) as stream:
-            stream.settimeout(30)
+            # With a timeout set, a full queue refuses at once instead of waiting.
             stream.connect(SOCKET)
+            stream.settimeout(30)
             stream.sendall(json.dumps(request).encode())
             stream.shutdown(socket.SHUT_WR)
             return json.loads(b"".join(iter(lambda: stream.recv(65536), b"")))["result"]
@@ -410,6 +411,40 @@ def case_a_lost_disk_is_left_alone():
     assert "3 sandboxes were on the lost disk" in done.stdout and "everything on the lost disk" in done.stdout, done.stdout
     steps = [call.split()[1] for call in calls()]
     assert "clear-disk" not in steps, steps
+    assert steps.index("remove-runtime") < steps.index("hand-back-disk"), steps
+
+
+def case_a_disk_lost_after_the_drain_is_left_alone():
+    write("/var/print-sandboxes", "0")
+    write("/var/exit-clear-disk", "1")
+    write("/var/stopped", "")
+    remove = ["/usr/local/bin/pilot", "datacenter-remove", "--plan-sha256", "a" * 64]
+    operation()
+    with open("/var/shown", "w") as shown, subprocess.Popen(remove, stdout=shown) as command, worker() as run:
+        try:
+            run.until(lambda _: "--disk-lost" in Path("/var/shown").read_text().partition("clear_disk disk_mount_failed")[2])
+        finally:
+            command.kill()
+    saved = journal()
+    assert (saved["step"], saved["error_code"]) == ("clear_disk", "disk_mount_failed"), saved
+    assert "remove-runtime" not in CALLS.read_text(), CALLS.read_text()
+    # A disk that works is still cleared, whatever the owner says.
+    folder = disk_works()
+    refused = subprocess.run([*remove, "--disk-lost"], capture_output=True, text=True)
+    assert refused.returncode and "The sandbox disk works" in refused.stderr, refused
+    assert not journal().get("disk_lost") and not list(folder.iterdir())
+    operation(step="clear_disk", disk_lost=True)
+    with worker() as run:
+        saved = run.until(failed)
+    assert (saved["step"], saved["error_code"]) == ("clear_disk", "disk_mount_failed"), saved
+    assert f"host clear-disk {DISK}" in calls(), calls()
+    write("/var/stand-in/findmnt", "#!/bin/bash\nexit 1\n", 0o755)
+    CALLS.write_text("")
+    with worker():
+        done = subprocess.run([*remove, "--disk-lost"], capture_output=True, text=True, timeout=90)
+    assert done.returncode == 0 and "everything on the lost disk" in done.stdout, done
+    steps = [call.split()[1] for call in calls()]
+    assert "clear-disk" not in steps and "drain" not in steps, steps
     assert steps.index("remove-runtime") < steps.index("hand-back-disk"), steps
 
 

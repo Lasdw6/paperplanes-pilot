@@ -1,12 +1,13 @@
 //! Before mkfs resumes from its exclusive open, verify its actual block descriptor.
 
 use super::sha256;
+use crate::assessment::drive::Device;
 use std::{
     fs::File,
     io::{self, ErrorKind, Read},
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::{fs::MetadataExt, process::CommandExt},
+        unix::process::CommandExt,
     },
     path::Path,
     process::{Command, Stdio},
@@ -17,52 +18,13 @@ use uuid::Uuid;
 
 const APPROVED_MKFS_SHA256: &str =
     "d9bb1a7c94ec07bc815f25c535d061fbecfb32c05b46dceaab303bf72435659e";
-const BLKGETDISKSEQ: libc::Ioctl = 0x8008_1280_u32 as libc::Ioctl;
-const BLKGETSIZE64: libc::Ioctl = 0x8008_1272_u32 as libc::Ioctl;
-const BLKSSZGET: libc::Ioctl = 0x1268_u32 as libc::Ioctl;
 // The C libraries disagree on the type of these, so name the kernel values.
 const PTRACE_SYSCALL: libc::c_uint = 24;
 const PTRACE_DETACH: libc::c_uint = 17;
 const PTRACE_SETOPTIONS: libc::c_uint = 0x4200;
 const PTRACE_GET_SYSCALL_INFO: libc::c_uint = 0x420e;
-const BLKPBSZGET: libc::Ioctl = 0x127b_u32 as libc::Ioctl;
 const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
 const TRACED_SYSCALL: libc::c_int = libc::SIGTRAP | 0x80;
-
-#[derive(Debug, Eq, PartialEq)]
-struct Device {
-    rdev: u64,
-    sequence: u64,
-    size: u64,
-    logical_sector: u32,
-    physical_sector: u32,
-}
-
-impl Device {
-    fn read(file: &File) -> io::Result<Self> {
-        use std::os::unix::fs::FileTypeExt;
-        let info = file.metadata()?;
-        if !info.file_type().is_block_device() {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        Ok(Self {
-            rdev: info.rdev(),
-            sequence: ioctl(file, BLKGETDISKSEQ)?,
-            size: ioctl(file, BLKGETSIZE64)?,
-            logical_sector: ioctl(file, BLKSSZGET)?,
-            physical_sector: ioctl(file, BLKPBSZGET)?,
-        })
-    }
-}
-
-fn ioctl<T: Default>(file: &File, request: libc::Ioctl) -> io::Result<T> {
-    let mut output = T::default();
-    // Each of the fixed block read ioctls writes its known unsigned integer type.
-    if unsafe { libc::ioctl(file.as_raw_fd(), request, &mut output) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(output)
-}
 
 #[repr(C)]
 #[derive(Default)]
@@ -152,7 +114,12 @@ pub(super) fn qualified_at(path: &Path) -> io::Result<File> {
     Ok(executable)
 }
 
-pub(super) fn make_xfs(pinned: &File, uuid: Uuid) -> io::Result<()> {
+/// `still_approved` runs while the formatter has the drive open but has written nothing yet.
+pub(super) fn make_xfs(
+    pinned: &File,
+    uuid: Uuid,
+    still_approved: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     let target = Device::read(pinned)?;
     let executable = qualified()?;
     let descriptor = pinned.as_raw_fd();
@@ -203,6 +170,7 @@ pub(super) fn make_xfs(pinned: &File, uuid: Uuid) -> io::Result<()> {
     )?;
     let process_fd = pidfd(child.pid)?;
     verify_open(&mut child, &process_fd, &target, deadline)?;
+    still_approved()?;
     // The qualified formatter uses this acquired descriptor for internal XFS
     // writes. Detach after proof so its normal worker threads can run.
     child.control(PTRACE_DETACH, 0, 0)?;

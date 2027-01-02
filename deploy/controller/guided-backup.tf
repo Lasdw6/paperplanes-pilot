@@ -3,6 +3,8 @@ variable "guided_backup" {
     bucket  = string
     account = string
     region  = string
+    backups = optional(bool, true)
+    sleep   = optional(string, "off")
   })
   default = null
 }
@@ -14,14 +16,23 @@ locals {
     {
       path        = "/etc/paperplanes/pilot-backup.env"
       permissions = "0600"
-      content     = <<-ENV
-        PP_BACKUP_BUCKET=${var.guided_backup.bucket}
-        PP_BACKUP_REGION=${var.guided_backup.region}
-        PP_BACKUP_HOSTED_ACCOUNT=${var.guided_backup.account}
-        PP_BACKUP_PREFIX=paperplanes
-        PP_BACKUP_SSE=aes256
-        PP_BACKUP_RETENTION_DAYS=7
-        ENV
+      content = join("", [for line in concat(
+        [
+          "PP_BACKUP_BUCKET=${var.guided_backup.bucket}",
+          "PP_BACKUP_REGION=${var.guided_backup.region}",
+          "PP_BACKUP_HOSTED_ACCOUNT=${var.guided_backup.account}",
+          "PP_BACKUP_PREFIX=paperplanes",
+          "PP_BACKUP_SSE=aes256",
+          "PP_BACKUP_RETENTION_DAYS=7",
+        ],
+        var.guided_backup.backups ? [] : [
+          "PP_BACKUP_INTERVAL_SECONDS=0",
+          "PP_BACKUP_ON_PAUSE=false",
+          "PP_BACKUP_ON_STOP=false",
+        ],
+        # Without these, a server makes no new copies. It can still wake the sandboxes that are in the bucket.
+        var.guided_backup.sleep == "on" ? ["PP_BACKUP_SLEEP_COPIES=true", "PP_BACKUP_SLEEP_RELEASE=true"] : [],
+      ) : "${line}\n"])
     },
     {
       path        = "/etc/systemd/system/paperplanes-node.service.d/90-pilot-backup.conf"
