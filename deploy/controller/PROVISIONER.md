@@ -569,18 +569,20 @@ refuses them for this one.
 
 The overlay also sets `sandbox_backups` and `backup_cleanup`. They put the two
 options into the package and switch nothing on. The stack's `SandboxBackups`
-parameter stays `off`, and then the stack has no backup bucket, cleanup role or
-permission for them. With backups on, only the manager can take the
-`BackupCleanupRole`, and only that role can delete backup objects. The sandbox
-server never can. Before the Console offers a template with backups, it must know
+parameter stays `off`, and then servers make no backups. Only the manager can
+take the `BackupCleanupRole`, and only that role can delete backup objects. The
+sandbox server never can. Before the Console offers a template with backups, it must know
 this runtime commit as one with a cleanup manager. Otherwise the manager refuses
 the plan, because the reviewed backup storage differs from its own.
 
-`sandbox_sleep_storage` is not in the overlay yet. Add it, with `off` or `on` as
-the default, once the pinned runtime keeps sleeping sandboxes in S3, has passed
-its own round on AWS, and the Console knows the setting. A Console that doesn't
-send the setting gets its default, and the manager then refuses the plan because
-the reviewed plan doesn't name it. See
+`sandbox_sleep_storage` gives the stack the `SandboxSleepStorage` parameter. The
+overlay sets its default to `off`, so a stack keeps sleeping sandboxes only on
+the server unless the customer or the Console chooses `on`. Keep `off` until the
+Console sends the parameter itself. With `on` as the default, a Console that
+doesn't know the parameter gets stacks whose plans the manager refuses, because
+the reviewed plan doesn't name the storage. Every stack from this package has
+the bucket, the cleanup role and their permissions, also with `off`. Don't
+remove this pin from a later package. See
 [sleeping sandboxes in the same bucket](../../docs/guided-backup-cleanup.md#sleeping-sandboxes-in-the-same-bucket).
 
 `CLEANUP_RUNTIME_COMMIT` in `guided_backup.py` must name the same runtime

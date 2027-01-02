@@ -20,6 +20,7 @@
   "scale_with_hardware": true,
   "sandbox_backups": true,
   "backup_cleanup": true,
+  "sandbox_sleep_storage": "off",
   "runtime_amis": {
     "us-east-2": "ami-064e9f551eeaee19a"
   },
