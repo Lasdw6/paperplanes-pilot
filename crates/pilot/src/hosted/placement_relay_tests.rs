@@ -1041,12 +1041,17 @@ async fn a_release_that_would_lose_changes_is_refused_with_the_runtimes_reason()
     claims["target"]["host_id"] = json!("dest");
     claims["order"]["successor"]["host_id"] = json!("next");
     let wire = fixture.wire(Operation::Supersede, "current", &claims);
-    claims["order"]["accept_disk_gap"] = json!(true);
+    let state = Uuid::from_u128(7);
+    claims["order"]["accept_disk_gap"] = json!(state);
     let accepted = fixture.wire(Operation::Supersede, "current", &claims);
     let gap = |reason: &str, at: Option<&str>| {
         let mut body = json!({"code":"sandbox_not_backed_up","message":"no","reason":reason});
         if let Some(at) = at {
             body["captured_at"] = json!(at);
+        }
+        // Only an unknown gap can come without one.
+        if reason != "unknown" {
+            body["disk_state"] = json!(state);
         }
         body
     };
@@ -1069,6 +1074,11 @@ async fn a_release_that_would_lose_changes_is_refused_with_the_runtimes_reason()
     // What this Pilot doesn't know stays unclear.
     replies.push(("POST", SUPERSEDE, 409, gap("full_moon", None)));
     replies.push(("POST", SUPERSEDE, 409, gap("crashed", Some("yesterday"))));
+    for disk_state in [Value::Null, json!("stopped")] {
+        let mut unusable = gap("crashed", None);
+        unusable["disk_state"] = disk_state;
+        replies.push(("POST", SUPERSEDE, 409, unusable));
+    }
     replies.push(("POST", SUPERSEDE, 409, gap("crashed", None)));
     replies.push(("POST", SUPERSEDE, 200, receipt.clone()));
     let fake = tokio::spawn(types::tests::fake_runtime_requests(listener, replies));
@@ -1086,9 +1096,11 @@ async fn a_release_that_would_lose_changes_is_refused_with_the_runtimes_reason()
         assert_eq!(response["dispatch"], "not_dispatched");
         assert_eq!(response["reason"], reason);
         assert_eq!(response.get("captured_at"), at.map(|at| json!(at)).as_ref());
+        let named = (reason != "unknown").then(|| json!(state));
+        assert_eq!(response.get("disk_state"), named.as_ref());
         assert!(valid("SupersedeRefusal", &response), "{response}");
     }
-    for _ in 0..2 {
+    for _ in 0..4 {
         assert_eq!(
             fixture.send(&hosted, Operation::Supersede, &wire).await,
             Err((ErrorCode::RuntimeConflict, true))

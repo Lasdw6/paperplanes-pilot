@@ -439,6 +439,9 @@ pub struct DiskGap {
     pub reason: DiskGapReason,
     /// The disk state that the newest backup has, in Unix milliseconds. None without one.
     pub captured_at_ms: Option<u64>,
+    /// Names the disk as it is now. An owner can only accept the gap of this state. None if
+    /// the runtime cannot tell it.
+    pub disk_state: Option<uuid::Uuid>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

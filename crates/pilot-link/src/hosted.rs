@@ -256,6 +256,9 @@ impl HostedRequest {
                     if let Some(at) = gap.captured_at_ms.and_then(utc) {
                         response["captured_at"] = json!(at);
                     }
+                    if let Some(state) = gap.disk_state {
+                        response["disk_state"] = json!(state);
+                    }
                 } else {
                     response["code"] = json!(code);
                 }

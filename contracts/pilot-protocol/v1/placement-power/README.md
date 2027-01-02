@@ -113,8 +113,19 @@ for `sandbox_awake`.
 | `not_backed_up` | Nothing backed up the last state | Try again, or ask the owner |
 | `unknown` | The server cannot tell | Ask the owner |
 
-If the owner goes on without these changes, sign `accept_disk_gap: true` into the
-order. This skips only this refusal. A sandbox that is awake is still refused.
+The refusal also has a `disk_state`, a UUID that names the disk as it is now. It
+changes whenever the sandbox could have written again: with every sleep, and once more
+when it stops. Treat it as opaque. Show the owner this refusal, and keep the value with
+their answer.
+
+If the owner goes on without these changes, sign that value into the order as
+`accept_disk_gap`. The runtime compares it under the same lock as the release. If the
+disk has changed since, it refuses again with the new `disk_state`, or releases the
+sandbox with a complete backup. Ask the owner again after a new refusal. The approval
+skips only this refusal. A sandbox that is awake is still refused.
+
+Only the reason `unknown` can come without a `disk_state`. Then nobody can accept the
+gap. Send the order again later.
 
 The receipt then says in `final_snapshot.disk` if the snapshot has the last state of
 the disk. `{"covered":true}` means it does. Otherwise it has the `reason`, and

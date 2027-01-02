@@ -399,8 +399,9 @@
           "$ref": "#/$defs/Target"
         },
         "accept_disk_gap": {
-          "type": "boolean",
-          "description": "The owner gives up the changes that are in no backup. Absent means false."
+          "type": "string",
+          "format": "uuid",
+          "description": "The disk_state of a refusal. The owner gives up the changes that this state has and no backup does."
         }
       },
       "required": [

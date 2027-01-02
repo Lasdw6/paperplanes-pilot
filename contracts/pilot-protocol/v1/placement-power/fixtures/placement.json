@@ -534,32 +534,7 @@
             "sandbox_id": "00000000-0000-4000-8000-000000000001",
             "generation": 2
           },
-          "accept_disk_gap": true
-        }
-      }
-    },
-    {
-      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/SupersedeClaims",
-      "value": {
-        "iss": "https://keys.example",
-        "aud": "paperplanes-runtime-placement",
-        "iat": 1798473600,
-        "exp": 1798473900,
-        "boot_id": "00000000-0000-4000-8000-000000000003",
-        "target": {
-          "account_id": "account",
-          "host_id": "source",
-          "sandbox_id": "00000000-0000-4000-8000-000000000001",
-          "generation": 1
-        },
-        "order": {
-          "successor": {
-            "account_id": "account",
-            "host_id": "dest",
-            "sandbox_id": "00000000-0000-4000-8000-000000000001",
-            "generation": 2
-          },
-          "accept_disk_gap": false
+          "accept_disk_gap": "00000000-0000-4000-8000-000000000007"
         }
       }
     },
@@ -657,7 +632,8 @@
         "status": "error",
         "code": "sandbox_not_backed_up",
         "dispatch": "not_dispatched",
-        "reason": "in_progress"
+        "reason": "in_progress",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
       }
     },
     {
@@ -671,7 +647,8 @@
         "code": "sandbox_not_backed_up",
         "dispatch": "not_dispatched",
         "reason": "crashed",
-        "captured_at": "2026-12-28T14:30:00Z"
+        "captured_at": "2026-12-28T14:30:00Z",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
       }
     },
     {
@@ -685,7 +662,8 @@
         "code": "sandbox_not_backed_up",
         "dispatch": "not_dispatched",
         "reason": "backup_failed",
-        "captured_at": "2026-12-28T14:30:00.25Z"
+        "captured_at": "2026-12-28T14:30:00.25Z",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
       }
     },
     {
@@ -698,7 +676,22 @@
         "status": "error",
         "code": "sandbox_not_backed_up",
         "dispatch": "not_dispatched",
-        "reason": "not_backed_up"
+        "reason": "not_backed_up",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "reason": "unknown",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
       }
     },
     {
@@ -725,7 +718,8 @@
         "code": "sandbox_not_backed_up",
         "dispatch": "outcome_unknown",
         "reason": "not_backed_up",
-        "captured_at": "2026-12-28T14:30:00Z"
+        "captured_at": "2026-12-28T14:30:00Z",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
       }
     }
   ],
@@ -1392,7 +1386,8 @@
         "op": "runtime.hosted.supersede",
         "status": "error",
         "code": "sandbox_not_backed_up",
-        "dispatch": "not_dispatched"
+        "dispatch": "not_dispatched",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
       }
     },
     {
@@ -1405,7 +1400,8 @@
         "status": "error",
         "code": "sandbox_not_backed_up",
         "dispatch": "not_dispatched",
-        "reason": "full_moon"
+        "reason": "full_moon",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
       }
     },
     {
@@ -1419,7 +1415,8 @@
         "code": "sandbox_not_backed_up",
         "dispatch": "not_dispatched",
         "reason": "crashed",
-        "captured_at": "2026-12-28T14:30:00+01:00"
+        "captured_at": "2026-12-28T14:30:00+01:00",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
       }
     },
     {
@@ -1446,6 +1443,71 @@
         "code": "sandbox_awake",
         "dispatch": "not_dispatched",
         "captured_at": "2026-12-28T14:30:00Z"
+      }
+    },
+    {
+      "schema": "https://schemas.paperplanes.sh/runtime/hosted-placement-v1.json#/$defs/SupersedeClaims",
+      "value": {
+        "iss": "https://keys.example",
+        "aud": "paperplanes-runtime-placement",
+        "iat": 1798473600,
+        "exp": 1798473900,
+        "boot_id": "00000000-0000-4000-8000-000000000003",
+        "target": {
+          "account_id": "account",
+          "host_id": "source",
+          "sandbox_id": "00000000-0000-4000-8000-000000000001",
+          "generation": 1
+        },
+        "order": {
+          "successor": {
+            "account_id": "account",
+            "host_id": "dest",
+            "sandbox_id": "00000000-0000-4000-8000-000000000001",
+            "generation": 2
+          },
+          "accept_disk_gap": true
+        }
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "reason": "crashed"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_not_backed_up",
+        "dispatch": "not_dispatched",
+        "reason": "crashed",
+        "disk_state": "stopped"
+      }
+    },
+    {
+      "schema": "SupersedeRefusal",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "supersede-1",
+        "op": "runtime.hosted.supersede",
+        "status": "error",
+        "code": "sandbox_awake",
+        "dispatch": "not_dispatched",
+        "disk_state": "00000000-0000-4000-8000-000000000007"
       }
     }
   ]

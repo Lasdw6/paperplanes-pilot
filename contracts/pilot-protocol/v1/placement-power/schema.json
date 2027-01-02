@@ -1238,6 +1238,11 @@
           "type": "string",
           "format": "date-time",
           "pattern": "Z$"
+        },
+        "disk_state": {
+          "type": "string",
+          "format": "uuid",
+          "description": "Names the disk as it is now, for accept_disk_gap. Absent if the server cannot tell it."
         }
       },
       "additionalProperties": false,
@@ -1251,12 +1256,25 @@
       "then": {
         "required": [
           "reason"
-        ]
+        ],
+        "if": {
+          "properties": {
+            "reason": {
+              "const": "unknown"
+            }
+          }
+        },
+        "else": {
+          "required": [
+            "disk_state"
+          ]
+        }
       },
       "else": {
         "properties": {
           "reason": false,
-          "captured_at": false
+          "captured_at": false,
+          "disk_state": false
         }
       }
     },

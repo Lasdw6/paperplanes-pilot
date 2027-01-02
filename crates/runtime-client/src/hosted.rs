@@ -2,7 +2,7 @@ use crate::{
     RuntimeError,
     http::{authorization, decode},
 };
-use pilot_proto::{DiskGap, ErrorCode};
+use pilot_proto::{DiskGap, DiskGapReason, ErrorCode};
 use reqwest::{Client, Method, StatusCode, header::HeaderValue};
 use serde_json::Value;
 use std::{net::IpAddr, time::Duration};
@@ -64,9 +64,15 @@ fn disk_gap(error: &Value) -> Option<DiskGap> {
             Some(u64::try_from(at.unix_timestamp_nanos() / 1_000_000).ok()?)
         }
     };
+    let reason = serde_json::from_value(error["reason"].clone()).ok()?;
+    let disk_state = match error.get("disk_state") {
+        None if reason == DiskGapReason::Unknown => None,
+        state => Some(state?.as_str()?.parse().ok()?),
+    };
     Some(DiskGap {
-        reason: serde_json::from_value(error["reason"].clone()).ok()?,
+        reason,
         captured_at_ms,
+        disk_state,
     })
 }
 
