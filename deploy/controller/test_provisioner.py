@@ -2613,7 +2613,7 @@ class ProvisionerTests(unittest.TestCase):
         self.assertIn("aws:ResourceTag/PaperplanesDeployment", terminate["Condition"]["StringEquals"])
         self.assertNotIn("AWS-RunShellScript", json.dumps(statements("Host")))
         ssm_document = result["RuntimeHostDocument"]["Properties"]["Content"]
-        self.assertEqual(ssm_document["parameters"]["Operation"]["allowedValues"], ["Bootstrap", "HostKey"])
+        self.assertEqual(ssm_document["parameters"]["Operation"]["allowedValues"], ["Bootstrap", "RetrySetup", "HostKey"])
         launch = result["ControllerLaunch"]["Properties"]["LaunchTemplateData"]
         self.assertNotIn("IamInstanceProfile", launch)
         profile_name = {"Fn::Sub": "${AWS::StackName}-profile"}
