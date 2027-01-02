@@ -1,0 +1,1 @@
+{"status":"ok","recovery":{"degraded":false,"reconciliation":{"status":"ok","degraded":false,"consecutive_failures":0,"last_success_at_ms":1798857545784},"unexpected_paused_sandboxes":0,"warm_pools":{"agent":{"status":"ready","degraded":false,"consecutive_failures":0,"last_success_at_ms":1798857545672}},"idle_sleep":{"status":"ready","sleeps":0,"wakes":0,"refusals":{}}}}

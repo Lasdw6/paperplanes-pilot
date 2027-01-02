@@ -11,11 +11,11 @@
     },
     "runtime": {
       "tag": "v0.1.0-alpha.30",
-      "commit": "FILL_IN_RUNTIME_COMMIT",
-      "checksums_sha256": "FILL_IN_SHA256SUMS_SHA256"
+      "commit": "74762f7f49fadcc914b3a2ac41414ceaedc67be9",
+      "checksums_sha256": "0d5dbad17792fc5f953fce60da7d715212e1d51a86a73fa9e8ccfc059d500ca8"
     },
     "profile_revision": "sha256:8dff03fde426a91b2682c36df5eeded4f95c5c4948e73098e459cd2d7b61657a",
-    "build_digest": "sha256:FILL_IN_ROOTFS_SHA256"
+    "build_digest": "sha256:a2a63eda993f0725b58acad743f59afbbdcc0495076cda83517060cc8cc28e33"
   },
   "scale_with_hardware": true,
   "sandbox_backups": true,
