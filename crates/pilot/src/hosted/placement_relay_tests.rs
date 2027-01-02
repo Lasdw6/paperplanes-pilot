@@ -495,14 +495,14 @@ async fn a_failed_create_with_an_unknown_reason_reaches_the_console_as_failed() 
             "released_at":"2026-12-31T15:26:39Z",
         })
     };
-    let mut wrong_attempt = failed("deadline_exceeded");
+    let mut wrong_attempt = failed("new_reason");
     wrong_attempt["attempt"]["operation_id"] = json!("another-create");
     let fake = tokio::spawn(types::tests::fake_runtime_requests(
         listener,
         vec![
             ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
-            ("POST", PLACE, 200, failed("deadline_exceeded")),
-            ("POST", CREATE_STATUS, 200, failed("deadline_exceeded")),
+            ("POST", PLACE, 200, failed("new_reason")),
+            ("POST", CREATE_STATUS, 200, failed("new_reason")),
             ("POST", CREATE_STATUS, 200, wrong_attempt.clone()),
             ("POST", PLACE, 200, wrong_attempt),
         ],
