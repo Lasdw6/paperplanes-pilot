@@ -167,7 +167,7 @@ def template_ready():
 
 
 def wait_for_template(started):
-    """Wait until the node can start sandboxes from its template. Return the seconds since its start."""
+    """Wait until the node can start sandboxes from its template. Return the seconds since the given moment."""
     while not template_ready():
         if time.monotonic() - started > 180:
             raise RuntimeError("the node did not prepare its warm template")
@@ -283,8 +283,15 @@ def run(limit, tokens, mode, module_commit, tag, limits, sleep):
         result["sequential_sandboxes_verified"] = exercise(limit, tokens)
         print(f"PAPERPLANES_CAPACITY_PROGRESS sequential={limit}", flush=True)
     # Timings from before the template was ready cannot be compared with an earlier release.
+    # A create that needs its room stops a template that the node still prepares.
     result["template_ready"] = {}
     if mode in ("burst", "sequential_and_burst"):
+        result["template_waited_s"] = wait_for_template(time.monotonic())
+        result["timings_start"] = "after the template was ready"
+        lines = [line for line in node_journal().splitlines() if "warm template" in line]
+        result["template_gave_way"] = sum("took the room of a warm template" in line for line in lines)
+        for line in lines:
+            print("PAPERPLANES_CAPACITY_NODE " + line[:300], flush=True)
         result["template_ready"]["burst"] = template_ready()
         result["burst_sandboxes_verified"] = exercise(limit, tokens, burst=True, timings=result)
         print(f"PAPERPLANES_CAPACITY_PROGRESS burst={limit}", flush=True)

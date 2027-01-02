@@ -1456,6 +1456,8 @@ class ProvisionerTests(unittest.TestCase):
                  "passed, spot in us-east-2a, then on-demand in us-east-2b, result 480 s after boot, "
                  "the server ends itself after 1080 s, measured before the prepared image was ready: burst"),
                 ({"slower": ["x"], "attempts": [spot], "template_ready": {"burst": True}}, "slower, spot in us-east-2a"),
+                ({"slower": [], "attempts": [spot], "template_waited_s": 7.5, "template_ready": {"burst": True}},
+                 "passed, spot in us-east-2a, waited 7.5 s for the prepared image"),
                 ({"failed": "no capacity", "attempts": [spot]}, "failed, spot in us-east-2a: no capacity"),
                 ({"attempts": [spot]}, "unfinished"),
             ):
@@ -1548,6 +1550,39 @@ class ProvisionerTests(unittest.TestCase):
                 capacity_workload.delete("test", "token")
         self.assertEqual(request.call_count, 3)
         sleep.assert_called_once_with(0.2)
+
+    def test_capacity_timings_wait_for_a_template_that_gave_its_room_to_a_create(self):
+        from argparse import Namespace
+        from contextlib import redirect_stdout
+        import capacity_workload
+
+        gave_way = "INFO a wake or a new sandbox took the room of a warm template profile=agent"
+        prepared = "INFO warm template prepared profile=agent target=2"
+        clock = Namespace(now=0)
+
+        def run(ready_at):
+            order, clock.now = [], 0
+            journal = lambda: "\n".join([gave_way, *([prepared] if clock.now >= ready_at else [])])
+            with patch.multiple(
+                capacity_workload, wait_healthy=lambda token: None, verify_disk_settings=lambda limits: {},
+                verify_sleep_setting=lambda enabled: None, verify_guest_files=lambda tag: None, node_journal=journal,
+                exercise=lambda limit, tokens, burst=False, timings=None: order.append(("burst" if burst else "fill", clock.now)) or limit,
+                benchmark=lambda tokens, profile, phase: order.append((phase, clock.now)) or {"observations_ms": []},
+            ), patch.object(capacity_workload.time, "monotonic", lambda: clock.now), patch.object(
+                capacity_workload.time, "sleep", lambda seconds: setattr(clock, "now", clock.now + seconds),
+            ), patch.object(capacity_workload.Path, "read_text", return_value="100.0 1.0"), redirect_stdout(io.StringIO()) as printed:
+                capacity_workload.run(7, {"operate": "test", "admin": "test"}, "sequential_and_burst", "c" * 40, "v1", {}, True)
+            line = next(row for row in printed.getvalue().splitlines() if "CAPACITY_RESULT" in row)
+            return order, json.loads(line.partition("RESULT ")[2]), printed.getvalue()
+
+        order, result, printed = run(ready_at=12)
+        self.assertEqual(order, [("fill", 0), ("burst", 12), ("warm_pool_adopt", 12), ("firecracker_boot", 12)])
+        self.assertEqual((result["template_waited_s"], result["template_gave_way"]), (12, 1))
+        self.assertEqual(result["timings_start"], "after the template was ready")
+        self.assertEqual(result["template_ready"], {"burst": True, "warm_create": True})
+        self.assertIn("PAPERPLANES_CAPACITY_NODE " + gave_way, printed)
+        with self.assertRaisesRegex(RuntimeError, "did not prepare its warm template"):
+            run(ready_at=1000)
 
     def test_capacity_latency_counts_only_traced_warm_spare_adoptions(self):
         import capacity_workload

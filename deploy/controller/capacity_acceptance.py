@@ -530,6 +530,8 @@ def summary(kind, path):
     line = f"{kind}: {'slower' if record['slower'] else 'passed'}, {bought}"
     if seconds := record.get("seconds_since_boot"):
         line += f", result {seconds} s after boot, the server ends itself after {INSTANCE_LIMIT_MINUTES * 60} s"
+    if (waited := record.get("template_waited_s", 0)) >= 1:
+        line += f", waited {waited} s for the prepared image"
     if early := [field for field, ready in record.get("template_ready", {}).items() if not ready]:
         line += f", measured before the prepared image was ready: {', '.join(early)}"
     return line

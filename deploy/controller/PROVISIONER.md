@@ -760,10 +760,15 @@ the release. Both rounds start when the node has prepared its warm template.
 They also report how long that took and how many sandboxes had to start cold.
 
 `--earlier` compares each size with the results of an earlier release. The
-timings for it come from the qualification, which does not wait for the warm
-template. `template_ready` in the result says whether it was ready before the
-burst and before the warm creates. If not, the comparison with the earlier
-release is unfair.
+timings for it come from the qualification. It first fills the server one by
+one, and a create that needs the room stops a warm template that the node still
+prepares. So the qualification waits for the template before the burst, for at
+most three minutes, and fails if that is not enough. `template_waited_s` in the
+result says how long it took, and `template_gave_way` how often a create had
+stopped the template. The timings are for a server whose template is ready.
+They do not cover a server that fills up right after its start: there, new
+sandboxes start cold until the template is ready. `template_ready` says
+whether it was ready before the burst and before the warm creates.
 
 The first size runs alone. A failure there, or any size that is slower
 than the margins in `capacity_acceptance.py`, stops the sweep from starting
