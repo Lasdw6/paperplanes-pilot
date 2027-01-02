@@ -2,7 +2,7 @@ use super::*;
 use pilot_proto::valid_identifier;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use uuid::Uuid;
 
 // Each enrolled sandbox can have a confirmation and a supersession pending.
@@ -74,6 +74,35 @@ struct Pending {
     boot_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<u64>,
+}
+
+/// Held while a release or confirmation of a sandbox runs. The connection that brought it
+/// may be gone already, and the Console may have sent it again.
+struct OrderTurn<'a> {
+    running: &'a Mutex<HashSet<Uuid>>,
+    sandbox: Uuid,
+}
+
+impl<'a> OrderTurn<'a> {
+    fn take(running: &'a Mutex<HashSet<Uuid>>, sandbox: Uuid) -> Result<Self, (ErrorCode, bool)> {
+        let free = running
+            .lock()
+            .map_err(|_| (ErrorCode::Internal, false))?
+            .insert(sandbox);
+        if !free {
+            // It may be this very order that runs.
+            return Err((ErrorCode::Busy, true));
+        }
+        Ok(Self { running, sandbox })
+    }
+}
+
+impl Drop for OrderTurn<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut running) = self.running.lock() {
+            running.remove(&self.sandbox);
+        }
+    }
 }
 
 /// How far the Console's clock may run ahead, in seconds.
@@ -244,6 +273,12 @@ impl Hosted {
         )
     }
 
+    /// Read again, because orders for other sandboxes were recorded while this one ran.
+    /// Nothing else may run between this and the next `save`, so there is no `await`.
+    fn journal_after_the_order(&self) -> Result<Journal, (ErrorCode, bool)> {
+        self.placement_journal().map_err(|(code, _)| (code, true))
+    }
+
     /// Whether Pilot knows which orders are open. An open one blocks only its own sandbox.
     pub(crate) fn placement_ready(&self) -> bool {
         self.placement_journal().is_ok()
@@ -339,6 +374,10 @@ impl Hosted {
         if claims["iat"].as_u64().unwrap() > now.saturating_add(CLOCK_DIFFERENCE) {
             return Err(denied);
         }
+        let _turn = pending
+            .as_ref()
+            .map(|order| OrderTurn::take(&self.running_orders, order.sandbox))
+            .transpose()?;
         let stale = if order_boot != boot {
             Some(ErrorCode::RuntimeConflict)
         } else if expires_at <= now {
@@ -377,9 +416,10 @@ impl Hosted {
             return Err((ErrorCode::Cancelled, false));
         }
         let journal_path = self.placement_journal_path();
-        let mut journal = if let Some(order) = &pending {
+        let mut earlier = None;
+        if let Some(order) = &pending {
             let mut journal = self.placement_journal()?;
-            let earlier = journal
+            earlier = journal
                 .pending
                 .iter()
                 .find(|entry| entry.same_order(order))
@@ -392,10 +432,7 @@ impl Hosted {
                 #[cfg(all(test, unix))]
                 crash_tests::checkpoint(crash_tests::Boundary::AfterJournal);
             }
-            Some((journal, earlier))
-        } else {
-            None
-        };
+        }
         let remaining = budget.remaining()?;
         let request = json!({"signed_order": raw, "budget": {
             "deadline_ms": params["budget"]["deadline_ms"],
@@ -438,8 +475,9 @@ impl Hosted {
                     mutation_failure(error).0
                 };
                 if (refused || nothing_to_confirm)
-                    && let (Some(order), Some((journal, earlier))) = (&pending, &mut journal)
+                    && let Some(order) = &pending
                 {
+                    let mut journal = self.journal_after_the_order()?;
                     // A definite answer retires this envelope even on retry.
                     journal.pending.remove(order);
                     let was_pending = earlier.is_some();
@@ -504,7 +542,8 @@ impl Hosted {
             {
                 return Err((ErrorCode::ResultUnavailable, true));
             }
-            if let (Some(order), Some((journal, _))) = (&pending, &mut journal) {
+            if let Some(order) = &pending {
+                let mut journal = self.journal_after_the_order()?;
                 #[cfg(all(test, unix))]
                 crash_tests::checkpoint(crash_tests::Boundary::BeforeAcknowledgement);
                 journal.acknowledge(order, now);

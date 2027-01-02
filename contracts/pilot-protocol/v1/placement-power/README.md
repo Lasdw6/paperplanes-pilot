@@ -113,6 +113,20 @@ Confirm and supersede have their own lane, one at a time. A supersede can wait m
 a final backup. Meanwhile, work on other sandboxes, `host.reconcile.ack`,
 `runtime.hosted.revoke_access` and `runtime.hosted.install_signers` go on.
 
+Orders that run when the connection is lost go on, and Pilot connects again at once. Their
+answers are not sent on the new connection. Console must ask for the result with
+`runtime.hosted.create_status`, or send the same order again:
+
+- **Place:** goes to the runtime again, which runs it once per attempt key.
+- **Confirm or supersede:** `busy` with `outcome_unknown` while an order for the same
+  sandbox still runs. Send it again later. Orders for other sandboxes run beside it.
+- **Create, patch, delete, drain, sleep, wake, type and elastic changes:** `busy` with
+  `outcome_unknown` while one of the same lane still runs from an earlier connection.
+- **Revocations and signer sets:** accepted. Until one that came on an earlier connection
+  has ended, changes that need the reconcile ack are `busy` with `outcome_unknown`.
+
+Pilot keeps up to 32 such requests. With more, it finishes one before it connects again.
+
 If the key that signed a running order is revoked or leaves the signer set, the runtime
 stops the order. A confirm or supersede that has not taken effect is then `forbidden`, and
 nothing was changed. A place that still loads its backup fails with `creation_failed`.

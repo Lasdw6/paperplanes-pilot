@@ -870,6 +870,99 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
     fake.await.unwrap();
 }
 
+/// The connection that brought a release can be gone while the release still runs. Orders
+/// of the next connection are then recorded beside it.
+#[tokio::test]
+async fn a_release_that_still_runs_forgets_no_order_that_came_meanwhile() {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let release = |sandbox: Option<Uuid>| {
+        let mut claims = fresh_claims("SupersedeClaims", RELEASE_BOOT);
+        claims["target"]["host_id"] = json!("dest");
+        claims["order"]["successor"]["host_id"] = json!("next");
+        if let Some(sandbox) = sandbox {
+            claims["target"]["sandbox_id"] = json!(sandbox);
+            claims["order"]["successor"]["sandbox_id"] = json!(sandbox);
+        }
+        let wire = fixture.wire(Operation::Supersede, "current", &claims);
+        (sandbox_id(&claims["target"]).unwrap(), claims, wire)
+    };
+    let (slow_sandbox, slow, slow_wire) = release(None);
+    let other = Uuid::from_u128(77);
+    let (_, _, other_wire) = release(Some(other));
+    let mut receipt = fixture_entry("placement", "SupersedeResponse")["result"].clone();
+    receipt["target"] = slow["target"].clone();
+    receipt["boot_id"] = json!(RELEASE_BOOT);
+
+    let request = async || {
+        let (socket, _) = listener.accept().await.unwrap();
+        let mut socket = BufReader::new(socket);
+        let (mut first, mut length) = (String::new(), 0);
+        socket.read_line(&mut first).await.unwrap();
+        loop {
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            if line.trim_end().is_empty() {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        socket.read_exact(&mut vec![0; length]).await.unwrap();
+        (first, socket)
+    };
+    let answer = async |mut socket: BufReader<tokio::net::TcpStream>, status: u16, body: Value| {
+        let body = body.to_string();
+        let reply = format!(
+            "HTTP/1.1 {status} Test response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(reply.as_bytes()).await.unwrap();
+    };
+    let hosted = fixture.open();
+    tokio::join!(reconcile(&hosted, 1), async {
+        let (_, socket) = request().await;
+        answer(socket, 200, release_features(RELEASE_BOOT)).await;
+    });
+
+    let (ended, ()) = tokio::join!(
+        fixture.send(&hosted, Operation::Supersede, &slow_wire),
+        async {
+            let (first, running) = request().await;
+            assert!(first.contains(SUPERSEDE), "{first}");
+            // Sent again, it does not run twice, and nobody takes it for refused.
+            assert_eq!(
+                fixture
+                    .send(&hosted, Operation::Supersede, &slow_wire)
+                    .await,
+                Err((ErrorCode::Busy, true))
+            );
+            let (lost, ()) = tokio::join!(
+                fixture.send(&hosted, Operation::Supersede, &other_wire),
+                async {
+                    let (first, socket) = request().await;
+                    assert!(first.contains(SUPERSEDE), "{first}");
+                    answer(
+                        socket,
+                        503,
+                        json!({"code":"service_unavailable","message":"hosted result unavailable"}),
+                    )
+                    .await;
+                }
+            );
+            assert_eq!(lost, Err((ErrorCode::RuntimeUnavailable, true)));
+            answer(running, 200, receipt.clone()).await;
+        }
+    );
+    assert_eq!(ended, Ok(receipt));
+    let journal = hosted.placement_journal().unwrap();
+    assert!(!journal.has_order_for(slow_sandbox));
+    assert!(journal.has_order_for(other));
+    assert!(hosted.running_orders.lock().unwrap().is_empty());
+}
+
 /// Leaves a release without an answer, lets `age` change what the journal says about it and
 /// then confirms the sandbox. Returns the confirm's outcome and whether the release is open.
 async fn confirm_after_unclear_release(

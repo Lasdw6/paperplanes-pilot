@@ -52,8 +52,49 @@ use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Pending<'a> = Option<BoxFuture<'a, Result<Response, HandlerError>>>;
-type HostedPending<'a> = FuturesUnordered<BoxFuture<'a, (usize, Value)>>;
 
+/// Requests that were sent to the runtime. Only polling them records how they ended, and
+/// one of them can hold a lock that another one needs.
+#[derive(Default)]
+struct HostedPending<'a> {
+    open: FuturesUnordered<BoxFuture<'a, (usize, Value)>>,
+    lanes: [usize; hosted::LANES],
+}
+
+impl<'a> HostedPending<'a> {
+    fn push(&mut self, lane: usize, request: BoxFuture<'a, Value>) {
+        self.lanes[lane] += 1;
+        self.open
+            .push(Box::pin(async move { (lane, request.await) }));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.open.is_empty()
+    }
+
+    async fn next(&mut self) -> Option<(usize, Value)> {
+        let (lane, response) = self.open.next().await?;
+        self.lanes[lane] -= 1;
+        Some((lane, response))
+    }
+
+    fn append(&mut self, other: Self) {
+        for (lanes, more) in self.lanes.iter_mut().zip(other.lanes) {
+            *lanes += more;
+        }
+        self.open.extend(other.open);
+    }
+
+    /// Never ends.
+    async fn keep_running(&mut self) {
+        while self.next().await.is_some() {}
+        std::future::pending().await
+    }
+}
+
+/// With this many requests of earlier connections, Pilot finishes one before it connects
+/// again. Every one holds a connection to the runtime.
+const EARLIER_REQUESTS: usize = 32;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
@@ -303,6 +344,7 @@ pub struct Received {
     pub instant: StdInstant,
 }
 
+#[derive(Clone)]
 pub struct Cancellation {
     disconnected: watch::Receiver<()>,
     shutdown: watch::Receiver<bool>,
@@ -850,8 +892,26 @@ impl Link {
     pub async fn run_with_control(
         &self,
         handler: &impl Handler,
+        shutdown: watch::Receiver<bool>,
+        control: LinkControl,
+    ) -> Result<(), HandlerError> {
+        let mut earlier = HostedPending::default();
+        let result = self
+            .keep_connected(handler, shutdown, control, &mut earlier)
+            .await;
+        // Their outcome is recorded before Pilot ends.
+        while earlier.next().await.is_some() {}
+        result
+    }
+
+    /// A request can take half an hour. It goes on in `earlier` after its connection was
+    /// lost, and the next connection does not wait for it.
+    async fn keep_connected<'a>(
+        &self,
+        handler: &'a impl Handler,
         mut shutdown: watch::Receiver<bool>,
         mut control: LinkControl,
+        earlier: &mut HostedPending<'a>,
     ) -> Result<(), HandlerError> {
         let mut backoff = BACKOFF_MIN;
         let mut tls = self.tls.clone();
@@ -863,16 +923,24 @@ impl Link {
             if *shutdown.borrow() {
                 return Ok(());
             }
+            while earlier.lanes.iter().sum::<usize>() >= EARLIER_REQUESTS {
+                tokio::select! {
+                    _ = shutdown.changed() => return Ok(()),
+                    _ = earlier.next() => {}
+                }
+            }
             let attempt_tls = candidate.as_ref().map_or(&tls, |(pair, _)| &pair.tls);
             tokio::select! {
                 _ = shutdown.changed() => return Ok(()),
                 _ = handler.prepare_hosted_session() => {}
+                () = earlier.keep_running() => {}
             }
             let connected = tokio::select! {
                 _ = shutdown.changed() => return Ok(()),
                 result = timeout(CONNECT_TIMEOUT, self.connect(attempt_tls.clone(), handler.hosted_hello(), handler.fleet_operations(), handler.fleet_reconcile_results(), handler.restrict_gateway_addresses())) => {
                     result.unwrap_or(Err(ConnectionError::Connect))
                 }
+                () = earlier.keep_running() => Err(ConnectionError::Connect),
             };
             let connected = connected.and_then(|(socket, renewal, hosted, durable_results)| {
                 if hosted
@@ -920,7 +988,10 @@ impl Link {
                         disconnected,
                         shutdown: shutdown.clone(),
                     };
-                    let mut pending = PendingRequests::default();
+                    let mut pending = PendingRequests {
+                        earlier: std::mem::take(earlier),
+                        ..PendingRequests::default()
+                    };
                     let renewal = self.renewal.as_ref().zip(validity).filter(|_| cert_renewal);
                     control.status.send_replace(LinkStatus {
                         connected: true,
@@ -958,15 +1029,19 @@ impl Link {
                     }
                     drop(disconnect);
                     drop(socket);
+                    *earlier = pending.earlier;
+                    earlier.append(pending.hosted);
                     // Keep polling a dispatched mutation so its outcome is audited.
                     let drained = if let Some(pending) = pending.legacy {
-                        pending
-                            .await
-                            .map(|response| ingress.record_response(&response))
+                        tokio::select! {
+                            response = pending => {
+                                response.map(|response| ingress.record_response(&response))
+                            }
+                            () = earlier.keep_running() => Ok(()),
+                        }
                     } else {
                         Ok(())
                     };
-                    while pending.hosted.next().await.is_some() {}
                     ingress.flush(
                         handler,
                         matches!(result, Err(ConnectionError::IngressLimit)),
@@ -999,6 +1074,7 @@ impl Link {
             tokio::select! {
                 _ = shutdown.changed() => return Ok(()),
                 _ = tokio::time::sleep(delay) => {}
+                () = earlier.keep_running() => {}
             }
             backoff = (backoff * 2).min(BACKOFF_MAX);
         }
@@ -1015,6 +1091,9 @@ struct SessionRenewal<'a, 'b> {
 struct PendingRequests<'a> {
     legacy: Pending<'a>,
     hosted: HostedPending<'a>,
+    /// Of earlier connections. Nobody waits for their answers any more: the Console asks for
+    /// the result, or sends the same order again.
+    earlier: HostedPending<'a>,
 }
 
 struct HostedSession {
@@ -1026,6 +1105,8 @@ struct HostedSession {
     reconciled: bool,
     signed_watermark: bool,
     busy: [bool; hosted::LANES],
+    /// What still runs of earlier connections.
+    earlier: [usize; hosted::LANES],
     advertised_capabilities: Vec<&'static str>,
     placement_boot_id: Option<Uuid>,
     placement_receipts: HashSet<String>,
@@ -1062,6 +1143,7 @@ impl HostedSession {
             reconciled: false,
             signed_watermark: false,
             busy: [false; hosted::LANES],
+            earlier: [0; hosted::LANES],
             advertised_capabilities: hello.capabilities.clone(),
             placement_boot_id,
             placement_receipts: HashSet::new(),
@@ -1156,7 +1238,7 @@ impl HostedSession {
         text: &str,
         handler: &'a impl Handler,
         pending: &mut HostedPending<'a>,
-        cancellation: &'a Cancellation,
+        cancellation: &Cancellation,
         status: &watch::Sender<LinkStatus>,
     ) -> Result<bool, ConnectionError> {
         #[derive(Deserialize)]
@@ -1248,7 +1330,7 @@ impl HostedSession {
                     || (request.requires_power_capability()
                         && !self.has_capability(POWER_CAPABILITY))
                 {
-                    Some(ErrorCode::UnsupportedOp)
+                    Some((ErrorCode::UnsupportedOp, false))
                 } else if self.busy[lane]
                     || (request.op.placement_reconciliation()
                         && !self.reconciled
@@ -1257,24 +1339,31 @@ impl HostedSession {
                     || (request.op.requires_reconciliation()
                         && (!self.reconciled || self.busy[hosted::ACCESS_LANE]))
                 {
-                    Some(ErrorCode::Busy)
+                    Some((ErrorCode::Busy, false))
+                } else if (self.earlier[lane] != 0 && !hosted::runs_beside_earlier(lane))
+                    || (request.op.requires_reconciliation()
+                        && self.earlier[hosted::ACCESS_LANE] != 0)
+                {
+                    // It may be this very request, sent before the connection was lost.
+                    Some((ErrorCode::Busy, true))
                 } else {
                     None
                 };
-                if let Some(code) = denial {
-                    send_value(socket, &request.response(Err((code, false)))).await?;
+                if let Some(denial) = denial {
+                    send_value(socket, &request.response(Err(denial))).await?;
                 } else {
                     self.busy[lane] = true;
                     let received_ms = unix_ms();
                     let received_at = StdInstant::now();
-                    pending.push(Box::pin(async move {
-                        (
-                            lane,
+                    let cancellation = cancellation.clone();
+                    pending.push(
+                        lane,
+                        Box::pin(async move {
                             handler
-                                .handle_hosted(request, received_ms, received_at, cancellation)
-                                .await,
-                        )
-                    }));
+                                .handle_hosted(request, received_ms, received_at, &cancellation)
+                                .await
+                        }),
+                    );
                 }
             }
             "host.authority.challenge" => {
@@ -1381,7 +1470,7 @@ async fn session<'a>(
     handler: &'a impl Handler,
     pending: &mut PendingRequests<'a>,
     shutdown: &mut watch::Receiver<bool>,
-    cancellation: &'a Cancellation,
+    cancellation: &Cancellation,
     ingress: &mut Ingress,
     fleet_heartbeat: &mut FleetHeartbeat,
     status: &watch::Sender<LinkStatus>,
@@ -1390,6 +1479,9 @@ async fn session<'a>(
     certificate_expires_at_unix: Option<u64>,
     mut renewal: SessionRenewal<'_, '_>,
 ) -> Result<Option<Credentials>, ConnectionError> {
+    if let Some(session) = &mut hosted {
+        session.earlier = pending.earlier.lanes;
+    }
     let now = Instant::now();
     let initial_interval = fleet_heartbeat.interval(now);
     let mut tick = interval_at(now + initial_interval, HEARTBEAT_INTERVAL);
@@ -1532,7 +1624,10 @@ async fn session<'a>(
                                 let response = handler.busy(received);
                                 send(socket, FromPilot::Response { response }).await?;
                             } else {
-                                pending.legacy = Some(handler.handle(received, cancellation));
+                                let cancellation = cancellation.clone();
+                                pending.legacy = Some(Box::pin(async move {
+                                    handler.handle(received, &cancellation).await
+                                }));
                             }
                         }
                         FromConsole::HeartbeatAck { seq } => {
@@ -1600,6 +1695,11 @@ async fn session<'a>(
                     report_again = true;
                 } else if (type_put || create_refused) && session.supports(HostedOp::List) {
                     report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity, power));
+                }
+            }
+            Some(_) = pending.earlier.next(), if !pending.earlier.is_empty() => {
+                if let Some(session) = &mut hosted {
+                    session.earlier = pending.earlier.lanes;
                 }
             }
             _ = async { feature_probe.as_mut().expect("pending feature probe").await }, if feature_probe.is_some() => {
@@ -1994,7 +2094,7 @@ mod tests {
             let refused = held_up.iter().map(|op| (*op, false));
             let others = goes_on.iter().copied().chain([last]).map(|op| (op, true));
             for (op, accepted) in started.chain(refused).chain(others) {
-                let before = pending.len();
+                let before = pending.open.len();
                 let request = json!({
                     "type":"hosted.request","session_epoch":1,"id":op,"op":op,"params":{},
                 });
@@ -2009,7 +2109,7 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                assert_eq!(pending.len() > before, accepted, "{op} after {first}");
+                assert_eq!(pending.open.len() > before, accepted, "{op} after {first}");
                 if !accepted {
                     let answer = next_frame(&mut console, Duration::from_secs(5))
                         .await
@@ -2492,6 +2592,274 @@ mod tests {
         ]));
     }
 
+    /// A server on which a place, a release and a delete take longer than the connection.
+    #[derive(Default)]
+    struct SlowServer {
+        started: std::sync::atomic::AtomicUsize,
+        finish: tokio::sync::Notify,
+        ended: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Handler for SlowServer {
+        async fn handle(&self, _: Received, _: &Cancellation) -> Result<Response, HandlerError> {
+            panic!("unexpected request")
+        }
+
+        fn busy(&self, _: Received) -> Response {
+            panic!("unexpected busy response")
+        }
+
+        fn ingress(&self, _: IngressCounts, _: bool) -> Result<(), HandlerError> {
+            Ok(())
+        }
+
+        fn hosted_hello(&self) -> Option<HostedHello<'_>> {
+            Some(HostedHello {
+                host_id: "host",
+                runtime_revision: "revision",
+                placement_boot_id: Some(Uuid::from_u128(1)),
+                capabilities: vec![
+                    hosted::AUTHORITY_CAPABILITY,
+                    "hosted.inventory.v1",
+                    "hosted.lifecycle.v1",
+                    "hosted.customer_delete.v1",
+                    "hosted.revocation.v1",
+                    PLACEMENT_CAPABILITY,
+                ],
+                ..HostedHello::default()
+            })
+        }
+
+        fn begin_hosted_session(&self, _: u64) -> bool {
+            true
+        }
+
+        fn hosted_authority_proof(
+            &self,
+            _: &HostAuthorityChallenge,
+            _: u64,
+            _: &str,
+        ) -> Option<Value> {
+            Some(json!({"type":"host.authority.proof"}))
+        }
+
+        fn hosted_revocations_verified(&self, _: u64, _: &str, _: u64, _: &str) -> bool {
+            true
+        }
+
+        async fn hosted_report(
+            &self,
+            _: u64,
+            _: u64,
+            _: Option<HealthReport>,
+            _: bool,
+            _: bool,
+        ) -> Result<Value, HandlerError> {
+            Ok(json!({"type":"host.inventory.report"}))
+        }
+
+        async fn handle_hosted(
+            &self,
+            request: HostedRequest,
+            _: u64,
+            _: StdInstant,
+            cancellation: &Cancellation,
+        ) -> Value {
+            if request.id.starts_with("slow") {
+                self.started
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.finish.notified().await;
+                assert!(cancellation.is_cancelled());
+                self.ended.lock().unwrap().push(request.id.clone());
+            }
+            request.response(Ok(json!({})))
+        }
+    }
+
+    /// The server goes on with what it was told before the connection broke, and comes back
+    /// at once. Before, one place could keep the whole server away for half an hour.
+    #[tokio::test]
+    async fn a_lost_connection_comes_back_while_an_order_still_runs() {
+        use rcgen::{CertificateParams, CertifiedIssuer, IsCa, KeyPair};
+        use tokio::net::TcpListener;
+        use tokio_rustls::{TlsAcceptor, server::TlsStream};
+        use tokio_tungstenite::{
+            accept_hdr_async,
+            tungstenite::handshake::server::{Request, Response as Accepted},
+        };
+        type Console = WebSocketStream<TlsStream<TcpStream>>;
+
+        let mut params = CertificateParams::default();
+        params.is_ca = IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let issuer = CertifiedIssuer::self_signed(params, KeyPair::generate().unwrap()).unwrap();
+        let key = KeyPair::generate().unwrap();
+        let certificate = CertificateParams::new(vec!["127.0.0.1".into()])
+            .unwrap()
+            .signed_by(&key, &issuer)
+            .unwrap();
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![certificate.der().clone()],
+                PrivateKeyDer::try_from(key.serialize_der()).unwrap(),
+            )
+            .unwrap();
+        let mut roots = RootCertStore::empty();
+        roots.add(issuer.der().clone()).unwrap();
+        let client = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let link = Link {
+            url: format!("wss://{}", listener.local_addr().unwrap())
+                .parse()
+                .unwrap(),
+            tls: Arc::new(client),
+            renewal: None,
+            identity: Identity {
+                account_id: "account".into(),
+                pilot_id: "pilot".into(),
+            },
+            capabilities: Vec::new(),
+            allowed_profiles: Vec::new(),
+            pilot_version: "test",
+        };
+
+        async fn say(console: &mut Console, frame: Value) {
+            console
+                .send(Message::Text(frame.to_string().into()))
+                .await
+                .unwrap();
+        }
+        async fn hear(console: &mut Console, kind: &str) -> Value {
+            loop {
+                let frame = console.next().await.unwrap().unwrap().into_text().unwrap();
+                let frame: Value = serde_json::from_str(&frame).unwrap();
+                if frame["type"] == kind {
+                    return frame;
+                }
+                assert!(
+                    frame["type"] == "heartbeat" || frame["type"] == "host.inventory.report",
+                    "{frame}"
+                );
+            }
+        }
+        // Accepts the server and lets it take orders, as the Console does.
+        let connect = async |epoch: u64| {
+            timeout(Duration::from_secs(8), async {
+                let (stream, _) = listener.accept().await.unwrap();
+                let stream = acceptor.accept(stream).await.unwrap();
+                #[allow(clippy::result_large_err)]
+                let choose = |_: &Request, mut response: Accepted| {
+                    let chosen = hosted::SUBPROTOCOL.parse().unwrap();
+                    response
+                        .headers_mut()
+                        .insert(SEC_WEBSOCKET_PROTOCOL, chosen);
+                    Ok(response)
+                };
+                let mut console = accept_hdr_async(stream, choose).await.unwrap();
+                let hello = hear(&mut console, "hello").await;
+                let ack = json!({
+                    "type":"hello_ack","version":"v1","session_epoch":epoch,
+                    "capabilities":hello["capabilities"],"create_credit":1,"usage_event_credit":32,
+                });
+                say(&mut console, ack).await;
+                hear(&mut console, "host.inventory.report").await;
+                let challenge = json!({
+                    "type":"host.authority.challenge","request_id":"proof",
+                    "path":"/authorize/watermark","body":"{}",
+                });
+                say(&mut console, challenge).await;
+                hear(&mut console, "host.authority.proof").await;
+                let ack = json!({
+                    "type":"host.reconcile.ack","host_id":"host","session_epoch":epoch,
+                    "inventory_sequence":1,"revocation_sequence":0,"revocation_watermark":"proof",
+                    "placement_boot_id":Uuid::from_u128(1),"placement_orders":[],
+                });
+                say(&mut console, ack).await;
+                console
+            })
+            .await
+            .expect("the server connects although an order still runs")
+        };
+        let order = async |console: &mut Console, epoch: u64, op: &str, id: &str| {
+            let request = json!({
+                "type":"hosted.request","session_epoch":epoch,"id":id,
+                "op":format!("runtime.hosted.{op}"),"params":{},
+            });
+            say(console, request).await;
+        };
+
+        let handler = SlowServer::default();
+        let (stop, shutdown) = watch::channel(false);
+        let console = async {
+            let mut console = connect(1).await;
+            for (op, id) in [
+                ("place", "slow-place"),
+                ("supersede", "slow-release"),
+                ("delete", "slow-delete"),
+            ] {
+                order(&mut console, 1, op, id).await;
+            }
+            timeout(Duration::from_secs(5), async {
+                while handler.started.load(std::sync::atomic::Ordering::SeqCst) < 3 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            drop(console);
+
+            let mut console = connect(2).await;
+            assert!(handler.ended.lock().unwrap().is_empty());
+            // Access can be taken away meanwhile, and other orders go on.
+            for (op, id) in [
+                ("revoke_access", "revoke"),
+                ("create_status", "status"),
+                ("place", "place"),
+                ("confirm", "confirm"),
+            ] {
+                order(&mut console, 2, op, id).await;
+                let response = hear(&mut console, "hosted.response").await;
+                assert_eq!(response["id"], id);
+                assert_eq!(response["status"], "ok", "{response}");
+            }
+            // Changes that run one after the other still do. This one may be the first again.
+            order(&mut console, 2, "delete", "slow-delete").await;
+            let busy = hear(&mut console, "hosted.response").await;
+            assert_eq!(busy["code"], "busy", "{busy}");
+            assert_eq!(busy["dispatch"], "outcome_unknown");
+            drop(console);
+
+            // They outlive another connection, and then end on the next one.
+            let mut console = connect(3).await;
+            assert!(handler.ended.lock().unwrap().is_empty());
+            handler.finish.notify_waiters();
+            timeout(Duration::from_secs(5), async {
+                while handler.ended.lock().unwrap().len() < 3 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            // Their answers belong to the first connection. Nobody gets them on this one.
+            order(&mut console, 3, "delete", "delete").await;
+            let response = hear(&mut console, "hosted.response").await;
+            assert_eq!(response["id"], "delete");
+            assert_eq!(response["status"], "ok", "{response}");
+            stop.send(true).unwrap();
+        };
+        let (result, ()) = tokio::join!(link.run(&handler, shutdown), console);
+        result.unwrap();
+    }
+
     #[test]
     fn only_a_new_offer_or_another_boot_needs_a_new_connection() {
         let boot = Uuid::new_v4();
@@ -2552,12 +2920,9 @@ mod tests {
         }
 
         /// A create that the runtime refuses when the test says so.
-        async fn refused_create(&self) -> (usize, Value) {
+        async fn refused_create(&self) -> Value {
             self.refuse.notified().await;
-            (
-                0,
-                json!({"type": "hosted.response", "op": "runtime.hosted.create", "status": "error"}),
-            )
+            json!({"type": "hosted.response", "op": "runtime.hosted.create", "status": "error"})
         }
     }
 
@@ -2661,7 +3026,7 @@ mod tests {
             shutdown: shutdown.clone(),
         };
         let mut pending = PendingRequests::default();
-        pending.hosted.push(Box::pin(server.refused_create()));
+        pending.hosted.push(0, Box::pin(server.refused_create()));
         let (_renew, mut requests) = mpsc::channel(1);
         let (mut ingress, mut heartbeat) = (Ingress::default(), FleetHeartbeat::default());
         let status = watch::channel(LinkStatus::default()).0;

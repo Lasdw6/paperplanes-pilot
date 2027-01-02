@@ -145,6 +145,14 @@ pub(crate) const ACCESS_LANE: usize = 1;
 const PLACEMENT_LANE: usize = 8;
 pub(crate) const LANES: usize = 9;
 
+/// Whether a request can start although one of an earlier connection still runs in its
+/// lane. Reads change nothing. Access changes wait for each other. A restore or a place has
+/// an attempt key, and the runtime runs it once. Pilot itself keeps releases and
+/// confirmations of one sandbox apart. Everything else waits, as on one connection.
+pub(crate) fn runs_beside_earlier(lane: usize) -> bool {
+    matches!(lane, 0 | ACCESS_LANE | 3 | 5 | PLACEMENT_LANE)
+}
+
 impl HostedOp {
     pub fn as_str(self) -> &'static str {
         match self {

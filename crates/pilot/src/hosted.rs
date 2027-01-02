@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use state::StateFile;
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -131,6 +132,8 @@ pub struct Hosted {
     security: AsyncMutex<()>,
     signer_ack: Mutex<Option<SignerAck>>,
     pub(crate) mutation: AsyncMutex<()>,
+    /// Sandboxes with a release or confirmation that still runs.
+    running_orders: Mutex<HashSet<uuid::Uuid>>,
     types: types::Types,
     datacenter: bool,
     activated_epoch: AtomicU64,
@@ -262,6 +265,7 @@ impl Hosted {
             security: AsyncMutex::new(()),
             signer_ack: Mutex::new(None),
             mutation: AsyncMutex::new(()),
+            running_orders: Mutex::default(),
             types: types::Types::default(),
             #[cfg(unix)]
             datacenter: datacenter::managed(),

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- After a lost connection, a server comes back at once, also while a sandbox still loads its
+  backup or a release still runs. Before, it waited for them, up to 30 minutes, and could
+  not be managed meanwhile. What was running goes on and is not started twice, and access
+  can be taken away in the meantime.
 - A release or confirm of one sandbox that never got a clear answer no longer keeps the
   whole server from getting sandboxes. Only this sandbox can't be placed there until its
   order has an answer. A release that is still running does not hold up other sandboxes
