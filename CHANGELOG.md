@@ -3,7 +3,7 @@
 ## v0.1.0-alpha.19
 
 Install fresh. Setups from earlier alphas are not carried over. New AWS setups get
-runtime v0.1.0-alpha.30.
+runtime v0.1.0-alpha.31.
 
 - New AWS setups can use one extra server during busy times, once the owner turns it on.
   They always get the S3 bucket for backups and sleeping sandboxes, also if both are off.
@@ -58,7 +58,8 @@ runtime v0.1.0-alpha.30.
   counted as ready while it refused every new sandbox.
 - When the setup of an AWS server fails, the fleet manager now keeps a short report before
   it runs the setup again, and after a run that failed too. Its own journal names the step
-  that failed and the file. With runtime v0.1.0-alpha.30 the step is still `unknown`.
+  that failed and the file. With an older
+  runtime than v0.1.0-alpha.31 the step is `unknown`.
 - A setup that ended with an error never goes on to enrollment, even if it had already
   marked the server as ready.
 - A removal with sandbox backups on can finish. Before, the check that AWS deleted everything
