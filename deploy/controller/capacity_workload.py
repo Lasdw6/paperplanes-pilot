@@ -167,7 +167,7 @@ def template_ready():
 
 
 def wait_for_template(started):
-    """Wait until the node can start sandboxes from its template. Return the seconds since its start."""
+    """Wait until the node can start sandboxes from its template. Return the seconds since the given moment."""
     while not template_ready():
         if time.monotonic() - started > 180:
             raise RuntimeError("the node did not prepare its warm template")
@@ -239,6 +239,30 @@ def compare_disk_limits(limit, tokens, limits):
         print(f"PAPERPLANES_CAPACITY_COMPARISON {name} " + json.dumps(measured, separators=(",", ":")), flush=True)
 
 
+def repeat_disk_limits(limit, tokens, limits):
+    """Repeat both rounds twice more, in the other order and then in the first. Show how far one pair can be off.
+
+    All other measurements are done by then, and a problem here must not lose them.
+    """
+    text = DISK_LIMITS.read_text()
+    try:
+        for order in (("with_limits", "without_limits"), ("without_limits", "with_limits")):
+            # A pair takes about three minutes, and the server ends itself after 18.
+            if float(Path("/proc/uptime").read_text().split()[0]) > 600:
+                raise RuntimeError("no time for another pair")
+            for name in order:
+                if name == "with_limits":
+                    DISK_LIMITS.write_text(text)
+                else:
+                    DISK_LIMITS.unlink(missing_ok=True)
+                measured = measure_again(limit, tokens, limits if name == "with_limits" else {})
+                print(f"PAPERPLANES_CAPACITY_REPEAT {name} " + json.dumps(measured, separators=(",", ":")), flush=True)
+    except Exception as error:
+        print(f"PAPERPLANES_CAPACITY_REPEAT_STOPPED {error}", flush=True)
+    finally:
+        DISK_LIMITS.write_text(text)
+
+
 def digest(source):
     result = hashlib.sha256()
     while block := source.read(1024 ** 2):
@@ -283,8 +307,15 @@ def run(limit, tokens, mode, module_commit, tag, limits, sleep):
         result["sequential_sandboxes_verified"] = exercise(limit, tokens)
         print(f"PAPERPLANES_CAPACITY_PROGRESS sequential={limit}", flush=True)
     # Timings from before the template was ready cannot be compared with an earlier release.
+    # A create that needs its room stops a template that the node still prepares.
     result["template_ready"] = {}
     if mode in ("burst", "sequential_and_burst"):
+        result["template_waited_s"] = wait_for_template(time.monotonic())
+        result["timings_start"] = "after the template was ready"
+        lines = [line for line in node_journal().splitlines() if "warm template" in line]
+        result["template_gave_way"] = sum("took the room of a warm template" in line for line in lines)
+        for line in lines:
+            print("PAPERPLANES_CAPACITY_NODE " + line[:300], flush=True)
         result["template_ready"]["burst"] = template_ready()
         result["burst_sandboxes_verified"] = exercise(limit, tokens, burst=True, timings=result)
         print(f"PAPERPLANES_CAPACITY_PROGRESS burst={limit}", flush=True)
@@ -298,6 +329,8 @@ def run(limit, tokens, mode, module_commit, tag, limits, sleep):
             print(f"PAPERPLANES_CAPACITY_OBSERVATIONS {field} " + json.dumps(observations, separators=(",", ":")), flush=True)
         if limits:
             compare_disk_limits(limit, tokens, limits)
+            if os.environ.get("REPEAT_COMPARISON") == "true":
+                repeat_disk_limits(limit, tokens, limits)
             result["compared"] = True
     verify_guest_files(tag)
     result["release_files_verified"] = True
