@@ -385,7 +385,7 @@ async fn a_failed_create_with_an_unknown_reason_reaches_the_console_as_failed() 
 }
 
 #[tokio::test]
-async fn a_placement_stopped_by_another_snapshot_names_it_to_a_placement_console() {
+async fn a_placement_console_gets_the_reason_of_a_failed_placement() {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let fixture = Relay::new(&listener).await;
     let claims = fresh_claims("PlaceClaims", RELEASE_BOOT);
@@ -403,26 +403,29 @@ async fn a_placement_stopped_by_another_snapshot_names_it_to_a_placement_console
     };
     let newer = failed("newer_snapshot:0192f0c1-2b3c-7d4e-8f50-a1b2c3d4e5f6");
     let unreadable = failed("unreadable_snapshot:0192f0c1-2b3c-7d4e-8f50-a1b2c3d4e5f7");
+    let late = failed("deadline_exceeded");
     let fake = tokio::spawn(types::tests::fake_runtime_requests(
         listener,
         vec![
             ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
             ("POST", PLACE, 200, newer.clone()),
             ("POST", PLACE, 200, unreadable.clone()),
+            ("POST", PLACE, 200, late.clone()),
             ("POST", CREATE_STATUS, 200, newer.clone()),
             ("POST", CREATE_STATUS, 200, unreadable.clone()),
+            ("POST", CREATE_STATUS, 200, late.clone()),
             ("POST", CREATE_STATUS, 200, unreadable.clone()),
         ],
     ));
     let hosted = fixture.open();
     reconcile(&hosted, 1).await;
-    for expected in [&newer, &unreadable] {
+    for expected in [&newer, &unreadable, &late] {
         assert_eq!(
             execute(&hosted, &fixture.legacy, &wire).await.as_ref(),
             Ok(expected)
         );
     }
-    for expected in [&newer, &unreadable] {
+    for expected in [&newer, &unreadable, &late] {
         assert_eq!(
             execute_in(&hosted, &fixture.legacy, &status, true)
                 .await

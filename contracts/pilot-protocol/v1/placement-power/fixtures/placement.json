@@ -463,6 +463,27 @@
             "attempt_key": "place-2",
             "operation_id": "place-2"
           },
+          "reason": "deadline_exceeded",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
           "reason": "unreadable_snapshot:00000000-0000-4000-8000-00000000000a",
           "released_at": "2026-12-28T15:00:00Z"
         }
@@ -1508,6 +1529,47 @@
         "code": "sandbox_awake",
         "dispatch": "not_dispatched",
         "disk_state": "00000000-0000-4000-8000-000000000007"
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "deadline_exceeded"
+        }
+      }
+    },
+    {
+      "schema": "PlaceResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "place-1",
+        "op": "runtime.hosted.place",
+        "status": "ok",
+        "result": {
+          "state": "failed",
+          "attempt": {
+            "account_id": "account",
+            "host_id": "dest",
+            "attempt_key": "place-2",
+            "operation_id": "place-2"
+          },
+          "reason": "deadline_exceeded:note.txt",
+          "released_at": "2026-12-28T15:00:00Z"
+        }
       }
     }
   ]

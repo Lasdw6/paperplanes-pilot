@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- When a sandbox could not be moved because its time was too short to load the backup, the
+  Console now gets this reason (`deadline_exceeded`). Before, it was `creation_failed`.
 - New servers can let idle sandboxes sleep, as soon as the pinned runtime can switch it
   on. Nothing sleeps unless its sandbox type or profile asks for it. Needs a runtime
   newer than v0.1.0-alpha.28.

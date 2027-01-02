@@ -1011,7 +1011,7 @@
       "additionalProperties": false
     },
     "PlacementSnapshotFailure": {
-      "description": "A placement that the runtime stopped because of another snapshot of the sandbox. Returned by place, and by create_status for the same attempt.",
+      "description": "A placement that the runtime stopped because of another snapshot of the sandbox, or because its time was too short to load the backup. Returned by place, and by create_status for the same attempt.",
       "type": "object",
       "required": [
         "state",
@@ -1028,13 +1028,25 @@
         "reason": {
           "type": "string",
           "maxLength": 56,
-          "pattern": "^(newer_snapshot|unreadable_snapshot):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+          "pattern": "^(deadline_exceeded|(newer_snapshot|unreadable_snapshot):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$"
         },
         "released_at": {
           "type": "string",
           "format": "date-time",
           "pattern": "Z$"
         }
+      },
+      "if": {
+        "properties": {
+          "reason": {
+            "const": "deadline_exceeded"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "released_at"
+        ]
       },
       "additionalProperties": false
     },
