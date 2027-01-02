@@ -45,7 +45,7 @@ pub use hosted::{
     HostedRequest, IMAGE_CHECK_CAPABILITY, OPERATIONS_CAPABILITY, PLACEMENT_CAPABILITY,
     PLACEMENT_CONFIRMATION_CAPABILITY, POWER_CAPABILITY, POWER_ENABLED_CAPABILITY,
     SIGNED_RELEASES_CAPABILITY, SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY,
-    TYPE_SLEEP_CAPABILITY, TYPES_CAPABILITY,
+    SLEEP_STORAGE_CAPABILITY, TYPE_SLEEP_CAPABILITY, TYPES_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -1628,6 +1628,13 @@ async fn session<'a>(
                     }
                     _ => image_check = None,
                 }
+                // The runtime can begin to count sandboxes in S3 after the hello. The Console
+                // closes a connection over a field that the hello didn't offer.
+                if !session.has_capability(SLEEP_STORAGE_CAPABILITY)
+                    && let Some(power) = snapshot.get_mut("power").and_then(Value::as_object_mut)
+                {
+                    power.remove("in_storage");
+                }
                 send_value(socket, &snapshot).await?;
                 session.inventory_sequence += 1;
             }
@@ -2034,16 +2041,38 @@ mod tests {
             }
         }
 
-        let handler = Reporter(example.clone());
-        for (placement, power, schema) in [
-            (false, false, format!("{PILOT}#/$defs/InventorySnapshot")),
+        // The runtime counts a sandbox in S3, also when this connection didn't agree on that.
+        let mut counted = example.clone();
+        counted["power"]["asleep"] = json!(1);
+        counted["power"]["in_storage"] = json!(1);
+        let handler = Reporter(counted.clone());
+        for (placement, power, storage, schema) in [
+            (
+                false,
+                false,
+                false,
+                format!("{PILOT}#/$defs/InventorySnapshot"),
+            ),
             (
                 true,
                 false,
+                false,
                 format!("{EXTENSIONS}#/$defs/PlacementInventory"),
             ),
-            (false, true, format!("{EXTENSIONS}#/$defs/PowerInventory")),
             (
+                false,
+                true,
+                false,
+                format!("{EXTENSIONS}#/$defs/PowerInventory"),
+            ),
+            (
+                true,
+                true,
+                false,
+                format!("{EXTENSIONS}#/$defs/PlacementPowerInventory"),
+            ),
+            (
+                true,
                 true,
                 true,
                 format!("{EXTENSIONS}#/$defs/PlacementPowerInventory"),
@@ -2060,6 +2089,9 @@ mod tests {
             }
             if power {
                 accepted.push(POWER_CAPABILITY);
+            }
+            if storage {
+                accepted.push(SLEEP_STORAGE_CAPABILITY);
             }
             let hello = HostedHello {
                 host_id: "host-1",
@@ -2147,7 +2179,14 @@ mod tests {
             let fields = report.as_object_mut().unwrap();
             assert!(fields.remove("active_signer_set").is_some());
             if placement && power {
-                assert_eq!(report, example);
+                let mut expected = counted.clone();
+                if !storage {
+                    expected["power"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("in_storage");
+                }
+                assert_eq!(report, expected);
             }
         }
     }

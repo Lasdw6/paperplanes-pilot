@@ -67,7 +67,11 @@ fn parse_extended(mut response: Value, profile: Resources) -> Option<Report> {
     if !super::valid("RuntimePowerCapacity", &response) {
         return None;
     }
-    let power = response.as_object_mut()?.remove("power")?;
+    let mut power = response.as_object_mut()?.remove("power")?;
+    // Sandboxes in S3 are part of `asleep`. A count that can't be right is left out.
+    if power["in_storage"].as_u64() > power["asleep"].as_u64() {
+        power.as_object_mut()?.remove("in_storage");
+    }
     let mut report = Report::parse(response, profile)?;
     report.power = Some(power);
     Some(report)
@@ -261,6 +265,27 @@ mod tests {
         response["power"]["unrecognized"] = json!(1);
         assert!(parse_extended(response, PROFILE).is_none());
         assert!(parse_extended(full_server(), PROFILE).is_none());
+    }
+
+    #[test]
+    fn says_how_many_sleeping_sandboxes_are_in_s3() {
+        for (in_storage, reported) in [(0, true), (3, true), (4, false)] {
+            let mut response = full_server();
+            response["power"] =
+                json!({"active": 2, "asleep": 3, "in_storage": in_storage, "wake_reserve": 1});
+            let mut expected = response["power"].clone();
+            if !reported {
+                expected.as_object_mut().unwrap().remove("in_storage");
+            }
+            let report = parse_extended(response, PROFILE).unwrap();
+            assert_eq!(report.power, Some(expected));
+        }
+        for wrong in [json!(-1), json!("3"), json!(null)] {
+            let mut response = full_server();
+            response["power"] =
+                json!({"active": 2, "asleep": 3, "in_storage": wrong, "wake_reserve": 1});
+            assert!(parse_extended(response, PROFILE).is_none());
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ import io
 import json
 from pathlib import Path
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -40,9 +41,9 @@ def costs(plan):
         if row["type"] == "aws_instance":
             price = 730 * PRICES["regions"][region]["instances"][after["instance_type"]]["on_demand"]
         else:
-            price = {"aws_nat_gateway": Decimal("32.85")}.get(row["type"])
+            price = {"aws_nat_gateway": Decimal("32.85"), "aws_iam_role_policy": Decimal(0)}.get(row["type"])
         total = None if total is None or price is None else total + price
-        resources.append({"address": row["address"], "monthly_usd": {"on_demand": price and float(price)}})
+        resources.append({"address": row["address"], "monthly_usd": {"on_demand": None if price is None else float(price)}})
     return {"monthly_base_estimate_usd": {"on_demand": None if total is None else float(round(total, 2))}, "resources": resources}
 
 def main():
@@ -2002,11 +2003,12 @@ class GateTests(unittest.TestCase):
         self.assertEqual(refused["code"], "estimate")
         self.assertIn("higher than the price you reviewed", refused["message"])
 
-    def prepare_priced(self, *endpoints):
+    def prepare_priced(self, *endpoints, storage=None, policies=0):
         """Run the whole prepare step for a plan with these endpoints, with the real price script in its own process."""
         host = {"instance_type": "c8i.4xlarge", "root_block_device": [{"volume_size": 24}],
                 "ebs_block_device": [{"volume_size": 161, "iops": 3000, "throughput": 134}]}
-        rows = [("aws_instance", host), ("aws_nat_gateway", {}), *(("aws_vpc_endpoint", endpoint) for endpoint in endpoints)]
+        rows = [("aws_instance", host), ("aws_nat_gateway", {}), *(("aws_vpc_endpoint", endpoint) for endpoint in endpoints),
+                *[("aws_iam_role_policy", {})] * policies]
         plan = {"variables": {"deployment": {"value": {
                     "contract_version": 1, "name": "fixture", "account_id": "123456789012", "region": "us-east-2",
                     "endpoint": {"mode": "private", "hostname": "fixture.example"}}}},
@@ -2028,7 +2030,7 @@ class GateTests(unittest.TestCase):
             (base / "bin/terraform").chmod(0o755)
             config = {"account_id": "tenant", "pilot_id": str(uuid.uuid4()), "module_commit": "a" * 40, "host_id": "host",
                       "stack_arn": "stack", "deployment": {"region": "us-east-2"}, "aws_guard": {"on": 1}, "aws_transport": {"on": 1},
-                      "python": sys.executable}
+                      "python": sys.executable, **({"sandbox_backup": storage, "backup_cleanup": {}} if storage else {})}
             gate = Gate(config, base, verify_paths=False)
             gate.root = base / "module/root"
             for name in ("pin_module", "hook", "init_backend", "clear_terraform_lock", "verify_relaunch"):
@@ -2045,10 +2047,12 @@ class GateTests(unittest.TestCase):
             summary = gate.runtime
             gate.runtime = lambda env, *args: summary(env, *args) if args[0] == "summary" else "{}"
             revision = encoded({"estimates": {"selected": {"high": 694.12}}})
-            with patch("fleet_gate.deployment_for", return_value={"deployment": {"purchase": "on-demand"}}):
+            with patch("fleet_gate.deployment_for", return_value={"deployment": {"purchase": "on-demand"}}), \
+                    patch("sleep_storage.require_cleanup") as checked:
                 gate.step({"operation_id": str(uuid.uuid4()), "revision_sha256": digest(revision), "account_id": "tenant",
                            "pilot_id": config["pilot_id"], "command": {"kind": "prepare", "action": "apply", "revision": 1,
                                                                        "revision_json": revision}})
+            self.assertEqual(checked.call_count, int((storage or {}).get("sleep") == "on"))
             if gate.current["phase"] == "prepared":
                 return json.loads(gate.current["manifest"])["estimated_monthly_cents"]
             return read(gate.private / "aws-guard-denial.json")["code"]
@@ -2067,6 +2071,17 @@ class GateTests(unittest.TestCase):
             with self.subTest(other=other):
                 self.assertEqual(self.prepare_priced(other), "estimate")
                 self.assertEqual(self.prepare_priced(s3, other), "estimate")
+
+    @unittest.skipUnless(os.name == "posix", "runs the price script as the manager does")
+    def test_a_plan_with_sleeping_sandboxes_in_s3_has_a_price_and_can_be_approved(self):
+        # Everything that the storage adds to the server's plan. A new kind of resource needs a price here first.
+        module = Path(__file__).with_name("guided-backup.tf").read_text()
+        self.assertEqual(re.findall(r'^resource "(\w+)"', module, re.M), ["aws_iam_role_policy", "aws_vpc_endpoint"])
+        s3 = {"vpc_endpoint_type": "Gateway", "service_name": "com.amazonaws.us-east-2.s3"}
+        without = self.prepare_priced()
+        for storage in ({"backups": False, "sleep": "on"}, {"sleep": "on"}):
+            with self.subTest(storage=storage):
+                self.assertEqual(self.prepare_priced(s3, storage={"bucket": "sandbox-fixture", **storage}, policies=1), without)
 
     def test_recovery_retries_revocation_after_terraform_finished_without_preparing_an_empty_plan(self):
         with tempfile.TemporaryDirectory() as scratch:

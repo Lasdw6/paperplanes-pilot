@@ -277,6 +277,14 @@ mod tests {
                 refusal("lifecycle_busy", "not enough room to wake the sandbox"),
                 (ErrorCode::RuntimeCapacityExceeded, false),
             ),
+            (
+                503,
+                refusal(
+                    "backup_unavailable",
+                    "the backup storage of this sandbox did not answer",
+                ),
+                (ErrorCode::BackupUnavailable, false),
+            ),
             // These do not say that this sandbox was left alone.
             (
                 503,

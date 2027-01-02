@@ -23,6 +23,29 @@
       }
     },
     {
+      "schema": "RuntimePowerCapacity",
+      "value": {
+        "capacity": {
+          "slots": 7,
+          "cpu_millis": 8000,
+          "memory_bytes": 16000000000,
+          "disk_bytes": 120000000000
+        },
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 4000,
+          "memory_bytes": 8000000000,
+          "disk_bytes": 60000000000
+        },
+        "power": {
+          "active": 2,
+          "asleep": 1,
+          "in_storage": 1,
+          "wake_reserve": 1
+        }
+      }
+    },
+    {
       "schema": "PowerInventory",
       "value": {
         "type": "host.inventory.report",
@@ -506,6 +529,18 @@
         "id": "wake-1",
         "op": "runtime.hosted.wake",
         "status": "error",
+        "code": "backup_unavailable",
+        "dispatch": "not_dispatched"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "wake-1",
+        "op": "runtime.hosted.wake",
+        "status": "error",
         "code": "busy",
         "dispatch": "not_dispatched"
       }
@@ -567,6 +602,29 @@
           "active": 2,
           "asleep": 1,
           "wake_reserve": -1
+        }
+      }
+    },
+    {
+      "schema": "RuntimePowerCapacity",
+      "value": {
+        "capacity": {
+          "slots": 7,
+          "cpu_millis": 8000,
+          "memory_bytes": 16000000000,
+          "disk_bytes": 120000000000
+        },
+        "headroom": {
+          "slots": 3,
+          "cpu_millis": 4000,
+          "memory_bytes": 8000000000,
+          "disk_bytes": 60000000000
+        },
+        "power": {
+          "active": 2,
+          "asleep": 1,
+          "in_storage": -1,
+          "wake_reserve": 1
         }
       }
     },
@@ -942,6 +1000,30 @@
         "op": "runtime.hosted.sleep",
         "status": "error",
         "code": "runtime_capacity_exceeded",
+        "dispatch": "not_dispatched"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "wake-1",
+        "op": "runtime.hosted.wake",
+        "status": "error",
+        "code": "backup_unavailable",
+        "dispatch": "outcome_unknown"
+      }
+    },
+    {
+      "schema": "PowerErrorResponse",
+      "value": {
+        "type": "hosted.response",
+        "session_epoch": 1,
+        "id": "sleep-1",
+        "op": "runtime.hosted.sleep",
+        "status": "error",
+        "code": "backup_unavailable",
         "dispatch": "not_dispatched"
       }
     },

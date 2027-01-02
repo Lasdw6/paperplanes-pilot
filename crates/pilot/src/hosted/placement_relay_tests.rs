@@ -492,6 +492,7 @@ async fn offers_placement_and_power_only_when_the_runtime_reports_them() {
 async fn sleep_is_offered_only_where_it_is_on_and_reasons_only_when_known() {
     use pilot_link::{
         CANNOT_SLEEP_CAPABILITY, PLACEMENT_CAPABILITY, POWER_CAPABILITY, POWER_ENABLED_CAPABILITY,
+        SLEEP_STORAGE_CAPABILITY,
     };
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let fixture = Relay::new(&listener).await;
@@ -522,7 +523,20 @@ async fn sleep_is_offered_only_where_it_is_on_and_reasons_only_when_known() {
             report(&[wake, enabled, PLACEMENT_CAPABILITY]),
             vec![POWER_CAPABILITY, POWER_ENABLED_CAPABILITY],
         ),
-        (report(&[enabled, reasons, PLACEMENT_CAPABILITY]), vec![]),
+        // Sleep is off by now, but sandboxes can still be in S3.
+        (
+            report(&[wake, "sandbox_sleep_storage", PLACEMENT_CAPABILITY]),
+            vec![POWER_CAPABILITY, SLEEP_STORAGE_CAPABILITY],
+        ),
+        (
+            report(&[
+                enabled,
+                reasons,
+                "sandbox_sleep_storage",
+                PLACEMENT_CAPABILITY,
+            ]),
+            vec![],
+        ),
     ];
     let page = fixture_entry("power", "PowerListResponse")["result"].clone();
     let mut replies: Vec<_> = Vec::new();

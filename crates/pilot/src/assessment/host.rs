@@ -1,7 +1,10 @@
 use super::errors::{LocalIssue, ReadArea};
 use super::hardware_labels::HardwareLabels;
-use super::{Errors, GIB, MIB, aliases, read, tool};
-use serde::Deserialize;
+use super::{
+    Errors, GIB, MIB, aliases,
+    drive::{self, Block, Refused},
+    read, tool,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -393,51 +396,16 @@ fn meminfo_fields(raw: &str) -> BTreeMap<&str, u64> {
         .collect()
 }
 
-const BLOCK_COLUMNS: &str = "KNAME,TYPE,SIZE,ROTA,TRAN,MODEL,SERIAL,FSTYPE,MOUNTPOINTS,FSUSED,RO";
-#[derive(Deserialize)]
-struct BlockList {
-    blockdevices: Vec<Block>,
-}
-
-#[derive(Deserialize)]
-struct Block {
-    kname: String,
-    #[serde(rename = "type")]
-    kind: String,
-    size: Option<u64>,
-    rota: Option<bool>,
-    tran: Option<String>,
-    model: Option<String>,
-    serial: Option<String>,
-    fstype: Option<String>,
-    mountpoints: Option<Vec<Option<String>>>,
-    fsused: Option<u64>,
-    ro: Option<bool>,
-    #[serde(default)]
-    children: Vec<Block>,
-}
-
 pub(super) async fn disks(
     labels: &mut HardwareLabels,
     key: Option<&[u8]>,
     errors: &mut Errors,
 ) -> (Vec<Value>, Option<u64>) {
-    let result = tool(
-        "/usr/bin/lsblk",
-        &[
-            "--json",
-            "--bytes",
-            "--tree=KNAME",
-            "--output",
-            BLOCK_COLUMNS,
-        ],
-    )
-    .await;
-    let Some((true, bytes)) = errors.read(ReadArea::Disk, result) else {
+    let Some(bytes) = errors.read(ReadArea::Disk, drive::list().await) else {
         errors.add(LocalIssue::BlockInventoryUnavailable);
         return (Vec::new(), None);
     };
-    let Ok(list) = serde_json::from_slice::<BlockList>(&bytes) else {
+    let Ok(list) = serde_json::from_slice::<drive::Inventory>(&bytes) else {
         errors.add(LocalIssue::InvalidBlockInventory);
         return (Vec::new(), None);
     };
@@ -474,11 +442,7 @@ pub(super) async fn disks(
             block.fstype.as_deref() == Some("LVM2_member") || disk_layers.contains("lvm");
         let mut has_crypt =
             block.fstype.as_deref() == Some("crypto_LUKS") || disk_layers.contains("crypt");
-        let mut fit = "no";
-        let mut available = 0;
         let active_swap = tree_has_active_swap(block, swaps.as_ref());
-        let clean_parent =
-            direct_parent(block, swaps.as_ref(), Path::new("/sys/class/block"), errors);
         for (index, part) in block
             .children
             .iter()
@@ -503,14 +467,6 @@ pub(super) async fn disks(
             raid_member |= fs == Some("linux_raid_member") || part_layers.contains("raid");
             has_lvm |= fs == Some("LVM2_member") || part_layers.contains("lvm");
             has_crypt |= fs == Some("crypto_LUKS") || part_layers.contains("crypt");
-            if clean_parent
-                && part_layers.is_empty()
-                && free_device(part, part_swap, errors).await
-                && let Some(size) = part.size
-            {
-                fit = "partition";
-                available = available.max(size / MIB);
-            }
             let filesystem = fs.map_or("none", |fs| {
                 approved(
                     fs,
@@ -547,15 +503,30 @@ pub(super) async fn disks(
                 "layers":part_layers,
             }));
         }
-        if clean_parent
-            && free_device(block, active_swap, errors).await
-            && let Some(size) = block.size
-        {
-            fit = "whole_disk";
-            available = size / MIB;
-        }
-        if available != 0 {
-            best = Some(best.unwrap_or(0).max(available));
+        let refused = if swaps.is_some() && !active_swap && block.offered(&list.blockdevices) {
+            // Setup asks the same again.
+            Some(
+                drive::examine(&block.kname, drive::Asker::Check)
+                    .await
+                    .map(drop),
+            )
+        } else {
+            None
+        };
+        let free = matches!(refused, Some(Ok(())));
+        let refused = match refused {
+            Some(Err(refused)) => {
+                if let Refused::Unreadable(error) = &refused {
+                    tracing::warn!(%error, "a drive could not be read");
+                    errors.add(ReadArea::Disk.io_issue(error));
+                }
+                Some(refused.reason())
+            }
+            None if !is_system => second_way(&block.kname),
+            _ => None,
+        };
+        if free && let Some(size) = block.size {
+            best = Some(best.unwrap_or(0).max(size / MIB));
         }
         let mut roles = Vec::new();
         if is_system {
@@ -574,17 +545,28 @@ pub(super) async fn disks(
             roles.push("encrypted");
         }
         if roles.is_empty() {
-            roles.push(if fit == "no" { "unknown" } else { "unused" });
+            roles.push(if free { "unused" } else { "unknown" });
         }
-        let reason = match fit {
-            "whole_disk" => "blank_direct_device",
-            "partition" => "blank_direct_partition",
-            _ if active_swap => "active_swap",
-            _ if is_system => "system_disk",
-            _ if raid_member || has_lvm || has_crypt => "stacked_device",
-            _ if used => "existing_data",
-            _ if block.ro == Some(true) => "read_only",
-            _ => "device_unverified",
+        let reason = if free {
+            "blank_direct_device"
+        } else if active_swap {
+            "active_swap"
+        } else if is_system {
+            "system_disk"
+        } else if let Some(reason) = refused {
+            reason
+        } else if raid_member || has_lvm || has_crypt {
+            "stacked_device"
+        } else if used {
+            "existing_data"
+        } else if block.ro == Some(true) {
+            "read_only"
+        } else if !block.children.is_empty() {
+            "has_partitions"
+        } else if !block.whole() {
+            "unsupported_drive"
+        } else {
+            "device_unverified"
         };
         report.push(json!({
             "id": disk_id, "model": block.model.as_deref().and_then(|model| labels.visible(model)),
@@ -593,7 +575,8 @@ pub(super) async fn disks(
             "transport":block.tran.as_deref().map_or("none", |transport| approved(transport, &[
                 "ata", "fc", "iscsi", "nvme", "sas", "sata", "scsi", "usb", "virtio",
             ], "other")),
-            "role":roles, "partitions":partitions, "fit":fit, "reason":reason,
+            "role":roles, "partitions":partitions,
+            "fit":if free { "whole_disk" } else { "no" }, "reason":reason,
         }));
     }
     (report, best)
@@ -661,50 +644,6 @@ fn system_mount(block: &Block) -> bool {
     matches!(mount_kind(block), "root" | "boot") || block.children.iter().any(system_mount)
 }
 
-// Inspect the physical disk itself and the candidate partition. A sibling
-// partition can hold RAID or LVM without making this partition stacked.
-fn direct_parent(
-    block: &Block,
-    swaps: Option<&BTreeSet<u64>>,
-    sysfs_root: &Path,
-    errors: &mut Errors,
-) -> bool {
-    if block.kind != "disk"
-        || block.ro != Some(false)
-        || block.fstype.is_some()
-        || mounted(block)
-        || block.mountpoints.is_none()
-        || swaps.is_none()
-        || tree_has_active_swap(block, swaps)
-    {
-        return false;
-    }
-    let sysfs = sysfs_root.join(&block.kname);
-    errors
-        .read(
-            ReadArea::Disk,
-            sysfs.canonicalize().and_then(|path| direct_disk(&path)),
-        )
-        .unwrap_or(false)
-}
-
-fn direct_disk(path: &Path) -> io::Result<bool> {
-    Ok(allowed_disk_path(path)
-        && directory_empty(&path.join("slaves"))?
-        && !path.join("dm").try_exists()?
-        && !path.join("loop").try_exists()?
-        && directory_empty(&path.join("holders"))?)
-}
-
-fn allowed_disk_path(path: &Path) -> bool {
-    let virtual_root = Path::new("/sys/devices/virtual");
-    !path.starts_with(virtual_root) || path.starts_with(virtual_root.join("nvme-subsystem"))
-}
-
-fn directory_empty(path: &Path) -> io::Result<bool> {
-    Ok(fs::read_dir(path)?.next().transpose()?.is_none())
-}
-
 fn active_swaps() -> io::Result<BTreeSet<u64>> {
     let raw = read("/proc/swaps", 64 * 1024)?;
     let mut devices = BTreeSet::new();
@@ -748,64 +687,16 @@ fn tree_has_active_swap(block: &Block, devices: Option<&BTreeSet<u64>>) -> bool 
             .any(|child| tree_has_active_swap(child, devices))
 }
 
-async fn free_device(block: &Block, active_swap: bool, errors: &mut Errors) -> bool {
-    let path = format!("/dev/{}", block.kname);
-    candidate_device(
-        block,
-        active_swap,
-        errors,
-        Path::new("/sys/class/block"),
-        tool(
-            "/usr/sbin/wipefs",
-            &["--no-act", "--noheadings", "--output", "TYPE", "--", &path],
-        ),
-    )
-    .await
-}
-
-async fn candidate_device(
-    block: &Block,
-    active_swap: bool,
-    errors: &mut Errors,
-    sysfs_root: &Path,
-    signatures: impl Future<Output = io::Result<(bool, Vec<u8>)>>,
-) -> bool {
-    if active_swap
-        || !block.children.is_empty()
-        || block.fstype.is_some()
-        || mounted(block)
-        || block.mountpoints.is_none()
-        || block.ro != Some(false)
-        || block.size.is_none_or(|size| size < 300 * MIB)
-    {
-        return false;
+/// Linux claims a drive that it reaches in two ways, so the list of drives shows it as used.
+fn second_way(name: &str) -> Option<&'static str> {
+    let sysfs = Path::new("/sys/class/block")
+        .join(name)
+        .canonicalize()
+        .ok()?;
+    match drive::connection(&sysfs) {
+        Err(refused @ (Refused::SecondController | Refused::NotPcie)) => Some(refused.reason()),
+        _ => None,
     }
-
-    let sysfs = sysfs_root.join(&block.kname);
-    let Some(path) = errors.read(ReadArea::Disk, sysfs.canonicalize()) else {
-        return false;
-    };
-    if errors.read(ReadArea::Disk, directory_empty(&path.join("holders"))) != Some(true) {
-        return false;
-    }
-
-    // wipefs with no erase option lists only recognized on-disk signatures.
-    // A missing signature is evidence of a candidate, not proof it has no data.
-    match signatures.await {
-        Ok((true, bytes)) => signatures_absent(&bytes),
-        Ok((false, _)) => {
-            errors.add(LocalIssue::SignatureProbeFailed);
-            false
-        }
-        Err(error) => {
-            errors.add(ReadArea::Disk.io_issue(&error));
-            false
-        }
-    }
-}
-
-fn signatures_absent(bytes: &[u8]) -> bool {
-    bytes.iter().all(u8::is_ascii_whitespace)
 }
 
 pub(super) async fn network(errors: &mut Errors) -> Value {
@@ -1214,93 +1105,23 @@ mod tests {
         assert!(!conflict);
     }
 
-    #[tokio::test]
-    async fn partition_candidate_checks_holders_and_signature_result() {
-        let root = tempfile::tempdir().unwrap();
-        let holders = root.path().join("sda4/holders");
-        fs::create_dir_all(&holders).unwrap();
-        let part: Block = serde_json::from_value(json!({
-            "kname":"sda4","type":"part","ro":false,"size":1073741824,"mountpoints":[null],
-        }))
-        .unwrap();
-        let candidate = |signatures: &'static [u8]| {
-            let part = &part;
-            let root = root.path();
-            async move {
-                candidate_device(
-                    part,
-                    false,
-                    &mut Errors::default(),
-                    root,
-                    std::future::ready(Ok((true, signatures.to_vec()))),
-                )
-                .await
-            }
-        };
-        assert!(candidate(b"\n").await);
-        assert!(!candidate(b"LVM2_member\n").await);
-        fs::write(holders.join("dm-0"), "").unwrap();
-        assert!(!candidate(b"\n").await);
-    }
-
     #[test]
-    fn disk_holders_and_stacked_backing() {
-        let temp = tempfile::tempdir().unwrap();
-        for field in ["holders", "slaves"] {
-            fs::create_dir(temp.path().join(field)).unwrap();
-        }
-        assert!(direct_disk(temp.path()).unwrap());
-        let holder = temp.path().join("holders/dm-0");
-        fs::write(&holder, "").unwrap();
-        assert!(!direct_disk(temp.path()).unwrap());
-        fs::remove_file(holder).unwrap();
-        fs::write(temp.path().join("slaves/sda2"), "").unwrap();
-        assert!(!direct_disk(temp.path()).unwrap());
-        assert!(allowed_disk_path(Path::new(
-            "/sys/devices/virtual/nvme-subsystem/nvme-subsys0/nvme0n1"
-        )));
-        assert!(!allowed_disk_path(Path::new(
-            "/sys/devices/virtual/block/dm-0"
-        )));
-    }
-
-    #[test]
-    fn signatures_and_active_swap_block_candidates() {
-        assert!(signatures_absent(b"\n"));
-        assert!(!signatures_absent(b"LVM2_member\n"));
-        assert!(!signatures_absent(b"swap\n"));
+    fn active_swap_blocks_candidates() {
         let active: Block =
             serde_json::from_value(json!({"kname":"sda2","type":"part","mountpoints":["[SWAP]"]}))
                 .unwrap();
         assert!(is_active_swap(&active, None));
         assert_eq!(mount_kind(&active), "data");
-        let list: BlockList = serde_json::from_value(json!({"blockdevices":[{"kname":"sda","type":"disk","children":[
+        let list: drive::Inventory = serde_json::from_value(json!({"blockdevices":[{"kname":"sda","type":"disk","children":[
             {"kname":"sda2","type":"part","fstype":"LVM2_member","children":[{"kname":"dm-0","type":"lvm"}]},
             {"kname":"sda4","type":"part","mountpoints":[null]}]}]})).unwrap();
         let mut block = list.blockdevices.into_iter().next().unwrap();
-        block.ro = Some(false);
-        block.mountpoints = Some(vec![None]);
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join("sda/slaves")).unwrap();
-        fs::create_dir_all(root.path().join("sda/holders")).unwrap();
-        assert!(direct_parent(
-            &block,
-            Some(&BTreeSet::new()),
-            root.path(),
-            &mut Errors::default()
-        ));
         assert!(!layers(&block.children[0]).is_empty());
         assert!(layers(&block.children[1]).is_empty());
-
-        // A clean sibling becomes unsafe when active swap lives on a nested LV.
+        assert!(!tree_has_active_swap(&block, Some(&BTreeSet::new())));
+        // Active swap on a nested logical volume counts for the whole disk.
         block.children[0].children[0].mountpoints = Some(vec![Some("[SWAP]".into())]);
         assert!(tree_has_active_swap(&block, Some(&BTreeSet::new())));
-        assert!(!direct_parent(
-            &block,
-            Some(&BTreeSet::new()),
-            root.path(),
-            &mut Errors::default()
-        ));
     }
 
     #[test]
@@ -1356,7 +1177,7 @@ mod tests {
 
     #[test]
     fn device_and_route_metadata() {
-        let blocks: BlockList = serde_json::from_str(r#"{"blockdevices":[{"kname":"sda","type":"disk","size":1099511627776,"rota":false,"tran":null,"model":"Virtual Disk","fstype":null,"mountpoints":[null],"fsused":null,"ro":false,"children":[{"kname":"sda1","type":"part","size":1073741824,"rota":false,"tran":null,"model":null,"fstype":"ext4","mountpoints":["/boot"],"fsused":281018368,"ro":false}]}]}"#).unwrap();
+        let blocks: drive::Inventory = serde_json::from_str(r#"{"blockdevices":[{"kname":"sda","type":"disk","size":1099511627776,"rota":false,"tran":null,"model":"Virtual Disk","fstype":null,"mountpoints":[null],"fsused":null,"ro":false,"children":[{"kname":"sda1","type":"part","size":1073741824,"rota":false,"tran":null,"model":null,"fstype":"ext4","mountpoints":["/boot"],"fsused":281018368,"ro":false}]}]}"#).unwrap();
         assert!(system_mount(&blocks.blockdevices[0]));
         assert_eq!(mount_kind(&blocks.blockdevices[0].children[0]), "boot");
         assert!(!device_name("../../dev/mem"));

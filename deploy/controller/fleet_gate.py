@@ -238,14 +238,20 @@ def validate_request(path, config, frame):
     return frame
 
 
-def deployment_for(revision, config):
-    from guided_backup import review_backup
+def deployment_for(revision, config, *, removing=False):
+    from guided_backup import review_backup, review_sleep_storage
     from early_stack import CAPACITY, plan_candidate, select
 
-    backup = review_backup(config.get("sandbox_backup"))
-    if (revision.get("sandbox_backups") != backup
+    storage = config.get("sandbox_backup")
+    # A server can be removed also after its storage settings have changed. Without any storage, the manager may not remove
+    # the server's S3 endpoint, so it refuses before it deletes anything.
+    settings_apply = not (removing and storage)
+    backup = review_backup(storage)
+    if (settings_apply and revision.get("sandbox_backups") != backup
             and (backup is not None or revision.get("sandbox_backups") is not False)):
         raise ValueError("reviewed backup storage differs from the locally pinned deployment")
+    if settings_apply and (revision.get("sandbox_sleep_storage") or None) != review_sleep_storage(storage):
+        raise ValueError("reviewed storage for sleeping sandboxes differs from the locally pinned deployment")
     host, endpoint, network = (revision[key] for key in ("host", "endpoint", "network"))
     local = config["deployment"]
     if config.get("early_stack"):
@@ -309,6 +315,15 @@ def backup_progress_fields(status, reason):
                                          "local_io", "restore_mismatch", "timeout"):
         fields["backup_reason"] = reason
     return fields
+
+
+def sleep_storage_progress_fields(result):
+    """The server's own check of the folder of sleeping sandboxes. It never counts as a backup check."""
+    status, reason = result.get("sleep_storage_check"), result.get("sleep_storage_reason")
+    if status not in ("passed", "failed", "not_checked"):
+        return {}
+    return {"sleep_storage_check": status,
+            **({"sleep_storage_reason": reason} if status == "failed" and reason in ("access_denied", "storage_unreachable") else {})}
 
 
 def internet_apply_source(private, progress):
@@ -426,7 +441,7 @@ class Gate:
             return
 
     def emit(self, frame, phase, manifest=None, *, reason=None, reconcile_manifest=None, inventory_verified=False,
-             backup_check=None, backup_reason=None):
+             backup_check=None, backup_reason=None, sleep_storage=None):
         if phase == "empty" and not inventory_verified:
             raise ValueError("A fleet can report empty only after live inventory verification.")
         prior = self.current
@@ -438,7 +453,7 @@ class Gate:
         if reason is not None:
             progress["reason"] = reason
         if phase == "verified":
-            progress.update(backup_progress_fields(backup_check, backup_reason))
+            progress.update(backup_progress_fields(backup_check, backup_reason) | sleep_storage_progress_fields(sleep_storage or {}))
         if reconcile_manifest is not None:
             progress["reconcile_id"] = frame["command"]["check_id"]
             progress["manifest_sha256"] = digest(reconcile_manifest)
@@ -565,6 +580,23 @@ class Gate:
         if not authorized:
             raise ValueError("IAM did not authorize the deployment-tagged EC2 dry run")
         return "Scoped runner roles and EC2 VPC creation authorization verified"
+
+    def check_sleep_storage(self):
+        """The cleaner works before a server gets the switch that copies sleeping sandboxes to S3."""
+        if (self.config.get("sandbox_backup") or {}).get("sleep") == "on":
+            from backup_cleanup import BINARY
+            from sleep_storage import require_cleanup
+
+            require_cleanup(self.config["backup_cleanup"], BINARY)
+
+    def server_storage(self):
+        """The storage that a new server can reach. It gets none only if nothing uses it and no sandbox sleeps there."""
+        backup = self.config.get("sandbox_backup")
+        if backup and backup.get("backups") is False and backup.get("sleep") != "on":
+            from sleep_storage import unused
+
+            return None if unused(self.config["backup_cleanup"]) else backup
+        return backup
 
     def run_terraform_command(self, env, *args, **options):
         scope = f"ppr-aws-{uuid.uuid4().hex}.scope" if env.get("PPR_TF_LOCK_OWNER") else None
@@ -821,9 +853,12 @@ class Gate:
         return result
 
     def verify_host(self, frame, handoff, action):
+        from guided_backup import backups_on
         result = self.hook(action, handoff)
-        if self.config.get("sandbox_backup"):
+        if backups_on(self.config.get("sandbox_backup")):
             self.emit(frame, "verified", backup_check=result.get("backup_check"), backup_reason=result.get("backup_reason"))
+        elif self.config.get("sandbox_backup"):
+            self.emit(frame, "verified", sleep_storage=result)
         else:
             self.emit(frame, "verified")
 
@@ -1337,7 +1372,7 @@ class Gate:
             return self.internet_plan(frame, operation, revision)
         early, bound = self.config.get("early_stack"), None
         try:
-            deployment = deployment_for(revision, self.installed if early and action == "apply" else self.config)
+            deployment = deployment_for(revision, self.installed if early and action == "apply" else self.config, removing=action == "teardown")
         except (KeyError, TypeError, ValueError) as error:
             if action == "teardown":
                 raise
@@ -1362,9 +1397,10 @@ class Gate:
             if action == "apply":
                 if self.config.get("bundled_module"):
                     self.check_iam()
+                self.check_sleep_storage()
                 self.hook("preflight", raw)
             compiled = json.loads(self.runtime(env, "compile-manifest", raw))
-            if backup := self.config.get("sandbox_backup"):
+            if backup := self.server_storage() if action == "apply" else self.config.get("sandbox_backup"):
                 compiled["guided_backup"] = backup
             write(tfvars, compiled)
             backend = operation / "backend.hcl"
@@ -2170,6 +2206,8 @@ class Gate:
             write(checkpoint, {key: value for key, value in progress.items() if key != "check_id"})
 
     def reconcile_backup(self, frame, operation):
+        from guided_backup import backups_on
+
         check = str(uuid.UUID(frame["command"]["check_id"]))
         pending = self.results / f"{check}.json"
         if pending.exists() or (operation / f"ack-{check}").exists():
@@ -2203,7 +2241,7 @@ class Gate:
                 or prior["phase"] != "verified"):
             raise ValueError("backup check does not match the verified apply")
         status, reason = "not_checked", None
-        if self.config.get("sandbox_backup") and (same_apply and current["phase"] == "verified" or after_internet):
+        if backups_on(self.config.get("sandbox_backup")) and (same_apply and current["phase"] == "verified" or after_internet):
             try:
                 handoff = operation / "handoff.json"
                 if read(handoff).get("manifest_sha256") == approval:

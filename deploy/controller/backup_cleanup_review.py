@@ -21,7 +21,7 @@ APPROVAL_MS = 5 * 60_000
 CLOCK_SKEW_MS = 5_000
 BUFFER = 64 * 1024
 ASSERTION_FIELDS = {"credential_id", "authenticator_data", "client_data_json", "signature"}
-OBJECT_KINDS = {"snapshot": "snapshots", "chunk": "chunks", "self_test": "self_test_objects"}
+OBJECT_KINDS = {"snapshot": "snapshots", "chunk": "chunks", "self_test": "self_test_objects", "sleep": "sleep_objects"}
 
 
 class ApprovalClockSkew(ValueError):
@@ -81,6 +81,7 @@ def uuid_text(value):
 def summarize(path, prefix, expected):
     counts = dict.fromkeys((*OBJECT_KINDS.values(), "bytes"), 0)
     first = last = None
+    asleep, asleep_bytes = set(), 0
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         db = sqlite3.connect(Path(tmp) / "sandboxes")
         try:
@@ -91,6 +92,12 @@ def summarize(path, prefix, expected):
                     raise ValueError("cleanup object differs from the reviewed scope")
                 counts[OBJECT_KINDS[kind]] += 1
                 counts["bytes"] += amount
+                if kind == "sleep":
+                    source, slash, _ = key.removeprefix(prefix + "sleep/").partition("/")
+                    if not slash:
+                        raise ValueError("invalid sleeping sandbox reference")
+                    asleep.add(uuid_text(source))
+                    asleep_bytes += amount
                 if kind == "snapshot":
                     suffix = key.removeprefix(prefix + "manifests/")
                     source, slash, snapshot = suffix.partition("/")
@@ -106,10 +113,11 @@ def summarize(path, prefix, expected):
             raise OSError("backup cleanup summary storage is unavailable") from error
         finally:
             db.close()
-    if counts != expected:
+    if counts != {"sleep_objects": 0, **expected}:
         raise ValueError("cleanup preview totals did not match")
     return {"backups": counts["snapshots"], "bytes": counts["bytes"], "sandboxes": affected,
-            "oldest_at_ms": first, "newest_at_ms": last}
+            "oldest_at_ms": first, "newest_at_ms": last,
+            **({"sleeping": {"objects": counts["sleep_objects"], "bytes": asleep_bytes, "sandboxes": len(asleep)}} if asleep else {})}
 
 
 def sync_directory(path):

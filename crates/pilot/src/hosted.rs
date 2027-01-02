@@ -307,6 +307,9 @@ impl Hosted {
             if features.cannot_sleep {
                 capabilities.push(pilot_link::CANNOT_SLEEP_CAPABILITY);
             }
+            if features.sleep_storage {
+                capabilities.push(pilot_link::SLEEP_STORAGE_CAPABILITY);
+            }
         }
         if self.types.features().elastic {
             capabilities.push(pilot_link::ELASTIC_CAPABILITY);
@@ -1284,6 +1287,7 @@ fn mutation_failure(error: HostedHttpError) -> (ErrorCode, bool) {
         // The order was not carried out, so the Console may send it again.
         HostedHttpError::SandboxBusy => (ErrorCode::Busy, false),
         HostedHttpError::NoRoomToWake => (ErrorCode::RuntimeCapacityExceeded, false),
+        HostedHttpError::WakeStorageUnavailable => (ErrorCode::BackupUnavailable, false),
         HostedHttpError::SleepUnavailable => (ErrorCode::SleepUnavailable, false),
         HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
         _ => (ErrorCode::RuntimeUnavailable, true),

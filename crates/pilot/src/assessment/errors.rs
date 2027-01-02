@@ -106,7 +106,6 @@ wire_values!(LocalIssue, (&'static str, &'static str), {
     InvalidBlockInventory => ("disk", "invalid_block_inventory"),
     InvalidDeviceName => ("disk", "invalid_device_name"),
     DiskInventoryTruncated => ("disk", "inventory_truncated"),
-    SignatureProbeFailed => ("disk", "signature_probe_failed"),
     ClockStatusUnavailable => ("network", "clock_status_unavailable"),
     DnsUnavailable => ("network", "dns_unavailable"),
     InvalidInterfaceIndex => ("network", "invalid_interface_index"),
