@@ -7,8 +7,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 from unittest.mock import Mock, patch
 
@@ -102,12 +104,20 @@ class SetupReportTests(unittest.TestCase):
         (self.root / 'text').write_text(text)
         self.program('setup', f'cat "{self.root}/text" >&2\n{ending}\n')
 
+    def command(self, operation):
+        return {'args': ['sh', '-c', self.script.replace('{{Operation}}', operation)],
+                'env': {**os.environ, 'PATH': f'{self.root}:' + os.environ['PATH']}}
+
+    def wait_for(self, done):
+        deadline = time.monotonic() + 20
+        while not done():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.02)
+
     def aws(self, service, operation, *args):
         if operation == 'send-command':
             asked, = json.loads(args[args.index('--parameters') + 1])['Operation']
-            done = subprocess.run(['sh', '-c', self.script.replace('{{Operation}}', asked)], capture_output=True,
-                                  text=True, errors='replace',
-                                  env={**os.environ, 'PATH': f'{self.root}:' + os.environ['PATH']})
+            done = subprocess.run(**self.command(asked), capture_output=True, text=True, errors='replace')
             self.replies.append({'Status': 'Failed' if done.returncode else 'Success', 'ResponseCode': done.returncode,
                                  'StandardOutputContent': done.stdout[:24_000], 'StandardErrorContent': done.stderr[:8_000],
                                  'asked': asked})
@@ -257,6 +267,31 @@ class SetupReportTests(unittest.TestCase):
             self.assertIs(self.bootstrap(), False)
         self.assertEqual(self.replies[-1]['ResponseCode'], 75)
         self.assertEqual(self.retry_log.read_text(), 'still running\n')
+
+    def test_a_setup_that_outlives_its_shell_keeps_the_next_one_out(self):
+        self.assertIs(self.bootstrap(), False)
+        runs, go = self.root / 'runs', self.root / 'go'
+        self.addCleanup(go.touch)
+        # It ends by itself, so that a second one fails this test and does not block it.
+        self.program('setup', f'echo run >> "{runs}"\ntimeout 5 sh -c \'while [ ! -e "{go}" ]; do sleep 0.02; done\'\n'
+                     f'touch "{self.ready}"\n')
+        shell = subprocess.Popen(**self.command('RetrySetup'), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
+        try:
+            self.wait_for(runs.exists)
+        finally:
+            # The agent stops the process group of its command. The setup has its own.
+            os.killpg(shell.pid, signal.SIGKILL)
+            shell.wait()
+        for _ in range(2):
+            self.assertIs(self.bootstrap(), False)
+            self.assertEqual((self.replies[-1]['asked'], self.replies[-1]['ResponseCode']), ('RetrySetup', 75))
+        self.assertEqual(runs.read_text(), 'run\n')
+        # Its end frees the lock, and its result counts.
+        go.touch()
+        self.wait_for(self.ready.exists)
+        self.assertEqual(self.bootstrap(), READY)
+        self.assertEqual(runs.read_text(), 'run\n')
 
     def test_a_run_that_takes_too_long_says_so(self):
         self.assertIs(self.bootstrap(), False)

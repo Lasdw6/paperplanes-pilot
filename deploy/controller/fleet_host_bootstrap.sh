@@ -67,12 +67,13 @@ if [ "$operation" != RetrySetup ]; then
     { show_report < "$first_log"; } >&3 2>/dev/null || :
     exit 76
 fi
+# The setup keeps the lock too: it runs on if only this shell is stopped.
 exec 9>/run/paperplanes-fleet-bootstrap.lock
 flock -n 9 || exit 75
 # Keep the end of the output in memory. So neither a full disk nor a log that cannot be
 # written stops the setup, and a run that prints without end cannot fill the disk.
 output=$(
-    { timeout --kill-after=10s 360s "$bootstrap" 2>&1 9>&- && status=0 || status=$?
+    { timeout --kill-after=10s 360s "$bootstrap" 2>&1 && status=0 || status=$?
       printf '\n%s\n' "$status"; } | tail -c 262144)
 status=$(printf '%s\n' "$output" | tail -n 1)
 (umask 077; printf '%s\n' "$output" > "$retry_log") 2>/dev/null || :
