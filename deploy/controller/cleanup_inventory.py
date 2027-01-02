@@ -73,11 +73,14 @@ STATE_FIELDS = {
     "aws_route53_record": ("zone_id", "fqdn", "type"),
     "aws_cloudwatch_log_stream": ("log_group_name", "name"),
     "aws_lb_target_group_attachment": ("target_group_arn", "target_id"),
+    "aws_lb_listener_certificate": ("listener_arn", "certificate_arn"),
 }
+# Terraform keeps these only in its state. Nothing in AWS belongs to them.
+TERRAFORM_ONLY = {"terraform_data"}
 ADDITIONAL_KINDS = {
     "aws_instance", "aws_route_table_association", "aws_spot_instance_request",
     "aws_route53_record", "aws_cloudwatch_log_group", "aws_cloudwatch_log_stream", "aws_lb_target_group_attachment",
-    "aws_vpc_endpoint",
+    "aws_lb_listener_certificate", "aws_vpc_endpoint",
 }
 
 
@@ -99,6 +102,11 @@ def lookup(call, service, command, operation, absent, *args):
     return answer
 
 
+def in_aws(resource):
+    """A state entry or planned change for something that exists in AWS."""
+    return resource["mode"] == "managed" and resource["type"] not in TERRAFORM_ONLY
+
+
 def state_identities(state):
     if state.get("version") != 4:
         raise ValueError("Cannot verify recorded runtime resources from this Terraform state format.")
@@ -106,8 +114,8 @@ def state_identities(state):
         if resource["mode"] != "managed":
             continue
         kind = resource["type"]
-        if kind == "aws_acm_certificate_validation":
-            continue  # A Terraform wait step. The managed certificate has its own state entry.
+        if kind in {"aws_acm_certificate_validation", *TERRAFORM_ONLY}:
+            continue  # A wait step or a Terraform note. The managed certificate has its own state entry.
         if kind in {"aws_vpc_security_group_ingress_rule", "aws_vpc_security_group_egress_rule"}:
             kind = "aws_security_group_rule"
         if kind not in EC2_INVENTORY and kind not in DIRECT_LOOKUPS and kind not in ADDITIONAL_KINDS:
@@ -185,6 +193,10 @@ def resource_exists(call, kind, *identity):
         return reply is not None and any(row["Target"]["Id"] == identity[1]
                                          and (len(identity) == 2 or str(row["Target"].get("Port")) == identity[2])
                                          for row in reply["TargetHealthDescriptions"])
+    if kind == "aws_lb_listener_certificate":
+        reply = lookup(call, "elbv2", "describe-listener-certificates", "DescribeListenerCertificates", "ListenerNotFound",
+                       "--listener-arn", identifier)
+        return reply is not None and any(row["CertificateArn"] == identity[1] for row in inventory_rows(reply, "Certificates"))
     if kind == "aws_cloudwatch_log_group":
         reply = call("logs", "describe-log-groups", "--log-group-name-prefix", identifier)
         return any(row["logGroupName"] == identifier for row in reply["logGroups"])

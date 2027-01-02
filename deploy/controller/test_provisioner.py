@@ -39,7 +39,7 @@ from delete_provisioner import (
     JOURNAL_SCHEMA_VERSION, cleanup, console_teardown, console_teardown_status, inventory_reads, journal_digest,
     main as delete_provisioner,
 )
-from fleet_gate import LIMIT, Gate, deployment_for, digest, encoded, read as read_file, write
+from fleet_gate import LIMIT, Gate, UncheckedKinds, deployment_for, digest, encoded, read as read_file, write
 from fleet_host import Host
 from managed_dns import assert_parent_delegation_removed, check_delegation, zone_report
 from provisioner_artifact import PILOT_VERSION, pin_from, verify
@@ -338,8 +338,21 @@ def guided_installation():
     return config, trust
 
 
+# The runtime's own file is not in this repository. This keeps the parts that the render step calls.
+REMOVAL_CHECK_FIXTURE = """import json
+NON_OBJECT_RESOURCES = {"aws_route53_record", "aws_sns_topic", "terraform_data"}
+aws = current_backend = certificate_exists = deployed_state = None
+
+def verify_empty(args, before):
+    unknown = set(before["ids"]) - {"aws_vpc", "aws_ebs_volume"}
+    if unknown:
+        raise ValueError(f"No exact inventory check for resource kinds: {', '.join(sorted(unknown))}.")
+    print(json.dumps({"empty": True}))
+"""
+
+
 class ProvisionerTests(unittest.TestCase):
-    def rendered_release(self, root, deployment_fields):
+    def rendered_release(self, root, deployment_fields, terraform=""):
         """Render a bundle from a small runtime repository and return its release settings."""
         import render_provisioner
 
@@ -348,7 +361,8 @@ class ProvisionerTests(unittest.TestCase):
             "deploy/terraform/aws/deployment-v1.schema.json": json.dumps({"properties": {"deployment": {
                 "properties": {"guest_egress": {"enum": ["deny"]}} | deployment_fields}}}),
             "deploy/terraform/aws/provisioning_policy.py": "policies = {}\n",
-            "deploy/terraform/aws/compute.tf": '      ], var.deployment.purchase == "spot" ? [\n',
+            "deploy/terraform/aws/compute.tf": '      ], var.deployment.purchase == "spot" ? [\n' + terraform,
+            "deploy/terraform/aws/deployment.py": REMOVAL_CHECK_FIXTURE,
             "deploy/terraform/aws/host/enroll.sh": "    location /data/v1/ {\n",
             "deploy/terraform/aws/host/sandbox-internet.sh": "",
             "profiles/agent.json": json.dumps({"id": "agent", "start": {"mode": "warm", "pool_size": 16}}),
@@ -380,6 +394,7 @@ class ProvisionerTests(unittest.TestCase):
             render_provisioner, download=Mock(return_value=archive), vendor_python=Mock(return_value={}),
             release_signing_keys=Mock(return_value=["key"]), qualified_capacity=Mock(return_value={}),
             role_policies=Mock(return_value={}), transport_operations=Mock(return_value={}), template=Mock(return_value={}),
+            require_role_actions=Mock(),
         ):
             render_provisioner.main()
         with tarfile.open(root / "output" / (REVISION + ".tar.gz")) as bundle:
@@ -427,6 +442,112 @@ class ProvisionerTests(unittest.TestCase):
             self.rendered_release(Path(scratch), {})
         self.assertEqual(stopped.exception.code, 2)
         self.assertIn("the runtime module has no sandbox_disk_limits setting; pin runtime alpha.28 or later", errors.getvalue())
+
+    def test_rendering_refuses_a_resource_that_the_removal_check_does_not_know(self):
+        known = ('resource "aws_vpc" "host" {\n}\nresource "aws_route53_record" "host" {\n}\n'
+                 'resource "terraform_data" "boot" {\n}\n')
+        with tempfile.TemporaryDirectory() as scratch:
+            self.rendered_release(Path(scratch), {"sandbox_disk_limits": {"type": "boolean"}}, known)
+        for kind, reason in (
+            ("aws_vpc_endpoint", "No exact inventory check for resource kinds: aws_vpc_endpoint."),
+            # The runtime knows this kind, but the manager could not read a saved state with it.
+            ("aws_sns_topic", "Cannot verify recorded runtime resource type aws_sns_topic."),
+            ("aws_s3_bucket", "Cannot verify recorded runtime resource type aws_s3_bucket."),
+        ):
+            errors = io.StringIO()
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as scratch, patch.object(sys, "stderr", errors), \
+                    self.assertRaises(SystemExit) as stopped:
+                self.rendered_release(Path(scratch), {"sandbox_disk_limits": {"type": "boolean"}},
+                                      known + (f'  resource {kind} "other" {{\n  }}\n' if kind == "aws_s3_bucket" else
+                                               f'resource "{kind}" "other" {{\n}}\n'))
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertIn("a removal of this package could not finish: " + reason, errors.getvalue())
+
+    def module_tar(self, files):
+        output = io.BytesIO()
+        with tarfile.open(fileobj=output, mode="w") as module:
+            for name, text in files.items():
+                entry = tarfile.TarInfo("deploy/terraform/aws/" + name)
+                entry.size = len(text.encode())
+                module.addfile(entry, io.BytesIO(text.encode()))
+        return output.getvalue()
+
+    def test_every_role_has_the_actions_for_what_the_module_creates(self):
+        from render_provisioner import require_role_actions
+
+        listed = {"aws_vpc": ["ec2:CreateVpc", "ec2:DescribeVpcs", "ec2:DeleteVpc"],
+                  "aws_network_interface": ["ec2:CreateNetworkInterface", "ec2:DeleteNetworkInterface"]}
+        declared = 'resource "aws_vpc" "host" {\n}\nresource "aws_network_interface" "extra" {\n}\n'
+        files = {"main.tf": declared, "tests/required-actions.json": json.dumps({"resource_actions": listed})}
+        pins = {"deployment": {"purchase": "on-demand"}}
+        main = {"apply": ["ec2:CreateVpc", "ec2:DescribeVpcs"], "teardown": ["ec2:DescribeVpcs", "ec2:DeleteVpc"]}
+        both = {"apply": [*main["apply"], "ec2:CreateNetworkInterface"], "teardown": [*main["teardown"], "ec2:DeleteNetworkInterface"]}
+        # The interface belongs to the extra server only.
+        require_role_actions(self.module_tar(files), main, pins)
+        require_role_actions(self.module_tar(files), both, pins | {"extra_server": True})
+        for operations, options, missing in (
+            (main, {"extra_server": True}, "apply ec2:CreateNetworkInterface, teardown ec2:DeleteNetworkInterface"),
+            (main | {"teardown": ["ec2:DeleteVpc"]}, {}, "teardown ec2:DescribeVpcs"),
+            # A right to delete in the wrong role does not help a removal.
+            ({"apply": [*main["apply"], "ec2:DeleteVpc"], "teardown": ["ec2:DescribeVpcs"]}, {}, "teardown ec2:DeleteVpc"),
+        ):
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, f"lacks AWS actions: {missing}$"):
+                require_role_actions(self.module_tar(files), operations, pins | options)
+        for extra, reason in (({"new.tf": "resource aws_s3_bucket new {}"}, "does not list the AWS actions for aws_s3_bucket"),
+                              ({"child/new.tf.json": "{}"}, r"\.tf\.json file")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                require_role_actions(self.module_tar(files | extra), main, pins)
+
+    def test_only_the_removal_role_deletes_what_an_extra_server_needed(self):
+        from render_provisioner import transport_operations
+
+        deletes = {"ec2:DeleteNetworkInterface", "elasticloadbalancing:RemoveListenerCertificates"}
+
+        def policies(deployment):
+            rendered = policy_fixture(deployment)
+            rendered["public_endpoint"]["Statement"].append(
+                {"Effect": "Allow", "Action": sorted(deletes), "Resource": "fixture"})
+            return rendered
+
+        operations = transport_operations(role_policies(policies, PINS | {"extra_server": True}))
+        self.assertEqual({role for role, actions in operations.items() if deletes & set(actions)}, {"teardown"})
+        self.assertLessEqual(deletes, set(operations["teardown"]))
+
+    def test_a_saved_state_names_listener_certificates_and_skips_what_only_terraform_keeps(self):
+        from cleanup_inventory import resource_exists, state_identities
+
+        listener, certificate = "arn:aws:elasticloadbalancing:listener", "arn:aws:acm:certificate"
+        rows = [{"mode": "managed", "type": kind, "instances": [{"attributes": attributes}]} for kind, attributes in (
+            ("terraform_data", {"id": "note"}), ("aws_acm_certificate_validation", {"id": "wait"}),
+            ("aws_lb_listener_certificate", {"id": "both", "listener_arn": listener, "certificate_arn": certificate}))]
+        saved = ("aws_lb_listener_certificate", listener, certificate)
+        self.assertEqual(list(state_identities({"version": 4, "resources": rows})), [saved])
+        gone = subprocess.CalledProcessError(254, "aws", stderr="An error occurred (ListenerNotFound) when calling the "
+                                             "DescribeListenerCertificates operation: gone")
+        for answer, exists in (({"Certificates": [{"CertificateArn": "other"}, {"CertificateArn": certificate}]}, True),
+                               ({"Certificates": [{"CertificateArn": "other"}]}, False), (gone, False)):
+            call = Mock(side_effect=[answer])
+            self.assertIs(resource_exists(call, *saved), exists)
+            call.assert_called_once_with("elbv2", "describe-listener-certificates", "--listener-arn", listener)
+        denied = subprocess.CalledProcessError(254, "aws", stderr="An error occurred (AccessDenied) when calling the "
+                                               "DescribeListenerCertificates operation: no")
+        with self.assertRaises(subprocess.CalledProcessError):
+            resource_exists(Mock(side_effect=denied), *saved)
+
+    def test_the_private_test_endpoint_fits_both_forms_of_the_first_boot_command(self):
+        from render_provisioner import with_private_test_endpoint
+
+        start = '["/usr/local/sbin/paperplanes-bootstrap"]'
+        files = {
+            "endpoint.tf": "count = !local.public && var.deployment.endpoint.private_zone_id == null ? 1 : 0\ncount   = local.public ? 0 : 1",
+            "outputs.tf": "aws_route53_record.private[0].zone_id", "network.tf": "{ PaperplanesDeployment = local.name }",
+            "deployment.py": 'for zone in aws(region, "route53", "list-hosted-zones")["HostedZones"]}',
+        }
+        for form in ("runcmd = [{}]", "runcmd = concat(\n      server.extra ? [[\"extra\"]] : [],\n      [{}],\n    )"):
+            source = self.module_tar(files | {"compute.tf": form.format(start)})
+            with tarfile.open(fileobj=io.BytesIO(with_private_test_endpoint(source, "ppr-accept-0d0d0d0d"))) as module:
+                changed = module.extractfile("deploy/terraform/aws/compute.tf").read().decode()
+            self.assertEqual(changed, form.format('["sh", "-c", "echo 127.0.0.1 ${local.hostname} >> /etc/hosts"], ' + start))
 
     def test_guided_limits_follow_the_reviewed_trust_for_both_instance_sizes(self):
         config, trust = guided_installation()
@@ -1878,6 +1999,10 @@ class ProvisionerTests(unittest.TestCase):
                 write(launch / "verify-empty-retry.json", {"attempts": 1, "after": 0, "checked": 0, "code": "remaining",
                                                            "detail": "Still in AWS: vpc-1. Delete vpc-1 on the Your VPCs page."})
                 self.assertRegex(found()[0][1], r"The manager repeats this check by itself\.$")
+                write(launch / "verify-empty-retry.json", {"attempts": 1, "after": 0, "checked": 0, "code": "unverified",
+                                                           "detail": str(UncheckedKinds(["aws_vpc_endpoint"]))})
+                self.assertEqual(found(), [("aws_guard:unverified", "This manager version cannot check whether AWS deleted: "
+                                                                    "VPC endpoint. Contact support.")])
                 gate.current["phase"] = "verified"
                 for until, shown in ((time.time() + 60, 1), (time.time() - 60, 0)):
                     write(base / "private/aws-guard-denial.json", {"code": "busy", "message": "Wait.", "operation_id": operation, "until": until})

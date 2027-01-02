@@ -18,7 +18,7 @@ from zipfile import ZipFile
 
 from aws_guard import supported_instance
 from bootstrap import request
-from cleanup_inventory import CONTROL_DEFAULTS, CONTROLLER_STACK_TAG
+from cleanup_inventory import CONTROL_DEFAULTS, CONTROLLER_STACK_TAG, state_identities
 from guided_backup import BUCKET_NAME, CLEANUP_RUNTIME_COMMIT, CREATE_BUCKET, PREFIX, RETENTION_DAYS, SLEEP_STORAGE
 from provisioner_artifact import ARCHIVE, ReleaseRedirects, download, pin_from
 from render import HERE, ORIGIN, getatt, ref, render, resource, sub
@@ -285,8 +285,8 @@ def with_private_test_endpoint(module_tar, run):
             (b'{ PaperplanesDeployment = local.name }', b'{ PaperplanesDeployment = local.name, "ppr.test" = "' + run.encode() + b'" }'),
         ],
         "compute.tf": [
-            (b'runcmd = [["/usr/local/sbin/paperplanes-bootstrap"]]',
-             b'runcmd = [["sh", "-c", "echo 127.0.0.1 ${local.hostname} >> /etc/hosts"], ["/usr/local/sbin/paperplanes-bootstrap"]]'),
+            (b'[["/usr/local/sbin/paperplanes-bootstrap"]]',
+             b'[["sh", "-c", "echo 127.0.0.1 ${local.hostname} >> /etc/hosts"], ["/usr/local/sbin/paperplanes-bootstrap"]]'),
         ],
         "deployment.py": [
             (b'for zone in aws(region, "route53", "list-hosted-zones")["HostedZones"]}',
@@ -315,6 +315,88 @@ def replace_module_files(module_tar, changes):
     if changes:
         raise ValueError("the reviewed runtime module lacks expected files")
     return result.getvalue()
+
+
+REMOVAL_CHECK = """
+import contextlib, io, json, sys
+from types import SimpleNamespace
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+import deployment as runtime
+kinds = set(sys.argv[2:]) - runtime.NON_OBJECT_RESOURCES | {"aws_ebs_volume"}
+receipt = {"schema_version": 2, "backend": {}, "lineage": "package", "serial": 1, "name": "package", "region": "us-east-2",
+           "account_id": "123456789012", "instance_id": None, "records": [], "ids": {kind: ["package"] for kind in kinds}}
+class Nothing(dict):
+    def __missing__(self, key):
+        return []
+def aws(region, service, operation, *args):
+    return {"Account": receipt["account_id"]} if service == "sts" else Nothing()
+with patch.multiple(runtime, aws=aws, current_backend=dict, certificate_exists=lambda *args: False,
+                    deployed_state=lambda: {"lineage": "package", "serial": 2, "resources": []}), \\
+        contextlib.redirect_stdout(io.StringIO()) as output:
+    try:
+        runtime.verify_empty(SimpleNamespace(), receipt)
+    except ValueError as error:
+        sys.exit(str(error))
+if json.loads(output.getvalue())["empty"] is not True:
+    sys.exit("The removal check did not accept an empty account.")
+"""
+
+
+def module_kinds(module):
+    """Every kind of resource that the files of this open archive declare."""
+    names = module.getnames()
+    if any(name.endswith(".tf.json") for name in names):
+        raise ValueError("the runtime module has a .tf.json file, which this check cannot read")
+    return {kind for name in names if name.endswith(".tf")
+            for kind in re.findall(r'^[ \t]*resource\s+"?(\w+)', module.extractfile(name).read().decode(), re.M)}
+
+
+def require_role_actions(module_tar, operations, pins):
+    """Refuse a package whose roles can't create and later delete everything in the module."""
+    with tarfile.open(fileobj=io.BytesIO(module_tar)) as module:
+        kinds = module_kinds(module)
+        listed = json.load(module.extractfile("deploy/terraform/aws/tests/required-actions.json"))["resource_actions"]
+    listed = listed | {"aws_vpc_endpoint": ["ec2:CreateVpcEndpoint", "ec2:DescribeVpcEndpoints", "ec2:DeleteVpcEndpoints"]}
+    # A guided setup never creates a zone with this module.
+    kinds -= {"terraform_data", "aws_route53_zone"}
+    if pins.get("extra_server") is not True:
+        kinds -= {"aws_network_interface", "aws_lb_listener_certificate"}
+    if pins["deployment"]["purchase"] != "spot" and pins.get("early_stack") is not True:
+        kinds -= {"aws_cloudwatch_log_group", "aws_cloudwatch_log_stream"}
+    if pins.get("test_private_endpoint"):
+        kinds = {kind for kind in kinds if not kind.startswith(("aws_lb", "aws_acm_", "aws_route53_"))}
+    missing = []
+    for kind in sorted(kinds):
+        if kind not in listed:
+            raise ValueError(f"the runtime does not list the AWS actions for {kind}")
+        for action in listed[kind]:
+            verb = action.partition(":")[2]
+            deletes = verb.startswith(("Cancel", "Delete", "Deregister", "Detach", "Disassociate", "Release", "Remove",
+                                       "Revoke", "Terminate"))
+            reads = verb.startswith(("Describe", "Get", "List"))
+            missing += [f"{role} {action}" for role, needed in (("apply", not deletes), ("teardown", deletes or reads))
+                        if needed and action not in operations[role]]
+    if missing:
+        raise ValueError("a role of this package lacks AWS actions: " + ", ".join(sorted(set(missing))))
+
+
+def require_removal_checks(module_tar):
+    """Refuse a package that can create a kind of resource that the runtime or the manager cannot check after a removal."""
+    with tempfile.TemporaryDirectory() as scratch:
+        with tarfile.open(fileobj=io.BytesIO(module_tar)) as module:
+            kinds = sorted(module_kinds(module))
+            module.extractall(scratch, filter="data")
+        # The manager reads every saved state with its own list of kinds.
+        try:
+            for kind in kinds:
+                list(state_identities({"version": 4, "resources": [{"mode": "managed", "type": kind, "instances": []}]}))
+        except ValueError as error:
+            raise ValueError(f"a removal of this package could not finish: {error}") from error
+        checked = subprocess.run([sys.executable, "-B", "-X", "utf8", "-c", REMOVAL_CHECK,
+                                  str(Path(scratch) / "deploy/terraform/aws"), *kinds], capture_output=True, text=True, timeout=60)
+    if checked.returncode:
+        raise ValueError("a removal of this package could not finish: " + (checked.stderr.strip().splitlines() or ["no reason"])[-1][:300])
 
 
 def load_policy(module_tar):
@@ -516,6 +598,7 @@ def role_policies(runtime_policies, pins):
         "logs:DeleteLogGroup", "logs:DeleteLogStream", "elasticloadbalancing:DeregisterTargets",
         "elasticloadbalancing:DeleteLoadBalancer", "elasticloadbalancing:DeleteTargetGroup",
         "elasticloadbalancing:DeleteListener", "elasticloadbalancing:DeleteRule",
+        "elasticloadbalancing:RemoveListenerCertificates", "ec2:DeleteNetworkInterface",
     }
     def restrict_record_actions(statement, actions):
         conditions = {operator: dict(values) for operator, values in statement["Condition"].items()}
@@ -1419,6 +1502,11 @@ def main():
         subprocess.run(["git", "-C", str(args.runtime_tree), "cat-file", "-e",
                         runtime["commit"] + ":docs/state-backup.md"], check=True)
         module = with_guided_backup(module)
+    try:
+        require_removal_checks(module)
+        require_role_actions(module, transport_operations(policies, backups), pins)
+    except ValueError as error:
+        parser.error(str(error))
     cleanup_binary = None
     if pins.pop("backup_cleanup", False) is True:
         tag_commit = subprocess.check_output(["git", "-C", str(args.runtime_tree), "rev-parse", "--verify",
