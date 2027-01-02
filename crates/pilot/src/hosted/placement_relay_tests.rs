@@ -9,7 +9,10 @@ use ring::{
 };
 use runtime_client::HttpRuntime;
 use std::fs;
-use tokio::net::TcpListener;
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+};
 
 pub(super) const FEATURES: &str = "/hosted/v1/features?placement=1";
 pub(super) const PLACE: &str = "/hosted/v1/placements";
@@ -118,6 +121,7 @@ impl Relay {
         bundle["state_file"] = json!(path.join("state.json"));
         bundle["bootstrap_issuer"] = json!("https://keys.example");
         bundle["max_sandboxes"] = json!(240);
+        bundle["customer_delete_keys"] = json!({"current":jwk(&keys["current"])});
         bundle["initial_signer_set"] = json!(sign(
             &root,
             bundle["trust_root_id"].as_str().unwrap(),
@@ -333,7 +337,148 @@ async fn place_forwards_the_signed_order_and_checks_the_live_generation() {
         Err((ErrorCode::ResultUnavailable, true))
     );
     assert_eq!(execute(&hosted, &fixture.legacy, &wire).await, Ok(ready));
+    assert!(hosted.no_open_orders());
+    fake.await.unwrap();
+}
+
+/// The Console was away while the sandbox started, and asks only after it ended.
+#[tokio::test]
+async fn a_start_that_ended_before_the_console_asked_gets_a_final_answer() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let claims = fresh_claims("PlaceClaims", RELEASE_BOOT);
+    let wire = fixture.wire(Operation::Place, "current", &claims);
+    let ready = ready_placement(&claims);
+    let status = json!({
+        "type":"hosted.request","op":"runtime.hosted.create_status","id":"ended-status",
+        "session_epoch":1,"params":{"attempt":ready["attempt"],"fence_if_missing":true},
+    });
+    let now = |state: &str| {
+        let mut sandbox = ready["sandbox"].clone();
+        sandbox["state"] = json!(state);
+        sandbox["revision"] = json!(6);
+        sandbox["observed_at"] = json!("2026-12-28T16:00:05Z");
+        sandbox
+    };
+    let answer = |sandbox: &Value| {
+        let mut answer = ready.clone();
+        answer["sandbox"] = sandbox.clone();
+        answer
+    };
+    let changed = |field: &str, value: Value| {
+        let mut sandbox = now("expired");
+        sandbox[field] = value;
+        sandbox
+    };
+    let mut next_generation = now("expired");
+    next_generation["target"]["generation"] = json!(3);
+    let deleted = answer(&now("deleted"));
+    // The runtime still has its copy, or says itself that nothing is left.
+    let ended = [now("expired"), now("stopped")];
+    let unclear = [
+        (200, next_generation),
+        (200, changed("profile_revision", json!("another"))),
+        (200, changed("revision", json!(4))),
+        (200, changed("data_origin", json!("https://other.example"))),
+        (200, now("deleted")),
+        (404, not_found("sandbox not found")),
+        (503, json!({})),
+    ];
+    let mut replies = vec![("GET", FEATURES, 200, release_features(RELEASE_BOOT))];
+    for (code, sandbox) in ended
+        .iter()
+        .map(|sandbox| (200, sandbox.clone()))
+        .chain(unclear.iter().cloned())
+    {
+        for path in [CREATE_STATUS, PLACE] {
+            replies.push(("POST", path, 200, ready.clone()));
+            replies.push(("POST", GET_SANDBOX, code, sandbox.clone()));
+        }
+    }
+    for path in [CREATE_STATUS, PLACE] {
+        replies.push(("POST", path, 200, deleted.clone()));
+    }
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(listener, replies));
+    let hosted = fixture.open();
+    reconcile(&hosted, 1).await;
+    for sandbox in &ended {
+        for request in [&status, &wire] {
+            assert_eq!(
+                execute(&hosted, &fixture.legacy, request).await,
+                Ok(answer(sandbox))
+            );
+        }
+    }
+    for (_, sandbox) in &unclear {
+        for request in [&status, &wire] {
+            assert_eq!(
+                execute(&hosted, &fixture.legacy, request).await,
+                Err((ErrorCode::ResultUnavailable, true)),
+                "{sandbox}"
+            );
+        }
+    }
+    for request in [&status, &wire] {
+        assert_eq!(
+            execute(&hosted, &fixture.legacy, request).await,
+            Ok(deleted.clone())
+        );
+    }
+    assert!(hosted.no_open_orders());
+    fake.await.unwrap();
+}
+
+#[tokio::test]
+async fn an_order_without_an_answer_blocks_only_its_own_sandbox() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let claims = fresh_claims("PlaceClaims", RELEASE_BOOT);
+    let wire = fixture.wire(Operation::Place, "current", &claims);
+    let pending = fixture_entry("placement", "PlaceResponse")["result"].clone();
+    let fake = tokio::spawn(types::tests::fake_runtime_requests(
+        listener,
+        vec![
+            ("GET", FEATURES, 200, release_features(RELEASE_BOOT)),
+            ("POST", PLACE, 200, pending.clone()),
+            ("POST", PLACE, 200, pending.clone()),
+        ],
+    ));
+    let hosted = fixture.open();
+    reconcile(&hosted, 1).await;
+    let open_order = |sandbox: Uuid| {
+        let mut journal = hosted.placement_journal().unwrap();
+        journal.pending = BTreeSet::from([Pending {
+            sandbox,
+            generation: 1,
+            successor_host: Some("next".into()),
+            envelope: "ab".repeat(32),
+            boot_id: Uuid::parse_str(RELEASE_BOOT).ok(),
+            expires_at: Some(unix_ms() / 1000 + 300),
+        }]);
+        let path = hosted.placement_journal_path();
+        journal.save(&path, true).unwrap();
+    };
+    let place = || execute(&hosted, &fixture.legacy, &wire);
+    let busy = Err((ErrorCode::Busy, false));
+
+    open_order(Uuid::from_u128(77));
+    assert_eq!(place().await, Ok(pending.clone()));
     assert!(hosted.placement_ready());
+
+    open_order(sandbox_id(&claims["target"]).unwrap());
+    assert_eq!(place().await, busy);
+    assert!(hosted.placement_ready());
+
+    // Pilot can't tell any more which sandbox has an open order.
+    let path = hosted.placement_journal_path();
+    let kept = std::fs::read(&path).unwrap();
+    std::fs::write(&path, b"{").unwrap();
+    assert_eq!(place().await, busy);
+    assert!(!hosted.placement_ready());
+
+    std::fs::write(&path, kept).unwrap();
+    open_order(Uuid::from_u128(77));
+    assert_eq!(place().await, Ok(pending));
     fake.await.unwrap();
 }
 
@@ -617,7 +762,7 @@ async fn placement_fails_closed_during_probe_errors_and_recovers() {
         fixture.send(&hosted, Operation::Confirm, &wire).await,
         Err((ErrorCode::RuntimeUnavailable, false))
     );
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
     assert_eq!(probe().await, Some(true));
     assert_eq!(
         fixture.send(&hosted, Operation::Confirm, &wire).await,
@@ -673,10 +818,10 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
         fixture.send(&hosted, Operation::Supersede, &old_wire).await,
         Err((ErrorCode::RuntimeUnavailable, true))
     );
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     drop(hosted);
     let hosted = fixture.open();
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     hosted
         .types
         .probe_features(&hosted.runtime, RPC_TIMEOUT)
@@ -685,7 +830,7 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
         fixture.send(&hosted, Operation::Supersede, &old_wire).await,
         Err((ErrorCode::RuntimeConflict, true))
     );
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     hosted
         .types
         .probe_features(&hosted.runtime, RPC_TIMEOUT)
@@ -703,7 +848,7 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
             .await,
         Err((ErrorCode::RuntimeConflict, true))
     );
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
 
     claims["boot_id"] = json!(RESTART_BOOT);
     let replay = fixture.wire(Operation::Supersede, "current", &claims);
@@ -711,12 +856,12 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
         fixture.send(&hosted, Operation::Supersede, &replay).await,
         Err((ErrorCode::ResultUnavailable, true))
     );
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     assert_eq!(
         fixture.send(&hosted, Operation::Supersede, &old_wire).await,
         Err((ErrorCode::RuntimeConflict, false))
     );
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     assert_eq!(
         fixture.send(&hosted, Operation::Supersede, &replay).await,
         Ok(receipt_without_snapshot)
@@ -725,8 +870,186 @@ async fn restart_keeps_uncertain_orders_until_a_definite_refusal_and_exact_reiss
         fixture.send(&hosted, Operation::Supersede, &replay).await,
         Ok(receipt)
     );
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
     fake.await.unwrap();
+}
+
+/// The connection that brought a release can be gone while the release still runs. Orders
+/// of the next connection are then recorded beside it.
+#[tokio::test]
+async fn a_release_that_still_runs_forgets_no_order_that_came_meanwhile() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let release = |sandbox: Option<Uuid>| {
+        let mut claims = fresh_claims("SupersedeClaims", RELEASE_BOOT);
+        claims["target"]["host_id"] = json!("dest");
+        claims["order"]["successor"]["host_id"] = json!("next");
+        if let Some(sandbox) = sandbox {
+            claims["target"]["sandbox_id"] = json!(sandbox);
+            claims["order"]["successor"]["sandbox_id"] = json!(sandbox);
+        }
+        let wire = fixture.wire(Operation::Supersede, "current", &claims);
+        (sandbox_id(&claims["target"]).unwrap(), claims, wire)
+    };
+    let (slow_sandbox, slow, slow_wire) = release(None);
+    let other = Uuid::from_u128(77);
+    let (_, _, other_wire) = release(Some(other));
+    let mut receipt = fixture_entry("placement", "SupersedeResponse")["result"].clone();
+    receipt["target"] = slow["target"].clone();
+    receipt["boot_id"] = json!(RELEASE_BOOT);
+
+    let hosted = fixture.open();
+    tokio::join!(reconcile(&hosted, 1), async {
+        let (_, socket) = request(&listener).await;
+        answer(socket, 200, release_features(RELEASE_BOOT)).await;
+    });
+
+    let (ended, ()) = tokio::join!(
+        fixture.send(&hosted, Operation::Supersede, &slow_wire),
+        async {
+            let (first, running) = request(&listener).await;
+            assert!(first.contains(SUPERSEDE), "{first}");
+            // Sent again, it does not run twice, and nobody takes it for refused.
+            assert_eq!(
+                fixture
+                    .send(&hosted, Operation::Supersede, &slow_wire)
+                    .await,
+                Err((ErrorCode::Busy, true))
+            );
+            let (lost, ()) = tokio::join!(
+                fixture.send(&hosted, Operation::Supersede, &other_wire),
+                async {
+                    let (first, socket) = request(&listener).await;
+                    assert!(first.contains(SUPERSEDE), "{first}");
+                    answer(
+                        socket,
+                        503,
+                        json!({"code":"service_unavailable","message":"hosted result unavailable"}),
+                    )
+                    .await;
+                }
+            );
+            assert_eq!(lost, Err((ErrorCode::RuntimeUnavailable, true)));
+            answer(running, 200, receipt.clone()).await;
+        }
+    );
+    assert_eq!(ended, Ok(receipt));
+    let journal = hosted.placement_journal().unwrap();
+    assert!(!journal.has_order_for(slow_sandbox));
+    assert!(journal.has_order_for(other));
+    assert!(hosted.running_orders.lock().unwrap().is_empty());
+}
+
+/// The runtime gets a request and can answer it later.
+async fn request(listener: &TcpListener) -> (String, BufReader<TcpStream>) {
+    let (socket, _) = listener.accept().await.unwrap();
+    let mut socket = BufReader::new(socket);
+    let (mut first, mut length) = (String::new(), 0);
+    socket.read_line(&mut first).await.unwrap();
+    loop {
+        let mut line = String::new();
+        socket.read_line(&mut line).await.unwrap();
+        if line.trim_end().is_empty() {
+            break;
+        }
+        if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+            length = value.trim().parse().unwrap();
+        }
+    }
+    socket.read_exact(&mut vec![0; length]).await.unwrap();
+    (first, socket)
+}
+
+async fn answer(mut socket: BufReader<TcpStream>, status: u16, body: Value) {
+    let body = body.to_string();
+    let reply = format!(
+        "HTTP/1.1 {status} Test response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(reply.as_bytes()).await.unwrap();
+}
+
+/// A create waits for its sandbox to start. A customer's key, or a signer, loses its access
+/// without waiting for that.
+#[tokio::test]
+async fn access_is_taken_away_while_a_create_still_runs() {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = Relay::new(&listener).await;
+    let hosted = fixture.open();
+    tokio::join!(reconcile(&hosted, 1), async {
+        let (_, socket) = request(&listener).await;
+        answer(socket, 200, release_features(RELEASE_BOOT)).await;
+    });
+    let profile = &hosted.enrollment.profiles[0];
+    let attempt = json!({
+        "account_id":"account","host_id":"dest","attempt_key":"create","operation_id":"create",
+    });
+    let create = json!({
+        "type":"hosted.request","op":"runtime.hosted.create","id":"create","session_epoch":1,
+        "signer_set_version":1,
+        "params":{
+            "attempt":attempt,"profile_id":profile["profile_id"],
+            "profile_revision":profile["profile_revision"],
+            "budget":{"deadline_ms":unix_ms()+20_000,"remaining_ms":20_000},"metadata":{},
+            "binding":{
+                "grant_id":"grant","originating_key_id":"customer-key",
+                "client_key_thumbprint":URL_SAFE_NO_PAD.encode([7; 32]),"operations":["exec"],
+            },
+        },
+    });
+    let revoke = |sequence: u64, kind: &str, subject: &str| {
+        let now = unix_ms() / 1000;
+        let request = json!({
+            "account_id":"account","host_id":"dest","sequence":sequence,"kind":kind,
+            "subject_id":subject,
+        });
+        let mut claims = request.clone();
+        claims["iss"] = json!(hosted.enrollment.delete_issuer);
+        claims["aud"] = json!("paperplanes.pilot.revocation.v1");
+        claims["iat"] = json!(now);
+        claims["exp"] = json!(now + 30);
+        let typ = "pp-host-revocation+jwt";
+        json!({
+            "type":"hosted.request","op":"runtime.hosted.revoke_access","id":"revoke",
+            "session_epoch":1,"params":{
+                "request":request,
+                "authorization":sign(&fixture.keys["current"], "current", typ, &claims),
+            },
+        })
+    };
+    let (created, ()) = tokio::join!(execute(&hosted, &fixture.legacy, &create), async {
+        let (first, running) = request(&listener).await;
+        assert!(first.starts_with("POST /hosted/v1/sandboxes "), "{first}");
+        for (sequence, kind, subject) in [
+            (1, "account_key", "customer-key"),
+            (2, "signer", "retired-a"),
+        ] {
+            let order = revoke(sequence, kind, subject);
+            let (revoked, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+                let revoke = async {
+                    let revoked = execute(&hosted, &fixture.legacy, &order).await;
+                    assert!(revoked.is_ok(), "{revoked:?}");
+                    revoked
+                };
+                tokio::join!(revoke, async {
+                    let (first, socket) = request(&listener).await;
+                    assert!(first.contains("/hosted/v1/revocations"), "{first}");
+                    let applied = json!({
+                        "account_id":"account","host_id":"dest","sequence":sequence,
+                        "applied_at":"2026-12-28T15:00:00Z",
+                    });
+                    answer(socket, 200, applied).await;
+                })
+            })
+            .await
+            .expect("the revocation does not wait for the create");
+            assert_eq!(revoked.unwrap()["sequence"], sequence);
+        }
+        let rejected = json!({"state":"rejected","attempt":attempt,"reason":"policy_denied"});
+        answer(running, 200, rejected).await;
+    });
+    assert_eq!(created.unwrap()["reason"], "policy_denied");
+    assert_eq!(hosted.revocation_sequence(), Some(2));
 }
 
 /// Leaves a release without an answer, lets `age` change what the journal says about it and
@@ -777,14 +1100,14 @@ async fn confirm_after_unclear_release(
     drop(hosted);
 
     let hosted = fixture.open();
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     hosted
         .types
         .probe_features(&hosted.runtime, RPC_TIMEOUT)
         .await;
     let wire = fixture.wire(Operation::Confirm, "current", &kept);
     let outcome = fixture.send(&hosted, Operation::Confirm, &wire).await;
-    if hosted.placement_ready() {
+    if hosted.no_open_orders() {
         // The release can still arrive late, but it never reaches the runtime again.
         let mut late = claims.clone();
         late["iat"] = json!(now - 400);
@@ -794,13 +1117,13 @@ async fn confirm_after_unclear_release(
             fixture.send(&hosted, Operation::Supersede, &late).await,
             Err((ErrorCode::DeadlineExceeded, false))
         );
-        assert!(hosted.placement_ready());
+        assert!(hosted.no_open_orders());
     }
     drop(hosted);
 
     let hosted = fixture.open();
     let pending = hosted.placement_journal().unwrap().pending;
-    assert_eq!(hosted.placement_ready(), pending.is_empty());
+    assert_eq!(hosted.no_open_orders(), pending.is_empty());
     let still_open = pending.contains(&open);
     if outcome.is_ok() {
         assert_eq!(pending.len(), usize::from(still_open));
@@ -820,7 +1143,7 @@ fn confirm_receipt() -> Answers {
 #[tokio::test]
 async fn a_confirm_settles_an_unanswered_release_only_once_it_lapsed() {
     type Age = fn(&mut Pending, u64);
-    let cases: [(&str, Age, bool); 8] = [
+    let cases: [(&str, Age, bool); 10] = [
         ("just sent", |_, _| {}, true),
         (
             "expired",
@@ -848,10 +1171,23 @@ async fn a_confirm_settles_an_unanswered_release_only_once_it_lapsed() {
             true,
         ),
         (
-            "lapsed, another generation",
+            "lapsed, a later generation that never came here",
             |release, now| {
                 release.expires_at = Some(now - 90);
                 release.generation += 1;
+            },
+            false,
+        ),
+        (
+            "a later generation, but it can still arrive",
+            |release, _| release.generation += 1,
+            true,
+        ),
+        (
+            "lapsed, an earlier generation",
+            |release, now| {
+                release.expires_at = Some(now - 90);
+                release.generation -= 1;
             },
             true,
         ),
@@ -925,19 +1261,19 @@ async fn a_definite_runtime_refusal_unblocks_reissuing_a_previously_uncertain_or
         fixture.send(&hosted, Operation::Confirm, &wire).await,
         Err((ErrorCode::RuntimeUnavailable, true))
     );
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     drop(hosted);
     let hosted = fixture.open();
     hosted
         .types
         .probe_features(&hosted.runtime, RPC_TIMEOUT)
         .await;
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     assert_eq!(
         fixture.send(&hosted, Operation::Confirm, &wire).await,
         Err((ErrorCode::Forbidden, true))
     );
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
     let mut fresh = claims;
     fresh["exp"] = json!(fresh["exp"].as_u64().unwrap() + 1);
     let reissue = fixture.wire(Operation::Confirm, "current", &fresh);
@@ -945,7 +1281,7 @@ async fn a_definite_runtime_refusal_unblocks_reissuing_a_previously_uncertain_or
         fixture.send(&hosted, Operation::Confirm, &reissue).await,
         Ok(receipt)
     );
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
     fake.await.unwrap();
 }
 
@@ -993,7 +1329,7 @@ async fn a_refused_release_of_an_awake_sandbox_is_final() {
     let send = || fixture.send(&hosted, Operation::Supersede, &wire);
     let refused = send().await;
     assert_eq!(refused, Err((ErrorCode::SandboxAwake, false)));
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
     let request: HostedRequest = serde_json::from_value(wire.clone()).unwrap();
     let response = request.response(refused);
     assert_eq!(response["code"], "sandbox_awake");
@@ -1029,7 +1365,7 @@ async fn a_refused_release_of_an_awake_sandbox_is_final() {
     for _ in 0..2 {
         let refused = fixture.send(&hosted, Operation::Supersede, &renewed).await;
         assert_eq!(refused, Err((ErrorCode::SandboxAwake, false)));
-        assert!(hosted.placement_ready());
+        assert!(hosted.no_open_orders());
     }
     fake.await.unwrap();
 }
@@ -1093,7 +1429,7 @@ async fn a_release_that_would_lose_changes_is_refused_with_the_runtimes_reason()
     let request: HostedRequest = serde_json::from_value(wire.clone()).unwrap();
     for (reason, at) in refusals {
         let refused = fixture.send(&hosted, Operation::Supersede, &wire).await;
-        assert!(hosted.placement_ready());
+        assert!(hosted.no_open_orders());
         let response = request.response(refused);
         assert_eq!(response["code"], "sandbox_not_backed_up");
         assert_eq!(response["dispatch"], "not_dispatched");
@@ -1115,13 +1451,13 @@ async fn a_release_that_would_lose_changes_is_refused_with_the_runtimes_reason()
     assert_eq!(response["code"], "sandbox_not_backed_up");
     assert_eq!(response["dispatch"], "outcome_unknown");
     assert!(valid("SupersedeRefusal", &response), "{response}");
-    assert!(!hosted.placement_ready());
+    assert!(!hosted.no_open_orders());
     // The same release, now with the owner's word, gets its receipt and settles it.
     assert_eq!(
         fixture.send(&hosted, Operation::Supersede, &accepted).await,
         Ok(receipt)
     );
-    assert!(hosted.placement_ready());
+    assert!(hosted.no_open_orders());
     fake.await.unwrap();
 }
 
@@ -1213,6 +1549,40 @@ async fn a_confirmation_with_nothing_left_to_confirm_is_settled() {
         let (outcome, pending) = settle(Operation::Confirm, "ConfirmClaims", answers).await;
         assert_eq!(outcome, Err((ErrorCode::NotFound, false)), "{case}");
         assert!(!pending, "{case}");
+    }
+}
+
+/// The release may still need its answer here, so it stays pending.
+#[tokio::test]
+async fn a_confirmation_of_a_released_copy_is_settled_by_its_name_only() {
+    let conflict = |reason: Option<&str>| {
+        let mut body =
+            json!({"code":"conflict","message":"hosted operation conflicts with local state"});
+        if let Some(reason) = reason {
+            body["reason"] = json!(reason);
+        }
+        body
+    };
+    let answers = vec![("POST", CONFIRM, 409, conflict(Some("placement_released")))];
+    let (outcome, pending) = settle(Operation::Confirm, "ConfirmClaims", answers).await;
+    assert_eq!(outcome, Err((ErrorCode::PlacementReleased, false)));
+    assert!(!pending);
+    for reason in [
+        None,
+        Some("new_reason"),
+        Some("waiting_for_boot_confirmation"),
+    ] {
+        let answers = vec![
+            ("POST", CONFIRM, 409, conflict(reason)),
+            ("POST", GET_SANDBOX, 500, json!({})),
+        ];
+        let (outcome, pending) = settle(Operation::Confirm, "ConfirmClaims", answers).await;
+        assert_eq!(
+            outcome,
+            Err((ErrorCode::RuntimeConflict, true)),
+            "{reason:?}"
+        );
+        assert!(pending, "{reason:?}");
     }
 }
 

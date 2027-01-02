@@ -205,17 +205,14 @@ async fn sigkill_at_each_journal_boundary_keeps_reconciliation_and_replay_safe()
         kill_pilot(child).await;
 
         let hosted = fixture.open();
-        assert_eq!(
-            hosted.placement_ready(),
-            boundary == Boundary::BeforeJournal
-        );
+        assert_eq!(hosted.no_open_orders(), boundary == Boundary::BeforeJournal);
         reconcile(&hosted, 2).await;
         wire["session_epoch"] = json!(2);
         assert_eq!(execute(&hosted, &fixture.legacy, &wire).await, Ok(receipt));
-        assert!(hosted.placement_ready());
+        assert!(hosted.no_open_orders());
         assert_eq!(fake.await.unwrap(), 1);
         drop(hosted);
-        assert!(fixture.open().placement_ready());
+        assert!(fixture.open().no_open_orders());
     }
 }
 

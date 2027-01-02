@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- After a lost connection, a server comes back at once, also while a sandbox still loads its
+  backup or a release still runs. Before, it waited for them, up to 30 minutes, and could
+  not be managed meanwhile. What was running goes on and is not started twice, and access
+  can be taken away in the meantime.
+- Taking away a customer's key no longer waits for a sandbox that is being created.
+- A release or confirm of one sandbox that never got a clear answer no longer keeps the
+  whole server from getting sandboxes. Only this sandbox can't be placed there until its
+  order has an answer. A release that is still running does not hold up other sandboxes
+  either.
+- The Console now learns when a delete waits for the confirmation after a restart
+  (`boot_confirmation_required`), and when a server has really released a sandbox
+  (`placement_released`). Before, both looked like any other error.
+- When a moved sandbox started and its time ended before the Console saw the result, Pilot
+  now says so. Before, the Console never got an answer, and a delete of the sandbox waited
+  as well.
 - When a sandbox could not be moved because its time was too short to load the backup, the
   Console now gets this reason (`deadline_exceeded`). Before, it was `creation_failed`.
 - New servers can let idle sandboxes sleep, as soon as the pinned runtime can switch it

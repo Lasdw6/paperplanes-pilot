@@ -2072,6 +2072,7 @@ name = "pilot-link"
 version = "0.1.0-alpha.18"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "futures-util",
  "jsonschema",
  "pem",
@@ -2088,6 +2089,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-rustls",
  "tokio-tungstenite",
  "tracing",
  "url",

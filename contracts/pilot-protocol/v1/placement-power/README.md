@@ -14,8 +14,10 @@ Pilot envelopes for `runtime.hosted.place`, `runtime.hosted.confirm` and
 
 Pilot reports `placement_boot_id` in inventory when `hosted.placement.v1`
 is accepted. After a reconnect, Console reads inventory, submits the required
-confirm and supersede orders on the current boot, and waits for their successful
-responses. Console persists outstanding orders and replays them as needed.
+confirm orders on the current boot, and waits for their successful responses. Send
+supersede orders only after the reconcile ack. One that succeeds while the ack is on its
+way is missing in `placement_orders`, and Pilot then closes the connection. Console
+persists outstanding orders and replays them as needed.
 It sends the existing `host.reconcile.ack` with `placement_boot_id` and
 `placement_orders`, the unique hosted request IDs acknowledged in this
 session for the reconciliation. An empty array means no orders were required.
@@ -61,8 +63,21 @@ pending confirm and supersede orders beside its hosted state with the digest,
 boot and expiry of the latest envelope. A stale retry retires a matching
 journal entry only when it is the same envelope or the recorded envelope is
 itself stale. Pilot reports the earlier dispatch as uncertain. Reissue the
-same logical order with current authorization to recover its outcome. Pilot
-checks any ready place receipt against the currently running generation.
+same logical order with current authorization to recover its outcome.
+
+A `ready` answer means that exactly this generation started. Before Pilot passes it
+on, for `place` and for `runtime.hosted.create_status`, it asks the runtime for the
+current state of that exact target. `sandbox` in the answer then says how it is now:
+
+- `running`: it runs.
+- `expired` or `stopped`: it started and has ended since. It never runs again in this
+  generation. Its copy may still be on the server. The inventory says with
+  `disk_released` when it no longer is.
+- `deleted`: it started and was deleted since. Nothing of it is left on the server.
+
+These answers are final. The sandbox may have changed its data while it ran, so never
+treat them as a start without effect. When the current state is unclear, Pilot answers
+`result_unavailable`, and the Console asks again.
 
 A confirm can also have nothing left to confirm. Pilot then drops it from its
 journal and answers `not_found`:
@@ -74,10 +89,11 @@ journal and answers `not_found`:
   gives that same 404 because the sandbox was deleted.
 
 A successful confirm can also settle a supersede that never got a clear answer.
-The runtime confirms a sandbox only if it has recorded no supersede for it. So
-the sandbox stays on this server, provided that the supersede can no longer
-arrive. Pilot drops an open supersede for the same sandbox and generation when
-one of these was true before it sent the confirm to the runtime:
+The runtime confirms a sandbox only if it has recorded no supersede for this or a
+later generation. So the sandbox stays on this server, provided that the supersede
+can no longer arrive. Pilot drops an open supersede for the same sandbox and the
+same or a later generation when one of these was true before it sent the confirm to
+the runtime:
 
 - The supersede names another boot than the confirm.
 - Its signature expired at least 90 seconds ago on Pilot's clock. That is one
@@ -85,12 +101,56 @@ one of these was true before it sent the confirm to the runtime:
 
 Otherwise the supersede stays open, also across a restart of Pilot, and the
 confirm is still answered with success. **The answer does not say which one
-happened.** While an order is open, Pilot refuses every place as `busy` and
-closes the connection on `host.reconcile.ack`. So after a supersede without a
-clear answer, Console must either send the same supersede again until it gets a
-clear answer, or stop sending it, wait, send a new confirm and only then send
-`host.reconcile.ack`. Wait seven minutes after the last supersede was signed:
-five minutes of validity, the 90 seconds, and 30 seconds of clock difference.
+happened.** While an order is open, Pilot refuses to place the same sandbox as
+`busy`. Everything else goes on: other sandboxes, and `host.reconcile.ack`. So
+Console must remember the open order itself. After a supersede without a clear
+answer, it must either send the same supersede again until it gets a clear answer,
+or stop sending it, wait, and send a new confirm. Only then can it place this
+sandbox here. Wait seven minutes after the last supersede was signed: five minutes
+of validity, the 90 seconds, and 30 seconds of clock difference.
+
+Confirm and supersede have their own lane, one at a time. A supersede can wait minutes for
+a final backup. Meanwhile, work on other sandboxes, `host.reconcile.ack`,
+`runtime.hosted.revoke_access` and `runtime.hosted.install_signers` go on.
+
+Orders that run when the connection is lost go on, and Pilot connects again at once. Their
+answers are not sent on the new connection. Console must ask for the result with
+`runtime.hosted.create_status`, or send the same order again:
+
+- **Place or restore as a copy:** `busy` with `outcome_unknown` while this very order still
+  runs. Afterwards it goes to the runtime again, which runs it once per attempt key. Other
+  places and copies run beside it.
+- **Confirm or supersede:** `busy` with `outcome_unknown` while an order for the same
+  sandbox still runs. Send it again later. Orders for other sandboxes run beside it.
+- **Create, patch, delete, drain, sleep, wake, type and elastic changes:** `busy` while one
+  of the same lane still runs from an earlier connection.
+- **Revocations and signer sets:** accepted, also while a create runs. Until one that came
+  on an earlier connection has ended, changes that need the reconcile ack are `busy`.
+
+`busy` with `not_dispatched` says that Pilot did not pass on this one frame, and that no order
+it still remembers may be the same one. It remembers those that run or whose answer it could
+not send, from this connection and earlier ones. It knows an order again by its attempt key
+(create, copy), `mutation_id` (patch, drain), `operation_id` (delete), or sandbox and
+generation (place, sleep, wake).
+
+If it may be the same one, `busy` comes with `outcome_unknown`. An order without such an ID
+always gets that, for example confirm and supersede. Reads never do, because they change
+nothing.
+
+`not_dispatched` says nothing about an earlier frame with the same order. Pilot forgets an
+order once its answer is sent, when it restarts, or when there are too many. If Console sent
+the order before and doesn't know how it ended, it still doesn't know after this answer. It
+must ask for the result or send the same order again.
+
+Pilot keeps up to 32 such requests. With more, it finishes one before it connects again.
+
+If the key that signed a running order is revoked or leaves the signer set, the runtime
+stops the order. A confirm or supersede that has not taken effect is then `forbidden`, and
+nothing was changed. A place that still loads its backup fails with `creation_failed`.
+Earlier runtimes finish such an order.
+
+If Pilot cannot read its journal, it does not know which orders are open. It then
+refuses every place and closes the connection on `host.reconcile.ack`.
 
 A dropped supersede never reaches the runtime again, because Pilot refuses an
 expired signature and another boot. Console can still sign a new one.
@@ -286,9 +346,22 @@ remember an earlier order without an answer.
 | `cpu_busy` | It uses too much CPU |
 | `activity_unknown` | The server could not tell whether it is idle |
 
-Every other conflict stays `runtime_conflict` and `outcome_unknown`. Update the
-Console before a Pilot that sends `sandbox_awake`, `sandbox_not_backed_up` or
-`sandbox_in_use`.
+Two more answers have their own code:
+
+| Operation | `code` | Meaning |
+| --- | --- | --- |
+| `runtime.hosted.confirm` | `placement_released` | This server gave the sandbox to another one. This copy never runs here again. |
+| `runtime.hosted.delete` | `boot_confirmation_required` | The server restarted, and the last backup of this delete needs a confirmation of exactly this copy first. Confirm it, then send the same delete again. |
+
+The second one always comes with `outcome_unknown`, because an earlier try of the delete
+may have been accepted. Both need a runtime with alpha.32 or newer. Go by the code, not by
+`dispatch`.
+
+Every other conflict of these orders stays `runtime_conflict` and `outcome_unknown`, and
+every other failed delete stays as it was. A confirm with `runtime_conflict` can be sent
+again. Update the Console before a Pilot that sends `sandbox_awake`,
+`sandbox_not_backed_up`, `sandbox_in_use`, `placement_released` or
+`boot_confirmation_required`.
 
 Errors of `runtime.hosted.sleep_policy`, `runtime.hosted.sleep` and
 `runtime.hosted.wake` have the shape `PowerErrorResponse`. It is the `RpcError`

@@ -33,6 +33,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use state::StateFile;
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -131,6 +132,8 @@ pub struct Hosted {
     security: AsyncMutex<()>,
     signer_ack: Mutex<Option<SignerAck>>,
     pub(crate) mutation: AsyncMutex<()>,
+    /// Sandboxes with a release or confirmation that still runs.
+    running_orders: Mutex<HashSet<uuid::Uuid>>,
     types: types::Types,
     datacenter: bool,
     activated_epoch: AtomicU64,
@@ -262,6 +265,7 @@ impl Hosted {
             security: AsyncMutex::new(()),
             signer_ack: Mutex::new(None),
             mutation: AsyncMutex::new(()),
+            running_orders: Mutex::default(),
             types: types::Types::default(),
             #[cfg(unix)]
             datacenter: datacenter::managed(),
@@ -804,7 +808,7 @@ impl Hosted {
             ),
             _ => None,
         };
-        let _security = match op {
+        let mut access = match op {
             HostedOp::InstallSigners | HostedOp::RevokeAccess => Some(self.security.lock().await),
             HostedOp::Create if request.signer_set_version.is_some() => {
                 Some(self.security.lock().await)
@@ -919,6 +923,13 @@ impl Hosted {
                 self.remember_signer_revocation(&body, false)?;
             }
         }
+        if op == HostedOp::Create {
+            // A create can take as long as its sandbox needs to start, and taking access away
+            // never waits for that. Which of the two the runtime gets first does not matter: it
+            // checks the customer's key, grant and binding again when the sandbox is ready, and
+            // the signer at every access.
+            access.take();
+        }
         let mut result = self
             .forward_bounded(op, &mut body, &budget, remaining)
             .await?;
@@ -939,7 +950,8 @@ impl Hosted {
                 .as_u64()
                 .is_some_and(|generation| generation > 1)
         {
-            self.check_live_placement(&result["sandbox"], &budget)
+            result["sandbox"] = self
+                .placed_sandbox(&result["sandbox"], &budget, legacy)
                 .await?;
         }
         match op {
@@ -1222,6 +1234,10 @@ async fn forward(
             }
             // The delete was not accepted, so the Console may order it again.
             HostedHttpError::SandboxBusy => (ErrorCode::Busy, false),
+            // An earlier try of this delete may have been accepted.
+            HostedHttpError::BootConfirmationRequired => {
+                (ErrorCode::BootConfirmationRequired, true)
+            }
             HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
             _ => (ErrorCode::RuntimeUnavailable, true),
         })?;
@@ -1292,6 +1308,7 @@ fn mutation_failure(error: HostedHttpError) -> (ErrorCode, bool) {
         HostedHttpError::SandboxInUse(code) => (code, false),
         HostedHttpError::SandboxAwake => (ErrorCode::SandboxAwake, false),
         HostedHttpError::SandboxNotBackedUp(gap) => (ErrorCode::SandboxNotBackedUp(gap), false),
+        HostedHttpError::PlacementReleased => (ErrorCode::PlacementReleased, false),
         HostedHttpError::InvalidResponse => (ErrorCode::ResultUnavailable, true),
         _ => (ErrorCode::RuntimeUnavailable, true),
     }

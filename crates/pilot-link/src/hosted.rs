@@ -1,3 +1,4 @@
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use pilot_proto::{ErrorCode, MAX_SAFE_JSON_INTEGER};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
@@ -137,6 +138,22 @@ pub enum HostedOp {
     Elastic,
 }
 
+/// Changes that need reconciliation wait while access to the server changes. A revocation
+/// waits for no order. If it takes the key that signed a running one, the runtime stops it.
+pub(crate) const ACCESS_LANE: usize = 1;
+/// A release can take minutes. It holds up only its own sandbox: its order is in the journal
+/// before it waits for anything, and the runtime does one thing at a time for a sandbox.
+const PLACEMENT_LANE: usize = 8;
+pub(crate) const LANES: usize = 9;
+
+/// Whether a request can start although one of an earlier connection still runs in its
+/// lane. Reads change nothing. Access changes wait for each other. Pilot itself keeps
+/// releases and confirmations of one sandbox apart. Everything else waits, as on one
+/// connection. A restore or a place waits only for itself.
+pub(crate) fn runs_beside_earlier(lane: usize) -> bool {
+    matches!(lane, 0 | ACCESS_LANE | 3 | 5 | PLACEMENT_LANE)
+}
+
 impl HostedOp {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -179,6 +196,10 @@ impl HostedOp {
         }
     }
 
+    pub(crate) fn only_reads(self) -> bool {
+        matches!(self.lane(), 0 | 5)
+    }
+
     pub(crate) fn requires_reconciliation(self) -> bool {
         matches!(self.lane(), 2..=4 | 6)
     }
@@ -195,11 +216,12 @@ impl HostedOp {
             | Self::SnapshotList
             | Self::SnapshotGet => 0,
             Self::SnapshotRestore | Self::Place => 3,
-            Self::RevokeAccess | Self::InstallSigners | Self::Confirm | Self::Supersede => 1,
+            Self::RevokeAccess | Self::InstallSigners => ACCESS_LANE,
             Self::TypePut | Self::SleepPolicy => 4,
             Self::TypeList => 5,
             Self::Sleep | Self::Wake => 6,
             Self::Elastic => 7,
+            Self::Confirm | Self::Supersede => PLACEMENT_LANE,
             _ => 2,
         }
     }
@@ -225,6 +247,30 @@ impl HostedRequest {
         self.op == HostedOp::SnapshotRestore
             && serde_json::from_str::<Value>(self.params.get())
                 .is_ok_and(|params| params["source"].get("profile_revision").is_some())
+    }
+
+    /// What the order is called when it is sent again. `None` if that can't be said, so that it
+    /// may have come before. It is not checked here whether the order is allowed.
+    pub(crate) fn order_key(&self) -> Option<String> {
+        let params: Value = serde_json::from_str(self.params.get()).ok()?;
+        let target = |target: &Value| {
+            let generation = target["generation"].as_u64()?;
+            Some(format!("{}:{generation}", target["sandbox_id"].as_str()?))
+        };
+        let key = match self.op {
+            HostedOp::Create => &params["attempt"]["attempt_key"],
+            HostedOp::SnapshotRestore => &params["create"]["attempt"]["attempt_key"],
+            HostedOp::Patch | HostedOp::SetDrain => &params["mutation_id"],
+            HostedOp::Delete => &params["request"]["operation_id"],
+            HostedOp::Sleep | HostedOp::Wake => return target(&params["target"]),
+            HostedOp::Place => {
+                let claims = params["signed_order"].as_str()?.split('.').nth(1)?;
+                let claims = URL_SAFE_NO_PAD.decode(claims).ok()?;
+                return target(&serde_json::from_slice::<Value>(&claims).ok()?["target"]);
+            }
+            _ => return None,
+        };
+        key.as_str().map(str::to_owned)
     }
 
     pub(crate) fn requires_power_capability(&self) -> bool {

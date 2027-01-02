@@ -522,6 +522,20 @@ mod tests {
                 "runtime_unavailable",
                 "outcome_unknown",
             ),
+            (
+                409,
+                "conflict",
+                "waiting_for_boot_confirmation",
+                "boot_confirmation_required",
+                "outcome_unknown",
+            ),
+            (
+                409,
+                "conflict",
+                "placement_released",
+                "runtime_unavailable",
+                "outcome_unknown",
+            ),
         ];
         // The server accepts one request per answer, so a repeated order would fail here.
         let fake = tokio::spawn(fake_runtime_requests(
@@ -533,7 +547,7 @@ mod tests {
                         "POST",
                         "/hosted/v1/sandboxes/delete",
                         *status,
-                        json!({"code": code, "message": message}),
+                        json!({"code": code, "message": message, "reason": message}),
                     )
                 })
                 .collect(),

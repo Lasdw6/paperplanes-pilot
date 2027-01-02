@@ -2,7 +2,7 @@ use super::*;
 use pilot_proto::valid_identifier;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use uuid::Uuid;
 
 // Each enrolled sandbox can have a confirmation and a supersession pending.
@@ -74,6 +74,35 @@ struct Pending {
     boot_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expires_at: Option<u64>,
+}
+
+/// Held while a release or confirmation of a sandbox runs. The connection that brought it
+/// may be gone already, and the Console may have sent it again.
+struct OrderTurn<'a> {
+    running: &'a Mutex<HashSet<Uuid>>,
+    sandbox: Uuid,
+}
+
+impl<'a> OrderTurn<'a> {
+    fn take(running: &'a Mutex<HashSet<Uuid>>, sandbox: Uuid) -> Result<Self, (ErrorCode, bool)> {
+        let free = running
+            .lock()
+            .map_err(|_| (ErrorCode::Internal, false))?
+            .insert(sandbox);
+        if !free {
+            // It may be this very order that runs.
+            return Err((ErrorCode::Busy, true));
+        }
+        Ok(Self { running, sandbox })
+    }
+}
+
+impl Drop for OrderTurn<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut running) = self.running.lock() {
+            running.remove(&self.sandbox);
+        }
+    }
 }
 
 /// How far the Console's clock may run ahead, in seconds.
@@ -148,6 +177,10 @@ impl Journal {
         state::write(path, &bytes, false).map_err(|_| (ErrorCode::Internal, dispatched))
     }
 
+    fn has_order_for(&self, sandbox: Uuid) -> bool {
+        self.pending.iter().any(|order| order.sandbox == sandbox)
+    }
+
     fn record(&mut self, order: &Pending) -> Result<bool, (ErrorCode, bool)> {
         if self.pending.contains(order) {
             return Ok(false);
@@ -183,8 +216,9 @@ impl Journal {
         found
     }
 
-    /// The runtime confirms a sandbox only if it has no release for it. So a confirm also
-    /// settles an unanswered release that lapsed before the confirm was `sent`.
+    /// The runtime confirms a sandbox only if it has no release for this or a later
+    /// generation. So a confirm also settles such a release that never got an answer, if it
+    /// lapsed before the confirm was `sent`.
     fn acknowledge(&mut self, receipt: &Pending, sent: u64) {
         self.pending.retain(|pending| {
             !pending.same_order(receipt)
@@ -195,7 +229,7 @@ impl Journal {
                 && !(receipt.successor_host.is_none()
                     && pending.successor_host.is_some()
                     && pending.sandbox == receipt.sandbox
-                    && pending.generation == receipt.generation
+                    && pending.generation >= receipt.generation
                     && pending.lapsed(receipt.boot_id, sent))
         });
     }
@@ -239,7 +273,19 @@ impl Hosted {
         )
     }
 
+    /// Read again, because orders for other sandboxes were recorded while this one ran.
+    /// Nothing else may run between this and the next `save`, so there is no `await`.
+    fn journal_after_the_order(&self) -> Result<Journal, (ErrorCode, bool)> {
+        self.placement_journal().map_err(|(code, _)| (code, true))
+    }
+
+    /// Whether Pilot knows which orders are open. An open one blocks only its own sandbox.
     pub(crate) fn placement_ready(&self) -> bool {
+        self.placement_journal().is_ok()
+    }
+
+    #[cfg(test)]
+    fn no_open_orders(&self) -> bool {
         self.placement_journal()
             .is_ok_and(|journal| journal.pending.is_empty())
     }
@@ -328,6 +374,10 @@ impl Hosted {
         if claims["iat"].as_u64().unwrap() > now.saturating_add(CLOCK_DIFFERENCE) {
             return Err(denied);
         }
+        let _turn = pending
+            .as_ref()
+            .map(|order| OrderTurn::take(&self.running_orders, order.sandbox))
+            .transpose()?;
         let stale = if order_boot != boot {
             Some(ErrorCode::RuntimeConflict)
         } else if expires_at <= now {
@@ -352,7 +402,11 @@ impl Hosted {
             if !self.datacenter_open(wire["session_epoch"].as_u64().unwrap_or_default()) {
                 return Err((ErrorCode::RuntimeUnavailable, false));
             }
-            if !self.placement_ready() || !self.data_ready.load(Ordering::Acquire) {
+            let sandbox = sandbox_id(target).expect("validated sandbox");
+            let open = self
+                .placement_journal()
+                .map_or(true, |journal| journal.has_order_for(sandbox));
+            if open || !self.data_ready.load(Ordering::Acquire) {
                 return Err((ErrorCode::Busy, false));
             }
         }
@@ -362,9 +416,10 @@ impl Hosted {
             return Err((ErrorCode::Cancelled, false));
         }
         let journal_path = self.placement_journal_path();
-        let mut journal = if let Some(order) = &pending {
+        let mut earlier = None;
+        if let Some(order) = &pending {
             let mut journal = self.placement_journal()?;
-            let earlier = journal
+            earlier = journal
                 .pending
                 .iter()
                 .find(|entry| entry.same_order(order))
@@ -377,10 +432,7 @@ impl Hosted {
                 #[cfg(all(test, unix))]
                 crash_tests::checkpoint(crash_tests::Boundary::AfterJournal);
             }
-            Some((journal, earlier))
-        } else {
-            None
-        };
+        }
         let remaining = budget.remaining()?;
         let request = json!({"signed_order": raw, "budget": {
             "deadline_ms": params["budget"]["deadline_ms"],
@@ -408,6 +460,7 @@ impl Hosted {
                             | StatusCode::UNPROCESSABLE_ENTITY
                     ) | HostedHttpError::SandboxAwake
                         | HostedHttpError::SandboxNotBackedUp(_)
+                        | HostedHttpError::PlacementReleased
                 );
                 let nothing_to_confirm = operation == Operation::Confirm
                     && match error {
@@ -423,8 +476,9 @@ impl Hosted {
                     mutation_failure(error).0
                 };
                 if (refused || nothing_to_confirm)
-                    && let (Some(order), Some((journal, earlier))) = (&pending, &mut journal)
+                    && let Some(order) = &pending
                 {
+                    let mut journal = self.journal_after_the_order()?;
                     // A definite answer retires this envelope even on retry.
                     journal.pending.remove(order);
                     let was_pending = earlier.is_some();
@@ -479,7 +533,8 @@ impl Hosted {
                 {
                     return Err((ErrorCode::ResultUnavailable, true));
                 }
-                self.check_live_placement(sandbox, &budget).await?;
+                let current = self.placed_sandbox(sandbox, &budget, legacy).await?;
+                response["result"]["sandbox"] = current;
             }
         } else {
             if !same_target(&result["target"], target)
@@ -488,7 +543,8 @@ impl Hosted {
             {
                 return Err((ErrorCode::ResultUnavailable, true));
             }
-            if let (Some(order), Some((journal, _))) = (&pending, &mut journal) {
+            if let Some(order) = &pending {
+                let mut journal = self.journal_after_the_order()?;
                 #[cfg(all(test, unix))]
                 crash_tests::checkpoint(crash_tests::Boundary::BeforeAcknowledgement);
                 journal.acknowledge(order, now);
@@ -524,16 +580,39 @@ impl Hosted {
         }
     }
 
-    pub(super) async fn check_live_placement(
+    /// A ready answer shows the sandbox as it was at its start. Its time can be over
+    /// before the Console sees that answer, so give it the sandbox as it is now. An
+    /// ended one never runs again in this generation. The runtime itself says when
+    /// the sandbox was deleted and nothing of it is left.
+    pub(super) async fn placed_sandbox(
         &self,
-        sandbox: &Value,
+        started: &Value,
         budget: &Budget,
-    ) -> Result<(), (ErrorCode, bool)> {
+        legacy: &impl Runtime,
+    ) -> HostedOutcome {
         let unavailable = (ErrorCode::ResultUnavailable, true);
-        if !self.sandbox(sandbox) {
+        if !self.sandbox(started) {
             return Err(unavailable);
         }
-        self.check_live_target(&sandbox["target"], budget).await
+        if started["state"] == "deleted" {
+            return Ok(started.clone());
+        }
+        let current = self.current_sandbox(&started["target"], budget).await?;
+        match current["state"].as_str() {
+            Some("running") => Ok(started.clone()),
+            Some("expired" | "stopped")
+                if current["profile_id"] == started["profile_id"]
+                    && current["profile_revision"] == started["profile_revision"]
+                    && current["revision"].as_u64() >= started["revision"].as_u64()
+                    && serde_json::to_vec(&current).is_ok_and(|bytes| {
+                        !self.runtime.contains_credential(&bytes)
+                            && !legacy.contains_credential(&bytes)
+                    }) =>
+            {
+                Ok(current)
+            }
+            _ => Err(unavailable),
+        }
     }
 
     pub(super) async fn check_live_target(
@@ -541,6 +620,13 @@ impl Hosted {
         target: &Value,
         budget: &Budget,
     ) -> Result<(), (ErrorCode, bool)> {
+        if self.current_sandbox(target, budget).await?["state"] != "running" {
+            return Err((ErrorCode::ResultUnavailable, true));
+        }
+        Ok(())
+    }
+
+    async fn current_sandbox(&self, target: &Value, budget: &Budget) -> HostedOutcome {
         let unavailable = (ErrorCode::ResultUnavailable, true);
         let timeout = budget
             .remaining()
@@ -550,13 +636,10 @@ impl Hosted {
             .forward(HostedOp::Get, &json!({"target": target}), timeout)
             .await
             .map_err(|_| unavailable)?;
-        if !self.sandbox(&current)
-            || !same_target(&current["target"], target)
-            || current["state"] != "running"
-        {
+        if !self.sandbox(&current) || !same_target(&current["target"], target) {
             return Err(unavailable);
         }
-        Ok(())
+        Ok(current)
     }
 }
 
