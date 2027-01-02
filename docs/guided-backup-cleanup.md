@@ -20,7 +20,7 @@ The runtime’s S3 gateway endpoint has no separate endpoint policy. The runtime
 
 The release pin `sandbox_sleep_storage` offers the stack setting `SandboxSleepStorage`. Its value, `off` or `on`, is the default of that setting. Without the pin, the template has no such setting. A package can only offer it if the pinned runtime's cleanup program knows sleeping sandboxes, and the build checks that.
 
-The setting decides whether a new server makes copies. CloudFormation can't know whether it was ever `on`. So every stack that offers the setting has the bucket, the rights and the cleanup role, also with `off`. An empty bucket costs nothing. Changing the setting never adds or removes any of them, and sandboxes in S3 can still wake after `off`.
+The setting decides whether a new server makes copies. CloudFormation can't know whether it was ever `on`. So every stack that offers the setting has the bucket, the rights and the cleanup role, also with `off`. An empty bucket costs nothing. Deleting the stack keeps the bucket, and the Console names it after the removal. Changing the setting never adds or removes any of them, and sandboxes in S3 can still wake after `off`.
 
 **Choose the setting when you create the stack. Don't change it in CloudFormation once the stack has a server.** The change [replaces the manager](../deploy/controller/PROVISIONER.md#aws-guardrails-and-audit), and its records go with it:
 

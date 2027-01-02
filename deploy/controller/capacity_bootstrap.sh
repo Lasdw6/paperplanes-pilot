@@ -1,6 +1,33 @@
 # Appended by capacity_acceptance.py after the instance shutdown timer.
 set -Eeuo pipefail
 stage=packages
+# This script repeats what the pinned module writes. Stop if the module changed it. The test
+# for this script also runs these two functions, so a change is found before a server starts.
+check_module() {
+  local main rule
+  grep -Fq 'mkfs.xfs -m reflink=1 "$disk"' "$1/host/bootstrap.sh" || { echo "RuntimeError: the module formats the disk in another way" >&2; return 1; }
+  main=$(sed -nE '/^ *main = \{$/,/^ *\}/p' "$1/compute.tf" | sed -E 's/^ +//; s/ += /=/')
+  for rule in throughput=var.deployment.sandbox_volume_throughput iops=var.deployment.sandbox_volume_iops; do
+    grep -Fxq "$rule" <<<"$main" || { echo "RuntimeError: the module has no $rule for the main server" >&2; return 1; }
+  done
+  for rule in 'node_disk_settings = { for key, server in local.servers : key => concat(' \
+    'paperplanes-node.service.d/30-disk-limits.conf"' \
+    '"PP_NODE_DISK_READ_MIB_PER_SEC=${coalesce(server.throughput, 125)}",' \
+    '"PP_NODE_DISK_WRITE_MIB_PER_SEC=${floor(coalesce(server.throughput, 125) * 4 / 5)}",' \
+    '"PP_NODE_DISK_WRITE_IOPS=${floor(coalesce(server.iops, 3000) * 4 / 5)}",' \
+    'var.deployment.sleep_enabled ? ["PP_NODE_SLEEP_ENABLED=true"] : []'; do
+    grep -Fq "$rule" "$1/compute.tf" || { echo "RuntimeError: the module has no line $rule" >&2; return 1; }
+  done
+}
+agent_profile() {
+  jq -e --argjson slots "$1" '
+    if .id == "agent" and .start.mode == "warm" and
+       .resources.vcpu == 1 and .resources.memory_mb == 1024 and .resources.disk_mb == 4096
+    then .admission.max_per_node = $slots | .start.pool_size = ([$slots, 2] | min)
+    else error("the pinned agent profile differs from the capacity catalog")
+    end
+  ' "$2"
+}
 trap 'printf "PAPERPLANES_CAPACITY_FAILED %s:%s\n" "$stage" "$LINENO" >&2' ERR
 work=/opt/ppr-capacity
 install -d -m 0755 "$work"
@@ -44,19 +71,15 @@ if [[ "$TERRAFORM_MODULE_COMMIT" != "$RUNTIME_COMMIT" ]]; then
   timeout 90 git -C "$work/runtime" fetch -q --depth=1 origin "$TERRAFORM_MODULE_COMMIT"
   test "$(git -C "$work/runtime" rev-parse 'FETCH_HEAD^{commit}')" = "$TERRAFORM_MODULE_COMMIT"
 fi
-git -C "$work/runtime" show "$TERRAFORM_MODULE_COMMIT:deploy/terraform/aws/host/bootstrap.sh" >"$work/host-bootstrap.sh"
-grep -Fq 'mkfs.xfs -m reflink=1 "$disk"' "$work/host-bootstrap.sh"
+stage=module
+install -d "$work/module"
+git -C "$work/runtime" archive "$TERRAFORM_MODULE_COMMIT" deploy/terraform/aws | tar -x -C "$work/module"
+check_module "$work/module/deploy/terraform/aws"
 git -C "$work/runtime" checkout -q --detach "$RUNTIME_COMMIT"
 stage=profile
 install -d -m 0700 "$work/profiles"
 cp "$work/runtime/profiles/"*.json "$work/profiles/"
-jq -e --argjson slots "$SLOTS" '
-  if .id == "agent" and .start.mode == "warm" and
-     .resources.vcpu == 1 and .resources.memory_mb == 1024 and .resources.disk_mb == 4096
-  then .admission.max_per_node = $slots | .start.pool_size = ([$slots, 2] | min)
-  else error("the pinned agent profile differs from the capacity catalog")
-  end
-' "$work/runtime/profiles/agent.json" >"$work/profiles/agent.json"
+agent_profile "$SLOTS" "$work/runtime/profiles/agent.json" >"$work/profiles/agent.json"
 jq '.id = "agent-cold" | .start = {"mode":"cold"}' "$work/profiles/agent.json" >"$work/profiles/agent-cold.json"
 python3 - <<'PY'
 import hashlib
@@ -73,21 +96,11 @@ PY
 stage=limits
 install -d -m 0755 /etc/systemd/system/paperplanes-node.service.d
 if [[ -n "$DISK_LIMITS" ]]; then
-  # Write what the pinned module writes, and stop if the module changed its rule.
-  git -C "$work/runtime" show "$TERRAFORM_MODULE_COMMIT:deploy/terraform/aws/compute.tf" >"$work/compute.tf"
-  for rule in 'paperplanes-node.service.d/30-disk-limits.conf"' \
-    '"PP_NODE_DISK_READ_MIB_PER_SEC=${coalesce(var.deployment.sandbox_volume_throughput, 125)}",' \
-    '"PP_NODE_DISK_WRITE_MIB_PER_SEC=${floor(coalesce(var.deployment.sandbox_volume_throughput, 125) * 4 / 5)}",' \
-    '"PP_NODE_DISK_WRITE_IOPS=${floor(coalesce(var.deployment.sandbox_volume_iops, 3000) * 4 / 5)}",'; do
-    grep -Fq "$rule" "$work/compute.tf"
-  done
   read -ra limits <<<"$DISK_LIMITS"
   { echo '[Service]'; printf 'Environment=%s\n' "${limits[@]}"; } \
     >/etc/systemd/system/paperplanes-node.service.d/30-disk-limits.conf
 fi
 if [[ "$SLEEP_ENABLED" == true ]]; then
-  git -C "$work/runtime" show "$TERRAFORM_MODULE_COMMIT:deploy/terraform/aws/compute.tf" >"$work/compute.tf"
-  grep -Fq 'var.deployment.sleep_enabled ? ["PP_NODE_SLEEP_ENABLED=true"] : []' "$work/compute.tf"
   # A separate file, because the comparison removes the disk limits for a while.
   printf '[Service]\nEnvironment=PP_NODE_SLEEP_ENABLED=true\n' \
     >/etc/systemd/system/paperplanes-node.service.d/31-sleep.conf

@@ -10,16 +10,18 @@
       "archive_sha256": null
     },
     "runtime": {
-      "tag": "v0.1.0-alpha.28",
-      "commit": "7cb48b9e9996546c79d41b5acb25846b0a937b5f",
-      "checksums_sha256": "3fce9813c1b79594b330544f15269d5db0b3a968e7e066ceb3f6fffbcaf0178c"
+      "tag": "v0.1.0-alpha.31",
+      "commit": "215920e1048e85be8cf00396eb9db32b7dc9ed6b",
+      "checksums_sha256": "843479b62dc11183676edb6fb565e6cdb47f1c463ec438013cc6cf784062035e"
     },
     "profile_revision": "sha256:8dff03fde426a91b2682c36df5eeded4f95c5c4948e73098e459cd2d7b61657a",
-    "build_digest": "sha256:54edee3e006bf3b265f854f9ea6e88334f8a8442843cc6dd1d335177bf430c1f"
+    "build_digest": "sha256:67472a19690abf5d1d412adfcfeab19d4eda1461ae49979062de0c9a562a309b"
   },
   "scale_with_hardware": true,
   "sandbox_backups": true,
   "backup_cleanup": true,
+  "sandbox_sleep_storage": "off",
+  "extra_server": true,
   "runtime_amis": {
     "us-east-2": "ami-064e9f551eeaee19a"
   },

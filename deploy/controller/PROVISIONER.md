@@ -589,31 +589,45 @@ an overlay for the last reviewed release pins. Its Pilot archive fields are
 filled after publishing the archive. Use its verified public byte count and
 SHA-256, and set the Terraform module commit to the pinned runtime tag commit.
 
-The overlay names runtime alpha.28. Copy `qualified` from the
-[alpha.28 receipts](runtime-capacity.alpha28-ohio.json) into
+Use the capacity receipts of exactly the runtime that the overlay names. They are
+linked in [the capacity results](CAPACITY-ADMISSION.md). Copy `qualified` into
 `runtime_capacity_acceptance` in the release pins, copy `accepted_slowdown` into
 `runtime_capacity_accepted_slowdown`, and use the Ohio AMI from those receipts.
-The [alpha.27 receipts](runtime-capacity.alpha27-ohio.json)
-only serve as the comparison, and the renderer refuses them for alpha.28.
+Receipts of an earlier release only serve as the comparison, and the renderer
+refuses them for this one.
+
+`sleep_enabled` in a capacity receipt only says that sleep was switched on during the
+measurement. No sandbox sleeps in that test. That sandboxes really fall asleep and wake
+with their data is shown separately, by check 9 of the release test on AWS: a sandbox
+sleeps, its files go to S3, and it wakes again. Don't offer sleep before that check
+has passed for the same runtime.
 
 The overlay also sets `sandbox_backups` and `backup_cleanup`. They put the two
 options into the package and switch nothing on. The stack's `SandboxBackups`
-parameter stays `off`, and then the stack has no backup bucket, cleanup role or
-permission for them. With backups on, only the manager can take the
-`BackupCleanupRole`, and only that role can delete backup objects. The sandbox
-server never can. Before the Console offers a template with backups, it must know
+parameter stays `off`, and then servers make no backups. Only the manager can
+take the `BackupCleanupRole`, and only that role can delete backup objects. The
+sandbox server never can. Before the Console offers a template with backups, it must know
 this runtime commit as one with a cleanup manager. Otherwise the manager refuses
 the plan, because the reviewed backup storage differs from its own.
 
-`sandbox_sleep_storage` is not in the overlay yet. Add it, with `off` or `on` as
-the default, once the pinned runtime keeps sleeping sandboxes in S3, has passed
-its own round on AWS, and the Console knows the setting. A Console that doesn't
-send the setting gets its default, and the manager then refuses the plan because
-the reviewed plan doesn't name it. See
+`sandbox_sleep_storage` gives the stack the `SandboxSleepStorage` parameter. The
+overlay sets its default to `off`, so a stack keeps sleeping sandboxes only on
+the server unless the customer or the Console chooses `on`. Keep `off` until the
+Console sends the parameter itself. With `on` as the default, a Console that
+doesn't know the parameter gets stacks whose plans the manager refuses, because
+the reviewed plan doesn't name the storage. Every stack from this package has
+the bucket, the cleanup role and their permissions, also with `off`. AWS keeps
+the bucket when the stack is deleted, and the Console names it after the removal.
+Don't remove this pin from a later package. See
 [sleeping sandboxes in the same bucket](../../docs/guided-backup-cleanup.md#sleeping-sandboxes-in-the-same-bucket).
 
+`extra_server` adds the manager's role for one more server during busy times. Nothing
+starts until the owner chooses a server type and a monthly limit in the Console and
+approves both with a passkey. Setups with an address longer than 58 characters get no
+extra server.
+
 `CLEANUP_RUNTIME_COMMIT` in `guided_backup.py` must name the same runtime
-commit. Compare the runtime's `backup-gc` code before you change it.
+commit, and a test checks that. Compare the runtime's `backup-gc` code before you change it.
 
 | Field | Source |
 | --- | --- |
@@ -744,12 +758,19 @@ have these limits. After the qualification it repeats the timed creates without
 the limits and then with them again, so the setting can be judged apart from
 the release. Both rounds start when the node has prepared its warm template.
 They also report how long that took and how many sandboxes had to start cold.
+One pair of rounds can differ by chance. `--repeat-comparison SIZE` repeats both
+rounds twice more on one size, in alternating order, after everything else.
 
 `--earlier` compares each size with the results of an earlier release. The
-timings for it come from the qualification, which does not wait for the warm
-template. `template_ready` in the result says whether it was ready before the
-burst and before the warm creates. If not, the comparison with the earlier
-release is unfair.
+timings for it come from the qualification. It first fills the server one by
+one, and a create that needs the room stops a warm template that the node still
+prepares. So the qualification waits for the template before the burst, for at
+most three minutes, and fails if that is not enough. `template_waited_s` in the
+result says how long it took, and `template_gave_way` how often a create had
+stopped the template. The timings are for a server whose template is ready.
+They do not cover a server that fills up right after its start: there, new
+sandboxes start cold until the template is ready. `template_ready` says
+whether it was ready before the burst and before the warm creates.
 
 The first size runs alone. A failure there, or any size that is slower
 than the margins in `capacity_acceptance.py`, stops the sweep from starting

@@ -122,6 +122,11 @@ def disk_limits(capacity):
             "PP_NODE_DISK_WRITE_IOPS": str(iops * 4 // 5)}
 
 
+def repeats(args):
+    size = getattr(args, "repeat_comparison", None)
+    return size is not None and size == args.instance_type
+
+
 def userdata(args, capacity):
     limits = disk_limits(capacity) if args.sandbox_disk_limits else {}
     # The timer comes first, so the server also ends itself when a later step fails.
@@ -132,6 +137,7 @@ def userdata(args, capacity):
             f"DISK_GIB={capacity['sandbox_volume_gib']} CREATE_MODE={args.mode} "
             f"DISK_LIMITS={shlex.quote(' '.join(f'{key}={value}' for key, value in limits.items()))} "
             f"SLEEP_ENABLED={'true' if args.sleep_enabled else 'false'}\n" +
+            ("export REPEAT_COMPARISON=true\n" if repeats(args) else "") +
             (HERE / "capacity_bootstrap.sh").read_text() +
             '\npython3 /root/ppr-capacity-workload.py "$SLOTS" /root/ppr-capacity-tokens.json "$CREATE_MODE" "$TERRAFORM_MODULE_COMMIT"\n').replace(
                 "# WORKLOAD", "cat >/root/ppr-capacity-workload.py <<'PY_WORKLOAD'\n" +
@@ -311,6 +317,10 @@ def workload_result(output):
             raise ValueError(f"Missing observations for {field}")
     for name, measured in re.findall(r"PAPERPLANES_CAPACITY_COMPARISON (without_limits|with_limits) (\{[^\r\n]+\})", output):
         result.setdefault("comparison", {})[name] = json.loads(measured)
+    if repeats := re.findall(r"PAPERPLANES_CAPACITY_REPEAT (without_limits|with_limits) (\{[^\r\n]+\})", output):
+        result["comparison_repeats"] = [{"round": name, **json.loads(measured)} for name, measured in repeats]
+    if stopped := re.search(r"PAPERPLANES_CAPACITY_REPEAT_STOPPED ([^\r\n]{1,200})", output):
+        result["comparison_repeats_stopped"] = stopped[1]
     if result.get("compared") and not comparison_complete(result):
         raise ValueError("Missing the comparison without disk limits")
     return result
@@ -530,6 +540,8 @@ def summary(kind, path):
     line = f"{kind}: {'slower' if record['slower'] else 'passed'}, {bought}"
     if seconds := record.get("seconds_since_boot"):
         line += f", result {seconds} s after boot, the server ends itself after {INSTANCE_LIMIT_MINUTES * 60} s"
+    if (waited := record.get("template_waited_s", 0)) >= 1:
+        line += f", waited {waited} s for the prepared image"
     if early := [field for field, ready in record.get("template_ready", {}).items() if not ready]:
         line += f", measured before the prepared image was ready: {', '.join(early)}"
     return line
@@ -563,6 +575,8 @@ def main():
     parser.add_argument("--terraform-module-commit", required=True)
     parser.add_argument("--sandbox-disk-limits", action="store_true",
                         help="limit sandbox disk use as the Terraform module does, and compare with an unlimited runtime")
+    parser.add_argument("--repeat-comparison", choices=SWEEP_TYPES, metavar="SIZE",
+                        help="on this size, repeat the rounds with and without disk limits twice more, after everything else")
     parser.add_argument("--sleep-enabled", action="store_true",
                         help="allow sleep on the server as the Terraform module does for sleep_enabled")
     parser.add_argument("--earlier", type=Path, metavar="RECEIPTS",
