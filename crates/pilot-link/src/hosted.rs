@@ -196,6 +196,10 @@ impl HostedOp {
         }
     }
 
+    pub(crate) fn only_reads(self) -> bool {
+        matches!(self.lane(), 0 | 5)
+    }
+
     pub(crate) fn requires_reconciliation(self) -> bool {
         matches!(self.lane(), 2..=4 | 6)
     }
@@ -245,9 +249,8 @@ impl HostedRequest {
                 .is_ok_and(|params| params["source"].get("profile_revision").is_some())
     }
 
-    /// What the order is called when it is sent again. `None` if that can't be said, so that
-    /// any other of its kind may be the same one. It is not checked here whether the order is
-    /// allowed.
+    /// What the order is called when it is sent again. `None` if that can't be said, so that it
+    /// may have come before. It is not checked here whether the order is allowed.
     pub(crate) fn order_key(&self) -> Option<String> {
         let params: Value = serde_json::from_str(self.params.get()).ok()?;
         let target = |target: &Value| {

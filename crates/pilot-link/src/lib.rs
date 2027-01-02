@@ -111,11 +111,11 @@ impl<'a> HostedPending<'a> {
                 .any(|order| order.running && order.op == op && order.key.as_deref() == key)
     }
 
-    /// Whether this order may have been carried out, so that nobody may take it for refused.
-    fn may_know(&self, op: HostedOp, key: Option<&str>) -> bool {
-        self.unanswered.iter().any(|order| {
-            order.op == op && (key.is_none() || order.key.is_none() || order.key.as_deref() == key)
-        })
+    /// Whether one of these may be this order.
+    fn may_know(&self, op: HostedOp, key: &str) -> bool {
+        self.unanswered
+            .iter()
+            .any(|order| order.op == op && order.key.as_deref().is_none_or(|known| known == key))
     }
 
     fn append(&mut self, other: Self) {
@@ -1142,6 +1142,16 @@ struct PendingRequests<'a> {
     earlier: HostedPending<'a>,
 }
 
+impl PendingRequests<'_> {
+    /// Whether this order may have been carried out before, so that `busy` is no refusal of it.
+    /// One that can't be recognised always may have. Orders that were answered or came before a
+    /// restart are not known here, so the Console has to remember what it did not get to know.
+    fn may_have_run(&self, op: HostedOp, key: Option<&str>) -> bool {
+        !op.only_reads()
+            && key.is_none_or(|key| self.hosted.may_know(op, key) || self.earlier.may_know(op, key))
+    }
+}
+
 struct HostedSession {
     host_id: String,
     epoch: u64,
@@ -1375,7 +1385,7 @@ impl HostedSession {
                     || (request.requires_power_capability()
                         && !self.has_capability(POWER_CAPABILITY))
                 {
-                    Some((ErrorCode::UnsupportedOp, false))
+                    Some(ErrorCode::UnsupportedOp)
                 } else if self.busy[lane]
                     || (request.op.placement_reconciliation()
                         && !self.reconciled
@@ -1383,24 +1393,21 @@ impl HostedSession {
                         && !self.placement_receipts.contains(&request.id))
                     || (request.op.requires_reconciliation()
                         && (!self.reconciled || self.busy[hosted::ACCESS_LANE]))
-                {
-                    let sent = key.is_some() && earlier.may_know(request.op, key.as_deref());
-                    Some((ErrorCode::Busy, sent))
-                } else if (earlier.lanes[lane] != 0 && !hosted::runs_beside_earlier(lane))
+                    || (earlier.lanes[lane] != 0 && !hosted::runs_beside_earlier(lane))
                     || (request.op.requires_reconciliation()
                         && earlier.lanes[hosted::ACCESS_LANE] != 0)
                     || earlier.runs(request.op, key.as_deref())
                 {
-                    // Its outcome is unknown only if it may be this very order, sent before
-                    // the connection was lost. The Console waits for such an order. Any other
-                    // one it can send again.
-                    let sent = earlier.may_know(request.op, key.as_deref());
-                    Some((ErrorCode::Busy, sent))
+                    Some(ErrorCode::Busy)
                 } else {
                     None
                 };
-                if let Some(denial) = denial {
-                    send_value(socket, &request.response(Err(denial))).await?;
+                if let Some(code) = denial {
+                    // The Console waits for an order that may have run. Any other one it can
+                    // send again.
+                    let sent = matches!(code, ErrorCode::Busy)
+                        && requests.may_have_run(request.op, key.as_deref());
+                    send_value(socket, &request.response(Err((code, sent)))).await?;
                 } else {
                     self.busy[lane] = true;
                     let received_ms = unix_ms();
@@ -2167,7 +2174,8 @@ mod tests {
                         (&answer["id"], &answer["code"]),
                         (&json!(op), &json!("busy"))
                     );
-                    assert_eq!(answer["dispatch"], "not_dispatched");
+                    // None of these says which order it is.
+                    assert_eq!(answer["dispatch"], "outcome_unknown");
                 }
             }
         }
@@ -2721,7 +2729,11 @@ mod tests {
                 self.started
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 self.finish.notified().await;
-                assert_eq!(cancellation.is_cancelled(), request.id != "slow-last");
+                // The last ones end while their connection is still there.
+                assert_eq!(
+                    cancellation.is_cancelled(),
+                    !request.id.starts_with("slow-last")
+                );
                 self.ended.lock().unwrap().push(request.id.clone());
             }
             request.response(Ok(json!({})))
@@ -2936,12 +2948,35 @@ mod tests {
             // If it has to wait for another one, its outcome is still unknown.
             order(&mut console, 3, "delete", "slow-last", "three").await;
             count(&started, 5).await;
-            for (name, dispatch) in [("one", "outcome_unknown"), ("two", "not_dispatched")] {
+            // So is that of the one that runs, although it came on this connection.
+            for (name, dispatch) in [
+                ("one", "outcome_unknown"),
+                ("three", "outcome_unknown"),
+                ("two", "not_dispatched"),
+            ] {
                 order(&mut console, 3, "delete", "delete", name).await;
                 answer(&mut console, "delete", "error", json!(dispatch)).await;
             }
             handler.finish.notify_waiters();
             answer(&mut console, "slow-last", "ok", Value::Null).await;
+            // The release from the first connection can't be recognised, and a read changes
+            // nothing.
+            order(&mut console, 3, "supersede", "slow-last-release", "four").await;
+            count(&started, 6).await;
+            order(&mut console, 3, "get", "slow-last-read", "four").await;
+            count(&started, 7).await;
+            for (op, dispatch) in [
+                ("supersede", "outcome_unknown"),
+                ("confirm", "outcome_unknown"),
+                ("get", "not_dispatched"),
+            ] {
+                order(&mut console, 3, op, op, "one").await;
+                answer(&mut console, op, "error", json!(dispatch)).await;
+            }
+            handler.finish.notify_waiters();
+            for _ in 0..2 {
+                hear(&mut console, "hosted.response").await;
+            }
             stop.send(true).unwrap();
         };
         let (result, ()) = tokio::join!(link.run(&handler, shutdown), console);

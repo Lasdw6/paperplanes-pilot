@@ -127,10 +127,20 @@ answers are not sent on the new connection. Console must ask for the result with
 - **Revocations and signer sets:** accepted, also while a create runs. Until one that came
   on an earlier connection has ended, changes that need the reconcile ack are `busy`.
 
-`busy` comes with `not_dispatched` if Pilot can rule out that this order ran before. It knows
-an order again by its attempt key (create, copy), `mutation_id` (patch, drain),
-`operation_id` (delete), or sandbox and generation (place, sleep, wake). Otherwise it comes
-with `outcome_unknown`.
+`busy` with `not_dispatched` says that Pilot did not pass on this one frame, and that no order
+it still remembers may be the same one. It remembers those that run or whose answer it could
+not send, from this connection and earlier ones. It knows an order again by its attempt key
+(create, copy), `mutation_id` (patch, drain), `operation_id` (delete), or sandbox and
+generation (place, sleep, wake).
+
+If it may be the same one, `busy` comes with `outcome_unknown`. An order without such an ID
+always gets that, for example confirm and supersede. Reads never do, because they change
+nothing.
+
+`not_dispatched` says nothing about an earlier frame with the same order. Pilot forgets an
+order once its answer is sent, when it restarts, or when there are too many. If Console sent
+the order before and doesn't know how it ended, it still doesn't know after this answer. It
+must ask for the result or send the same order again.
 
 Pilot keeps up to 32 such requests. With more, it finishes one before it connects again.
 
