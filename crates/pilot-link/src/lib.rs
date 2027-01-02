@@ -42,10 +42,10 @@ mod renewal;
 pub use hosted::{
     BACKUP_CAPABILITY, CANNOT_SLEEP_CAPABILITY, CAPACITY_CAPABILITY, ELASTIC_CAPABILITY,
     HEALTH_CAPABILITY, HealthReport, HostAuthorityChallenge, HostedHello, HostedOp, HostedOutcome,
-    HostedRequest, OPERATIONS_CAPABILITY, PLACEMENT_CAPABILITY, PLACEMENT_CONFIRMATION_CAPABILITY,
-    POWER_CAPABILITY, POWER_ENABLED_CAPABILITY, SIGNED_RELEASES_CAPABILITY,
-    SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY, SLEEP_STORAGE_CAPABILITY,
-    TYPE_SLEEP_CAPABILITY, TYPES_CAPABILITY,
+    HostedRequest, IMAGE_CHECK_CAPABILITY, OPERATIONS_CAPABILITY, PLACEMENT_CAPABILITY,
+    PLACEMENT_CONFIRMATION_CAPABILITY, POWER_CAPABILITY, POWER_ENABLED_CAPABILITY,
+    SIGNED_RELEASES_CAPABILITY, SIGNER_FENCE_CAPABILITY, SIGNER_REPORT_CAPABILITY,
+    SLEEP_STORAGE_CAPABILITY, TYPE_SLEEP_CAPABILITY, TYPES_CAPABILITY,
 };
 pub use renewal::Renewal;
 use renewal::{Credentials, RENEWAL_RETRY, RenewalSession};
@@ -429,6 +429,17 @@ pub trait Handler: Sync {
     /// `boot_id` that the answer is about. `None` while that is unknown.
     fn hosted_placement_confirmation(&self) -> Option<Value> {
         None
+    }
+
+    /// The sandbox image, while the server takes no new sandboxes because of it:
+    /// `checking` after a start, or `failed` or `timed_out`.
+    fn hosted_image_check(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Ends as soon as the image is no longer being checked.
+    async fn hosted_image_check_ended(&self) {
+        std::future::pending().await
     }
 
     async fn hosted_report(
@@ -1079,6 +1090,10 @@ impl HostedSession {
                 && self.placement_boot_id != hello.placement_boot_id)
     }
 
+    fn reports_image_check(&self) -> bool {
+        self.has_capability(IMAGE_CHECK_CAPABILITY) && self.has_capability(CAPACITY_CAPABILITY)
+    }
+
     fn add_placement(&self, snapshot: &mut Value, confirmation: Option<Value>) {
         let Some(boot) = self.placement_boot_id else {
             return;
@@ -1401,12 +1416,21 @@ async fn session<'a>(
         .as_ref()
         .filter(|session| session.supports(HostedOp::List))
         .map(|session| handler.hosted_report(session.epoch, 1, health, capacity, power));
+    // Runs while the newest report says that the image is being checked.
+    let mut image_check = None;
+    // A create was refused while a report was being measured, maybe before the refusal.
+    let mut report_again = false;
     let mut feature_probe = hosted
         .as_ref()
         .filter(|session| !session.supports(HostedOp::List))
         .map(|_| handler.refresh_hosted_features());
 
     loop {
+        // Both measure the server, one at a time. Left unpolled, the check would keep
+        // its turn and the report would wait for it forever.
+        if report.is_some() {
+            image_check = None;
+        }
         tokio::select! {
             biased;
             _ = shutdown.changed() => return Ok(None),
@@ -1554,6 +1578,10 @@ async fn session<'a>(
                 let session = hosted.as_mut().expect("hosted request");
                 session.busy[lane] = false;
                 let type_put = response["op"] == HostedOp::TypePut.as_str() && response["status"] == "ok";
+                // A runtime that restarted may refuse creates before the next report is due.
+                let create_refused = response["op"] == HostedOp::Create.as_str()
+                    && response["status"] == "error"
+                    && session.reports_image_check();
                 if matches!(response["op"].as_str(), Some("runtime.hosted.confirm" | "runtime.hosted.supersede")) {
                     if session.reconciled && !handler.hosted_placement_ready() {
                         session.reconciled = false;
@@ -1567,7 +1595,9 @@ async fn session<'a>(
                     }
                 }
                 send_value(socket, &response).await?;
-                if type_put && session.supports(HostedOp::List) {
+                if create_refused && report.is_some() {
+                    report_again = true;
+                } else if (type_put || create_refused) && session.supports(HostedOp::List) {
                     report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity, power));
                 }
             }
@@ -1577,6 +1607,11 @@ async fn session<'a>(
                 if handler.hosted_hello().is_some_and(|hello| session.needs_new_hello(&hello)) {
                     return Err(ConnectionError::HostedCapabilitiesChanged);
                 }
+            }
+            _ = async { image_check.as_mut().expect("pending image check").await }, if image_check.is_some() => {
+                image_check = None;
+                let session = hosted.as_ref().expect("hosted image check");
+                report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity, power));
             }
             message = async { report.as_mut().expect("pending report").await }, if report.is_some() => {
                 report = None;
@@ -1591,6 +1626,12 @@ async fn session<'a>(
                 {
                     snapshot["active_signer_set"] = json!(active);
                 }
+                let image = handler.hosted_image_check().filter(|_| session.reports_image_check());
+                if let Some(image) = image {
+                    snapshot["image_check"] = json!(image);
+                }
+                image_check =
+                    (image == Some("checking")).then(|| handler.hosted_image_check_ended());
                 // The runtime can begin to count sandboxes in S3 after the hello. The Console
                 // closes a connection over a field that the hello didn't offer.
                 if !session.has_capability(SLEEP_STORAGE_CAPABILITY)
@@ -1600,6 +1641,9 @@ async fn session<'a>(
                 }
                 send_value(socket, &snapshot).await?;
                 session.inventory_sequence += 1;
+                if std::mem::take(&mut report_again) {
+                    report = Some(handler.hosted_report(session.epoch, session.inventory_sequence + 1, health, capacity, power));
+                }
             }
         }
     }
@@ -2352,6 +2396,248 @@ mod tests {
                 expected,
                 "{offers:?}"
             );
+        }
+    }
+
+    /// A server that checks its sandbox image. It measures for one caller at a time.
+    #[derive(Default)]
+    struct CheckingServer {
+        checking: std::sync::atomic::AtomicBool,
+        lane: tokio::sync::Mutex<()>,
+        /// Answers the question whether the check has ended.
+        ended: tokio::sync::Notify,
+        /// While this is held, a report has measured the server but is not finished.
+        reports: tokio::sync::Mutex<()>,
+        measured: tokio::sync::Notify,
+        refuse: tokio::sync::Notify,
+    }
+
+    impl CheckingServer {
+        fn set(&self, checking: bool) {
+            self.checking
+                .store(checking, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// A create that the runtime refuses when the test says so.
+        async fn refused_create(&self) -> (usize, Value) {
+            self.refuse.notified().await;
+            (
+                0,
+                json!({"type": "hosted.response", "op": "runtime.hosted.create", "status": "error"}),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl Handler for CheckingServer {
+        async fn handle(&self, _: Received, _: &Cancellation) -> Result<Response, HandlerError> {
+            panic!("unexpected request")
+        }
+
+        fn busy(&self, _: Received) -> Response {
+            panic!("unexpected busy response")
+        }
+
+        fn ingress(&self, _: IngressCounts, _: bool) -> Result<(), HandlerError> {
+            Ok(())
+        }
+
+        fn hosted_image_check(&self) -> Option<&'static str> {
+            self.checking
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .then_some("checking")
+        }
+
+        async fn hosted_image_check_ended(&self) {
+            let _lane = self.lane.lock().await;
+            self.ended.notified().await;
+        }
+
+        async fn hosted_report(
+            &self,
+            _: u64,
+            sequence: u64,
+            _: Option<HealthReport>,
+            _: bool,
+            _: bool,
+        ) -> Result<Value, HandlerError> {
+            let _lane = self.lane.lock().await;
+            self.measured.notify_one();
+            let _finished = self.reports.lock().await;
+            Ok(json!({"type": "host.inventory.report", "sequence": sequence}))
+        }
+    }
+
+    type TestConsole = WebSocketStream<TcpStream>;
+
+    /// The next frame, except heartbeats, within the given time.
+    async fn next_frame(console: &mut TestConsole, within: Duration) -> Option<Value> {
+        timeout(within, async {
+            loop {
+                let message = console.next().await.unwrap().unwrap().into_text().unwrap();
+                let frame: Value = serde_json::from_str(&message).unwrap();
+                if frame["type"] != "heartbeat" {
+                    break frame;
+                }
+            }
+        })
+        .await
+        .ok()
+    }
+
+    async fn with_checking_server(
+        server: &CheckingServer,
+        says_image_check: bool,
+        check: impl AsyncFnOnce(&mut TestConsole),
+    ) {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        let capabilities = vec![
+            hosted::AUTHORITY_CAPABILITY,
+            "hosted.inventory.v1",
+            CAPACITY_CAPABILITY,
+            IMAGE_CHECK_CAPABILITY,
+        ];
+        let accepted = &capabilities[1..if says_image_check { 4 } else { 3 }];
+        let ack = serde_json::from_value(json!({
+            "type": "hello_ack", "version": "v1", "session_epoch": 1,
+            "capabilities": accepted, "create_credit": 1, "usage_event_credit": 32,
+        }))
+        .unwrap();
+        let hello = HostedHello {
+            host_id: "host",
+            runtime_revision: "revision",
+            capabilities: capabilities.clone(),
+            ..HostedHello::default()
+        };
+        let hosted = HostedSession::negotiated(&hello, ack, "nonce".into()).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (pilot, (console, _)) = tokio::try_join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        )
+        .unwrap();
+        let pilot = MaybeTlsStream::Plain(pilot);
+        let mut pilot = WebSocketStream::from_raw_socket(pilot, Role::Client, None).await;
+        let mut console = WebSocketStream::from_raw_socket(console, Role::Server, None).await;
+        let (_shutdown, mut shutdown) = watch::channel(false);
+        let (_disconnect, disconnected) = watch::channel(());
+        let cancellation = Cancellation {
+            disconnected,
+            shutdown: shutdown.clone(),
+        };
+        let mut pending = PendingRequests::default();
+        pending.hosted.push(Box::pin(server.refused_create()));
+        let (_renew, mut requests) = mpsc::channel(1);
+        let (mut ingress, mut heartbeat) = (Ingress::default(), FleetHeartbeat::default());
+        let status = watch::channel(LinkStatus::default()).0;
+        let mut forced = None;
+        let session = session(
+            &mut pilot,
+            server,
+            &mut pending,
+            &mut shutdown,
+            &cancellation,
+            &mut ingress,
+            &mut heartbeat,
+            &status,
+            Some(hosted),
+            false,
+            None,
+            SessionRenewal {
+                session: None,
+                requests: &mut requests,
+                forced: &mut forced,
+            },
+        );
+        tokio::select! {
+            result = session => panic!("the session ended: {:?}", result.err()),
+            () = check(&mut console) => {}
+        }
+    }
+
+    const BEFORE_A_HEARTBEAT: Duration = Duration::from_secs(HEARTBEAT_INTERVAL.as_secs() / 2);
+
+    #[tokio::test]
+    async fn the_end_of_the_image_check_is_reported_without_waiting_for_a_heartbeat() {
+        for supported in [true, false] {
+            let server = CheckingServer::default();
+            server.set(true);
+            with_checking_server(&server, supported, async |console| {
+                let first = next_frame(console, BEFORE_A_HEARTBEAT).await.unwrap();
+                assert_eq!(first["sequence"], 1);
+                let state = supported.then(|| json!("checking"));
+                assert_eq!(first.get("image_check"), state.as_ref());
+                server.set(false);
+                server.ended.notify_one();
+                let next = next_frame(console, BEFORE_A_HEARTBEAT).await;
+                assert_eq!(next.is_some(), supported, "{next:?}");
+                if let Some(next) = next {
+                    assert_eq!(next["sequence"], 2);
+                    assert_eq!(next.get("image_check"), None);
+                }
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_reports_while_the_image_check_waits_for_its_answer() {
+        let server = CheckingServer::default();
+        server.set(true);
+        with_checking_server(&server, true, async |console| {
+            let first = next_frame(console, BEFORE_A_HEARTBEAT).await.unwrap();
+            assert_eq!(first["sequence"], 1);
+            // The runtime does not answer whether the check has ended.
+            let next = next_frame(console, HEARTBEAT_INTERVAL + BEFORE_A_HEARTBEAT).await;
+            let next = next.expect("a report after the heartbeat");
+            assert_eq!(next["sequence"], 2);
+            assert_eq!(next["image_check"], "checking");
+            // The session asks again after that report.
+            server.set(false);
+            server.ended.notify_one();
+            let last = next_frame(console, BEFORE_A_HEARTBEAT).await.unwrap();
+            assert_eq!(last["sequence"], 3);
+            assert_eq!(last.get("image_check"), None);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_refused_create_is_followed_by_a_report_that_measured_after_it() {
+        for (supported, during_a_report) in
+            [(true, false), (true, true), (false, false), (false, true)]
+        {
+            let case = format!("supported {supported}, during a report {during_a_report}");
+            let server = CheckingServer::default();
+            let refuse = async |console: &mut TestConsole| {
+                server.refuse.notify_one();
+                let refusal = next_frame(console, BEFORE_A_HEARTBEAT).await.unwrap();
+                assert_eq!(refusal["status"], "error", "{case}");
+            };
+            let unfinished = server.reports.lock().await;
+            with_checking_server(&server, supported, async |console| {
+                server.measured.notified().await;
+                if during_a_report {
+                    refuse(console).await;
+                }
+                drop(unfinished);
+                let first = next_frame(console, BEFORE_A_HEARTBEAT).await.unwrap();
+                assert_eq!(first["sequence"], 1, "{case}");
+                if !during_a_report {
+                    refuse(console).await;
+                }
+                let next = next_frame(console, BEFORE_A_HEARTBEAT).await;
+                assert_eq!(next.is_some(), supported, "{case}: {next:?}");
+                if let Some(next) = next {
+                    assert_eq!(next["sequence"], 2, "{case}");
+                }
+                // One refusal is followed by one report.
+                let more = next_frame(console, Duration::from_secs(1)).await;
+                assert_eq!(more, None, "{case}");
+            })
+            .await;
         }
     }
 
