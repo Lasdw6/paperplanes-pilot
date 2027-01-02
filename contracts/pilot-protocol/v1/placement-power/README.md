@@ -234,6 +234,8 @@ server keeps its sleeping sandboxes:
 `runtime.hosted.snapshot_get` can say `restore_bytes` for a complete backup: how
 much a restore of it has to load. `uploaded_bytes` is less if an earlier backup had
 already stored a part. Use `restore_bytes` for the budget of a place order.
+It can also say `generation`: the generation of the sandbox that made the backup.
+A place order has to name this number for a backup that it starts from.
 
 A field is missing if there is nothing to say. Before you run a Pilot that sends
 any of this, update the Console to a version that knows it. An older Console

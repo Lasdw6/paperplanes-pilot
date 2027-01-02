@@ -1485,6 +1485,11 @@ mod tests {
                 Ok(changed("/restore_bytes", json!(9))),
             ),
             (changed("/restore_bytes", json!(-1)), rejected.clone()),
+            (
+                changed("/generation", json!(2)),
+                Ok(changed("/generation", json!(2))),
+            ),
+            (changed("/generation", json!(0)), rejected.clone()),
             (changed("/checked_at_ms", json!(3)), Ok(known.clone())),
             (
                 changed("/source/new_field", json!({"a": 1})),
