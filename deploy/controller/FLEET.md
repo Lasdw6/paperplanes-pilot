@@ -38,7 +38,8 @@ It returns `{"verified":true}` only when the requested checks succeed.
   generate its CSR and authority key there. The helper selects the signed
   regional Ubuntu HTTPS mirror when the instance uses Ubuntu's default archive.
   If cloud-init has stopped and bootstrap is incomplete, it retries the fixed
-  runtime bootstrap under a lock. Pin the host's SSH key through Systems Manager, send the CSR through the
+  runtime bootstrap under a lock. It first saves the log of the failed run, see
+  [When the setup of a server fails](#when-the-setup-of-a-server-fails). Pin the host's SSH key through Systems Manager, send the CSR through the
   controller's mTLS identity, and run the fixed runtime `paperplanes-enroll`
   entry point over SSH through Session Manager. Stage trust and private TLS
   over SSH. The helper makes an HTTPS readiness request from the host's VPC
@@ -118,6 +119,26 @@ to the original approval. Reconcile from the console after host setup succeeds.
 The backend and controller are outside the
 fleet destroy plan. Their removal needs a separate customer action after
 fleet teardown and enrollment revocation.
+
+## When the setup of a server fails
+
+Cloud-init runs the setup once. If that run fails, the controller runs it one more time
+for each attempt to connect the server. It keeps the end of both logs, at most 16 KiB
+each, in the private folder of the operation:
+
+| File in `/var/lib/paperplanes-fleet-ops/private/OPERATION_ID/` | Content |
+| --- | --- |
+| `setup-log-first.txt` | The run by cloud-init. Saved before the next run starts. |
+| `setup-log-retry.txt` | The latest run by the controller that failed too. |
+
+On the controller, `journalctl -t paperplanes-fleet-host` shows a `server_setup_failed`
+record with the step that failed and the path of the file. The step is `unknown` if the
+runtime is v0.1.0-alpha.29 or older, or if the setup could not report it.
+
+The server removes text that looks like a token, key, password or signed link before it
+sends the log through Systems Manager. The Console gets neither the log nor the step.
+The full logs stay on the server, readable by root only:
+`/var/log/cloud-init-output.log` and `/var/log/paperplanes-setup-retry.log`.
 
 ## Recovered acceptance run
 

@@ -1087,6 +1087,9 @@ class GateTests(unittest.TestCase):
                                       ('/usr/local/sbin/paperplanes-bootstrap', bootstrap),
                                       ('/var/lib/paperplanes-bootstrap/ready', ready),
                                       ('/run/paperplanes-fleet-bootstrap.lock', root / 'bootstrap.lock'),
+                                      ('/run/paperplanes-first-setup-log-shown', root / 'shown'),
+                                      ('/var/log/cloud-init-output.log', root / 'first.log'),
+                                      ('/var/log/paperplanes-setup-retry.log', root / 'retry.log'),
                                       ('/var/lib/paperplanes-bootstrap/fleet-handoff', keys),
                                       ('/etc/ssh/ssh_host_ed25519_key.pub', host_key),
                                       ('{{Operation}}', 'Bootstrap'), ('${AWS::Region}', 'us-east-2')):

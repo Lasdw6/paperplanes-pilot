@@ -34,6 +34,9 @@ from fleet_host_remote import check_endpoint
 HOST_CONFIG = Path('/etc/pilot/fleet-host.json')
 REMOTE = Path(__file__).with_name('fleet_host_remote.py')
 INSTANCE_ID = re.compile(r'i-[a-f0-9]{8,17}\Z')
+SETUP_LOG_MARK = '--- PAPERPLANES SETUP LOG ---\n'
+SETUP_LOG_LIMIT = 16_384
+SETUP_FAILURE = re.compile(r'^Setup failed at step "([A-Za-z ]{1,60})" \((line (?:[0-9]{1,5}|unknown), exit [0-9]{1,3})\)\.$', re.M)
 CONSOLE_RETRY_SECONDS = 300
 CONSOLE_RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
@@ -44,6 +47,17 @@ class VcpuQuotaExceeded(ValueError):
 
 
 class DrainBlocked(ValueError):
+    pass
+
+
+class HostCommandFailed(ValueError):
+    def __init__(self, result):
+        super().__init__('host SSM setup did not succeed')
+        self.code = result.get('ResponseCode')
+        self.output = result.get('StandardOutputContent') or ''
+
+
+class ServerSetupFailed(ValueError):
     pass
 
 
@@ -78,6 +92,23 @@ def protected(path, limit=131_072, *, secret=False):
     if len(result.encode()) > limit:
         raise ValueError('host enrollment file too large')
     return result
+
+
+def save_text(path, text):
+    """Replace a private text file. It survives a crash or restart of the controller."""
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stage:
+        try:
+            stage.write(text.encode())
+            stage.flush()
+            os.fsync(stage.fileno())
+            os.replace(stage.name, path)
+        finally:
+            Path(stage.name).unlink(missing_ok=True)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
 
 
 class Host:
@@ -385,9 +416,34 @@ class Host:
             if result['Status'] == 'Failed' and result.get('ResponseCode') == 75:
                 return False
             if result['Status'] not in {'Pending', 'InProgress', 'Delayed'}:
-                raise ValueError('host SSM setup did not succeed')
+                raise HostCommandFailed(result)
             time.sleep(2)
         raise TimeoutError('host SSM setup timed out')
+
+    def bootstrap(self, instance_id, operation_dir):
+        """Finish the server's setup. Keep the log of a failed run before the next one starts."""
+        try:
+            return self.ssm(instance_id, 'Bootstrap', 400)
+        except HostCommandFailed as error:
+            first = error.code == 76
+            _, found, log = error.output.partition(SETUP_LOG_MARK)
+            if not found:
+                raise
+            # The server already removed secrets and limited the size. Do not rely on its limit.
+            log = ''.join(c if c == '\n' or c.isprintable() else ' ' for c in log)
+            log = log.encode()[-SETUP_LOG_LIMIT:].decode(errors='ignore')
+            path = operation_dir / ('setup-log-first.txt' if first else 'setup-log-retry.txt')
+            save_text(path, log)
+            failure = next(reversed(SETUP_FAILURE.findall(log)), None)
+            step = f'"{failure[0]}" ({failure[1]})' if failure else 'unknown'
+            syslog.openlog('paperplanes-fleet-host')
+            syslog.syslog(syslog.LOG_ERR, json.dumps({
+                'event': 'server_setup_failed', 'run': 'first' if first else 'retry', 'instance_id': instance_id,
+                'step': step, 'log': str(path),
+            }))
+            if first:
+                return False
+            raise ServerSetupFailed(f'Server setup failed at step {step}. The log is in {path}.') from error
 
     def remote(self, instance_id, action, host_key, payload=None, *, timeout=300):
         if not re.fullmatch(r'ssh-ed25519 [A-Za-z0-9+/=]{40,120}', host_key):
@@ -530,7 +586,7 @@ class Host:
             # SSM registration needs a booted guest, network, and instance-profile credentials.
             # On Nitro bare metal that can take 20 minutes after EC2 reports running.
             boot_wait = 1800 if self.deployment['virtualization'] == 'metal' else 600
-            output = self.retry(lambda: self.ssm(instance_id, 'Bootstrap', 400), seconds=boot_wait)
+            output = self.retry(lambda: self.bootstrap(instance_id, operation_dir), seconds=boot_wait)
             csr, footer, ssh_key = output.partition('-----END CERTIFICATE REQUEST-----\n')
             if not footer:
                 raise ValueError('host bootstrap did not return a CSR')
@@ -859,5 +915,7 @@ if __name__ == '__main__':
     except (HostOperationsSetupError, SandboxInternetCheckError, SandboxInternetOffNotPersistedError,
             SandboxInternetOffNotSavedError) as error:
         print(json.dumps({'verified': False, 'code': error.code}))
+    except ServerSetupFailed as error:
+        sys.exit(str(error))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         sys.exit('Fleet host handoff failed')

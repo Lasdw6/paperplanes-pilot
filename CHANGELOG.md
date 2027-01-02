@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- When the setup of an AWS server fails, the fleet manager now keeps the end of its log,
+  without secrets, before it runs the setup again and after a run that failed too. Its
+  own journal names the step that failed and the file. Needs a runtime newer than
+  v0.1.0-alpha.29 for the step; with older ones the step is `unknown`.
 - New servers can let idle sandboxes sleep, as soon as the pinned runtime can switch it
   on. Nothing sleeps unless its sandbox type or profile asks for it. Needs a runtime
   newer than v0.1.0-alpha.28.
