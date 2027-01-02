@@ -14,8 +14,9 @@ Pilot envelopes for `runtime.hosted.place`, `runtime.hosted.confirm` and
 
 Pilot reports `placement_boot_id` in inventory when `hosted.placement.v1`
 is accepted. After a reconnect, Console reads inventory, submits the required
-confirm and supersede orders on the current boot, and waits for their successful
-responses. Console persists outstanding orders and replays them as needed.
+confirm orders on the current boot, and waits for their successful responses. It can
+send supersede orders after the reconcile ack. Console persists outstanding orders and
+replays them as needed.
 It sends the existing `host.reconcile.ack` with `placement_boot_id` and
 `placement_orders`, the unique hosted request IDs acknowledged in this
 session for the reconciliation. An empty array means no orders were required.
@@ -93,6 +94,11 @@ answer, it must either send the same supersede again until it gets a clear answe
 or stop sending it, wait, and send a new confirm. Only then can it place this
 sandbox here. Wait seven minutes after the last supersede was signed: five minutes
 of validity, the 90 seconds, and 30 seconds of clock difference.
+
+Confirm and supersede have their own lane, one at a time. A supersede can wait minutes for
+a final backup. Meanwhile, work on other sandboxes and `host.reconcile.ack` go on. Only
+`runtime.hosted.revoke_access` and `runtime.hosted.install_signers` are refused as `busy`
+then, and a confirm or supersede is refused while one of these two runs.
 
 If Pilot cannot read its journal, it does not know which orders are open. It then
 refuses every place and closes the connection on `host.reconcile.ack`.

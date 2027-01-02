@@ -1025,7 +1025,7 @@ struct HostedSession {
     reconciliation_nonce: String,
     reconciled: bool,
     signed_watermark: bool,
-    busy: [bool; 8],
+    busy: [bool; hosted::LANES],
     advertised_capabilities: Vec<&'static str>,
     placement_boot_id: Option<Uuid>,
     placement_receipts: HashSet<String>,
@@ -1061,7 +1061,7 @@ impl HostedSession {
             reconciliation_nonce: nonce,
             reconciled: false,
             signed_watermark: false,
-            busy: [false; 8],
+            busy: [false; hosted::LANES],
             advertised_capabilities: hello.capabilities.clone(),
             placement_boot_id,
             placement_receipts: HashSet::new(),
@@ -1139,7 +1139,7 @@ impl HostedSession {
             && ack.session_epoch == self.epoch
             && ack.host_id == self.host_id
             && (1..=self.inventory_sequence).contains(&ack.inventory_sequence)
-            && !self.busy[1]
+            && !self.busy[hosted::ACCESS_LANE]
             && self.placement_reconciliation_matches(ack)
             && self.signed_watermark
             && verified(
@@ -1250,11 +1250,16 @@ impl HostedSession {
                 {
                     Some(ErrorCode::UnsupportedOp)
                 } else if self.busy[lane]
+                    || request
+                        .op
+                        .excluded_lane()
+                        .is_some_and(|lane| self.busy[lane])
                     || (request.op.placement_reconciliation()
                         && !self.reconciled
                         && self.placement_receipts.len() >= 1000
                         && !self.placement_receipts.contains(&request.id))
-                    || (request.op.requires_reconciliation() && (!self.reconciled || self.busy[1]))
+                    || (request.op.requires_reconciliation()
+                        && (!self.reconciled || self.busy[hosted::ACCESS_LANE]))
                 {
                     Some(ErrorCode::Busy)
                 } else {
@@ -1889,6 +1894,139 @@ mod tests {
         let mut forged = request;
         forged["placement"] = json!(true);
         assert!(serde_json::from_value::<HostedRequest>(forged).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_release_under_way_holds_up_only_releases_and_key_changes() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::protocol::Role;
+
+        struct Never;
+        #[async_trait]
+        impl Handler for Never {
+            async fn handle(
+                &self,
+                _: Received,
+                _: &Cancellation,
+            ) -> Result<Response, HandlerError> {
+                panic!("unexpected request")
+            }
+
+            fn busy(&self, _: Received) -> Response {
+                panic!("unexpected busy response")
+            }
+
+            fn ingress(&self, _: IngressCounts, _: bool) -> Result<(), HandlerError> {
+                Ok(())
+            }
+
+            async fn handle_hosted(
+                &self,
+                _: HostedRequest,
+                _: u64,
+                _: StdInstant,
+                _: &Cancellation,
+            ) -> Value {
+                std::future::pending().await
+            }
+        }
+
+        const RELEASE: &str = "runtime.hosted.supersede";
+        const CONFIRM: &str = "runtime.hosted.confirm";
+        const REVOKE: &str = "runtime.hosted.revoke_access";
+        const SIGNERS: &str = "runtime.hosted.install_signers";
+        // Each on its own lane, so that only the first request can hold it up.
+        const OTHERS: [&str; 5] = [
+            "runtime.hosted.create",
+            "runtime.hosted.place",
+            "runtime.hosted.type_put",
+            "runtime.hosted.wake",
+            "runtime.hosted.create_status",
+        ];
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let (pilot, (console, _)) = tokio::try_join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept(),
+        )
+        .unwrap();
+        let mut socket =
+            WebSocketStream::from_raw_socket(MaybeTlsStream::Plain(pilot), Role::Client, None)
+                .await;
+        let mut console = WebSocketStream::from_raw_socket(console, Role::Server, None).await;
+        let (_shutdown, shutdown) = watch::channel(false);
+        let (_disconnect, disconnected) = watch::channel(());
+        let cancellation = Cancellation {
+            disconnected,
+            shutdown,
+        };
+        let status = watch::channel(LinkStatus::default()).0;
+        let capabilities = vec![
+            hosted::AUTHORITY_CAPABILITY,
+            "hosted.lifecycle.v1",
+            "hosted.revocation.v1",
+            "hosted.signers.v1",
+            PLACEMENT_CAPABILITY,
+            POWER_CAPABILITY,
+            TYPES_CAPABILITY,
+        ];
+        let hello = HostedHello {
+            placement_boot_id: Some(Uuid::from_u128(1)),
+            capabilities: capabilities.clone(),
+            ..Default::default()
+        };
+        for (first, held_up, goes_on) in [
+            (
+                RELEASE,
+                &[RELEASE, CONFIRM, REVOKE, SIGNERS][..],
+                &OTHERS[..],
+            ),
+            (CONFIRM, &[RELEASE, REVOKE][..], &OTHERS[..]),
+            (
+                REVOKE,
+                &[RELEASE, CONFIRM, SIGNERS, OTHERS[0], OTHERS[1]][..],
+                &OTHERS[4..],
+            ),
+        ] {
+            let ack = serde_json::from_value(json!({
+                "type":"hello_ack","version":"v1","session_epoch":1,"capabilities":capabilities,
+                "create_credit":1,"usage_event_credit":32,
+            }))
+            .unwrap();
+            let mut session = HostedSession::negotiated(&hello, ack, "nonce".into()).unwrap();
+            session.reconciled = true;
+            let mut pending = PendingRequests::default().hosted;
+            let started = [first].into_iter().map(|op| (op, true));
+            let refused = held_up.iter().map(|op| (*op, false));
+            let others = goes_on.iter().map(|op| (*op, true));
+            for (op, accepted) in started.chain(refused).chain(others) {
+                let before = pending.len();
+                let request = json!({
+                    "type":"hosted.request","session_epoch":1,"id":op,"op":op,"params":{},
+                });
+                session
+                    .receive(
+                        &mut socket,
+                        &request.to_string(),
+                        &Never,
+                        &mut pending,
+                        &cancellation,
+                        &status,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(pending.len() > before, accepted, "{op} after {first}");
+                if !accepted {
+                    let answer = next_frame(&mut console, Duration::from_secs(5))
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        (&answer["id"], &answer["code"]),
+                        (&json!(op), &json!("busy"))
+                    );
+                    assert_eq!(answer["dispatch"], "not_dispatched");
+                }
+            }
+        }
     }
 
     #[test]

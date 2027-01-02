@@ -137,6 +137,13 @@ pub enum HostedOp {
     Elastic,
 }
 
+/// Everything that changes a sandbox waits while access to the server changes.
+pub(crate) const ACCESS_LANE: usize = 1;
+/// A release can take minutes. It holds up only its own sandbox: its order is in the journal
+/// before it waits for anything, and the runtime does one thing at a time for a sandbox.
+const PLACEMENT_LANE: usize = 8;
+pub(crate) const LANES: usize = 9;
+
 impl HostedOp {
     pub fn as_str(self) -> &'static str {
         match self {
@@ -187,6 +194,16 @@ impl HostedOp {
         matches!(self, Self::Confirm | Self::Supersede)
     }
 
+    /// The lane that must be idle too. A key may not be revoked while an order that it
+    /// signed is under way, and the other way round.
+    pub(crate) fn excluded_lane(self) -> Option<usize> {
+        match self.lane() {
+            ACCESS_LANE => Some(PLACEMENT_LANE),
+            PLACEMENT_LANE => Some(ACCESS_LANE),
+            _ => None,
+        }
+    }
+
     pub(crate) fn lane(self) -> usize {
         match self {
             Self::Get
@@ -195,11 +212,12 @@ impl HostedOp {
             | Self::SnapshotList
             | Self::SnapshotGet => 0,
             Self::SnapshotRestore | Self::Place => 3,
-            Self::RevokeAccess | Self::InstallSigners | Self::Confirm | Self::Supersede => 1,
+            Self::RevokeAccess | Self::InstallSigners => ACCESS_LANE,
             Self::TypePut | Self::SleepPolicy => 4,
             Self::TypeList => 5,
             Self::Sleep | Self::Wake => 6,
             Self::Elastic => 7,
+            Self::Confirm | Self::Supersede => PLACEMENT_LANE,
             _ => 2,
         }
     }
